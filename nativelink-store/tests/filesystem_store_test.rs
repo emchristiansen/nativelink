@@ -14,7 +14,7 @@
 
 use core::fmt::{Debug, Formatter};
 use core::marker::PhantomData;
-use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use core::time::Duration;
 use std::borrow::Cow;
 use std::ffi::{OsStr, OsString};
@@ -39,8 +39,10 @@ use nativelink_util::buf_channel::make_buf_channel_pair;
 use nativelink_util::common::{DigestInfo, fs, make_temp_path};
 use nativelink_util::evicting_map::LenEntry;
 use nativelink_util::health_utils::{HealthStatus, HealthStatusIndicator};
-use nativelink_util::store_trait::{Store, StoreKey, StoreLike, UploadSizeInfo};
-use nativelink_util::{background_spawn, spawn};
+use nativelink_util::store_trait::{
+    RemoveItemCallback, Store, StoreDriver, StoreKey, StoreLike, UploadSizeInfo,
+};
+use nativelink_util::{background_spawn, spawn, spawn_blocking};
 use opentelemetry::context::{Context, FutureExt as OtelFutureExt};
 use parking_lot::Mutex;
 use pretty_assertions::assert_eq;
@@ -1799,6 +1801,433 @@ async fn executable_hardlink_source_created_once_and_readonly() -> Result<(), Er
     Ok(())
 }
 
+/// Which renames a [`RenameGate`] scripts. Every other rename passes straight
+/// through.
+#[cfg(target_family = "unix")]
+#[derive(Clone, Copy, Debug)]
+enum GatedRenames {
+    /// Renames publishing executable variants into `{content_path}.exec`.
+    ExecutableVariants,
+    /// Renames publishing ordinary blobs into the content directory.
+    ContentPublishes,
+}
+
+#[cfg(target_family = "unix")]
+impl GatedRenames {
+    fn selects(self, to: &OsStr) -> bool {
+        let into_executable_variants = to.to_string_lossy().contains(".exec/");
+        match self {
+            Self::ExecutableVariants => into_executable_variants,
+            Self::ContentPublishes => !into_executable_variants,
+        }
+    }
+}
+
+/// Scripted stand-in for `rename(2)` that lets a test hold or fail one kind of
+/// rename ([`GatedRenames`]), in order. Each test owns its own `static` gate,
+/// because a store takes its rename hook as a plain `fn` pointer.
+///
+/// Only the writers a test expects can be held. A rename beyond that count is
+/// an extra writer: it fails at once instead of waiting, so a defect that adds
+/// a writer — however late it arrives — ends the test with a failure rather
+/// than leaving it awaiting a writer that no release will ever reach.
+#[cfg(target_family = "unix")]
+#[derive(Debug)]
+struct RenameGate {
+    gated: GatedRenames,
+    state: std::sync::Mutex<RenameGateState>,
+    changed: std::sync::Condvar,
+}
+
+#[cfg(target_family = "unix")]
+#[derive(Debug)]
+struct RenameGateState {
+    /// Gated renames that have started.
+    entered: u32,
+    /// Gated rename `i` proceeds only once `i < released`.
+    released: u32,
+    /// Bit `i` makes gated rename `i` fail instead of renaming.
+    fail_mask: u32,
+    /// Gated renames the test expects; rename `i >= expected` is an
+    /// extra writer and fails immediately without waiting.
+    expected: u32,
+}
+
+#[cfg(target_family = "unix")]
+impl RenameGate {
+    const fn new(gated: GatedRenames, released: u32, fail_mask: u32, expected: u32) -> Self {
+        Self {
+            gated,
+            state: std::sync::Mutex::new(RenameGateState {
+                entered: 0,
+                released,
+                fail_mask,
+                expected,
+            }),
+            changed: std::sync::Condvar::new(),
+        }
+    }
+
+    fn rename(&self, from: &OsStr, to: &OsStr) -> Result<(), std::io::Error> {
+        if !self.gated.selects(to) {
+            return std::fs::rename(from, to);
+        }
+        let mut state = self.state.lock().unwrap();
+        let index = state.entered;
+        state.entered += 1;
+        self.changed.notify_all();
+        if index >= state.expected {
+            return Err(std::io::Error::other(format!(
+                "unexpected extra writer (rename {index})"
+            )));
+        }
+        while index >= state.released {
+            state = self.changed.wait(state).unwrap();
+        }
+        let fail = state.fail_mask & (1 << index) != 0;
+        drop(state);
+        if fail {
+            return Err(std::io::Error::other("publish blocked by test"));
+        }
+        std::fs::rename(from, to)
+    }
+
+    fn entered(&self) -> u32 {
+        self.state.lock().unwrap().entered
+    }
+
+    fn released(&self) -> u32 {
+        self.state.lock().unwrap().released
+    }
+
+    fn release(&self, released: u32) {
+        self.state.lock().unwrap().released = released;
+        self.changed.notify_all();
+    }
+
+    /// Waits, without blocking the test runtime, until `count` gated
+    /// renames have started.
+    async fn wait_entered(&self, count: u32) -> Result<(), Error> {
+        for _ in 0..10_000 {
+            if self.entered() >= count {
+                return Ok(());
+            }
+            sleep(Duration::from_millis(1)).await;
+        }
+        Err(make_err!(
+            Code::DeadlineExceeded,
+            "Only {} of {count} gated renames started",
+            self.entered()
+        ))
+    }
+
+    /// Blocks until the test has released `released` renames, or until
+    /// `limit` passes, then releases them itself. Returns whether it had to.
+    /// Run it on a blocking-pool thread: a test whose runtime thread is stuck
+    /// inside a held rename cannot release it, so this is what ends that test.
+    fn release_after(&self, limit: Duration, released: u32) -> bool {
+        let state = self.state.lock().unwrap();
+        let (mut state, wait) = self
+            .changed
+            .wait_timeout_while(state, limit, |state| state.released < released)
+            .unwrap();
+        if wait.timed_out() {
+            state.released = released;
+            self.changed.notify_all();
+        }
+        wait.timed_out()
+    }
+}
+
+/// Releases every held rename when dropped, so a failing assertion cannot
+/// strand a blocking-pool thread (and hang runtime shutdown) inside the gate.
+#[cfg(target_family = "unix")]
+#[derive(Debug)]
+struct ReleaseAllOnDrop(&'static RenameGate);
+
+#[cfg(target_family = "unix")]
+impl Drop for ReleaseAllOnDrop {
+    fn drop(&mut self) {
+        self.0.release(u32::MAX);
+    }
+}
+
+/// How long a test waits for a task it owns before failing instead.
+#[cfg(target_family = "unix")]
+const TASK_JOIN_LIMIT: Duration = Duration::from_mins(1);
+
+/// Joins a test-owned task, failing instead of waiting forever if it never
+/// finishes. The gate already rules out a hang inside it; this bounds the
+/// test against any other.
+#[cfg(target_family = "unix")]
+async fn join_bounded<T>(task: tokio::task::JoinHandle<T>) -> T {
+    tokio::time::timeout(TASK_JOIN_LIMIT, task)
+        .await
+        .expect("test-owned task did not finish within TASK_JOIN_LIMIT")
+        .expect("test-owned task panicked")
+}
+
+/// Names in the executable-variant directory: published variants and any
+/// temporary file a materialization left behind.
+#[cfg(target_family = "unix")]
+fn executable_dir_entries(content_path: &str) -> Result<Vec<String>, Error> {
+    let mut names = std::fs::read_dir(format!("{content_path}.exec/{DIGEST_FOLDER_V2}"))?
+        .map(|entry| Ok(entry?.file_name().to_string_lossy().into_owned()))
+        .collect::<Result<Vec<_>, std::io::Error>>()?;
+    names.sort();
+    Ok(names)
+}
+
+/// The variant this process may hardlink must have no open writer anywhere in
+/// the process: an inherited writable fd is what turns a later `execve` into
+/// `ETXTBSY`.
+#[cfg(target_os = "linux")]
+fn assert_no_open_fd_for(path: &OsStr) -> Result<(), Error> {
+    let target = std::fs::canonicalize(path)?;
+    for entry in std::fs::read_dir("/proc/self/fd")? {
+        if let Ok(link) = std::fs::read_link(entry?.path()) {
+            assert_ne!(link, target, "published executable variant has an open fd");
+        }
+    }
+    Ok(())
+}
+
+/// A failed attempt to publish an executable variant must not poison its
+/// digest. The attempt copies the read-only (0o444) CAS blob to a temporary
+/// file, makes it 0o555 and renames it into place; when the rename fails, the
+/// next attempt for the same digest must still build and publish the variant,
+/// and nothing from the failed attempt may remain. Before the fix the failed
+/// attempt left its fixed `.tmp` path behind read-only, so every retry's copy
+/// into it failed with `EACCES` for as long as that leftover persisted.
+#[cfg(target_family = "unix")]
+#[nativelink_test]
+async fn executable_variant_retry_succeeds_after_failed_publish() -> Result<(), Error> {
+    use std::os::unix::fs::MetadataExt;
+
+    static GATE: RenameGate = RenameGate::new(GatedRenames::ExecutableVariants, u32::MAX, 0b1, 2);
+    fn rename_fn(from: &OsStr, to: &OsStr) -> Result<(), std::io::Error> {
+        GATE.rename(from, to)
+    }
+    const SCRIPT: &str = "#!/bin/sh\necho executable-variant-ran\n";
+    let _release = ReleaseAllOnDrop(&GATE);
+
+    let content_path = make_temp_path("content_path");
+    let digest = DigestInfo::try_new(HASH1, SCRIPT.len())?;
+    let store = FilesystemStore::<FileEntryImpl>::new_with_timeout_and_rename_fn(
+        &FilesystemSpec {
+            content_path: content_path.clone(),
+            temp_path: make_temp_path("temp_path"),
+            ..Default::default()
+        },
+        rename_fn,
+    )
+    .await?;
+    store.update_oneshot(digest, SCRIPT.into()).await?;
+    let blob_path = content_file_path(&content_path, &StoreKey::Digest(digest)).await?;
+    let blob_meta = fs::metadata(&blob_path).await?;
+    assert_eq!(blob_meta.mode() & 0o777, 0o444);
+
+    // The worker resolves executable inputs through the batch entry point.
+    let mut first = store.get_executable_hardlink_sources(&[digest]).await;
+    let first_err = first.pop().unwrap().expect_err("injected rename failure");
+    assert!(
+        format!("{first_err:?}").contains("executable-variant rename failed"),
+        "unexpected first error: {first_err:?}"
+    );
+    assert_eq!(GATE.entered(), 1);
+
+    let retry = store
+        .get_executable_hardlink_sources(&[digest])
+        .await
+        .pop()
+        .unwrap()
+        .err_tip(|| "Retrying the executable variant after a failed publish")?;
+    assert_eq!(GATE.entered(), 2, "the retry must publish exactly once");
+
+    let variant_meta = fs::metadata(&retry).await?;
+    assert_eq!(variant_meta.mode() & 0o777, 0o555);
+    assert_ne!(variant_meta.ino(), blob_meta.ino());
+    assert_eq!(read_file_contents(&retry).await?, SCRIPT.as_bytes());
+    assert_eq!(
+        executable_dir_entries(&content_path)?,
+        vec![digest.to_string()],
+        "only the published variant may remain; temporary files must be removed"
+    );
+    #[cfg(target_os = "linux")]
+    assert_no_open_fd_for(&retry)?;
+    // The published variant runs: no writer holds it (`ETXTBSY`) and it is
+    // executable (`EACCES`).
+    let ran = std::process::Command::new(&retry).output()?;
+    assert!(ran.status.success(), "variant failed to run: {ran:?}");
+    assert_eq!(ran.stdout, b"executable-variant-ran\n");
+
+    // Warm reuse: the same inode, with no further materialization.
+    let warm = store.get_executable_hardlink_source(&digest).await?;
+    assert_eq!(warm, retry);
+    assert_eq!(fs::metadata(&warm).await?.ino(), variant_meta.ino());
+    assert_eq!(GATE.entered(), 2);
+
+    // The shared CAS blob is untouched throughout.
+    let blob_meta_after = fs::metadata(&blob_path).await?;
+    assert_eq!(blob_meta_after.mode() & 0o777, 0o444);
+    assert_eq!(blob_meta_after.ino(), blob_meta.ino());
+    assert_eq!(read_file_contents(&blob_path).await?, SCRIPT.as_bytes());
+    Ok(())
+}
+
+/// Cancelling a caller must not let a second writer start while the first
+/// materialization is still running. The copy runs on a blocking thread that
+/// outlives a cancelled caller, so that thread, not the caller, must keep the
+/// digest's single-flight lock until it has finished. A later caller then
+/// waits and reuses the published variant rather than copying again.
+#[cfg(target_family = "unix")]
+#[nativelink_test]
+async fn cancelled_executable_variant_caller_keeps_single_writer() -> Result<(), Error> {
+    static GATE: RenameGate = RenameGate::new(GatedRenames::ExecutableVariants, 0, 0, 1);
+    fn rename_fn(from: &OsStr, to: &OsStr) -> Result<(), std::io::Error> {
+        GATE.rename(from, to)
+    }
+    let _release = ReleaseAllOnDrop(&GATE);
+
+    let content_path = make_temp_path("content_path");
+    let digest = DigestInfo::try_new(HASH1, VALUE1.len())?;
+    let store = FilesystemStore::<FileEntryImpl>::new_with_timeout_and_rename_fn(
+        &FilesystemSpec {
+            content_path: content_path.clone(),
+            temp_path: make_temp_path("temp_path"),
+            ..Default::default()
+        },
+        rename_fn,
+    )
+    .await?;
+    store.update_oneshot(digest, VALUE1.into()).await?;
+
+    // The first caller copies and chmods, then holds in the rename; cancel it
+    // there. Awaiting the aborted task proves its future has been dropped.
+    let first = background_spawn!("cancelled_variant_first", {
+        let store = store.clone();
+        async move { store.get_executable_hardlink_source(&digest).await }
+    });
+    GATE.wait_entered(1).await?;
+    first.abort();
+    let cancelled = tokio::time::timeout(TASK_JOIN_LIMIT, first)
+        .await
+        .expect("cancelled task did not finish within TASK_JOIN_LIMIT");
+    assert!(cancelled.is_err_and(|e| e.is_cancelled()));
+
+    // While the cancelled caller's copy is unfinished, a new caller must wait
+    // for it instead of starting a second writer.
+    let mut second = background_spawn!("cancelled_variant_second", {
+        let store = store.clone();
+        async move { store.get_executable_hardlink_source(&digest).await }
+    });
+    if let Ok(early) = tokio::time::timeout(Duration::from_secs(2), &mut second).await {
+        panic!("second caller finished while the first writer was unfinished: {early:?}");
+    }
+    // Witness that the waiting caller did not write either: a second writer
+    // would by now have copied and reached its own (held) rename.
+    assert_eq!(
+        GATE.entered(),
+        1,
+        "a second writer started while the first was unfinished"
+    );
+    GATE.release(1);
+    let variant = join_bounded(second).await?;
+    assert_eq!(
+        GATE.entered(),
+        1,
+        "exactly one writer may materialize the variant"
+    );
+    assert_eq!(read_file_contents(&variant).await?, VALUE1.as_bytes());
+    assert_eq!(
+        executable_dir_entries(&content_path)?,
+        vec![digest.to_string()]
+    );
+    Ok(())
+}
+
+/// After a failed materialization, callers that were already waiting on the
+/// failed attempt's lock and callers arriving afresh must still serialize on
+/// one lock. Before the fix the failed attempt removed the lock entry while
+/// old waiters held it, so a newcomer created a second lock and wrote
+/// alongside an old waiter.
+#[cfg(target_family = "unix")]
+#[nativelink_test]
+async fn executable_variant_waiters_and_newcomers_share_one_writer() -> Result<(), Error> {
+    static GATE: RenameGate = RenameGate::new(GatedRenames::ExecutableVariants, 0, 0b1, 2);
+    fn rename_fn(from: &OsStr, to: &OsStr) -> Result<(), std::io::Error> {
+        GATE.rename(from, to)
+    }
+    let _release = ReleaseAllOnDrop(&GATE);
+
+    let content_path = make_temp_path("content_path");
+    let digest = DigestInfo::try_new(HASH1, VALUE1.len())?;
+    let store = FilesystemStore::<FileEntryImpl>::new_with_timeout_and_rename_fn(
+        &FilesystemSpec {
+            content_path: content_path.clone(),
+            temp_path: make_temp_path("temp_path"),
+            ..Default::default()
+        },
+        rename_fn,
+    )
+    .await?;
+    store.update_oneshot(digest, VALUE1.into()).await?;
+    let spawn_lookup = || {
+        let store = store.clone();
+        background_spawn!("variant_lookup", async move {
+            store.get_executable_hardlink_source(&digest).await
+        })
+    };
+
+    // The first writer holds in its rename while two more callers queue on
+    // its lock; then its rename fails.
+    let failing = spawn_lookup();
+    GATE.wait_entered(1).await?;
+    let waiters = [spawn_lookup(), spawn_lookup()];
+    // Give both callers time to pass the fast-path check and queue on the
+    // writer's lock. Nothing observable marks that, so this settles rather
+    // than proves it; the test passes whichever way they arrive, and a
+    // mutation run that restores the old lock removal shows it discriminates.
+    sleep(Duration::from_millis(500)).await;
+    GATE.release(1);
+    let failed = join_bounded(failing)
+        .await
+        .expect_err("injected rename failure");
+    assert!(format!("{failed:?}").contains("executable-variant rename failed"));
+
+    // One old waiter takes over and holds in its own rename. A newcomer must
+    // queue behind it rather than start a second writer.
+    GATE.wait_entered(2).await?;
+    let mut newcomer = spawn_lookup();
+    if let Ok(early) = tokio::time::timeout(Duration::from_secs(2), &mut newcomer).await {
+        panic!("newcomer finished while an old waiter was writing: {early:?}");
+    }
+    // Witness that nobody else wrote alongside the old waiter: another writer
+    // would by now have reached its own (held) rename.
+    assert_eq!(
+        GATE.entered(),
+        2,
+        "a second writer started alongside the old waiter"
+    );
+    GATE.release(2);
+
+    let variant = join_bounded(newcomer).await?;
+    for waiter in waiters {
+        assert_eq!(join_bounded(waiter).await?, variant);
+    }
+    assert_eq!(
+        GATE.entered(),
+        2,
+        "one failed and one successful writer only"
+    );
+    assert_eq!(read_file_contents(&variant).await?, VALUE1.as_bytes());
+    assert_eq!(
+        executable_dir_entries(&content_path)?,
+        vec![digest.to_string()]
+    );
+    Ok(())
+}
+
 /// A store whose `.exec` directory cannot be cleared must still start and
 /// serve ordinary CAS reads. It must not, however, trust an executable variant
 /// left behind by an earlier process: that file may be stale or torn after an
@@ -1906,6 +2335,484 @@ async fn evicting_digest_deletes_its_executable_variant() -> Result<(), Error> {
         "Expected the executable variant to be gone, got: {err:?}"
     );
 
+    Ok(())
+}
+
+/// Waits until `store`'s map has no entries: a removal has taken its entry
+/// out, and its callbacks may still be waiting.
+#[cfg(target_family = "unix")]
+async fn wait_until_map_empty(store: &FilesystemStore<FileEntryImpl>) -> Result<(), Error> {
+    let evicting_map = store.get_evicting_map();
+    tokio::time::timeout(TASK_JOIN_LIMIT, async {
+        while evicting_map.len_for_test() != 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .map_err(|_| {
+        make_err!(
+            Code::DeadlineExceeded,
+            "the removal never took its entry out"
+        )
+    })
+}
+
+/// Starts removing `digest`'s only generation while an earlier retirement
+/// holds the store's retirement admission, and returns once the entry is out
+/// of the map: its executable-variant cleanup is now waiting for admission.
+#[cfg(target_family = "unix")]
+async fn start_delayed_removal(
+    store: &Arc<FilesystemStore<FileEntryImpl>>,
+    digest: DigestInfo,
+) -> Result<
+    (
+        tokio::sync::OwnedSemaphorePermit,
+        tokio::task::JoinHandle<bool>,
+    ),
+    Error,
+> {
+    let admission = store.hold_retirement_admission_for_test().await;
+    let removal = background_spawn!("delayed_removal", {
+        let evicting_map = store.get_evicting_map();
+        async move { evicting_map.remove(&StoreKey::Digest(digest)).await }
+    });
+    wait_until_map_empty(store).await?;
+    assert!(
+        !removal.is_finished(),
+        "the removal's cleanup must be waiting"
+    );
+    Ok((admission, removal))
+}
+
+/// Hardlinks `variant` the way a worker materializes an executable input, and
+/// checks the link's bytes and mode.
+#[cfg(target_family = "unix")]
+async fn hardlink_executable_input(variant: &OsStr, input: &str) -> Result<(), Error> {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::hard_link(variant, input).err_tip(|| "Hardlinking the executable variant")?;
+    assert_eq!(
+        read_file_contents(OsStr::new(input)).await?,
+        VALUE1.as_bytes()
+    );
+    let mode = std::fs::metadata(input)?.permissions().mode();
+    assert_eq!(mode & 0o777, 0o555, "executable input must be 0o555");
+    Ok(())
+}
+
+/// A removal's variant cleanup can wait for retirement admission long after
+/// its entry left the map. Meanwhile a worker may lease the digest, upload it
+/// again and resolve its executable variant (creating one, or finding one the
+/// old generation left). The old cleanup must not delete the variant the
+/// resident, leased generation's worker is about to hardlink.
+#[cfg(target_family = "unix")]
+async fn check_delayed_old_removal_keeps_new_generations_variant(
+    old_generation_had_variant: bool,
+) -> Result<(), Error> {
+    let content_path = make_temp_path("content_path");
+    let store = FilesystemStore::<FileEntryImpl>::new(&FilesystemSpec {
+        content_path: content_path.clone(),
+        temp_path: make_temp_path("temp_path"),
+        ..Default::default()
+    })
+    .await?;
+    let digest = DigestInfo::try_new(HASH1, VALUE1.len())?;
+    store.update_oneshot(digest, VALUE1.into()).await?;
+    if old_generation_had_variant {
+        store.get_executable_hardlink_source(&digest).await?;
+    }
+    let (admission, removal) = start_delayed_removal(&store, digest).await?;
+
+    store.lease_digest(&digest);
+    store.update_oneshot(digest, VALUE1.into()).await?;
+    let resolve = background_spawn!("resolve_new_generations_variant", {
+        let store = store.clone();
+        async move { store.get_executable_hardlink_source(&digest).await }
+    });
+    // Admit the old cleanup only once the worker has resolved its variant, or
+    // is queued for the variant lease behind someone holding it (the old
+    // cleanup is the only other claimant).
+    tokio::time::timeout(TASK_JOIN_LIMIT, async {
+        while !resolve.is_finished() && store.executable_variant_lease_claims_for_test(&digest) < 2
+        {
+            sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("the worker neither resolved its variant nor queued for it");
+    drop(admission);
+    assert!(join_bounded(removal).await);
+    let variant = join_bounded(resolve).await?;
+
+    assert!(
+        store
+            .get_evicting_map()
+            .is_resident(&StoreKey::Digest(digest)),
+        "the new, leased generation stays resident"
+    );
+    hardlink_executable_input(&variant, &format!("{content_path}-input")).await?;
+    store.release_digests(&[digest]).await;
+    Ok(())
+}
+
+#[cfg(target_family = "unix")]
+#[nativelink_test]
+async fn delayed_old_removal_keeps_variant_created_for_new_generation() -> Result<(), Error> {
+    check_delayed_old_removal_keeps_new_generations_variant(false).await
+}
+
+#[cfg(target_family = "unix")]
+#[nativelink_test]
+async fn delayed_old_removal_keeps_variant_reused_by_new_generation() -> Result<(), Error> {
+    check_delayed_old_removal_keeps_new_generations_variant(true).await
+}
+
+/// A variant whose digest is not resident again when its delayed cleanup is
+/// admitted is still deleted.
+#[cfg(target_family = "unix")]
+#[nativelink_test]
+async fn delayed_removal_deletes_variant_of_digest_not_resident() -> Result<(), Error> {
+    let content_path = make_temp_path("content_path");
+    let store = FilesystemStore::<FileEntryImpl>::new(&FilesystemSpec {
+        content_path: content_path.clone(),
+        temp_path: make_temp_path("temp_path"),
+        ..Default::default()
+    })
+    .await?;
+    let digest = DigestInfo::try_new(HASH1, VALUE1.len())?;
+    store.update_oneshot(digest, VALUE1.into()).await?;
+    let variant = store.get_executable_hardlink_source(&digest).await?;
+    let (admission, removal) = start_delayed_removal(&store, digest).await?;
+    drop(admission);
+    assert!(join_bounded(removal).await);
+    assert!(
+        !Path::new(&variant).exists(),
+        "the variant of a digest no longer resident must be deleted"
+    );
+    assert_eq!(executable_dir_entries(&content_path)?, Vec::<String>::new());
+    Ok(())
+}
+
+/// Cancelling a removal while its variant cleanup waits for admission deletes
+/// nothing and leaves the digest's variant lease free: a later generation
+/// resolves the variant at once, and that generation's removal deletes it.
+#[cfg(target_family = "unix")]
+#[nativelink_test]
+async fn cancelled_delayed_removal_leaves_variant_lease_free() -> Result<(), Error> {
+    let content_path = make_temp_path("content_path");
+    let store = FilesystemStore::<FileEntryImpl>::new(&FilesystemSpec {
+        content_path: content_path.clone(),
+        temp_path: make_temp_path("temp_path"),
+        ..Default::default()
+    })
+    .await?;
+    let digest = DigestInfo::try_new(HASH1, VALUE1.len())?;
+    store.update_oneshot(digest, VALUE1.into()).await?;
+    let variant = store.get_executable_hardlink_source(&digest).await?;
+    let (admission, removal) = start_delayed_removal(&store, digest).await?;
+    removal.abort();
+    let cancelled = tokio::time::timeout(TASK_JOIN_LIMIT, removal)
+        .await
+        .expect("cancelled removal did not finish within TASK_JOIN_LIMIT");
+    assert!(cancelled.is_err_and(|e| e.is_cancelled()));
+    drop(admission);
+
+    store.update_oneshot(digest, VALUE1.into()).await?;
+    let resolved = tokio::time::timeout(
+        Duration::from_secs(2),
+        store.get_executable_hardlink_source(&digest),
+    )
+    .await
+    .expect("the cancelled cleanup must not leave the variant lease held")?;
+    assert_eq!(resolved, variant);
+    hardlink_executable_input(&resolved, &format!("{content_path}-input")).await?;
+
+    assert!(
+        store
+            .get_evicting_map()
+            .remove(&StoreKey::Digest(digest))
+            .await
+    );
+    assert!(!Path::new(&variant).exists());
+    Ok(())
+}
+
+/// A remove callback that holds the cleanup of every entry removed after
+/// `key` in the same removal: removals run their entries' callbacks one at a
+/// time, so while this waits, a later entry's executable-variant cleanup has
+/// not started and holds no variant lease.
+#[cfg(target_family = "unix")]
+#[derive(Debug)]
+struct CleanupGate {
+    key: DigestInfo,
+    entered: Arc<Semaphore>,
+    release: Arc<Semaphore>,
+}
+
+#[cfg(target_family = "unix")]
+impl RemoveItemCallback for CleanupGate {
+    fn callback<'a>(
+        &'a self,
+        store_key: StoreKey<'a>,
+    ) -> core::pin::Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+        Box::pin(async move {
+            if store_key != StoreKey::Digest(self.key) {
+                return;
+            }
+            self.entered.add_permits(1);
+            drop(self.release.acquire().await);
+        })
+    }
+}
+
+/// Which source a worker's executable lookup goes through.
+#[cfg(target_family = "unix")]
+#[derive(Clone, Copy, Debug)]
+enum ExecutableLookup {
+    /// [`FilesystemStore::get_executable_hardlink_sources`], the worker's
+    /// batched input-tree path.
+    Batch,
+    /// [`FilesystemStore::get_executable_hardlink_source`].
+    Single,
+}
+
+#[cfg(target_family = "unix")]
+async fn lookup_executable(
+    store: &FilesystemStore<FileEntryImpl>,
+    lookup: ExecutableLookup,
+    digest: DigestInfo,
+) -> Result<OsString, Error> {
+    match lookup {
+        ExecutableLookup::Batch => store
+            .get_executable_hardlink_sources(&[digest])
+            .await
+            .pop()
+            .expect("one result per digest"),
+        ExecutableLookup::Single => store.get_executable_hardlink_source(&digest).await,
+    }
+}
+
+/// Resolves `digest`'s executable source the way the worker's
+/// `resolve_exec_files` does: a failed lookup means the blob is not resident,
+/// so the worker populates the fast store (here, uploads it again) and
+/// resolves once more. Returns the source and whether the first lookup
+/// already accepted it.
+#[cfg(target_family = "unix")]
+async fn resolve_executable_like_worker(
+    store: &FilesystemStore<FileEntryImpl>,
+    lookup: ExecutableLookup,
+    digest: DigestInfo,
+    value: &'static str,
+) -> Result<(OsString, bool), Error> {
+    if let Ok(source) = lookup_executable(store, lookup, digest).await {
+        return Ok((source, true));
+    }
+    store.update_oneshot(digest, value.into()).await?;
+    let source = store
+        .get_executable_hardlink_source(&digest)
+        .await
+        .err_tip(|| "Resolving executable variant after populating")?;
+    Ok((source, false))
+}
+
+/// Where the digest's primary entry stands when the worker resolves its
+/// executable source, after the digest's old removal has taken the entry out
+/// but before that removal's variant cleanup has started.
+#[cfg(target_family = "unix")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PrimaryAtLookup {
+    /// The worker's lease reserves the digest, but nothing put it back.
+    ReservedAbsent,
+    /// The worker leased the digest and uploaded it again.
+    Reinserted,
+}
+
+/// An eviction takes `digest`'s entry out of the map, but its
+/// executable-variant cleanup waits, before taking the variant lease, behind
+/// an earlier entry's cleanup. A worker then leases the digest, resolves its
+/// executable source and only later hardlinks it, after the old cleanup has
+/// run. The hardlink must find the variant: a source the worker accepted is
+/// one the old cleanup leaves in place.
+#[cfg(target_family = "unix")]
+async fn check_old_cleanup_before_variant_lease(
+    lookup: ExecutableLookup,
+    primary: PrimaryAtLookup,
+) -> Result<(), Error> {
+    use std::os::unix::fs::PermissionsExt;
+
+    const EARLIER: &str = "earlier-01";
+    const EXECUTABLE: &str = "executable";
+    const NEWCOMER: &str = "newcomer-entry";
+    const EARLIER_HASH: &str = "0123456789abcdef000000000000000000030000000000000123456789abcdef";
+    const NEWCOMER_HASH: &str = "0123456789abcdef000000000000000000040000000000000123456789abcdef";
+
+    let content_path = make_temp_path("content_path");
+    // With one-byte blocks the map holds exactly the blob sizes. The earlier
+    // and executable entries fit together; the newcomer's insertion evicts
+    // the earlier entry and then the executable one, in that order, in one
+    // removal.
+    let max_bytes = EARLIER.len() + EXECUTABLE.len() + 1;
+    assert!(EXECUTABLE.len() + NEWCOMER.len() >= max_bytes);
+    assert!(NEWCOMER.len() < max_bytes);
+    let store = FilesystemStore::<FileEntryImpl>::new(&FilesystemSpec {
+        content_path: content_path.clone(),
+        temp_path: make_temp_path("temp_path"),
+        block_size: 1,
+        eviction_policy: Some(EvictionPolicy {
+            max_bytes,
+            ..Default::default()
+        }),
+        ..Default::default()
+    })
+    .await?;
+    let earlier = DigestInfo::try_new(EARLIER_HASH, EARLIER.len())?;
+    let digest = DigestInfo::try_new(HASH1, EXECUTABLE.len())?;
+    let newcomer = DigestInfo::try_new(NEWCOMER_HASH, NEWCOMER.len())?;
+    let key = StoreKey::Digest(digest);
+
+    let entered = Arc::new(Semaphore::new(0));
+    let release = Arc::new(Semaphore::new(0));
+    store
+        .clone()
+        .register_remove_callback(Arc::new(CleanupGate {
+            key: earlier,
+            entered: entered.clone(),
+            release: release.clone(),
+        }))?;
+
+    store.update_oneshot(earlier, EARLIER.into()).await?;
+    store.update_oneshot(digest, EXECUTABLE.into()).await?;
+    let variant = store.get_executable_hardlink_source(&digest).await?;
+    assert!(Path::new(&variant).exists());
+
+    let eviction = background_spawn!("evicting_insertion", {
+        let store = store.clone();
+        async move { store.update_oneshot(newcomer, NEWCOMER.into()).await }
+    });
+    drop(
+        tokio::time::timeout(TASK_JOIN_LIMIT, entered.acquire())
+            .await
+            .expect("the eviction never reached the earlier entry's cleanup"),
+    );
+    assert!(!store.get_evicting_map().is_resident(&key));
+    assert_eq!(
+        store.executable_variant_lease_claims_for_test(&digest),
+        0,
+        "the old cleanup must not have taken the variant lease yet"
+    );
+    assert!(
+        Path::new(&variant).exists(),
+        "the old cleanup has deleted nothing yet"
+    );
+
+    store.lease_digest(&digest);
+    if primary == PrimaryAtLookup::Reinserted {
+        store.update_oneshot(digest, EXECUTABLE.into()).await?;
+    }
+    let (source, accepted_at_first_lookup) =
+        resolve_executable_like_worker(&store, lookup, digest, EXECUTABLE).await?;
+    assert_eq!(source, variant);
+    info!(
+        ?lookup,
+        ?primary,
+        accepted_at_first_lookup,
+        "resolved executable source before the old cleanup ran"
+    );
+
+    // The old cleanup now runs to completion before the worker hardlinks.
+    release.add_permits(1);
+    join_bounded(eviction).await?;
+
+    let input = format!("{content_path}-input");
+    let linked = fs::hard_link(&source, &input).await;
+    assert!(
+        linked.is_ok(),
+        "{lookup:?}/{primary:?}: the worker accepted {} at first lookup: \
+         {accepted_at_first_lookup}, but the old cleanup deleted it: {linked:?}",
+        Path::new(&source).display()
+    );
+    assert_eq!(
+        read_file_contents(OsStr::new(&input)).await?,
+        EXECUTABLE.as_bytes()
+    );
+    let mode = std::fs::metadata(&input)?.permissions().mode();
+    assert_eq!(mode & 0o777, 0o555, "executable input must be 0o555");
+    assert!(
+        store.get_evicting_map().is_resident(&key),
+        "the leased digest the worker linked from is resident"
+    );
+    store.release_digests(&[digest]).await;
+    Ok(())
+}
+
+#[cfg(target_family = "unix")]
+#[nativelink_test]
+async fn batch_lookup_of_reserved_absent_digest_survives_old_cleanup() -> Result<(), Error> {
+    check_old_cleanup_before_variant_lease(ExecutableLookup::Batch, PrimaryAtLookup::ReservedAbsent)
+        .await
+}
+
+#[cfg(target_family = "unix")]
+#[nativelink_test]
+async fn single_lookup_of_reserved_absent_digest_survives_old_cleanup() -> Result<(), Error> {
+    check_old_cleanup_before_variant_lease(
+        ExecutableLookup::Single,
+        PrimaryAtLookup::ReservedAbsent,
+    )
+    .await
+}
+
+#[cfg(target_family = "unix")]
+#[nativelink_test]
+async fn batch_lookup_of_reinserted_digest_survives_old_cleanup() -> Result<(), Error> {
+    check_old_cleanup_before_variant_lease(ExecutableLookup::Batch, PrimaryAtLookup::Reinserted)
+        .await
+}
+
+#[cfg(target_family = "unix")]
+#[nativelink_test]
+async fn single_lookup_of_reinserted_digest_survives_old_cleanup() -> Result<(), Error> {
+    check_old_cleanup_before_variant_lease(ExecutableLookup::Single, PrimaryAtLookup::Reinserted)
+        .await
+}
+
+/// Control for the tests above: when the old cleanup already holds the
+/// variant lease, a worker's lookup of the reserved but absent digest does not
+/// take the warm path. It populates the digest, and the cleanup, admitted
+/// afterwards, keeps the variant of the now-resident digest.
+#[cfg(target_family = "unix")]
+#[nativelink_test]
+async fn lookup_of_reserved_absent_digest_waits_for_cleanup_holding_variant_lease()
+-> Result<(), Error> {
+    let content_path = make_temp_path("content_path");
+    let store = FilesystemStore::<FileEntryImpl>::new(&FilesystemSpec {
+        content_path: content_path.clone(),
+        temp_path: make_temp_path("temp_path"),
+        ..Default::default()
+    })
+    .await?;
+    let digest = DigestInfo::try_new(HASH1, VALUE1.len())?;
+    store.update_oneshot(digest, VALUE1.into()).await?;
+    let variant = store.get_executable_hardlink_source(&digest).await?;
+    let (admission, removal) = start_delayed_removal(&store, digest).await?;
+    assert_eq!(store.executable_variant_lease_claims_for_test(&digest), 1);
+
+    store.lease_digest(&digest);
+    let first = store.get_executable_hardlink_sources(&[digest]).await;
+    assert!(
+        first[0].is_err(),
+        "a digest whose variant lease is held is not a warm hit: {first:?}"
+    );
+    store.update_oneshot(digest, VALUE1.into()).await?;
+    let resolve = background_spawn!("resolve_after_populate", {
+        let store = store.clone();
+        async move { store.get_executable_hardlink_source(&digest).await }
+    });
+    drop(admission);
+    assert!(join_bounded(removal).await);
+    let source = join_bounded(resolve).await?;
+    assert_eq!(source, variant);
+    hardlink_executable_input(&source, &format!("{content_path}-input")).await?;
+    store.release_digests(&[digest]).await;
     Ok(())
 }
 
@@ -3030,4 +3937,701 @@ async fn partial_migration_stays_readable_and_retries_next_startup() -> Result<(
     );
 
     Ok(())
+}
+
+/// Writes `value` through the streaming `update` entry point.
+#[cfg(target_family = "unix")]
+async fn stream_update(
+    store: &FilesystemStore<FileEntryImpl>,
+    digest: DigestInfo,
+    value: &'static str,
+) -> Result<u64, Error> {
+    let (mut tx, rx) = make_buf_channel_pair();
+    let (sent, updated) = tokio::join!(
+        async move {
+            tx.send(value.into()).await?;
+            tx.send_eof()
+        },
+        store.update(digest, rx, UploadSizeInfo::ExactSize(value.len() as u64))
+    );
+    sent?;
+    updated
+}
+
+/// Waits until no temporary file is left in `temp_path`. A failed write
+/// removes its temporary file from a background task, so this polls, within
+/// a bound.
+#[cfg(target_family = "unix")]
+async fn wait_for_empty_temp_dir(temp_path: &str) -> Result<(), Error> {
+    let dir = format!("{temp_path}/{DIGEST_FOLDER_V2}");
+    for _ in 0..10_000 {
+        if list_file_names(&dir).await?.is_empty() {
+            return Ok(());
+        }
+        sleep(Duration::from_millis(1)).await;
+    }
+    Err(make_err!(
+        Code::DeadlineExceeded,
+        "Temporary files remain in {dir}: {:?}",
+        list_file_names(&dir).await?
+    ))
+}
+
+/// `max_concurrent_writes` bounds each write's fsync and rename, so with a
+/// limit of one a second write must not reach its rename until the first
+/// write's rename has really finished. The rename runs in a task that
+/// outlives a cancelled caller, so when `cancel_first` is set the first
+/// caller is cancelled while its rename is held: that task, not the caller,
+/// must keep the write permit.
+#[cfg(target_family = "unix")]
+async fn check_write_limit_spans_rename(
+    gate: &'static RenameGate,
+    rename_fn: fn(&OsStr, &OsStr) -> Result<(), std::io::Error>,
+    cancel_first: bool,
+) -> Result<(), Error> {
+    let _release = ReleaseAllOnDrop(gate);
+    let temp_path = make_temp_path("temp_path");
+    let store = FilesystemStore::<FileEntryImpl>::new_with_timeout_and_rename_fn(
+        &FilesystemSpec {
+            content_path: make_temp_path("content_path"),
+            temp_path: temp_path.clone(),
+            max_concurrent_writes: 1,
+            ..Default::default()
+        },
+        rename_fn,
+    )
+    .await?;
+    let first_digest = DigestInfo::try_new(HASH1, VALUE1.len())?;
+    let second_digest = DigestInfo::try_new(HASH2, VALUE2.len())?;
+
+    // The first write streams its data, takes the only permit and holds in
+    // its rename.
+    let first = background_spawn!("write_limit_first", {
+        let store = store.clone();
+        async move { stream_update(&store, first_digest, VALUE1).await }
+    });
+    gate.wait_entered(1).await?;
+    let first = if cancel_first {
+        // Awaiting the aborted task proves its future has been dropped.
+        first.abort();
+        let cancelled = tokio::time::timeout(TASK_JOIN_LIMIT, first)
+            .await
+            .expect("cancelled task did not finish within TASK_JOIN_LIMIT");
+        assert!(cancelled.is_err_and(|e| e.is_cancelled()));
+        None
+    } else {
+        Some(first)
+    };
+
+    // While it waits for the permit, the second write holds an open temp
+    // file, which tests that wait for every file in the process to close
+    // count; keep the wait short.
+    let mut second = background_spawn!("write_limit_second", {
+        let store = store.clone();
+        async move { store.update_oneshot(second_digest, VALUE2.into()).await }
+    });
+    if let Ok(early) = tokio::time::timeout(Duration::from_millis(500), &mut second).await {
+        panic!("second write finished while the first held the write limit: {early:?}");
+    }
+    // A second write let through would by now have synced and reached its
+    // own (held) rename.
+    assert_eq!(
+        gate.entered(),
+        1,
+        "a second write reached its rename while the first was still renaming"
+    );
+
+    gate.release(2);
+    join_bounded(second).await?;
+    if let Some(first) = first {
+        assert_eq!(join_bounded(first).await?, VALUE1.len() as u64);
+    }
+    // The second write got the permit only after the first write's task had
+    // finished, so the first blob, even a cancelled caller's, is published.
+    assert_eq!(gate.entered(), 2);
+    assert_eq!(
+        store.get_part_unchunked(first_digest, 0, None).await?,
+        VALUE1.as_bytes()
+    );
+    assert_eq!(
+        store.get_part_unchunked(second_digest, 0, None).await?,
+        VALUE2.as_bytes()
+    );
+    wait_for_empty_temp_dir(&temp_path).await
+}
+
+#[cfg(target_family = "unix")]
+#[nativelink_test(flavor = "multi_thread", worker_threads = 4)]
+async fn write_limit_spans_rename() -> Result<(), Error> {
+    static GATE: RenameGate = RenameGate::new(GatedRenames::ContentPublishes, 0, 0, 2);
+    fn rename_fn(from: &OsStr, to: &OsStr) -> Result<(), std::io::Error> {
+        GATE.rename(from, to)
+    }
+    check_write_limit_spans_rename(&GATE, rename_fn, false).await
+}
+
+#[cfg(target_family = "unix")]
+#[nativelink_test(flavor = "multi_thread", worker_threads = 4)]
+async fn write_limit_survives_cancelled_writer() -> Result<(), Error> {
+    static GATE: RenameGate = RenameGate::new(GatedRenames::ContentPublishes, 0, 0, 2);
+    fn rename_fn(from: &OsStr, to: &OsStr) -> Result<(), std::io::Error> {
+        GATE.rename(from, to)
+    }
+    check_write_limit_spans_rename(&GATE, rename_fn, true).await
+}
+
+/// A write whose rename fails must release the write permit and remove its
+/// temporary file, so later writes through both entry points still succeed.
+#[cfg(target_family = "unix")]
+#[nativelink_test(flavor = "multi_thread", worker_threads = 4)]
+async fn failed_rename_releases_write_limit() -> Result<(), Error> {
+    static GATE: RenameGate = RenameGate::new(GatedRenames::ContentPublishes, u32::MAX, 0b1, 3);
+    fn rename_fn(from: &OsStr, to: &OsStr) -> Result<(), std::io::Error> {
+        GATE.rename(from, to)
+    }
+    let _release = ReleaseAllOnDrop(&GATE);
+    let temp_path = make_temp_path("temp_path");
+    let store = FilesystemStore::<FileEntryImpl>::new_with_timeout_and_rename_fn(
+        &FilesystemSpec {
+            content_path: make_temp_path("content_path"),
+            temp_path: temp_path.clone(),
+            max_concurrent_writes: 1,
+            ..Default::default()
+        },
+        rename_fn,
+    )
+    .await?;
+    let first_digest = DigestInfo::try_new(HASH1, VALUE1.len())?;
+    let second_digest = DigestInfo::try_new(HASH2, VALUE2.len())?;
+
+    let err = store
+        .update_oneshot(first_digest, VALUE1.into())
+        .await
+        .expect_err("the first rename is made to fail");
+    assert!(
+        format!("{err:?}").contains("Failed to rename temp file to final path"),
+        "unexpected error: {err:?}"
+    );
+    assert!(store.has(first_digest).await?.is_none());
+    wait_for_empty_temp_dir(&temp_path).await?;
+
+    tokio::time::timeout(
+        TASK_JOIN_LIMIT,
+        store.update_oneshot(first_digest, VALUE1.into()),
+    )
+    .await
+    .expect("a write after a failed rename did not get the write permit")?;
+    let written = tokio::time::timeout(
+        TASK_JOIN_LIMIT,
+        stream_update(&store, second_digest, VALUE2),
+    )
+    .await
+    .expect("a streamed write after a failed rename did not get the write permit")?;
+    assert_eq!(written, VALUE2.len() as u64);
+    assert_eq!(GATE.entered(), 3);
+    assert_eq!(
+        store.get_part_unchunked(first_digest, 0, None).await?,
+        VALUE1.as_bytes()
+    );
+    assert_eq!(
+        store.get_part_unchunked(second_digest, 0, None).await?,
+        VALUE2.as_bytes()
+    );
+    wait_for_empty_temp_dir(&temp_path).await
+}
+
+/// A rename can block in the kernel for a long time (renames between two
+/// directories on one filesystem are serialized). It must therefore not run
+/// on a runtime thread: while one write's rename is held, other tasks on the
+/// same runtime keep running. This runtime has a single thread, so a rename
+/// run on it would block everything else, this test included; a
+/// blocking-pool watchdog then releases the rename and the test fails.
+#[cfg(target_family = "unix")]
+#[nativelink_test]
+async fn held_rename_does_not_block_other_tasks() -> Result<(), Error> {
+    const WATCHDOG_LIMIT: Duration = Duration::from_secs(10);
+    static GATE: RenameGate = RenameGate::new(GatedRenames::ContentPublishes, 0, 0, 1);
+    fn rename_fn(from: &OsStr, to: &OsStr) -> Result<(), std::io::Error> {
+        GATE.rename(from, to)
+    }
+    let _release = ReleaseAllOnDrop(&GATE);
+    let watchdog = spawn_blocking!("held_rename_watchdog", || GATE
+        .release_after(WATCHDOG_LIMIT, 1));
+    let store = FilesystemStore::<FileEntryImpl>::new_with_timeout_and_rename_fn(
+        &FilesystemSpec {
+            content_path: make_temp_path("content_path"),
+            temp_path: make_temp_path("temp_path"),
+            ..Default::default()
+        },
+        rename_fn,
+    )
+    .await?;
+    let digest = DigestInfo::try_new(HASH1, VALUE1.len())?;
+
+    let write = background_spawn!("held_rename_write", {
+        let store = store.clone();
+        async move { store.update_oneshot(digest, VALUE1.into()).await }
+    });
+    GATE.wait_entered(1).await?;
+
+    // While the rename is held, an unrelated task and a timer both complete.
+    let unrelated = background_spawn!("held_rename_unrelated", async { 7 });
+    assert_eq!(join_bounded(unrelated).await, 7);
+    sleep(Duration::from_millis(1)).await;
+    assert_eq!(
+        GATE.released(),
+        0,
+        "other tasks ran only after the watchdog released the rename: \
+         the held rename blocked the runtime thread"
+    );
+
+    GATE.release(1);
+    let watchdog_fired = tokio::time::timeout(TASK_JOIN_LIMIT, watchdog)
+        .await
+        .expect("watchdog did not finish within TASK_JOIN_LIMIT")
+        .expect("watchdog panicked");
+    assert!(!watchdog_fired, "the watchdog had to release the rename");
+    join_bounded(write).await?;
+    assert_eq!(GATE.entered(), 1);
+    assert_eq!(
+        store.get_part_unchunked(digest, 0, None).await?,
+        VALUE1.as_bytes()
+    );
+    Ok(())
+}
+
+/// A remove callback that does not finish until it is released, as a real
+/// callback doing filesystem work (`ExecutableVariantRemover`) may not.
+/// Records whether its future was dropped before it finished.
+#[derive(Debug, Default)]
+struct HeldRemoveCallback {
+    entered: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+    finished: AtomicBool,
+    abandoned: AtomicBool,
+}
+
+impl HeldRemoveCallback {
+    async fn wait_entered(&self) {
+        tokio::time::timeout(TASK_JOIN_LIMIT, self.entered.notified())
+            .await
+            .expect("no remove callback started within TASK_JOIN_LIMIT");
+    }
+
+    async fn wait_finished(&self) {
+        tokio::time::timeout(TASK_JOIN_LIMIT, async {
+            while !self.finished.load(Ordering::Acquire) {
+                sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("the remove callback did not finish within TASK_JOIN_LIMIT");
+    }
+}
+
+impl RemoveItemCallback for HeldRemoveCallback {
+    fn callback<'a>(
+        &'a self,
+        _store_key: StoreKey<'a>,
+    ) -> core::pin::Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+        struct AbandonGuard<'a>(&'a HeldRemoveCallback);
+        impl Drop for AbandonGuard<'_> {
+            fn drop(&mut self) {
+                if !self.0.finished.load(Ordering::Acquire) {
+                    self.0.abandoned.store(true, Ordering::Release);
+                }
+            }
+        }
+        Box::pin(async move {
+            let _guard = AbandonGuard(self);
+            self.entered.notify_one();
+            self.release.notified().await;
+            self.finished.store(true, Ordering::Release);
+        })
+    }
+}
+
+/// Starts a write of `VALUE1` to `digest` that reaches the duplicate check
+/// against the stored entry, waits until that check has removed the stored
+/// entry from the map and is running its remove callback, then cancels the
+/// writer. The removed entry must still be retired: its callback finishes
+/// once released and no temporary file is left behind.
+async fn cancel_upload_while_duplicate_check_removes_entry(
+    store: &Arc<FilesystemStore>,
+    temp_path: &str,
+    digest: DigestInfo,
+    callback: &HeldRemoveCallback,
+) -> Result<(), Error> {
+    let upload = background_spawn!("cancelled_upload_during_duplicate_check", {
+        let store = store.clone();
+        async move { store.update_oneshot(digest, VALUE1.into()).await }
+    });
+    callback.wait_entered().await;
+    assert_eq!(
+        store.get_evicting_map().len_for_test(),
+        0,
+        "the duplicate check removed the stored entry before its callback"
+    );
+    upload.abort();
+    assert!(
+        upload
+            .await
+            .expect_err("the upload was waiting on the callback")
+            .is_cancelled()
+    );
+    assert!(
+        !callback.abandoned.load(Ordering::Acquire),
+        "cancelling the writer abandoned the cleanup of the entry it removed"
+    );
+    callback.release.notify_one();
+    callback.wait_finished().await;
+    wait_for_empty_temp_dir(temp_path).await
+}
+
+/// The duplicate check runs before the write permit is requested, and its
+/// lookup reaps an expired stored entry. Cancelling the writer then must not
+/// abandon that entry's remove callbacks and `unref()`: otherwise its content
+/// file stays on disk, untracked by the map, and is loaded again at restart.
+#[nativelink_test]
+async fn cancelled_upload_still_retires_expired_entry() -> Result<(), Error> {
+    let content_path = make_temp_path("content_path");
+    let temp_path = make_temp_path("temp_path");
+    let store = FilesystemStore::<FileEntryImpl>::new(&FilesystemSpec {
+        content_path: content_path.clone(),
+        temp_path: temp_path.clone(),
+        eviction_policy: Some(EvictionPolicy {
+            max_seconds: 1,
+            ..Default::default()
+        }),
+        ..Default::default()
+    })
+    .await?;
+    let digest = DigestInfo::try_new(HASH1, VALUE1.len())?;
+    store.update_oneshot(digest, VALUE1.into()).await?;
+    let old_file = content_file_path(&content_path, &digest.into()).await?;
+    let callback = Arc::new(HeldRemoveCallback::default());
+    store.clone().register_remove_callback(callback.clone())?;
+    // Expiry compares whole seconds of wall-clock time since the store was
+    // created: an entry inserted in second `s` expires in second `s + 2`.
+    sleep(Duration::from_millis(2100)).await;
+
+    cancel_upload_while_duplicate_check_removes_entry(&store, &temp_path, digest, &callback)
+        .await?;
+    assert!(
+        !Path::new(&old_file).exists(),
+        "the expired content file was left on disk"
+    );
+    assert!(!content_file_exists(&content_path, &digest.into()).await?);
+    assert_eq!(store.get_evicting_map().len_for_test(), 0);
+    Ok(())
+}
+
+/// As [`cancelled_upload_still_retires_expired_entry`], for the duplicate
+/// check's other removal: a stored entry whose file has disappeared from
+/// disk is dropped from the map when the check fails to open it.
+#[nativelink_test]
+async fn cancelled_upload_still_retires_stale_entry() -> Result<(), Error> {
+    let content_path = make_temp_path("content_path");
+    let temp_path = make_temp_path("temp_path");
+    let store = FilesystemStore::<FileEntryImpl>::new(&FilesystemSpec {
+        content_path: content_path.clone(),
+        temp_path: temp_path.clone(),
+        ..Default::default()
+    })
+    .await?;
+    let digest = DigestInfo::try_new(HASH1, VALUE1.len())?;
+    store.update_oneshot(digest, VALUE1.into()).await?;
+    std::fs::remove_file(content_file_path(&content_path, &digest.into()).await?)?;
+    let callback = Arc::new(HeldRemoveCallback::default());
+    store.clone().register_remove_callback(callback.clone())?;
+
+    cancel_upload_while_duplicate_check_removes_entry(&store, &temp_path, digest, &callback)
+        .await?;
+    assert!(!content_file_exists(&content_path, &digest.into()).await?);
+    assert_eq!(store.get_evicting_map().len_for_test(), 0);
+    Ok(())
+}
+
+/// An eviction retires its entries one at a time. Each `unref()` renames the
+/// entry's file into the temp directory, and the kernel performs one rename
+/// between two directories at a time per filesystem: unrefs run together (as
+/// they did) retire nothing faster, but each held a blocking-pool thread, so
+/// one eviction could take every thread from the process's other file work.
+#[nativelink_test]
+async fn eviction_unrefs_entries_one_at_a_time() -> Result<(), Error> {
+    const EVICTED_ENTRIES: u64 = 32;
+    static UNREFS_IN_PROGRESS: AtomicU64 = AtomicU64::new(0);
+    static PEAK_UNREFS_IN_PROGRESS: AtomicU64 = AtomicU64::new(0);
+    static UNREFS_FINISHED: AtomicU64 = AtomicU64::new(0);
+
+    struct LocalHooks {}
+    impl FileEntryHooks for LocalHooks {
+        async fn on_unref_async<Fe: FileEntry>(_entry: &Fe) {
+            let in_progress = UNREFS_IN_PROGRESS.fetch_add(1, Ordering::SeqCst) + 1;
+            PEAK_UNREFS_IN_PROGRESS.fetch_max(in_progress, Ordering::SeqCst);
+            // Waiting, as a rename waits for its blocking-pool thread, lets
+            // any unref started together with this one start too.
+            for _ in 0..4 {
+                tokio::task::yield_now().await;
+            }
+            UNREFS_IN_PROGRESS.fetch_sub(1, Ordering::SeqCst);
+            UNREFS_FINISHED.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    let content_path = make_temp_path("content_path");
+    let temp_path = make_temp_path("temp_path");
+    let store = Box::pin(
+        FilesystemStore::<TestFileEntry<LocalHooks>>::new(&FilesystemSpec {
+            content_path: content_path.clone(),
+            temp_path: temp_path.clone(),
+            eviction_policy: Some(EvictionPolicy {
+                // The small entries (1 byte each) plus the big one (40 bytes)
+                // exceed 41 bytes until every small entry is evicted.
+                max_bytes: 41,
+                ..Default::default()
+            }),
+            block_size: 1,
+            ..Default::default()
+        })
+        .await?,
+    );
+    for i in 0..EVICTED_ENTRIES {
+        let digest = DigestInfo::try_new(&format!("{i:064x}"), 1)?;
+        store
+            .update_oneshot(digest, Bytes::from_static(b"x"))
+            .await?;
+    }
+    assert_eq!(UNREFS_FINISHED.load(Ordering::SeqCst), 0);
+
+    let big_digest = DigestInfo::try_new(HASH1, 40)?;
+    store
+        .update_oneshot(big_digest, Bytes::from(vec![b'y'; 40]))
+        .await?;
+
+    assert_eq!(UNREFS_FINISHED.load(Ordering::SeqCst), EVICTED_ENTRIES);
+    assert_eq!(
+        PEAK_UNREFS_IN_PROGRESS.load(Ordering::SeqCst),
+        1,
+        "an eviction must unref its entries one at a time",
+    );
+    assert!(store.has(big_digest).await?.is_some());
+    // Every evicted file was renamed into the temp directory and deleted.
+    check_storage_dir_empty(&temp_path).await
+}
+
+/// Builds a current-thread runtime that counts the blocking-pool threads it
+/// starts (its only threads besides the caller's).
+fn runtime_counting_blocking_threads(
+    started: &'static AtomicU64,
+) -> Result<tokio::runtime::Runtime, Error> {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test needs to observe the blocking pool's threads"
+    )]
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .on_thread_start(move || {
+            started.fetch_add(1, Ordering::SeqCst);
+        })
+        .build()?;
+    Ok(runtime)
+}
+
+/// Makes `count` temp-file entries, as a write in progress has before its
+/// file is published. Dropping one retires it: its file is deleted.
+async fn make_retirable_entries(
+    store: &FilesystemStore<FileEntryImpl>,
+    count: u64,
+) -> Result<Vec<FileEntryImpl>, Error> {
+    let mut entries = Vec::new();
+    for i in 0..count {
+        let key = StoreKey::Digest(DigestInfo::try_new(&format!("{i:064x}"), 1)?);
+        let (entry, file, _path) = store.make_temp_file(make_temp_key(&key)).await?;
+        drop(file);
+        entries.push(entry);
+    }
+    Ok(entries)
+}
+
+async fn wait_until_retired_files_deleted(
+    shared_context: &nativelink_store::filesystem_store::SharedContext,
+) -> Result<(), Error> {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while shared_context.active_drop_spawns.load(Ordering::Acquire) > 0 {
+            sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .map_err(|_| make_err!(Code::DeadlineExceeded, "retired files were not deleted"))
+}
+
+/// The files of entries retired together (an eviction retires thousands)
+/// are deleted one at a time from one blocking-pool thread. Nearly all are in
+/// the temp directory, where the kernel performs one unlink at a time: a task
+/// per file (as before) deleted them no faster, but put one blocking thread
+/// per file to sleep on the directory's lock until none was left for any
+/// other file operation in the process. A file already gone is counted as
+/// deleted.
+#[test]
+fn retired_files_are_deleted_from_one_blocking_thread() -> Result<(), Error> {
+    const RETIRED_FILES: u64 = 256;
+    static BLOCKING_THREADS_STARTED: AtomicU64 = AtomicU64::new(0);
+    let runtime = runtime_counting_blocking_threads(&BLOCKING_THREADS_STARTED)?;
+    #[expect(clippy::disallowed_methods, reason = "test drives its own runtime")]
+    runtime.block_on(async {
+        let temp_path = make_temp_path("temp_path");
+        let store = FilesystemStore::<FileEntryImpl>::new(&FilesystemSpec {
+            content_path: make_temp_path("content_path"),
+            temp_path: temp_path.clone(),
+            ..Default::default()
+        })
+        .await?;
+        let mut entries = make_retirable_entries(&store, RETIRED_FILES).await?;
+        let shared_context = entries[0].get_shared_context_for_test();
+        let gone = entries[0]
+            .get_file_path_locked(|path| async move { Ok(path) })
+            .await?;
+        fs::remove_file(&gone).await?;
+
+        let started_before = BLOCKING_THREADS_STARTED.load(Ordering::SeqCst);
+        drop(entries);
+        wait_until_retired_files_deleted(&shared_context).await?;
+        let started = BLOCKING_THREADS_STARTED.load(Ordering::SeqCst) - started_before;
+        assert!(
+            started <= 1,
+            "deleting {RETIRED_FILES} retired files started {started} blocking threads",
+        );
+        check_storage_dir_empty(&temp_path).await
+    })
+}
+
+/// A drain that never ran (its runtime shut down before the blocking pool
+/// started it) must not stop later retirements from deleting files: the next
+/// one starts a new drain, which deletes the files the lost drain left too.
+#[test]
+fn retirement_after_a_lost_drain_deletes_the_files_it_left() -> Result<(), Error> {
+    static UNUSED_THREADS_STARTED: AtomicU64 = AtomicU64::new(0);
+    let first_runtime = runtime_counting_blocking_threads(&UNUSED_THREADS_STARTED)?;
+    let temp_path = make_temp_path("temp_path");
+    #[expect(clippy::disallowed_methods, reason = "test drives its own runtime")]
+    let (store, mut entries) = first_runtime.block_on(async {
+        let store = FilesystemStore::<FileEntryImpl>::new(&FilesystemSpec {
+            content_path: make_temp_path("content_path"),
+            temp_path: temp_path.clone(),
+            ..Default::default()
+        })
+        .await?;
+        let entries = make_retirable_entries(&store, 2).await?;
+        Ok::<_, Error>((store, entries))
+    })?;
+    let shared_context = entries[0].get_shared_context_for_test();
+    let first_handle = first_runtime.handle().clone();
+    drop(first_runtime);
+    {
+        // The drain this starts is dropped unrun: its runtime has shut down.
+        let _runtime = first_handle.enter();
+        drop(entries.remove(0));
+    }
+    assert_eq!(shared_context.active_drop_spawns.load(Ordering::Acquire), 1);
+
+    let second_runtime = runtime_counting_blocking_threads(&UNUSED_THREADS_STARTED)?;
+    #[expect(clippy::disallowed_methods, reason = "test drives its own runtime")]
+    second_runtime.block_on(async {
+        drop(entries);
+        wait_until_retired_files_deleted(&shared_context).await?;
+        drop(store);
+        check_storage_dir_empty(&temp_path).await
+    })
+}
+
+/// Cleanups overlap: each write retires the entries its insertion displaced
+/// after it releases its write permit, and explicit removals retire their
+/// entry themselves. However many overlap, the store runs one retirement
+/// operation (a rename into the temp directory or an executable-variant
+/// unlink) at a time, plus its one drain deleting retired files: the kernel
+/// performs those renames one at a time per filesystem, so more operations
+/// in flight only hold more blocking-pool threads.
+#[test]
+fn overlapping_retirements_hold_at_most_two_blocking_threads() -> Result<(), Error> {
+    static BLOCKING_THREADS_STARTED: AtomicU64 = AtomicU64::new(0);
+    check_overlapping_retirements(&BLOCKING_THREADS_STARTED, false)
+}
+
+/// The same bound holds when every removed digest also has an executable
+/// variant, whose cleanup waits for its digest's variant lease and then for
+/// retirement admission.
+#[test]
+fn overlapping_variant_retirements_hold_at_most_two_blocking_threads() -> Result<(), Error> {
+    static BLOCKING_THREADS_STARTED: AtomicU64 = AtomicU64::new(0);
+    check_overlapping_retirements(&BLOCKING_THREADS_STARTED, true)
+}
+
+fn check_overlapping_retirements(
+    blocking_threads_started: &'static AtomicU64,
+    with_executable_variants: bool,
+) -> Result<(), Error> {
+    const RETIRING_ENTRIES: u64 = 64;
+    let runtime = runtime_counting_blocking_threads(blocking_threads_started)?;
+    #[expect(clippy::disallowed_methods, reason = "test drives its own runtime")]
+    runtime.block_on(async {
+        let content_path = make_temp_path("content_path");
+        let temp_path = make_temp_path("temp_path");
+        let store = FilesystemStore::<FileEntryImpl>::new(&FilesystemSpec {
+            content_path: content_path.clone(),
+            temp_path: temp_path.clone(),
+            ..Default::default()
+        })
+        .await?;
+        let keys = (0..RETIRING_ENTRIES)
+            .map(|i| DigestInfo::try_new(&format!("{i:064x}"), 1).map(StoreKey::Digest))
+            .collect::<Result<Vec<_>, _>>()?;
+        for key in &keys {
+            store
+                .update_oneshot(key.borrow(), Bytes::from_static(b"x"))
+                .await?;
+        }
+        let mut variants = Vec::new();
+        if with_executable_variants {
+            for key in &keys {
+                let StoreKey::Digest(digest) = key else {
+                    unreachable!("keys are digests");
+                };
+                variants.push(store.get_executable_hardlink_source(digest).await?);
+            }
+        }
+        let evicting_map = store.get_evicting_map();
+
+        let started_before = blocking_threads_started.load(Ordering::SeqCst);
+        let removed =
+            futures::future::join_all(keys.iter().map(|key| evicting_map.remove(key))).await;
+        assert!(removed.iter().all(|removed| *removed));
+        // Read the temp directory without the blocking pool, so that waiting
+        // starts no thread of its own.
+        let retired_dir = format!("{temp_path}/{DIGEST_FOLDER_V2}");
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while std::fs::read_dir(&retired_dir)?.next().is_some() {
+                sleep(Duration::from_millis(1)).await;
+            }
+            Ok::<_, Error>(())
+        })
+        .await
+        .map_err(|_| make_err!(Code::DeadlineExceeded, "retired files were not deleted"))??;
+        let started = blocking_threads_started.load(Ordering::SeqCst) - started_before;
+        assert!(
+            started <= 2,
+            "{RETIRING_ENTRIES} overlapping retirements started {started} blocking threads",
+        );
+        for key in &keys {
+            assert!(!content_file_exists(&content_path, key).await?);
+        }
+        for variant in &variants {
+            assert!(
+                !Path::new(variant).exists(),
+                "retired variant {} remains",
+                variant.display()
+            );
+        }
+        Ok(())
+    })
 }
