@@ -28,7 +28,7 @@ use rlimit::increase_nofile_limit;
 /// issues.
 pub use tokio::fs::DirEntry;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeek, AsyncWrite, ReadBuf, SeekFrom, Take};
-use tokio::sync::{Semaphore, SemaphorePermit};
+use tokio::sync::{Semaphore, SemaphorePermit, TryAcquireError};
 use tracing::{error, info, trace, warn};
 
 use crate::spawn_blocking;
@@ -300,6 +300,56 @@ pub async fn open_file(
         inner: tokio::fs::File::from_std(os_file),
     }
     .take(limit))
+}
+
+/// [`open_file`], but only if an open-file permit is free now: `Ok(None)`
+/// when none is, without waiting.
+///
+/// For a caller that already holds a permit and wants another file only as an
+/// optimization. Waiting for a second permit while holding one is a
+/// hold-and-wait on [`OPEN_FILE_SEMAPHORE`]: callers doing it together can hold
+/// every permit and each wait for one the others hold.
+///
+/// As in [`call_with_permit`], the permit moves into the blocking open, so it
+/// stays taken while the open runs even if this future is dropped, and is
+/// returned with the file it admits.
+pub async fn try_open_file(
+    path: impl AsRef<Path>,
+    start: u64,
+    limit: u64,
+) -> Result<Option<Take<FileSlot>>, Error> {
+    let permit = match OPEN_FILE_SEMAPHORE.try_acquire() {
+        Ok(permit) => permit,
+        Err(TryAcquireError::NoPermits) => return Ok(None),
+        Err(err @ TryAcquireError::Closed) => {
+            return Err(make_err!(
+                Code::Internal,
+                "Open file semaphore closed {err:?}"
+            ));
+        }
+    };
+    let path = path.as_ref().to_owned();
+    let (permit, os_file) = spawn_blocking!("fs_try_open_file", move || {
+        let mut os_file =
+            std::fs::File::open(&path).err_tip(|| format!("Could not open {}", path.display()))?;
+        if start > 0 {
+            os_file
+                .seek(SeekFrom::Start(start))
+                .err_tip(|| format!("Could not seek to {start} in {}", path.display()))?;
+        }
+        Ok::<_, Error>((permit, os_file))
+    })
+    .await
+    .unwrap_or_else(|e| {
+        Err(Error::from_std_err(Code::Internal, &e).append("background task failed"))
+    })?;
+    Ok(Some(
+        FileSlot {
+            _permit: permit,
+            inner: tokio::fs::File::from_std(os_file),
+        }
+        .take(limit),
+    ))
 }
 
 pub async fn create_file(path: impl AsRef<Path>) -> Result<FileSlot, Error> {
