@@ -20,6 +20,7 @@ use std::time::SystemTime;
 use opentelemetry::{InstrumentationScope, KeyValue, Value, global, metrics};
 
 use crate::action_messages::{ActionResult, ActionStage};
+use crate::constants::CACHE_EVICTED_AGE_BOUNDARIES_SECONDS;
 
 // Metric attribute keys for cache operations.
 pub const CACHE_TYPE: &str = "cache.type";
@@ -512,6 +513,15 @@ pub static CACHE_METRICS: LazyLock<CacheMetrics> = LazyLock::new(|| {
             .with_description("Size distribution of cached entries")
             .with_unit("By")
             .build(),
+
+        cache_evicted_age: meter
+            .u64_histogram("cache.evict.age")
+            .with_description(
+                "Seconds since an entry was last accessed when the store evicted it for space or age",
+            )
+            .with_unit("s")
+            .with_boundaries(CACHE_EVICTED_AGE_BOUNDARIES_SECONDS.to_vec())
+            .build(),
     }
 });
 
@@ -530,6 +540,54 @@ pub struct CacheMetrics {
     pub cache_entries: metrics::UpDownCounter<i64>,
     /// Histogram of individual cache entry sizes in bytes
     pub cache_entry_size: metrics::Histogram<u64>,
+    /// Histogram of how long an evicted entry had gone unaccessed, in seconds
+    pub cache_evicted_age: metrics::Histogram<u64>,
+}
+
+/// One entry an evicting map removed for space or age.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CacheEviction {
+    /// Why the entry was removed.
+    pub cause: CacheEvictionCause,
+    /// The entry's size in bytes.
+    pub bytes: u64,
+    /// Seconds since the entry was last inserted or read.
+    pub age_seconds: u64,
+}
+
+/// Why an evicting map removed an entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CacheEvictionCause {
+    /// The store was over its byte or item budget. Reported as
+    /// `cache.operation.result = success`.
+    Space,
+    /// The entry outlived the store's `max_seconds`. Reported as
+    /// `cache.operation.result = expired`.
+    Expired,
+}
+
+/// Records evictions as `cache.operations` and `cache.io` under the evict
+/// operation, and each evicted entry's age as `cache.evict.age`.
+pub fn record_cache_evictions(evictions: &[CacheEviction], attrs: &CacheMetricAttrs) {
+    for cause in [CacheEvictionCause::Space, CacheEvictionCause::Expired] {
+        let cause_attrs = match cause {
+            CacheEvictionCause::Space => attrs.evict_success(),
+            CacheEvictionCause::Expired => attrs.evict_expired(),
+        };
+        let mut items = 0u64;
+        let mut bytes = 0u64;
+        for eviction in evictions.iter().filter(|eviction| eviction.cause == cause) {
+            items += 1;
+            bytes = bytes.saturating_add(eviction.bytes);
+            CACHE_METRICS
+                .cache_evicted_age
+                .record(eviction.age_seconds, cause_attrs);
+        }
+        if items > 0 {
+            CACHE_METRICS.cache_operations.add(items, cause_attrs);
+            CACHE_METRICS.cache_io.add(bytes, cause_attrs);
+        }
+    }
 }
 
 /// Records a net change in a cache's contents, for `cache.size` and

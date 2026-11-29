@@ -32,8 +32,35 @@ use serde::{Deserialize, Serialize};
 use tracing::{debug, info};
 
 use crate::instant_wrapper::InstantWrapper;
-use crate::metrics::{record_cache_entries_delta, saturating_i64};
+use crate::metrics::{
+    CacheEviction, CacheEvictionCause, CacheMetricAttrs, record_cache_entries_delta,
+    record_cache_evictions, saturating_i64,
+};
 use crate::metrics_utils::{Counter, CounterWithTime};
+
+/// Why an entry leaves the map.
+#[derive(Debug, Clone, Copy)]
+enum Removal {
+    /// A new value for the same key replaced it.
+    Replaced,
+    /// A caller removed it with `remove` or `remove_if`.
+    Deleted,
+    /// The map removed it for space or age, `now_seconds` after its anchor.
+    Evicted {
+        cause: CacheEvictionCause,
+        now_seconds: i32,
+    },
+}
+
+/// The attributes a map reports its `OpenTelemetry` cache metrics under, set
+/// by [`EvictingMap::enable_cache_size_metrics`].
+#[derive(Debug)]
+struct CacheReportAttrs {
+    /// `cache.size` and `cache.entries`.
+    size: Vec<KeyValue>,
+    /// `cache.operations`, `cache.io` and `cache.evict.age` for evictions.
+    operations: CacheMetricAttrs,
+}
 
 #[derive(Serialize, Deserialize, PartialEq, Eq, Debug, Clone)]
 pub struct SerializedLRU<K> {
@@ -154,6 +181,11 @@ struct State<
     /// change.
     pending_size_delta: i64,
     pending_entries_delta: i64,
+    /// Evictions waiting to be reported, flushed with the deltas above. Only
+    /// collected once `eviction_metrics_enabled`, so a map whose metrics are
+    /// off never accumulates them.
+    pending_evictions: Vec<CacheEviction>,
+    eviction_metrics_enabled: bool,
 }
 
 /// A remove callback's pending work, as returned inside [`InsertCleanup`].
@@ -347,7 +379,7 @@ impl<
         &mut self,
         key: &Q,
         eviction_item: &EvictionItem<T>,
-        replaced: bool,
+        removal: Removal,
     ) -> (T, Vec<RemoveFuture>)
     where
         T: Clone,
@@ -363,12 +395,32 @@ impl<
         self.sum_store_size -= eviction_item.data.len();
         self.pending_size_delta -= saturating_i64(eviction_item.data.len());
         self.pending_entries_delta -= 1;
-        if replaced {
-            self.replaced_items.inc();
-            self.replaced_bytes.add(eviction_item.data.len());
-        } else {
-            self.evicted_items.inc();
-            self.evicted_bytes.add(eviction_item.data.len());
+        match removal {
+            Removal::Replaced => {
+                self.replaced_items.inc();
+                self.replaced_bytes.add(eviction_item.data.len());
+            }
+            // The store's own `evicted_*` counters have always counted
+            // explicit removals too; only the `OpenTelemetry` evict operation
+            // is limited to removals for space or age.
+            Removal::Deleted => {
+                self.evicted_items.inc();
+                self.evicted_bytes.add(eviction_item.data.len());
+            }
+            Removal::Evicted { cause, now_seconds } => {
+                self.evicted_items.inc();
+                self.evicted_bytes.add(eviction_item.data.len());
+                if self.eviction_metrics_enabled {
+                    self.pending_evictions.push(CacheEviction {
+                        cause,
+                        bytes: eviction_item.data.len(),
+                        age_seconds: u64::try_from(
+                            now_seconds.saturating_sub(eviction_item.seconds_since_anchor),
+                        )
+                        .unwrap_or(0),
+                    });
+                }
+            }
         }
 
         let callbacks = self
@@ -394,7 +446,7 @@ impl<
         let replaced_item = self
             .lru
             .put(key.clone(), eviction_item)
-            .map(|old_item| self.remove(key.borrow(), &old_item, true));
+            .map(|old_item| self.remove(key.borrow(), &old_item, Removal::Replaced));
 
         if is_leased {
             self.leased_bytes += new_item_size;
@@ -442,10 +494,10 @@ pub struct EvictingMap<
     max_seconds: i32,
     #[metric(help = "Maximum number of items to keep in the store")]
     max_count: u64,
-    /// Attributes to report `cache.size` and `cache.entries` under. Unset until
-    /// a `cache_metrics` wrapper enables it, which is what keeps those two
-    /// instruments off by default.
-    cache_size_attrs: OnceLock<Vec<KeyValue>>,
+    /// Attributes to report `cache.size`, `cache.entries` and evictions under.
+    /// Unset until a `cache_metrics` wrapper enables it, which is what keeps
+    /// those instruments off by default.
+    cache_size_attrs: OnceLock<CacheReportAttrs>,
 }
 
 // debugging helper used mostly to get a snapshot of what eviction threshold might be causing issues
@@ -520,6 +572,8 @@ where
                 remove_callbacks: Vec::new(),
                 pending_size_delta: 0,
                 pending_entries_delta: 0,
+                pending_evictions: Vec::new(),
+                eviction_metrics_enabled: false,
             }),
             anchor_time,
             max_bytes: config.max_bytes as u64,
@@ -531,10 +585,21 @@ where
     }
 
     /// Reports this map's size and entry count as `cache.size` and
-    /// `cache.entries` under `attrs`, starting from what it already holds.
+    /// `cache.entries` under `attrs`, starting from what it already holds,
+    /// and from then on its evictions for space or age as
+    /// `cache.operations` and `cache.io` under the evict operation, with each
+    /// evicted entry's idle time as `cache.evict.age`.
     /// Only the first call takes effect, so a map is never counted twice.
     pub fn enable_cache_size_metrics(&self, attrs: Vec<KeyValue>) {
-        if self.cache_size_attrs.set(attrs).is_err() {
+        let operations = CacheMetricAttrs::new(&attrs);
+        if self
+            .cache_size_attrs
+            .set(CacheReportAttrs {
+                size: attrs,
+                operations,
+            })
+            .is_err()
+        {
             return;
         }
         // Nothing has been reported yet, so the first flush is the map's
@@ -545,6 +610,7 @@ where
             let mut state = self.state.lock();
             state.pending_size_delta = saturating_i64(state.sum_store_size);
             state.pending_entries_delta = i64::try_from(state.lru.len()).unwrap_or(i64::MAX);
+            state.eviction_metrics_enabled = true;
         }
         self.flush_cache_size_metrics();
     }
@@ -558,17 +624,21 @@ where
         let Some(attrs) = self.cache_size_attrs.get() else {
             return;
         };
-        let (size_delta, entries_delta) = {
+        let (size_delta, entries_delta, evictions) = {
             let mut state = self.state.lock();
             (
                 core::mem::take(&mut state.pending_size_delta),
                 core::mem::take(&mut state.pending_entries_delta),
+                core::mem::take(&mut state.pending_evictions),
             )
         };
+        if !evictions.is_empty() {
+            record_cache_evictions(&evictions, &attrs.operations);
+        }
         if size_delta == 0 && entries_delta == 0 {
             return;
         }
-        record_cache_entries_delta(size_delta, entries_delta, attrs);
+        record_cache_entries_delta(size_delta, entries_delta, &attrs.size);
     }
 
     // Only used for tests
@@ -617,13 +687,16 @@ where
         self.state.lock().lru.len()
     }
 
+    /// Whether `peek_entry` must go, and why. An entry past `max_seconds` is
+    /// reported as expired even when the store is also over budget, since its
+    /// age alone would remove it.
     fn should_evict(
         &self,
         lru_len: usize,
         peek_entry: &EvictionItem<T>,
         sum_store_size: u64,
         max_bytes: u64,
-    ) -> bool {
+    ) -> Option<CacheEvictionCause> {
         let is_over_size = max_bytes != 0 && sum_store_size >= max_bytes;
 
         let elapsed_seconds = self.elapsed_seconds();
@@ -634,7 +707,13 @@ where
         let is_over_count =
             self.max_count != 0 && u64::try_from(lru_len).unwrap_or(u64::MAX) > self.max_count;
 
-        is_over_size || old_item_exists || is_over_count
+        if old_item_exists {
+            Some(CacheEvictionCause::Expired)
+        } else if is_over_size || is_over_count {
+            Some(CacheEvictionCause::Space)
+        } else {
+            None
+        }
     }
 
     fn elapsed_seconds(&self) -> i32 {
@@ -675,12 +754,15 @@ where
         // detected, keep evicting until `evict_bytes` is reclaimed.
         let max_bytes = if self.max_bytes != 0
             && self.evict_bytes != 0
-            && self.should_evict(
-                state.lru.len(),
-                first_entry,
-                state.sum_store_size,
-                self.max_bytes,
-            ) {
+            && self
+                .should_evict(
+                    state.lru.len(),
+                    first_entry,
+                    state.sum_store_size,
+                    self.max_bytes,
+                )
+                .is_some()
+        {
             self.max_bytes.saturating_sub(self.evict_bytes)
         } else {
             self.max_bytes
@@ -691,16 +773,23 @@ where
 
         // Pop the candidate index directly instead of collecting and cloning
         // all victim keys. Both indexes are protected by the same lock.
+        let now_seconds = self.elapsed_seconds();
         while let Some(entry) = state.peek_evictable() {
-            if !self.should_evict(state.lru.len(), entry, state.sum_store_size, max_bytes) {
+            let Some(cause) =
+                self.should_evict(state.lru.len(), entry, state.sum_store_size, max_bytes)
+            else {
                 break;
-            }
+            };
 
             let (key, eviction_item) = state
                 .pop_evictable()
                 .expect("Evictable LRU key disappeared while state was locked");
             debug!(?key, "Evicting");
-            let (data, futures) = state.remove(key.borrow(), &eviction_item, false);
+            let (data, futures) = state.remove(
+                key.borrow(),
+                &eviction_item,
+                Removal::Evicted { cause, now_seconds },
+            );
             items_to_unref.push(data);
             removal_futures.extend(futures);
         }
@@ -782,13 +871,19 @@ where
                         // Note: We need to check eviction because the item might be expired
                         // based on the current time. In such case, we remove the item while
                         // we are here.
-                        if !is_leased && self.should_evict(lru_len, entry, 0, u64::MAX) {
+                        if !is_leased
+                            && let Some(cause) = self.should_evict(lru_len, entry, 0, u64::MAX)
+                        {
                             *result = None;
                             if let Some((key, eviction_item)) = state.lru.pop_entry(key.borrow()) {
                                 lru_len -= 1;
                                 info!(?key, "Item expired, evicting");
+                                let removal = Removal::Evicted {
+                                    cause,
+                                    now_seconds: self.elapsed_seconds(),
+                                };
                                 let (data, futures) =
-                                    state.remove(key.borrow(), &eviction_item, false);
+                                    state.remove(key.borrow(), &eviction_item, removal);
                                 // Store data for later unref - we can't drop state here as we're still iterating
                                 data_to_unref.push(data);
                                 removal_futures.extend(futures);
@@ -860,13 +955,17 @@ where
             // Pass `sum_store_size=0` and `max_bytes=u64::MAX` so we only
             // consult TTL / count predicates — never the global byte budget.
             // Mirrors the per-key reap path in `sizes_for_keys`.
-            if !is_leased && self.should_evict(lru_len, entry, 0, u64::MAX) {
+            if !is_leased && let Some(cause) = self.should_evict(lru_len, entry, 0, u64::MAX) {
                 let (popped_key, eviction_item) = state
                     .lru
                     .pop_entry(key.borrow())
                     .expect("entry was just observed via get_mut");
                 info!(?popped_key, "Item expired, evicting");
-                let (data, futures) = state.remove(popped_key.borrow(), &eviction_item, false);
+                let removal = Removal::Evicted {
+                    cause,
+                    now_seconds: self.elapsed_seconds(),
+                };
+                let (data, futures) = state.remove(popped_key.borrow(), &eviction_item, removal);
                 (None, Some(data), futures)
             } else {
                 entry.seconds_since_anchor = self.elapsed_seconds();
@@ -1129,7 +1228,8 @@ where
 
             // Then try to remove the requested item
             let removed = if let Some(entry) = state.lru.pop(key.borrow()) {
-                let (removed_item, more_removal_futures) = state.remove(key, &entry, false);
+                let (removed_item, more_removal_futures) =
+                    state.remove(key, &entry, Removal::Deleted);
                 removal_futures.extend(more_removal_futures);
                 Some(removed_item)
             } else {
@@ -1176,7 +1276,7 @@ where
 
             // Then try to remove the requested item
             let removed_item = if let Some(entry) = state.lru.pop(key.borrow()) {
-                let (item, more_removal_futures) = state.remove(key, &entry, false);
+                let (item, more_removal_futures) = state.remove(key, &entry, Removal::Deleted);
                 removal_futures.extend(more_removal_futures);
                 Some(item)
             } else {
