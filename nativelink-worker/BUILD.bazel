@@ -10,8 +10,10 @@ load(
 rust_library(
     name = "nativelink-worker",
     srcs = [
+        "src/action_slots.rs",
         "src/buck2_file_capture.rs",
         "src/capacity.rs",
+        "src/constants.rs",
         "src/directory_cache.rs",
         "src/input_mounts.rs",
         "src/lib.rs",
