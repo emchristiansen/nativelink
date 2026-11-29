@@ -64,7 +64,7 @@ use nativelink_store::filesystem_store::{FileEntry, FileEntryImpl, FilesystemSto
 use nativelink_store::grpc_store::GrpcStore;
 use nativelink_util::action_messages::{
     ActionInfo, ActionResult, DirectoryInfo, ExecutionMetadata, FileInfo, NameOrPath, OperationId,
-    STORE_UNREACHABLE_ERROR_TIP, SymlinkInfo, to_execute_response,
+    STORE_UNREACHABLE_ERROR_TIP, SymlinkInfo, to_execute_response, uncacheable_by_platform,
 };
 use nativelink_util::common::{DigestInfo, fs};
 use nativelink_util::digest_hasher::{DigestHasher, DigestHasherFunc};
@@ -2769,7 +2769,7 @@ pub trait RunningAction: Sync + Send + Sized + Unpin + 'static {
     /// Returns the work directory of the action.
     fn get_work_directory(&self) -> &String;
 
-    /// Whether the action is REv2 `Action.do_not_cache`: "the Action's result
+    /// Whether the action is `REv2` `Action.do_not_cache`: "the Action's result
     /// cannot be cached". The worker then writes its result to neither the
     /// action cache nor the historical results. (`ExecuteRequest.skip_cache_lookup`
     /// alone does not count: such a result may still be cached.)
@@ -2996,9 +2996,12 @@ pub struct RunningActionImpl {
     /// The sampler's latest memory figure and the pressure monitor's kill
     /// request; see [`ActionMemoryWatch`].
     memory_watch: Arc<ActionMemoryWatch>,
-    /// The action's REv2 `Action.do_not_cache`. Its result is never written
+    /// The action's `REv2` `Action.do_not_cache`. Its result is never written
     /// to the action cache or the historical results.
     do_not_cache: bool,
+    /// The Command's platform carries the `nativelink-uncacheable` property; set when
+    /// `prepare_action` loads the Command, which `execute` later takes from the state.
+    command_uncacheable: AtomicBool,
 }
 
 impl RunningActionImpl {
@@ -3063,10 +3066,11 @@ impl RunningActionImpl {
             did_cleanup: AtomicBool::new(true),
             memory_watch: Arc::new(ActionMemoryWatch::default()),
             do_not_cache: false,
+            command_uncacheable: AtomicBool::new(false),
         }
     }
 
-    /// Marks the action as REv2 `do_not_cache` (see [`RunningAction::do_not_cache`]).
+    /// Marks the action as `REv2` `do_not_cache` (see [`RunningAction::do_not_cache`]).
     #[must_use]
     pub const fn with_do_not_cache(mut self, do_not_cache: bool) -> Self {
         self.do_not_cache = do_not_cache;
@@ -3436,6 +3440,16 @@ impl RunningActionImpl {
                 .await?;
         }
         debug!(?command, "Worker received command");
+        if let Some(platform) = command.platform.as_ref()
+            && uncacheable_by_platform(
+                platform
+                    .properties
+                    .iter()
+                    .map(|property| (property.name.as_str(), property.value.as_str())),
+            )
+        {
+            self.command_uncacheable.store(true, Ordering::Release);
+        }
         {
             let mut state = self.state.lock();
             state.command_proto = Some(command);
@@ -5098,7 +5112,20 @@ impl RunningAction for RunningActionImpl {
     }
 
     fn do_not_cache(&self) -> bool {
-        self.do_not_cache
+        if self.do_not_cache {
+            return true;
+        }
+        // The `nativelink-uncacheable` platform property, on the Action (with the
+        // scheduler's view merged in) or on the Command, counts the same.
+        if uncacheable_by_platform(
+            self.action_info
+                .platform_properties
+                .iter()
+                .map(|(name, value)| (name.as_str(), value.as_str())),
+        ) {
+            return true;
+        }
+        self.command_uncacheable.load(Ordering::Acquire)
     }
 }
 

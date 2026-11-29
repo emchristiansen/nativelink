@@ -45,7 +45,7 @@ use nativelink_store::existence_cache_store::ExistenceCacheStore;
 use nativelink_store::store_manager::StoreManager;
 use nativelink_util::action_messages::{
     ActionInfo, ActionStage, ActionState, ActionUniqueKey, ActionUniqueQualifier,
-    DEFAULT_EXECUTION_PRIORITY, OperationId, TypeUrl,
+    DEFAULT_EXECUTION_PRIORITY, OperationId, TypeUrl, uncacheable_by_platform,
 };
 use nativelink_util::common::{self, DigestInfo};
 use nativelink_util::digest_hasher::{DigestHasher, DigestHasherFunc, make_ctx_for_hash_func};
@@ -335,7 +335,14 @@ impl InstanceInfo {
         // REv2 `Action.do_not_cache`: "the Action's result cannot be cached,
         // and in-flight requests for the same Action may not be merged".
         // `Uncacheable` skips the cache lookup and the in-flight merge.
-        let unique_qualifier = if skip_cache_lookup || action.do_not_cache {
+        // The `nativelink-uncacheable` platform property asks for the same, for
+        // clients that cannot set `do_not_cache`.
+        let uncacheable = uncacheable_by_platform(
+            platform_properties
+                .iter()
+                .map(|(name, value)| (name.as_str(), value.as_str())),
+        );
+        let unique_qualifier = if skip_cache_lookup || action.do_not_cache || uncacheable {
             ActionUniqueQualifier::Uncacheable(action_key)
         } else {
             ActionUniqueQualifier::Cacheable(action_key)
