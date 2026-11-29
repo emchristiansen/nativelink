@@ -2768,6 +2768,14 @@ pub trait RunningAction: Sync + Send + Sized + Unpin + 'static {
 
     /// Returns the work directory of the action.
     fn get_work_directory(&self) -> &String;
+
+    /// Whether the action is REv2 `Action.do_not_cache`: "the Action's result
+    /// cannot be cached". The worker then writes its result to neither the
+    /// action cache nor the historical results. (`ExecuteRequest.skip_cache_lookup`
+    /// alone does not count: such a result may still be cached.)
+    fn do_not_cache(&self) -> bool {
+        false
+    }
 }
 
 /// What an action wrote to stdout or stderr: in memory when small, on disk
@@ -2988,6 +2996,9 @@ pub struct RunningActionImpl {
     /// The sampler's latest memory figure and the pressure monitor's kill
     /// request; see [`ActionMemoryWatch`].
     memory_watch: Arc<ActionMemoryWatch>,
+    /// The action's REv2 `Action.do_not_cache`. Its result is never written
+    /// to the action cache or the historical results.
+    do_not_cache: bool,
 }
 
 impl RunningActionImpl {
@@ -3051,7 +3062,15 @@ impl RunningActionImpl {
             // Only needs to be cleaned up after a prepare_action call, set there.
             did_cleanup: AtomicBool::new(true),
             memory_watch: Arc::new(ActionMemoryWatch::default()),
+            do_not_cache: false,
         }
+    }
+
+    /// Marks the action as REv2 `do_not_cache` (see [`RunningAction::do_not_cache`]).
+    #[must_use]
+    pub const fn with_do_not_cache(mut self, do_not_cache: bool) -> Self {
+        self.do_not_cache = do_not_cache;
+        self
     }
 
     #[allow(
@@ -5077,6 +5096,10 @@ impl RunningAction for RunningActionImpl {
     fn get_work_directory(&self) -> &String {
         &self.work_directory
     }
+
+    fn do_not_cache(&self) -> bool {
+        self.do_not_cache
+    }
 }
 
 pub trait RunningActionsManager: Sync + Send + Sized + Unpin + 'static {
@@ -5972,7 +5995,7 @@ impl RunningActionsManagerImpl {
         &self,
         start_execute: StartExecute,
         queued_timestamp: SystemTime,
-    ) -> impl Future<Output = Result<ActionInfo, Error>> + '_ {
+    ) -> impl Future<Output = Result<(ActionInfo, bool), Error>> + '_ {
         self.metrics.create_action_info.wrap(async move {
             let execute_request = start_execute
                 .execute_request
@@ -5988,6 +6011,7 @@ impl RunningActionsManagerImpl {
                 .await
                 .err_tip(|| "During start_action")
                 .map_err(tag_missing_input)?;
+            let do_not_cache = action.do_not_cache;
             let mut action_info = ActionInfo::try_from_action_and_execute_request(
                 execute_request,
                 action,
@@ -6011,7 +6035,7 @@ impl RunningActionsManagerImpl {
                         .insert(property.name, property.value);
                 }
             }
-            Ok(action_info)
+            Ok((action_info, do_not_cache))
         })
     }
 
@@ -6314,7 +6338,8 @@ impl RunningActionsManager for RunningActionsManagerImpl {
                     .unwrap_or(SystemTime::UNIX_EPOCH);
                 let operation_id = start_execute
                     .operation_id.as_str().into();
-                let action_info = self.create_action_info(start_execute, queued_timestamp).await?;
+                let (action_info, do_not_cache) =
+                    self.create_action_info(start_execute, queued_timestamp).await?;
                 debug!(
                     ?action_info,
                     "Worker received action",
@@ -6359,7 +6384,7 @@ impl RunningActionsManager for RunningActionsManagerImpl {
                     action_info,
                     timeout,
                     self.clone(),
-                ));
+                ).with_do_not_cache(do_not_cache));
                 {
                     let mut running_actions = self.running_actions.lock();
                     // Check if action already exists and is still alive

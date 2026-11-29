@@ -408,15 +408,22 @@ async fn blake3_digest_function_registered_properly() -> Result<(), Error> {
 
 #[nativelink_test]
 async fn simple_worker_start_action_test() -> Result<(), Error> {
-    start_action_lifecycle_test(false).await
+    start_action_lifecycle_test(false, false).await
 }
 
 #[nativelink_test]
 async fn single_use_worker_rejects_second_action_and_waits_for_uploads() -> Result<(), Error> {
-    start_action_lifecycle_test(true).await
+    start_action_lifecycle_test(true, false).await
 }
 
-async fn start_action_lifecycle_test(single_use: bool) -> Result<(), Error> {
+// REv2 `Action.do_not_cache`: the result reaches the client but is never written
+// to the action cache.
+#[nativelink_test]
+async fn do_not_cache_action_result_is_not_cached() -> Result<(), Error> {
+    start_action_lifecycle_test(false, true).await
+}
+
+async fn start_action_lifecycle_test(single_use: bool, do_not_cache: bool) -> Result<(), Error> {
     let mut test_context = setup_local_worker_with_config(LocalWorkerConfig {
         single_use,
         max_inflight_tasks: if single_use { 9 } else { 0 },
@@ -526,6 +533,7 @@ async fn start_action_lifecycle_test(single_use: bool) -> Result<(), Error> {
         message: String::new(),
     };
     let running_action = Arc::new(MockRunningAction::new());
+    running_action.set_do_not_cache(do_not_cache);
 
     // Send and wait for response from create_and_add_action to RunningActionsManager.
     test_context
@@ -565,14 +573,16 @@ async fn start_action_lifecycle_test(single_use: bool) -> Result<(), Error> {
         .simple_expect_get_finished_result(Ok(action_result.clone()))
         .await?;
 
-    // Expect the action to be updated in the action cache.
-    let (stored_digest, stored_result, digest_hasher) = test_context
-        .actions_manager
-        .expect_cache_action_result()
-        .await;
-    assert_eq!(stored_digest, action_digest);
-    assert_eq!(stored_result, action_result.clone());
-    assert_eq!(digest_hasher, DigestHasherFunc::Sha256);
+    if !do_not_cache {
+        // Expect the action to be updated in the action cache.
+        let (stored_digest, stored_result, digest_hasher) = test_context
+            .actions_manager
+            .expect_cache_action_result()
+            .await;
+        assert_eq!(stored_digest, action_digest);
+        assert_eq!(stored_result, action_result.clone());
+        assert_eq!(digest_hasher, DigestHasherFunc::Sha256);
+    }
     assert_eq!(
         test_context.client.going_away_count.load(Ordering::Relaxed),
         0
@@ -587,6 +597,11 @@ async fn start_action_lifecycle_test(single_use: bool) -> Result<(), Error> {
 
     // Now our client should be notified that our runner finished.
     let execution_response = test_context.client.expect_execution_response(Ok(())).await;
+    // The worker caches before it reports, so by now a cache write would be waiting.
+    assert!(
+        !test_context.actions_manager.has_pending_call(),
+        "no other manager call expected; a do_not_cache result must not be cached"
+    );
 
     // Now ensure the final results match our expectations.
     assert_eq!(
