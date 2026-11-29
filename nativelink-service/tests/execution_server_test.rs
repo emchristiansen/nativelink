@@ -25,8 +25,8 @@ use nativelink_error::{Code, Error, make_err};
 use nativelink_macro::nativelink_test;
 use nativelink_proto::build::bazel::remote::execution::v2::execution_server::Execution;
 use nativelink_proto::build::bazel::remote::execution::v2::{
-    Action, Command, ExecuteRequest, RequestMetadata, ToolDetails, WaitExecutionRequest,
-    digest_function,
+    Action, Command, ExecuteRequest, Platform, RequestMetadata, ToolDetails, WaitExecutionRequest,
+    digest_function, platform,
 };
 use nativelink_proto::google::longrunning::operations_server::Operations;
 use nativelink_proto::google::longrunning::{
@@ -42,6 +42,7 @@ use nativelink_store::default_store_factory::store_factory;
 use nativelink_store::store_manager::StoreManager;
 use nativelink_util::action_messages::{
     ActionInfo, ActionResult, ActionStage, ActionState, ActionUniqueQualifier, OperationId, TypeUrl,
+    UNCACHEABLE_PLATFORM_PROPERTY,
 };
 use nativelink_util::common::DigestInfo;
 use nativelink_util::digest_hasher::DigestHasherFunc;
@@ -642,6 +643,71 @@ async fn do_not_cache_action_is_scheduled_uncacheable() -> Result<(), Error> {
             matches!(info.unique_qualifier, ActionUniqueQualifier::Uncacheable(_)),
             do_not_cache,
             "do_not_cache={do_not_cache} gave {:?}",
+            info.unique_qualifier,
+        );
+    }
+    Ok(())
+}
+
+// The `nativelink-uncacheable` platform property makes an action Uncacheable
+// like `do_not_cache`, for clients (Buck2) that always send `do_not_cache`
+// false: on the Action's platform, or on the Command's when the Action has
+// none (the Goma fallback). Only the value `true` counts.
+#[nativelink_test]
+async fn uncacheable_platform_property_is_scheduled_uncacheable() -> Result<(), Error> {
+    let store_manager = make_store_manager().await?;
+    let cas_store = store_manager.get_store("main_cas").unwrap();
+    let property = |value: &str| Platform {
+        properties: vec![platform::Property {
+            name: UNCACHEABLE_PLATFORM_PROPERTY.to_string(),
+            value: value.to_string(),
+        }],
+    };
+    // (on the Action, on the Command, expected Uncacheable)
+    let cases = [
+        (Some(property("true")), None, true),
+        (None, Some(property("true")), true),
+        (Some(property("false")), None, false),
+        (None, None, false),
+    ];
+    for (action_platform, command_platform, uncacheable) in cases {
+        let command_digest = serialize_and_upload_message(
+            &Command {
+                platform: command_platform.clone(),
+                ..Default::default()
+            },
+            cas_store.as_pin(),
+            &mut DigestHasherFunc::Sha256.hasher(),
+        )
+        .await?;
+        let action_digest = upload_action(
+            &cas_store,
+            &Action {
+                command_digest: Some(command_digest.into()),
+                input_root_digest: Some(command_digest.into()),
+                platform: action_platform.clone(),
+                ..Default::default()
+            },
+        )
+        .await?;
+        let (server, scheduler) = make_execution_server(&store_manager)?;
+        let state = MockActionStateResult {
+            states: vec![Arc::new(ActionState {
+                client_operation_id: OperationId::default(),
+                stage: ActionStage::Queued,
+                action_digest,
+                last_transition_timestamp: SystemTime::now(),
+            })],
+        };
+        let (response, (_, info)) = tokio::join!(
+            server.execute(Request::new(make_execute_request(action_digest))),
+            scheduler.expect_add_action(Ok(Box::new(state))),
+        );
+        assert!(response.is_ok());
+        assert_eq!(
+            matches!(info.unique_qualifier, ActionUniqueQualifier::Uncacheable(_)),
+            uncacheable,
+            "action {action_platform:?} command {command_platform:?} gave {:?}",
             info.unique_qualifier,
         );
     }
