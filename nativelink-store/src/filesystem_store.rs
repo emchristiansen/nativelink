@@ -47,13 +47,12 @@ use nativelink_util::evicting_map::{
 };
 use nativelink_util::fs::FileSlot;
 use nativelink_util::health_utils::{HealthRegistryBuilder, HealthStatus, HealthStatusIndicator};
-use nativelink_util::spawn_blocking;
 #[cfg(unix)]
 use nativelink_util::store_trait::RemoveItemCallback;
 use nativelink_util::store_trait::{
     RemoveCallback, StoreDriver, StoreKey, StoreKeyBorrow, StoreOptimizations, UploadSizeInfo,
 };
-use nativelink_util::{background_spawn, background_spawn_blocking};
+use nativelink_util::{background_spawn, background_spawn_blocking, spawn_blocking};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeekExt, AsyncWriteExt, Take};
 use tokio::sync::Semaphore;
 use tokio::time::timeout;
@@ -2525,8 +2524,7 @@ async fn add_files_to_cache<Fe: FileEntry>(
             file_entry.unref().await;
             return Ok(generation);
         }
-        let seconds_since_anchor =
-            seconds_since_anchor_for_atime(file_name, atime, *anchor_time)?;
+        let seconds_since_anchor = seconds_since_anchor_for_atime(file_name, atime, *anchor_time)?;
         let (inserted, _) = evicting_map
             .insert_with_time_if(
                 key.into_owned().into(),
@@ -2701,7 +2699,10 @@ async fn add_files_to_cache<Fe: FileEntry>(
     // Ties (relatime keeps atime coarse) fall back to the write order. The
     // atime comes from the stat the directory scan already made.
     live.sort_by_cached_key(|(folder_index, (file_name, atime, ..))| {
-        (*atime, generation_for_sort(file_name, folders[*folder_index].2))
+        (
+            *atime,
+            generation_for_sort(file_name, folders[*folder_index].2),
+        )
     });
 
     let mut max_generation = 0;
@@ -2732,13 +2733,14 @@ async fn add_files_to_cache<Fe: FileEntry>(
             Err(err) => {
                 warn!(?file_name, ?err, "Failed to add file to eviction cache",);
                 // Ignore result.
-                drop(
-                    fs::remove_file(format!(
-                        "{}/{folder}/{file_name}",
-                        shared_context.content_path
-                    ))
-                    .await,
-                );
+                // The flat folder is the content path itself.
+                let content_path = &shared_context.content_path;
+                let path = if folder.is_empty() {
+                    format!("{content_path}/{file_name}")
+                } else {
+                    format!("{content_path}/{folder}/{file_name}")
+                };
+                drop(fs::remove_file(path).await);
             }
         }
     }
@@ -5264,6 +5266,7 @@ mod write_trace_tests {
     #[nativelink_macro::nativelink_test]
     async fn scoped_retirement_reports_admission_while_permit_is_held() {
         use core::task::Poll;
+
         use futures::poll;
         let ctx = std::sync::Arc::new(super::SharedContext::new(String::new(), String::new()));
         let permit = ctx.retirement.clone().acquire_owned().await.unwrap();

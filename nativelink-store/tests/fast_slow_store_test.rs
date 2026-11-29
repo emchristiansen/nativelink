@@ -29,8 +29,12 @@ use nativelink_config::stores::{
 use nativelink_error::{Code, Error, ErrorContext, ResultExt, make_err};
 use nativelink_macro::nativelink_test;
 use nativelink_metric::MetricsComponent;
+use nativelink_proto::build::bazel::remote::execution::v2::FindMissingBlobsRequest;
 use nativelink_store::compression_store::CompressionStore;
-use nativelink_store::fast_slow_store::{FastSlowStore, SLOW_TOUCH_INTERVAL};
+use nativelink_store::constants::{
+    GRPC_DEFAULT_MAX_DECODING_MESSAGE_SIZE, SLOW_TOUCH_INTERVAL, SLOW_TOUCH_MAX_KEYS_PER_BATCH,
+};
+use nativelink_store::fast_slow_store::FastSlowStore;
 use nativelink_store::filesystem_store::{FileEntry, FileEntryImpl, FilesystemStore};
 use nativelink_store::gcs_client::mocks::MockGcsOperations;
 use nativelink_store::gcs_client::types::ObjectPath;
@@ -47,6 +51,7 @@ use nativelink_util::store_trait::{
     RemoveCallback, Store, StoreDriver, StoreKey, StoreLike, UploadSizeInfo,
 };
 use pretty_assertions::assert_eq;
+use prost::Message;
 use rand::rngs::SmallRng;
 use rand::{Rng, SeedableRng};
 
@@ -3305,19 +3310,121 @@ async fn nested_fast_slow_reads_object_expired_for_has() -> Result<(), Error> {
 const TOUCH_HASH_A: &str = "a000000000000000000000000000000000000000000000000000000000000000";
 const TOUCH_HASH_B: &str = "b000000000000000000000000000000000000000000000000000000000000000";
 const TOUCH_HASH_C: &str = "c000000000000000000000000000000000000000000000000000000000000000";
+/// What `FastSlowStore` logs when a slow-tier touch fails.
+const TOUCH_FAILED_LOG: &str = "Touching the slow store after a fast-tier hit failed";
 
-/// A fast-slow store whose slow tier holds exactly two 4-byte blobs: `hot`,
-/// written first and so the slow tier's least recent entry, then `cold`.
-/// Only `hot` is also in the fast tier, so reads of it are fast-tier hits.
-async fn make_touch_stores() -> Result<(Store, Store, DigestInfo, DigestInfo), Error> {
-    let fast_store = Store::new(MemoryStore::new(&MemorySpec::default()));
-    let slow_spec = MemorySpec {
-        eviction_policy: Some(nativelink_config::stores::EvictionPolicy {
-            max_bytes: 12,
+/// How a [`TouchProbeStore`] answers a touch after reporting it.
+#[derive(Clone, Copy, Debug)]
+enum TouchAnswer {
+    /// Forwards to the inner store.
+    Forward,
+    /// Fails, as a slow store that rejects the request would.
+    Fail,
+    /// Never answers, as a wedged slow store would.
+    Hang,
+}
+
+/// One `has` batch a [`TouchProbeStore`] saw: its key count and the encoded
+/// size of the `REv2` `FindMissingBlobsRequest` a `GrpcStore` would send for it.
+#[derive(Debug, PartialEq, Eq)]
+struct TouchBatch {
+    keys: usize,
+    encoded_len: usize,
+}
+
+/// Slow-tier wrapper that reports every `has` batch on a channel, so a test
+/// can wait for a background touch and see how it was split.
+#[derive(MetricsComponent)]
+struct TouchProbeStore {
+    inner: Store,
+    answer: TouchAnswer,
+    batches: tokio::sync::mpsc::UnboundedSender<TouchBatch>,
+}
+
+#[async_trait]
+impl StoreDriver for TouchProbeStore {
+    async fn post_init(self: Arc<Self>) -> Result<(), Error> {
+        Ok(())
+    }
+
+    async fn has_with_results(
+        self: Pin<&Self>,
+        keys: &[StoreKey<'_>],
+        results: &mut [Option<u64>],
+    ) -> Result<(), Error> {
+        let request = FindMissingBlobsRequest {
+            instance_name: "main".to_string(),
+            blob_digests: keys
+                .iter()
+                .map(|key| key.borrow().into_digest().into())
+                .collect(),
             ..Default::default()
-        }),
-    };
+        };
+        drop(self.batches.send(TouchBatch {
+            keys: keys.len(),
+            encoded_len: request.encoded_len(),
+        }));
+        match self.answer {
+            TouchAnswer::Forward => self.inner.has_with_results(keys, results).await,
+            TouchAnswer::Fail => Err(make_err!(Code::ResourceExhausted, "decode limit")),
+            TouchAnswer::Hang => core::future::pending().await,
+        }
+    }
+
+    async fn update(
+        self: Pin<&Self>,
+        key: StoreKey<'_>,
+        reader: DropCloserReadHalf,
+        size_info: UploadSizeInfo,
+    ) -> Result<u64, Error> {
+        self.inner.update(key, reader, size_info).await
+    }
+
+    async fn get_part(
+        self: Pin<&Self>,
+        key: StoreKey<'_>,
+        writer: &mut DropCloserWriteHalf,
+        offset: u64,
+        length: Option<u64>,
+    ) -> Result<(), Error> {
+        self.inner.get_part(key, writer, offset, length).await
+    }
+
+    fn inner_store(&self, _digest: Option<StoreKey>) -> &dyn StoreDriver {
+        self
+    }
+    fn as_any(&self) -> &(dyn core::any::Any + Sync + Send + 'static) {
+        self
+    }
+    fn as_any_arc(self: Arc<Self>) -> Arc<dyn core::any::Any + Sync + Send + 'static> {
+        self
+    }
+    fn register_remove_callback(self: Arc<Self>, _callback: RemoveCallback) -> Result<(), Error> {
+        Ok(())
+    }
+}
+
+default_health_status_indicator!(TouchProbeStore);
+
+/// Stores for the touch tests. `slow_store` is the slow tier itself, for the
+/// test's own reads and writes; the fast-slow store reaches it only through a
+/// [`TouchProbeStore`], whose batches arrive on `touches`.
+struct TouchStores {
+    fast_slow_store: Store,
+    fast_store: Store,
+    slow_store: Store,
+    touches: tokio::sync::mpsc::UnboundedReceiver<TouchBatch>,
+}
+
+fn make_probed_stores(slow_spec: MemorySpec, answer: TouchAnswer) -> TouchStores {
+    let fast_store = Store::new(MemoryStore::new(&MemorySpec::default()));
     let slow_store = Store::new(MemoryStore::new(&slow_spec));
+    let (batches, touches) = tokio::sync::mpsc::unbounded_channel();
+    let probe = Store::new(Arc::new(TouchProbeStore {
+        inner: slow_store.clone(),
+        answer,
+        batches,
+    }));
     let fast_slow_store = Store::new(FastSlowStore::new(
         &FastSlowSpec {
             fast: StoreSpec::Memory(MemorySpec::default()),
@@ -3329,20 +3436,55 @@ async fn make_touch_stores() -> Result<(Store, Store, DigestInfo, DigestInfo), E
             leader_inactivity_timeout_s: 0,
         },
         fast_store.clone(),
-        slow_store.clone(),
+        probe,
     ));
+    TouchStores {
+        fast_slow_store,
+        fast_store,
+        slow_store,
+        touches,
+    }
+}
+
+/// A fast-slow store whose slow tier holds exactly two 4-byte blobs: `hot`,
+/// written first and so the slow tier's least recent entry, then `cold`.
+/// Only `hot` is also in the fast tier, so reads of it are fast-tier hits.
+async fn make_touch_stores(
+    answer: TouchAnswer,
+) -> Result<(TouchStores, DigestInfo, DigestInfo), Error> {
+    let stores = make_probed_stores(
+        MemorySpec {
+            eviction_policy: Some(nativelink_config::stores::EvictionPolicy {
+                max_bytes: 12,
+                ..Default::default()
+            }),
+        },
+        answer,
+    );
     let hot = DigestInfo::try_new(TOUCH_HASH_A, 4)?;
     let cold = DigestInfo::try_new(TOUCH_HASH_B, 4)?;
-    slow_store
+    stores
+        .slow_store
         .update_oneshot(hot, Bytes::from_static(b"aaaa"))
         .await?;
-    slow_store
+    stores
+        .slow_store
         .update_oneshot(cold, Bytes::from_static(b"bbbb"))
         .await?;
-    fast_store
+    stores
+        .fast_store
         .update_oneshot(hot, Bytes::from_static(b"aaaa"))
         .await?;
-    Ok((fast_slow_store, slow_store, hot, cold))
+    Ok((stores, hot, cold))
+}
+
+/// Waits for the next background touch batch and returns its key count.
+async fn next_touch(touches: &mut tokio::sync::mpsc::UnboundedReceiver<TouchBatch>) -> usize {
+    touches
+        .recv()
+        .await
+        .expect("the probe outlives the test")
+        .keys
 }
 
 /// Writes a third blob to the slow tier, which evicts its least recent entry.
@@ -3359,21 +3501,25 @@ async fn evict_one_from_slow(slow_store: &Store) -> Result<(), Error> {
 // tier, or a busy input ages toward eviction there.
 #[nativelink_test]
 async fn fast_tier_hit_refreshes_slow_store_recency() -> Result<(), Error> {
-    let (fast_slow_store, slow_store, hot, cold) = make_touch_stores().await?;
+    let (mut stores, hot, cold) = make_touch_stores(TouchAnswer::Forward).await?;
 
     assert_eq!(
-        fast_slow_store.get_part_unchunked(hot, 0, None).await?,
+        stores
+            .fast_slow_store
+            .get_part_unchunked(hot, 0, None)
+            .await?,
         Bytes::from_static(b"aaaa")
     );
-    evict_one_from_slow(&slow_store).await?;
+    assert_eq!(next_touch(&mut stores.touches).await, 1);
+    evict_one_from_slow(&stores.slow_store).await?;
 
     assert_eq!(
-        slow_store.has(cold).await?,
+        stores.slow_store.has(cold).await?,
         None,
         "the blob nobody read is now the slow tier's least recent"
     );
     assert_eq!(
-        slow_store.has(hot).await?,
+        stores.slow_store.has(hot).await?,
         Some(4),
         "the fast-tier hit kept the read blob in the slow tier"
     );
@@ -3384,36 +3530,52 @@ async fn fast_tier_hit_refreshes_slow_store_recency() -> Result<(), Error> {
 // sends no second touch.
 #[nativelink_test(start_paused = true)]
 async fn fast_tier_hit_touches_slow_store_once_per_interval() -> Result<(), Error> {
-    let (fast_slow_store, slow_store, hot, cold) = make_touch_stores().await?;
+    let (mut stores, hot, cold) = make_touch_stores(TouchAnswer::Forward).await?;
 
-    fast_slow_store.get_part_unchunked(hot, 0, None).await?;
+    stores
+        .fast_slow_store
+        .get_part_unchunked(hot, 0, None)
+        .await?;
+    assert_eq!(next_touch(&mut stores.touches).await, 1);
     // Make `hot` the slow tier's least recent entry again.
-    slow_store.has(cold).await?;
-    fast_slow_store.get_part_unchunked(hot, 0, None).await?;
-    evict_one_from_slow(&slow_store).await?;
-
-    assert_eq!(
-        slow_store.has(hot).await?,
-        None,
-        "the second hit was inside the interval, so it did not touch"
+    stores.slow_store.has(cold).await?;
+    stores
+        .fast_slow_store
+        .get_part_unchunked(hot, 0, None)
+        .await?;
+    tokio::task::yield_now().await;
+    assert!(
+        stores.touches.try_recv().is_err(),
+        "the second hit was inside the interval, so it sent no touch"
     );
-    assert_eq!(slow_store.has(cold).await?, Some(4));
+    evict_one_from_slow(&stores.slow_store).await?;
+
+    assert_eq!(stores.slow_store.has(hot).await?, None);
+    assert_eq!(stores.slow_store.has(cold).await?, Some(4));
     Ok(())
 }
 
 // Once the interval has passed, a fast-tier hit touches the slow tier again.
 #[nativelink_test(start_paused = true)]
 async fn fast_tier_hit_touches_slow_store_again_after_the_interval() -> Result<(), Error> {
-    let (fast_slow_store, slow_store, hot, cold) = make_touch_stores().await?;
+    let (mut stores, hot, cold) = make_touch_stores(TouchAnswer::Forward).await?;
 
-    fast_slow_store.get_part_unchunked(hot, 0, None).await?;
-    slow_store.has(cold).await?;
+    stores
+        .fast_slow_store
+        .get_part_unchunked(hot, 0, None)
+        .await?;
+    assert_eq!(next_touch(&mut stores.touches).await, 1);
+    stores.slow_store.has(cold).await?;
     tokio::time::advance(SLOW_TOUCH_INTERVAL * 2).await;
-    fast_slow_store.get_part_unchunked(hot, 0, None).await?;
-    evict_one_from_slow(&slow_store).await?;
+    stores
+        .fast_slow_store
+        .get_part_unchunked(hot, 0, None)
+        .await?;
+    assert_eq!(next_touch(&mut stores.touches).await, 1);
+    evict_one_from_slow(&stores.slow_store).await?;
 
-    assert_eq!(slow_store.has(cold).await?, None);
-    assert_eq!(slow_store.has(hot).await?, Some(4));
+    assert_eq!(stores.slow_store.has(cold).await?, None);
+    assert_eq!(stores.slow_store.has(hot).await?, Some(4));
     Ok(())
 }
 
@@ -3421,15 +3583,111 @@ async fn fast_tier_hit_touches_slow_store_again_after_the_interval() -> Result<(
 // input path; it touches the slow tier the same way.
 #[nativelink_test]
 async fn populate_fast_store_hit_refreshes_slow_store_recency() -> Result<(), Error> {
-    let (fast_slow_store, slow_store, hot, cold) = make_touch_stores().await?;
-    let fast_slow = fast_slow_store
+    let (mut stores, hot, cold) = make_touch_stores(TouchAnswer::Forward).await?;
+    let fast_slow = stores
+        .fast_slow_store
         .downcast_ref::<FastSlowStore>(None)
         .err_tip(|| "expected a FastSlowStore")?;
 
     fast_slow.populate_fast_store(hot.into()).await?;
-    evict_one_from_slow(&slow_store).await?;
+    assert_eq!(next_touch(&mut stores.touches).await, 1);
+    evict_one_from_slow(&stores.slow_store).await?;
 
-    assert_eq!(slow_store.has(cold).await?, None);
-    assert_eq!(slow_store.has(hot).await?, Some(4));
+    assert_eq!(stores.slow_store.has(cold).await?, None);
+    assert_eq!(stores.slow_store.has(hot).await?, Some(4));
+    Ok(())
+}
+
+// A touch of more keys than one batch holds (a big input tree) goes out in
+// several batches, each a request a gRPC slow store can decode.
+#[nativelink_test]
+async fn touch_of_a_big_tree_is_sent_in_batches_under_the_grpc_limit() -> Result<(), Error> {
+    let mut stores = make_probed_stores(MemorySpec::default(), TouchAnswer::Forward);
+    let fast_slow = stores
+        .fast_slow_store
+        .downcast_ref::<FastSlowStore>(None)
+        .err_tip(|| "expected a FastSlowStore")?;
+    let tree = (0..=SLOW_TOUCH_MAX_KEYS_PER_BATCH * 2)
+        .map(|index| DigestInfo::try_new(&format!("{index:064x}"), u64::MAX >> 1))
+        .collect::<Result<Vec<_>, _>>()?;
+
+    fast_slow.touch_slow_store(tree.iter().map(|digest| StoreKey::Digest(*digest)));
+
+    let mut batches = Vec::new();
+    while batches
+        .iter()
+        .map(|batch: &TouchBatch| batch.keys)
+        .sum::<usize>()
+        < tree.len()
+    {
+        batches.push(
+            stores
+                .touches
+                .recv()
+                .await
+                .expect("the probe outlives the test"),
+        );
+    }
+    assert_eq!(
+        batches.iter().map(|batch| batch.keys).collect::<Vec<_>>(),
+        [
+            SLOW_TOUCH_MAX_KEYS_PER_BATCH,
+            SLOW_TOUCH_MAX_KEYS_PER_BATCH,
+            1
+        ],
+    );
+    for batch in &batches {
+        assert!(
+            batch.encoded_len < GRPC_DEFAULT_MAX_DECODING_MESSAGE_SIZE / 2,
+            "a batch of {} keys encodes to {} bytes, too close to the {} byte limit",
+            batch.keys,
+            batch.encoded_len,
+            GRPC_DEFAULT_MAX_DECODING_MESSAGE_SIZE,
+        );
+    }
+    Ok(())
+}
+
+// A slow store that rejects the touch does not fail the read, and the
+// failure is logged at warn.
+#[nativelink_test]
+async fn failed_touch_does_not_fail_the_read() -> Result<(), Error> {
+    let (mut stores, hot, _cold) = make_touch_stores(TouchAnswer::Fail).await?;
+
+    assert_eq!(
+        stores
+            .fast_slow_store
+            .get_part_unchunked(hot, 0, None)
+            .await?,
+        Bytes::from_static(b"aaaa")
+    );
+    assert_eq!(next_touch(&mut stores.touches).await, 1);
+    while !logs_contain(TOUCH_FAILED_LOG) {
+        tokio::task::yield_now().await;
+    }
+    logs_assert(|lines: &[&str]| {
+        lines
+            .iter()
+            .any(|line| line.contains("WARN") && line.contains(TOUCH_FAILED_LOG))
+            .then_some(())
+            .ok_or_else(|| "the failed touch was not logged at warn".to_string())
+    });
+    Ok(())
+}
+
+// The touch runs off the read path: a slow store that never answers it does
+// not hold up the fast-tier hit that caused it.
+#[nativelink_test]
+async fn wedged_touch_does_not_hold_up_the_read() -> Result<(), Error> {
+    let (mut stores, hot, _cold) = make_touch_stores(TouchAnswer::Hang).await?;
+
+    assert_eq!(
+        stores
+            .fast_slow_store
+            .get_part_unchunked(hot, 0, None)
+            .await?,
+        Bytes::from_static(b"aaaa")
+    );
+    assert_eq!(next_touch(&mut stores.touches).await, 1);
     Ok(())
 }

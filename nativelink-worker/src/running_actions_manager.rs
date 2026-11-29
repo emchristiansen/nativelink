@@ -1428,10 +1428,8 @@ fn download_to_directory_with_mounts<'a>(
 
         // Inputs resolved straight from the fast tier never reach the CAS,
         // which would then see them as idle and evict them first. Mark the
-        // whole tree used there in one rate-limited batch.
-        cas_store
-            .touch_slow_store(files.iter().map(|file| StoreKey::Digest(file.digest)))
-            .await;
+        // whole tree used there, rate-limited and in the background.
+        cas_store.touch_slow_store(files.iter().map(|file| StoreKey::Digest(file.digest)));
 
         let (exec_files, plain_files): (Vec<_>, Vec<_>) =
             files.into_iter().partition(|file| file.executable);
