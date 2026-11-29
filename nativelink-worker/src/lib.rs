@@ -12,8 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+pub mod action_slots;
 pub mod buck2_file_capture;
 pub mod capacity;
+pub mod constants;
 pub mod directory_cache;
 pub mod input_mounts;
 pub mod local_worker;

@@ -54,6 +54,7 @@ use tokio_stream::wrappers::UnboundedReceiverStream;
 use tonic::{Streaming, async_trait};
 use tracing::{Level, debug, error, event, info, info_span, instrument, trace, warn};
 
+use crate::action_slots::{self, ActionSlots};
 use crate::running_actions_manager::{
     ExecutionConfiguration, MISSING_INPUT_ERROR_TIP, Metrics as RunningActionManagerMetrics,
     ResourceEnforcement, RunningAction, RunningActionsManager, RunningActionsManagerArgs,
@@ -198,6 +199,9 @@ struct LocalWorkerImpl<'a, T: WorkerApiClientTrait + 'static, U: RunningActionsM
     /// as every earlier release did.
     dispatch_ack: bool,
     memory: MemoryAdmission,
+    /// The fetch and execution stages' slots: an action fetching its
+    /// inputs never holds one of the `max_inflight_tasks` execution slots.
+    slots: ActionSlots,
     metrics: Arc<Metrics>,
 }
 
@@ -357,15 +361,17 @@ impl<'a, T: WorkerApiClientTrait + 'static, U: RunningActionsManager> LocalWorke
             // on by the scheduler.
             actions_in_transit: Arc::new(AtomicU64::new(0)),
             accepted_action: Arc::new(AtomicBool::new(false)),
+            slots: ActionSlots::new(config),
             metrics,
         }
     }
 
     /// Local admission: the worker's own word on whether it can take this
     /// action now. The scheduler's ledger says what it believes the worker
-    /// has; this is what the worker has.
+    /// has; this is what the worker has. The bound is the capacity the
+    /// worker registered with, both stages' slots together.
     fn admission(&self, start_execute: &StartExecute, in_flight: u64) -> Option<Refusal> {
-        let max = self.config.max_inflight_tasks;
+        let max = action_slots::capacity(self.config);
         if max > 0 && in_flight >= max {
             return Some(Refusal::AtCapacity { in_flight, max });
         }
@@ -697,7 +703,12 @@ impl<'a, T: WorkerApiClientTrait + 'static, U: RunningActionsManager> LocalWorke
                                     operation_id: operation_id.clone(),
                                 };
                                 let single_use = self.config.single_use;
+                                let slots = self.slots.clone();
                                 self.metrics.clone().wrap(move |metrics| async move {
+                                    // The fetch stage: preconditions and input
+                                    // materialization hold a fetch slot, never
+                                    // an execution slot.
+                                    let fetch_slot = slots.fetch().await?;
                                     metrics.preconditions.wrap(preconditions_met(precondition_script_cfg, &extra_envs, precondition_timeout))
                                     .and_then(|()| running_actions_manager.create_and_add_action(worker_id, start_execute))
                                     .map(move |r| {
@@ -714,7 +725,15 @@ impl<'a, T: WorkerApiClientTrait + 'static, U: RunningActionsManager> LocalWorke
                                         action
                                             .clone()
                                             .prepare_action()
-                                            .and_then(RunningAction::execute)
+                                            .and_then(move |action| async move {
+                                                // Inputs are materialized: take an
+                                                // execution slot, giving up the fetch
+                                                // slot, and hold it only to execute.
+                                                let execution_slot = slots.execute(fetch_slot).await?;
+                                                let result = action.execute().await;
+                                                drop(execution_slot);
+                                                result
+                                            })
                                             .and_then(|result| async move {
                                                 // Reusable workers release their slot during upload.
                                                 // A single-use worker must never advertise another slot.
@@ -1522,11 +1541,10 @@ impl<T: WorkerApiClientTrait + 'static, U: RunningActionsManager> LocalWorker<T,
             self.config.name.clone(),
             &platform_properties,
             &extra_envs,
-            if self.config.single_use {
-                1
-            } else {
-                self.config.max_inflight_tasks
-            },
+            // Execution slots plus fetch slots: the scheduler counts an
+            // action from its dispatch until `ExecuteComplete`, through
+            // both stages.
+            action_slots::capacity(&self.config),
             admits_when_idle,
         )
         .await?;

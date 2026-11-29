@@ -1817,13 +1817,15 @@ async fn disconnect_with_action_in_transit(single_use: bool) -> Result<(), Error
     Ok(())
 }
 
-/// With a scheduler that speaks the acknowledgement, a worker at its
-/// `max_inflight_tasks` declines the next dispatch instead of running it,
-/// and says why; the first dispatch was acknowledged before it ran.
+/// With a scheduler that speaks the acknowledgement, a worker holding as
+/// many actions as its `max_inflight_tasks` and `max_fetching_tasks`
+/// together declines the next dispatch instead of running it, and says
+/// why; the earlier dispatches were acknowledged before they ran.
 #[nativelink_test]
 async fn a_worker_at_capacity_declines_the_next_dispatch() -> Result<(), Error> {
     let mut test_context = setup_local_worker_with_config(LocalWorkerConfig {
         max_inflight_tasks: 1,
+        max_fetching_tasks: 1,
         worker_api_endpoint: EndpointConfig {
             timeout: Some(10000.),
             ..Default::default()
@@ -1832,10 +1834,12 @@ async fn a_worker_at_capacity_declines_the_next_dispatch() -> Result<(), Error> 
     })
     .await;
     let streaming_response = test_context.maybe_streaming_response.take().unwrap();
-    test_context
+    let props = test_context
         .client
         .expect_connect_worker(Ok(streaming_response))
         .await;
+    // One execution slot and one fetch slot.
+    assert_eq!(props.max_inflight_tasks, 2);
 
     let worker_id = "foobar".to_string();
     let tx_stream = test_context.maybe_tx_stream.take().unwrap();
@@ -1879,8 +1883,8 @@ async fn a_worker_at_capacity_declines_the_next_dispatch() -> Result<(), Error> 
         })),
     };
 
-    // The first dispatch is acknowledged, then runs (and stays running:
-    // nothing answers its prepare).
+    // The first dispatch is acknowledged, then runs (and stays in its
+    // fetch stage: nothing answers its prepare).
     tx_stream
         .send(Frame::data(encode_stream_proto(&start("first")).unwrap()))
         .await
@@ -1893,15 +1897,119 @@ async fn a_worker_at_capacity_declines_the_next_dispatch() -> Result<(), Error> 
         .expect_create_and_add_action(Ok(running_action.clone()))
         .await;
 
-    // The second finds the worker full and is declined with the reason.
+    // The second is acknowledged too, and waits for the one fetch slot.
     tx_stream
         .send(Frame::data(encode_stream_proto(&start("second")).unwrap()))
         .await
         .map_err(|e| make_input_err!("Could not send : {:?}", e))?;
+    let accepted = test_context.client.expect_execute_accepted(Ok(())).await;
+    assert_eq!(accepted.operation_id, "second");
+    assert!(
+        tokio::time::timeout(
+            Duration::from_millis(300),
+            test_context
+                .actions_manager
+                .expect_create_and_add_action_no_reply()
+        )
+        .await
+        .is_err(),
+        "the second action must wait for a fetch slot"
+    );
+
+    // The third finds the worker full and is declined with the reason.
+    tx_stream
+        .send(Frame::data(encode_stream_proto(&start("third")).unwrap()))
+        .await
+        .map_err(|e| make_input_err!("Could not send : {:?}", e))?;
     let declined = test_context.client.expect_execute_declined(Ok(())).await;
-    assert_eq!(declined.operation_id, "second");
+    assert_eq!(declined.operation_id, "third");
     assert_eq!(declined.reason, execute_declined::Reason::AtCapacity as i32);
-    assert_eq!(declined.detail, "1 of 1 in flight");
+    assert_eq!(declined.detail, "2 of 2 in flight");
+    Ok(())
+}
+
+/// An action still fetching its inputs does not hold an execution slot.
+/// With `max_inflight_tasks` 1, one action stuck in its input fetch (its
+/// `prepare_action`, which reads the inputs from the CAS, never returns)
+/// does not keep a second action whose inputs are ready from executing.
+/// The execution slot still bounds execution: when the stuck fetch
+/// finishes, that action executes only after the second is done.
+#[nativelink_test]
+async fn an_action_fetching_inputs_does_not_hold_the_execution_slot() -> Result<(), Error> {
+    let mut test_context = setup_local_worker_with_config(LocalWorkerConfig {
+        max_inflight_tasks: 1,
+        worker_api_endpoint: EndpointConfig {
+            timeout: Some(10000.),
+            ..Default::default()
+        },
+        ..Default::default()
+    })
+    .await;
+    let streaming_response = test_context.maybe_streaming_response.take().unwrap();
+    test_context
+        .client
+        .expect_connect_worker(Ok(streaming_response))
+        .await;
+    send_update(
+        &test_context,
+        &UpdateForWorker {
+            update: Some(Update::ConnectionResult(ConnectionResult {
+                worker_id: "foobar".to_string(),
+                dispatch_ack: true,
+                memory_property: String::new(),
+            })),
+        },
+    )
+    .await?;
+    let within = |what: &'static str| {
+        move |_: tokio::time::error::Elapsed| {
+            make_err!(Code::DeadlineExceeded, "timed out waiting for {what}")
+        }
+    };
+
+    // The first action's input fetch never finishes.
+    send_update(&test_context, &start_reserving("stuck", 0)).await?;
+    let accepted = test_context.client.expect_execute_accepted(Ok(())).await;
+    assert_eq!(accepted.operation_id, "stuck");
+    let stuck = Arc::new(MockRunningAction::new());
+    test_context
+        .actions_manager
+        .expect_create_and_add_action(Ok(stuck.clone()))
+        .await;
+
+    // The second is admitted, fetches its inputs and executes.
+    send_update(&test_context, &start_reserving("ready", 0)).await?;
+    let accepted = test_context.client.expect_execute_accepted(Ok(())).await;
+    assert_eq!(accepted.operation_id, "ready");
+    let ready = Arc::new(MockRunningAction::new());
+    test_context
+        .actions_manager
+        .expect_create_and_add_action(Ok(ready.clone()))
+        .await;
+    tokio::time::timeout(Duration::from_secs(10), ready.expect_prepare_action(Ok(())))
+        .await
+        .map_err(within("the ready action's prepare"))??;
+    tokio::time::timeout(Duration::from_secs(10), ready.expect_execute_no_reply())
+        .await
+        .map_err(within("the ready action to execute"))?;
+
+    // The stuck fetch finishes while the ready action holds the one
+    // execution slot: the first action waits for it.
+    tokio::time::timeout(Duration::from_secs(10), stuck.expect_prepare_action(Ok(())))
+        .await
+        .map_err(within("the stuck action's prepare"))??;
+    assert!(
+        tokio::time::timeout(Duration::from_millis(300), stuck.expect_execute_no_reply())
+            .await
+            .is_err(),
+        "two actions executed at once with max_inflight_tasks 1"
+    );
+
+    // The ready action finishes; the first takes the slot and executes.
+    ready.answer_execute(Ok(()));
+    tokio::time::timeout(Duration::from_secs(10), stuck.expect_execute_no_reply())
+        .await
+        .map_err(within("the first action to execute"))?;
     Ok(())
 }
 

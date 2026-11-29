@@ -327,6 +327,31 @@ impl MockRunningAction {
         Ok(())
     }
 
+    /// Waits for the action to call `execute` and leaves it running:
+    /// `answer_execute` finishes it.
+    pub(crate) async fn expect_execute_no_reply(self: &Arc<Self>) {
+        let mut rx_call_lock = self.rx_call.lock().await;
+        match rx_call_lock
+            .recv()
+            .await
+            .expect("Could not receive msg in mpsc")
+        {
+            RunningActionCalls::Execute => (),
+            req => panic!("expect_execute_no_reply expected Execute, got : {req:?}"),
+        }
+    }
+
+    /// Finishes an `execute` that `expect_execute_no_reply` saw.
+    pub(crate) fn answer_execute(self: &Arc<Self>, result: Result<(), Error>) {
+        let result = match result {
+            Ok(()) => Ok(self.clone()),
+            Err(e) => Err(e),
+        };
+        self.tx_resp
+            .send(RunningActionReturns::Execute(result))
+            .expect("Could not send request to mpsc");
+    }
+
     pub(crate) async fn upload_results(
         self: &Arc<Self>,
         result: Result<(), Error>,
@@ -484,6 +509,7 @@ impl RunningAction for MockRunningAction {
     }
 
     fn do_not_cache(&self) -> bool {
-        self.do_not_cache.load(core::sync::atomic::Ordering::Relaxed)
+        self.do_not_cache
+            .load(core::sync::atomic::Ordering::Relaxed)
     }
 }

@@ -1507,11 +1507,25 @@ pub struct LocalWorkerConfig {
     #[serde(default, deserialize_with = "convert_duration_with_shellexpand")]
     pub max_cleanup_backoff_ms: usize,
 
-    /// Maximum number of inflight tasks this worker can cope with.
+    /// Maximum number of actions this worker executes at once. An action
+    /// still fetching its inputs counts against `max_fetching_tasks`
+    /// instead.
     ///
     /// Default: 0 (infinite tasks)
     #[serde(default, deserialize_with = "convert_numeric_with_shellexpand")]
     pub max_inflight_tasks: u64,
+
+    /// Maximum number of actions this worker holds while they fetch their
+    /// inputs (preconditions and input materialization), on top of
+    /// `max_inflight_tasks`. An action counts against `max_inflight_tasks`
+    /// only once its inputs are materialized and it executes, so slow input
+    /// fetches cannot leave execution slots idle. The worker tells the
+    /// scheduler it can hold `max_inflight_tasks + max_fetching_tasks`
+    /// actions. Ignored when `max_inflight_tasks` is 0 or `single_use` is set.
+    ///
+    /// Default: 0 (twice `max_inflight_tasks`)
+    #[serde(default, deserialize_with = "convert_numeric_with_shellexpand")]
+    pub max_fetching_tasks: u64,
 
     /// Accept one action, upload its results, and exit the worker process.
     /// The worker advertises one execution slot and never accepts a second
