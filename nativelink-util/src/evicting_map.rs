@@ -725,6 +725,25 @@ where
     pub async fn sizes_for_keys<It, R>(&self, keys: It, results: &mut [Option<u64>], peek: bool)
     where
         It: IntoIterator<Item = R> + Send,
+        <It as IntoIterator>::IntoIter: Send,
+        R: Borrow<Q> + Send,
+    {
+        self.sizes_for_keys_visiting(keys, results, peek, |_| {})
+            .await;
+    }
+
+    /// [`Self::sizes_for_keys`], also calling `visit` with the value of each
+    /// key it finds, in the same pass and under the map's lock, so `visit`
+    /// must be quick and must not call back into the map. A store uses it to
+    /// act on the entries a `has` found without a second lookup of each key.
+    pub async fn sizes_for_keys_visiting<It, R>(
+        &self,
+        keys: It,
+        results: &mut [Option<u64>],
+        peek: bool,
+        mut visit: impl FnMut(&T) + Send,
+    ) where
+        It: IntoIterator<Item = R> + Send,
         // Note: It's not enough to have the inserts themselves be Send. The
         // returned iterator should be Send as well.
         <It as IntoIterator>::IntoIter: Send,
@@ -778,6 +797,7 @@ where
                             if !peek {
                                 entry.seconds_since_anchor = self.elapsed_seconds();
                             }
+                            visit(&entry.data);
                             *result = Some(entry.data.content_len());
                         }
                     }

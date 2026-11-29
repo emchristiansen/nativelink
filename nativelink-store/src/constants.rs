@@ -33,3 +33,13 @@ pub const GRPC_DEFAULT_MAX_DECODING_MESSAGE_SIZE: usize = 4 * 1024 * 1024;
 /// [`GRPC_DEFAULT_MAX_DECODING_MESSAGE_SIZE`], which leaves room for a long
 /// instance name and a server configured below the default.
 pub const SLOW_TOUCH_MAX_KEYS_PER_BATCH: usize = 16 * 1024;
+
+/// The shortest interval between two writes of one file's disk access time by
+/// a `FilesystemStore` `has` that found it. See
+/// [`crate::filesystem_store::AtimeTouchRecord`].
+///
+/// The startup scan orders the files by access time, so the order only needs
+/// this granularity, which is finer than the kernel's own `relatime` (a read
+/// updates the access time at most once a day). It keeps a busy key to one
+/// access-time write an hour instead of one per `has`.
+pub const FILESYSTEM_ATIME_TOUCH_INTERVAL: Duration = Duration::from_hours(1);

@@ -31,8 +31,8 @@ use nativelink_config::stores::{EvictionPolicy, FilesystemSpec};
 use nativelink_error::{Code, Error, ErrorContext, ResultExt, make_err};
 use nativelink_macro::nativelink_test;
 use nativelink_store::filesystem_store::{
-    BlockingRetirementPeak, DIGEST_FOLDER_V1, DIGEST_FOLDER_V2, EncodedFilePath, FileEntry,
-    FileEntryImpl, FileType, FilesystemStore, Generation, STR_FOLDER_V1, STR_FOLDER_V2,
+    AtimeTouchRecord, BlockingRetirementPeak, DIGEST_FOLDER_V1, DIGEST_FOLDER_V2, EncodedFilePath,
+    FileEntry, FileEntryImpl, FileType, FilesystemStore, Generation, STR_FOLDER_V1, STR_FOLDER_V2,
     check_duplicate_files, key_and_generation_from_file_v2, make_temp_key,
     seconds_since_anchor_for_atime,
 };
@@ -145,6 +145,10 @@ impl<Hooks: FileEntryHooks + 'static + Sync + Send> FileEntry for TestFileEntry<
 
     fn get_encoded_file_path(&self) -> &RwLock<EncodedFilePath> {
         self.inner.as_ref().unwrap().get_encoded_file_path()
+    }
+
+    fn atime_touch_record(&self) -> &AtimeTouchRecord {
+        self.inner.as_ref().unwrap().atime_touch_record()
     }
 
     async fn try_unref(&self) -> bool {
@@ -5867,5 +5871,173 @@ async fn reload_retires_older_generation_read_more_recently() -> Result<(), Erro
         .collect::<Result<_, _>>()?;
     names.sort();
     assert_eq!(names, vec![format!("{digest}-2")]);
+    Ok(())
+}
+
+const ATIME_TOUCH_HASH_D: &str = "d000000000000000000000000000000000000000000000000000000000000000";
+
+/// The content file of `digest` in the `d2` folder.
+fn content_file_of(content_path: &str, digest: DigestInfo) -> Result<std::path::PathBuf, Error> {
+    let dir = format!("{content_path}/{DIGEST_FOLDER_V2}");
+    let prefix = format!("{digest}-");
+    for dir_entry in std::fs::read_dir(&dir).err_tip(|| format!("listing {dir}"))? {
+        let dir_entry = dir_entry?;
+        if dir_entry.file_name().to_string_lossy().starts_with(&prefix) {
+            return Ok(dir_entry.path());
+        }
+    }
+    Err(make_err!(
+        Code::NotFound,
+        "no content file for {digest} in {dir}"
+    ))
+}
+
+fn file_atime(path: &Path) -> Result<SystemTime, Error> {
+    Ok(std::fs::metadata(path)?.accessed()?)
+}
+
+/// Waits for the background access-time write of `path` to move its access
+/// time past `after`, and returns whether it did within a few seconds.
+async fn wait_for_atime_after(path: &Path, after: SystemTime) -> Result<bool, Error> {
+    for _ in 0..500 {
+        if file_atime(path)? > after {
+            return Ok(true);
+        }
+        sleep(Duration::from_millis(10)).await;
+    }
+    Ok(false)
+}
+
+fn atime_touch_spec(content_path: &str, temp_path: &str, max_bytes: usize) -> FilesystemSpec {
+    FilesystemSpec {
+        content_path: content_path.to_string(),
+        temp_path: temp_path.to_string(),
+        block_size: 1,
+        eviction_policy: Some(EvictionPolicy {
+            max_bytes,
+            ..Default::default()
+        }),
+        ..Default::default()
+    }
+}
+
+// A blob a worker serves only from its fast tier is never read from the
+// server's CAS: the worker's slow-tier touch reaches the server's
+// `FilesystemStore` as a `has` (`FindMissingBlobs`). That `has` must write
+// the file's disk access time, or the blob keeps its old access time and is
+// the first evicted after the next restart, ahead of older untouched blobs.
+#[nativelink_test]
+async fn blob_touched_only_by_has_is_not_evicted_first_after_restart() -> Result<(), Error> {
+    let content_path = make_temp_path("content_path");
+    let temp_path = make_temp_path("temp_path");
+    let now = SystemTime::now();
+
+    // Write three blobs through the store.
+    let touched = DigestInfo::try_new(RELOAD_HASH_A, 4)?;
+    let untouched = DigestInfo::try_new(RELOAD_HASH_B, 4)?;
+    let recent = DigestInfo::try_new(RELOAD_HASH_C, 4)?;
+    {
+        let store = Store::new(
+            FilesystemStore::<FileEntryImpl>::new(&atime_touch_spec(&content_path, &temp_path, 0))
+                .await?,
+        );
+        store
+            .update_oneshot(touched, Bytes::from_static(b"aaaa"))
+            .await?;
+        store
+            .update_oneshot(untouched, Bytes::from_static(b"bbbb"))
+            .await?;
+        store
+            .update_oneshot(recent, Bytes::from_static(b"cccc"))
+            .await?;
+    }
+    // Age them as if written a month ago: `touched` last accessed twenty days
+    // ago, `untouched` ten days ago and `recent` an hour ago.
+    let written = now - hours(24 * 30);
+    let touched_path = content_file_of(&content_path, touched)?;
+    for (digest, accessed) in [
+        (touched, now - hours(24 * 20)),
+        (untouched, now - hours(24 * 10)),
+        (recent, now - hours(1)),
+    ] {
+        fs_set_times::set_times(
+            content_file_of(&content_path, digest)?,
+            Some(accessed.into()),
+            Some(written.into()),
+        )?;
+    }
+
+    // First restart. The blob's only use is the touch path: a `has`.
+    {
+        let store = Store::new(
+            FilesystemStore::<FileEntryImpl>::new(&atime_touch_spec(&content_path, &temp_path, 0))
+                .await?,
+        );
+        assert_eq!(store.has(touched).await?, Some(4));
+        let written_back = wait_for_atime_after(&touched_path, now - hours(2)).await?;
+        info!(
+            written_back,
+            "access time of the touched blob after its has"
+        );
+    }
+
+    // Second restart, with room for three of the 4-byte blobs: a fourth
+    // forces exactly one eviction.
+    let store = Store::new(
+        FilesystemStore::<FileEntryImpl>::new(&atime_touch_spec(&content_path, &temp_path, 16))
+            .await?,
+    );
+    let newcomer = DigestInfo::try_new(ATIME_TOUCH_HASH_D, 4)?;
+    store
+        .update_oneshot(newcomer, Bytes::from_static(b"dddd"))
+        .await?;
+
+    assert_eq!(
+        store.has(touched).await?,
+        Some(4),
+        "the blob touched by a has before the restart must not be evicted first"
+    );
+    assert_eq!(
+        store.has(untouched).await?,
+        None,
+        "the older untouched blob must be evicted first"
+    );
+    assert_eq!(store.has(recent).await?, Some(4));
+    assert_eq!(store.has(newcomer).await?, Some(4));
+    Ok(())
+}
+
+// A `has` writes a file's access time at most once per
+// `FILESYSTEM_ATIME_TOUCH_INTERVAL`, so repeated `has` calls cost no syscalls.
+#[nativelink_test]
+async fn has_writes_access_time_at_most_once_per_interval() -> Result<(), Error> {
+    let content_path = make_temp_path("content_path");
+    let temp_path = make_temp_path("temp_path");
+    let now = SystemTime::now();
+    let old = now - hours(24 * 20);
+    let digest = DigestInfo::try_new(RELOAD_HASH_A, 4)?;
+    write_reload_file(&content_path, digest, 1, b"aaaa", old, old)?;
+    let path = content_file_of(&content_path, digest)?;
+
+    let store = Store::new(
+        FilesystemStore::<FileEntryImpl>::new(&atime_touch_spec(&content_path, &temp_path, 0))
+            .await?,
+    );
+    assert_eq!(store.has(digest).await?, Some(4));
+    assert!(
+        wait_for_atime_after(&path, now - hours(1)).await?,
+        "the first has must write the access time"
+    );
+
+    // Put the access time back; a second `has` within the interval must
+    // leave it there.
+    fs_set_times::set_atime(&path, old.into())?;
+    assert_eq!(store.has(digest).await?, Some(4));
+    sleep(Duration::from_millis(200)).await;
+    assert_eq!(
+        file_atime(&path)?,
+        old,
+        "a second has within the interval must not write the access time"
+    );
     Ok(())
 }

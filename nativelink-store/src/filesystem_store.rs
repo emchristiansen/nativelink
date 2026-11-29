@@ -61,6 +61,7 @@ use tracing::{debug, error, info, trace, warn};
 
 use crate::callback_utils::RemoveCallbackHolder;
 use crate::cas_utils::is_zero_digest;
+use crate::constants::FILESYSTEM_ATIME_TOUCH_INTERVAL;
 
 // Default size to allocate memory of the buffer when reading files.
 const DEFAULT_BUFF_SIZE: usize = 32 * 1024;
@@ -1591,6 +1592,97 @@ fn to_full_path_from_key(
     .into()
 }
 
+/// When [`FilesystemStore`]'s `has` last wrote a file's disk access time, in
+/// whole seconds since the Unix epoch; 0 if it has not since the entry was
+/// made. It limits those writes to one per file per
+/// [`FILESYSTEM_ATIME_TOUCH_INTERVAL`].
+///
+/// The startup scan rebuilds the eviction order from the files' access times.
+/// A `has` promotes an entry in the in-memory order without opening its file,
+/// so without this a blob that is only ever asked about (a worker's fast-tier
+/// hit touching the server's CAS, which arrives as `FindMissingBlobs`) keeps
+/// its old access time and is evicted first after the next restart.
+#[derive(Debug, Default)]
+pub struct AtimeTouchRecord(AtomicU64);
+
+impl AtimeTouchRecord {
+    /// A record for a file whose access time is now, such as one just written.
+    pub fn touched_now() -> Self {
+        Self(AtomicU64::new(unix_seconds(SystemTime::now())))
+    }
+
+    /// Whether the file is due an access-time write at `now_seconds`, taking
+    /// the write if so: of concurrent callers, at most one gets `true`.
+    fn claim(&self, now_seconds: u64) -> bool {
+        let last = self.0.load(Ordering::Relaxed);
+        if last != 0 && now_seconds.saturating_sub(last) < FILESYSTEM_ATIME_TOUCH_INTERVAL.as_secs()
+        {
+            return false;
+        }
+        self.0
+            .compare_exchange(last, now_seconds, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+    }
+}
+
+fn unix_seconds(time: SystemTime) -> u64 {
+    time.duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs())
+}
+
+/// Sets the access time of the file at `path` to `now`, leaving its
+/// modification time alone. Opening the file read-only does not itself change
+/// its access time.
+fn set_file_atime(path: &OsStr, now: SystemTime) -> Result<(), std::io::Error> {
+    std::fs::File::open(path)?.set_times(std::fs::FileTimes::new().set_accessed(now))
+}
+
+/// Writes the disk access time of each of `entries`' files, in the background
+/// and in one blocking task, so the `has` that found them does not wait. Each
+/// path is read under its entry's path lock, but the write runs after the lock
+/// is released: a file retired in between is gone from that path (a newer file
+/// for the key has another generation, so another path), and its write fails
+/// with not-found, which is logged at debug. Any other failure is logged at
+/// warn. A failed write never fails the `has`.
+fn touch_disk_atimes<Fe: FileEntry>(entries: Vec<Arc<Fe>>) {
+    background_spawn!("filesystem_store_touch_atimes", async move {
+        let mut paths = Vec::with_capacity(entries.len());
+        for entry in &entries {
+            paths.push(
+                entry
+                    .get_encoded_file_path()
+                    .read()
+                    .await
+                    .get_file_path()
+                    .into_owned(),
+            );
+        }
+        drop(entries);
+        let touched = spawn_blocking!("filesystem_store_touch_atimes", move || {
+            let now = SystemTime::now();
+            for path in paths {
+                match set_file_atime(&path, now) {
+                    Ok(()) => {}
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => debug!(
+                        ?err,
+                        path = %path.display(),
+                        "File retired before its access time was written"
+                    ),
+                    Err(err) => warn!(
+                        ?err,
+                        path = %path.display(),
+                        "Writing a file's access time after a has failed"
+                    ),
+                }
+            }
+        })
+        .await;
+        if let Err(err) = touched {
+            warn!(?err, "Task writing access times after a has did not finish");
+        }
+    });
+}
+
 /// What [`FileEntry::try_unref_batch`] did with one entry.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UnrefOutcome {
@@ -1640,6 +1732,10 @@ pub trait FileEntry: LenEntry + Send + Sync + Debug + 'static {
 
     /// Gets the underlying `EncodedfilePath`.
     fn get_encoded_file_path(&self) -> &RwLock<EncodedFilePath>;
+
+    /// When `has` last wrote this entry's disk access time; see
+    /// [`AtimeTouchRecord`].
+    fn atime_touch_record(&self) -> &AtimeTouchRecord;
 
     /// Like [`LenEntry::unref`], but returns `false` at once, having done
     /// nothing, if it would first have to wait for the entry's path lock (a
@@ -1715,6 +1811,7 @@ pub struct FileEntryImpl {
     // recorded the file's new path (see `unref_locked`).
     encoded_file_path: Arc<RwLock<EncodedFilePath>>,
     generation: Generation,
+    atime_touch: AtimeTouchRecord,
 }
 
 impl FileEntryImpl {
@@ -1740,6 +1837,7 @@ impl FileEntry for FileEntryImpl {
             block_size,
             encoded_file_path: Arc::new(encoded_file_path),
             generation,
+            atime_touch: AtimeTouchRecord::default(),
         }
     }
 
@@ -1773,16 +1871,15 @@ impl FileEntry for FileEntryImpl {
             })
             .await?;
 
-        Ok((
-            <Self as FileEntry>::create(
-                0, /* Unknown yet, we will fill it in later */
-                block_size,
-                generation,
-                RwLock::new(encoded_file_path),
-            ),
-            temp_file_result,
-            temp_full_path,
-        ))
+        let mut entry = <Self as FileEntry>::create(
+            0, /* Unknown yet, we will fill it in later */
+            block_size,
+            generation,
+            RwLock::new(encoded_file_path),
+        );
+        // A new file's access time is its creation time.
+        entry.atime_touch = AtimeTouchRecord::touched_now();
+        Ok((entry, temp_file_result, temp_full_path))
     }
 
     fn data_size(&self) -> u64 {
@@ -1803,6 +1900,10 @@ impl FileEntry for FileEntryImpl {
 
     fn get_encoded_file_path(&self) -> &RwLock<EncodedFilePath> {
         &self.encoded_file_path
+    }
+
+    fn atime_touch_record(&self) -> &AtimeTouchRecord {
+        &self.atime_touch
     }
 
     async fn try_unref(&self) -> bool {
@@ -4802,9 +4903,24 @@ impl<Fe: FileEntry> StoreDriver for FilesystemStore<Fe> {
             .iter()
             .map(|sk| sk.borrow().into_owned())
             .collect::<Vec<_>>();
+        // A `has` promotes the entries it finds in the in-memory order. Write
+        // their files' disk access times too, which the startup scan orders
+        // by, at most once per file per `FILESYSTEM_ATIME_TOUCH_INTERVAL`, so
+        // the order survives a restart. A `has` from a client and one from a
+        // worker's fast-tier touch are treated alike, as the in-memory order
+        // treats them alike.
+        let now_seconds = unix_seconds(SystemTime::now());
+        let mut atime_due = Vec::new();
         self.evicting_map
-            .sizes_for_keys(own_keys.iter(), results, false /* peek */)
+            .sizes_for_keys_visiting(own_keys.iter(), results, false /* peek */, |entry| {
+                if entry.atime_touch_record().claim(now_seconds) {
+                    atime_due.push(entry.clone());
+                }
+            })
             .await;
+        if !atime_due.is_empty() {
+            touch_disk_atimes(atime_due);
+        }
         // We need to do a special pass to ensure our zero files exist.
         // If our results failed and the result was a zero file, we need to
         // create the file by spec.
