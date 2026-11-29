@@ -70,7 +70,7 @@ pub const DEFAULT_EXECUTION_PRIORITY: i32 = 0;
 /// Exit code sent if there is an internal error.
 pub const INTERNAL_ERROR_EXIT_CODE: i32 = -178;
 
-/// A platform property that makes an action uncacheable, as REv2 `Action.do_not_cache` does:
+/// A platform property that makes an action uncacheable, as `Action.do_not_cache` does:
 /// no cache lookup, no merge with an in-flight run, and no action-cache write. For clients
 /// that cannot set `do_not_cache` (Buck2 always sends it false). The scheduler must list it
 /// with `ignore`, or no worker matches the action.
