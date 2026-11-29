@@ -34,6 +34,7 @@ use nativelink_store::filesystem_store::{
     BlockingRetirementPeak, DIGEST_FOLDER_V1, DIGEST_FOLDER_V2, EncodedFilePath, FileEntry,
     FileEntryImpl, FileType, FilesystemStore, Generation, STR_FOLDER_V1, STR_FOLDER_V2,
     check_duplicate_files, key_and_generation_from_file_v2, make_temp_key,
+    seconds_since_anchor_for_atime,
 };
 use nativelink_util::buf_channel::make_buf_channel_pair;
 use nativelink_util::common::{DigestInfo, fs, make_temp_path};
@@ -5678,5 +5679,193 @@ async fn a_panicking_unref_unit_is_released_once_and_the_drain_continues() -> Re
             "content files left of original blob {digest}"
         );
     }
+    Ok(())
+}
+
+const RELOAD_HASH_A: &str = "a000000000000000000000000000000000000000000000000000000000000000";
+const RELOAD_HASH_B: &str = "b000000000000000000000000000000000000000000000000000000000000000";
+const RELOAD_HASH_C: &str = "c000000000000000000000000000000000000000000000000000000000000000";
+
+/// Puts a content file into the `d2` folder as a previous run would have left
+/// it, with the given last access and last write times.
+fn write_reload_file(
+    content_path: &str,
+    digest: DigestInfo,
+    generation: u64,
+    data: &[u8],
+    accessed: SystemTime,
+    modified: SystemTime,
+) -> Result<(), Error> {
+    let dir = format!("{content_path}/{DIGEST_FOLDER_V2}");
+    std::fs::create_dir_all(&dir).err_tip(|| format!("creating {dir}"))?;
+    let path = format!("{dir}/{digest}-{generation}");
+    std::fs::write(&path, data).err_tip(|| format!("writing {path}"))?;
+    fs_set_times::set_times(&path, Some(accessed.into()), Some(modified.into()))?;
+    Ok(())
+}
+
+const fn hours(count: u64) -> Duration {
+    Duration::from_secs(count * 3600)
+}
+
+// After a restart the evicting map is rebuilt from the files on disk. The
+// least recently ACCESSED file must be the first evicted, even when it was
+// written after a file that has been read since.
+#[nativelink_test]
+async fn reload_evicts_least_recently_accessed_first() -> Result<(), Error> {
+    let content_path = make_temp_path("content_path");
+    let temp_path = make_temp_path("temp_path");
+    let now = SystemTime::now();
+
+    // Written twenty days ago (the lower generation), read an hour ago.
+    let read_recently = DigestInfo::try_new(RELOAD_HASH_A, 4)?;
+    write_reload_file(
+        &content_path,
+        read_recently,
+        1,
+        b"aaaa",
+        now - hours(1),
+        now - hours(24 * 20),
+    )?;
+    // Written ten days ago (the higher generation), never read since.
+    let unread = DigestInfo::try_new(RELOAD_HASH_B, 4)?;
+    write_reload_file(
+        &content_path,
+        unread,
+        2,
+        b"bbbb",
+        now - hours(24 * 10),
+        now - hours(24 * 10),
+    )?;
+
+    // Room for exactly two of the 4-byte blobs.
+    let store = Store::new(
+        FilesystemStore::<FileEntryImpl>::new(&FilesystemSpec {
+            content_path,
+            temp_path,
+            block_size: 1,
+            eviction_policy: Some(EvictionPolicy {
+                max_bytes: 12,
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+        .await?,
+    );
+
+    // A third blob forces exactly one eviction.
+    let newcomer = DigestInfo::try_new(RELOAD_HASH_C, 4)?;
+    store
+        .update_oneshot(newcomer, Bytes::from_static(b"cccc"))
+        .await?;
+
+    assert_eq!(
+        store.has(unread).await?,
+        None,
+        "the file unread for ten days must be evicted first"
+    );
+    assert_eq!(
+        store.has(read_recently).await?,
+        Some(4),
+        "the file read an hour ago must survive, though it was written first"
+    );
+    assert_eq!(store.has(newcomer).await?, Some(4));
+    Ok(())
+}
+
+// A startup entry's age is on the same scale as a runtime access: seconds
+// after the anchor (the store's start), so an access before it is negative.
+#[nativelink_test]
+async fn startup_age_is_negative_before_the_anchor() -> Result<(), Error> {
+    let anchor = SystemTime::now();
+    assert_eq!(
+        seconds_since_anchor_for_atime("f", anchor - Duration::from_secs(90), anchor)?,
+        -90
+    );
+    assert_eq!(seconds_since_anchor_for_atime("f", anchor, anchor)?, 0);
+    // An access after the start is clamped to the anchor.
+    assert_eq!(
+        seconds_since_anchor_for_atime("f", anchor + Duration::from_secs(90), anchor)?,
+        0
+    );
+    Ok(())
+}
+
+// With `max_seconds` set, a file last read longer ago than that is expired at
+// startup, and one read recently is kept. With the inverted sign an old file
+// looked newer than every runtime access and never expired.
+#[nativelink_test]
+async fn reload_expires_files_older_than_max_seconds() -> Result<(), Error> {
+    let content_path = make_temp_path("content_path");
+    let temp_path = make_temp_path("temp_path");
+    let now = SystemTime::now();
+
+    let stale = DigestInfo::try_new(RELOAD_HASH_A, 4)?;
+    write_reload_file(&content_path, stale, 1, b"aaaa", now - hours(2), now - hours(2))?;
+    let fresh = DigestInfo::try_new(RELOAD_HASH_B, 4)?;
+    write_reload_file(
+        &content_path,
+        fresh,
+        2,
+        b"bbbb",
+        now - Duration::from_mins(1),
+        now - hours(2),
+    )?;
+
+    let store = Store::new(
+        FilesystemStore::<FileEntryImpl>::new(&FilesystemSpec {
+            content_path,
+            temp_path,
+            eviction_policy: Some(EvictionPolicy {
+                max_seconds: 3600,
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+        .await?,
+    );
+
+    assert_eq!(
+        store.has(stale).await?,
+        None,
+        "read two hours ago, past the one-hour max_seconds"
+    );
+    assert_eq!(store.has(fresh).await?, Some(4), "read a minute ago");
+    Ok(())
+}
+
+// Loading by access time must not let an older generation of a key replace
+// the newer one, even when the older file was read more recently. The older
+// file is retired at startup.
+#[nativelink_test]
+async fn reload_retires_older_generation_read_more_recently() -> Result<(), Error> {
+    let content_path = make_temp_path("content_path");
+    let temp_path = make_temp_path("temp_path");
+    let now = SystemTime::now();
+
+    let digest = DigestInfo::try_new(RELOAD_HASH_A, 4)?;
+    write_reload_file(&content_path, digest, 1, b"old!", now - hours(1), now - hours(48))?;
+    write_reload_file(&content_path, digest, 2, b"new!", now - hours(24), now - hours(24))?;
+
+    let store = Store::new(
+        FilesystemStore::<FileEntryImpl>::new(&FilesystemSpec {
+            content_path: content_path.clone(),
+            temp_path,
+            ..Default::default()
+        })
+        .await?,
+    );
+
+    assert_eq!(
+        store
+            .get_part_unchunked(StoreKey::Digest(digest), 0, None)
+            .await?,
+        Bytes::from_static(b"new!")
+    );
+    let mut names: Vec<String> = std::fs::read_dir(format!("{content_path}/{DIGEST_FOLDER_V2}"))?
+        .map(|entry| entry.map(|entry| entry.file_name().to_string_lossy().into_owned()))
+        .collect::<Result<_, _>>()?;
+    names.sort();
+    assert_eq!(names, vec![format!("{digest}-2")]);
     Ok(())
 }

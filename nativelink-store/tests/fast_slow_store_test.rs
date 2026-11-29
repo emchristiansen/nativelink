@@ -30,7 +30,7 @@ use nativelink_error::{Code, Error, ErrorContext, ResultExt, make_err};
 use nativelink_macro::nativelink_test;
 use nativelink_metric::MetricsComponent;
 use nativelink_store::compression_store::CompressionStore;
-use nativelink_store::fast_slow_store::FastSlowStore;
+use nativelink_store::fast_slow_store::{FastSlowStore, SLOW_TOUCH_INTERVAL};
 use nativelink_store::filesystem_store::{FileEntry, FileEntryImpl, FilesystemStore};
 use nativelink_store::gcs_client::mocks::MockGcsOperations;
 use nativelink_store::gcs_client::types::ObjectPath;
@@ -3299,5 +3299,137 @@ async fn nested_fast_slow_reads_object_expired_for_has() -> Result<(), Error> {
             .code,
         Code::NotFound,
     );
+    Ok(())
+}
+
+const TOUCH_HASH_A: &str = "a000000000000000000000000000000000000000000000000000000000000000";
+const TOUCH_HASH_B: &str = "b000000000000000000000000000000000000000000000000000000000000000";
+const TOUCH_HASH_C: &str = "c000000000000000000000000000000000000000000000000000000000000000";
+
+/// A fast-slow store whose slow tier holds exactly two 4-byte blobs: `hot`,
+/// written first and so the slow tier's least recent entry, then `cold`.
+/// Only `hot` is also in the fast tier, so reads of it are fast-tier hits.
+async fn make_touch_stores() -> Result<(Store, Store, DigestInfo, DigestInfo), Error> {
+    let fast_store = Store::new(MemoryStore::new(&MemorySpec::default()));
+    let slow_spec = MemorySpec {
+        eviction_policy: Some(nativelink_config::stores::EvictionPolicy {
+            max_bytes: 12,
+            ..Default::default()
+        }),
+    };
+    let slow_store = Store::new(MemoryStore::new(&slow_spec));
+    let fast_slow_store = Store::new(FastSlowStore::new(
+        &FastSlowSpec {
+            fast: StoreSpec::Memory(MemorySpec::default()),
+            slow: StoreSpec::Memory(slow_spec),
+            fast_direction: StoreDirection::default(),
+            slow_direction: StoreDirection::default(),
+            bypass_dedup_threshold_bytes: 0,
+            has_slow_write_wait_timeout_s: 0,
+            leader_inactivity_timeout_s: 0,
+        },
+        fast_store.clone(),
+        slow_store.clone(),
+    ));
+    let hot = DigestInfo::try_new(TOUCH_HASH_A, 4)?;
+    let cold = DigestInfo::try_new(TOUCH_HASH_B, 4)?;
+    slow_store
+        .update_oneshot(hot, Bytes::from_static(b"aaaa"))
+        .await?;
+    slow_store
+        .update_oneshot(cold, Bytes::from_static(b"bbbb"))
+        .await?;
+    fast_store
+        .update_oneshot(hot, Bytes::from_static(b"aaaa"))
+        .await?;
+    Ok((fast_slow_store, slow_store, hot, cold))
+}
+
+/// Writes a third blob to the slow tier, which evicts its least recent entry.
+async fn evict_one_from_slow(slow_store: &Store) -> Result<(), Error> {
+    slow_store
+        .update_oneshot(
+            DigestInfo::try_new(TOUCH_HASH_C, 4)?,
+            Bytes::from_static(b"cccc"),
+        )
+        .await
+}
+
+// A read the fast tier answers must still mark the blob used in the slow
+// tier, or a busy input ages toward eviction there.
+#[nativelink_test]
+async fn fast_tier_hit_refreshes_slow_store_recency() -> Result<(), Error> {
+    let (fast_slow_store, slow_store, hot, cold) = make_touch_stores().await?;
+
+    assert_eq!(
+        fast_slow_store.get_part_unchunked(hot, 0, None).await?,
+        Bytes::from_static(b"aaaa")
+    );
+    evict_one_from_slow(&slow_store).await?;
+
+    assert_eq!(
+        slow_store.has(cold).await?,
+        None,
+        "the blob nobody read is now the slow tier's least recent"
+    );
+    assert_eq!(
+        slow_store.has(hot).await?,
+        Some(4),
+        "the fast-tier hit kept the read blob in the slow tier"
+    );
+    Ok(())
+}
+
+// A fast-tier hit on a key the slow tier was touched for in this interval
+// sends no second touch.
+#[nativelink_test(start_paused = true)]
+async fn fast_tier_hit_touches_slow_store_once_per_interval() -> Result<(), Error> {
+    let (fast_slow_store, slow_store, hot, cold) = make_touch_stores().await?;
+
+    fast_slow_store.get_part_unchunked(hot, 0, None).await?;
+    // Make `hot` the slow tier's least recent entry again.
+    slow_store.has(cold).await?;
+    fast_slow_store.get_part_unchunked(hot, 0, None).await?;
+    evict_one_from_slow(&slow_store).await?;
+
+    assert_eq!(
+        slow_store.has(hot).await?,
+        None,
+        "the second hit was inside the interval, so it did not touch"
+    );
+    assert_eq!(slow_store.has(cold).await?, Some(4));
+    Ok(())
+}
+
+// Once the interval has passed, a fast-tier hit touches the slow tier again.
+#[nativelink_test(start_paused = true)]
+async fn fast_tier_hit_touches_slow_store_again_after_the_interval() -> Result<(), Error> {
+    let (fast_slow_store, slow_store, hot, cold) = make_touch_stores().await?;
+
+    fast_slow_store.get_part_unchunked(hot, 0, None).await?;
+    slow_store.has(cold).await?;
+    tokio::time::advance(SLOW_TOUCH_INTERVAL * 2).await;
+    fast_slow_store.get_part_unchunked(hot, 0, None).await?;
+    evict_one_from_slow(&slow_store).await?;
+
+    assert_eq!(slow_store.has(cold).await?, None);
+    assert_eq!(slow_store.has(hot).await?, Some(4));
+    Ok(())
+}
+
+// `populate_fast_store` on a blob the fast tier already holds is the worker's
+// input path; it touches the slow tier the same way.
+#[nativelink_test]
+async fn populate_fast_store_hit_refreshes_slow_store_recency() -> Result<(), Error> {
+    let (fast_slow_store, slow_store, hot, cold) = make_touch_stores().await?;
+    let fast_slow = fast_slow_store
+        .downcast_ref::<FastSlowStore>(None)
+        .err_tip(|| "expected a FastSlowStore")?;
+
+    fast_slow.populate_fast_store(hot.into()).await?;
+    evict_one_from_slow(&slow_store).await?;
+
+    assert_eq!(slow_store.has(cold).await?, None);
+    assert_eq!(slow_store.has(hot).await?, Some(4));
     Ok(())
 }
