@@ -43,3 +43,13 @@ pub const SLOW_TOUCH_MAX_KEYS_PER_BATCH: usize = 16 * 1024;
 /// updates the access time at most once a day). It keeps a busy key to one
 /// access-time write an hour instead of one per `has`.
 pub const FILESYSTEM_ATIME_TOUCH_INTERVAL: Duration = Duration::from_hours(1);
+
+/// The most `has` batches of access-time writes a `FilesystemStore` queues for
+/// its one access-time writer; a batch that finds the queue full is dropped
+/// and counted. See [`crate::filesystem_store::AtimeTouchStats`].
+///
+/// Right after a restart every loaded entry is due a write, so each
+/// `FindMissingBlobs` batch (up to `SLOW_TOUCH_MAX_KEYS_PER_BATCH` keys from a
+/// worker's touch) offers one. The queue holds weak references, 8 bytes each,
+/// so a full queue of the largest batches is about 8 MiB.
+pub const ATIME_TOUCH_QUEUE_CAPACITY: usize = 64;

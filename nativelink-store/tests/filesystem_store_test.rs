@@ -30,6 +30,7 @@ use futures::{Future, FutureExt, poll};
 use nativelink_config::stores::{EvictionPolicy, FilesystemSpec};
 use nativelink_error::{Code, Error, ErrorContext, ResultExt, make_err};
 use nativelink_macro::nativelink_test;
+use nativelink_store::constants::ATIME_TOUCH_QUEUE_CAPACITY;
 use nativelink_store::filesystem_store::{
     AtimeTouchRecord, BlockingRetirementPeak, DIGEST_FOLDER_V1, DIGEST_FOLDER_V2, EncodedFilePath,
     FileEntry, FileEntryImpl, FileType, FilesystemStore, Generation, STR_FOLDER_V1, STR_FOLDER_V2,
@@ -6039,5 +6040,95 @@ async fn has_writes_access_time_at_most_once_per_interval() -> Result<(), Error>
         old,
         "a second has within the interval must not write the access time"
     );
+    Ok(())
+}
+
+// Right after a restart every loaded entry is due an access-time write, so
+// every `has` batch offers one. However many batches arrive, one task writes
+// them, one blocking round at a time, and the batches past the queue's
+// capacity are dropped and counted.
+#[nativelink_test]
+async fn has_batches_after_a_restart_share_one_bounded_atime_writer() -> Result<(), Error> {
+    const EXTRA: usize = 3;
+    let content_path = make_temp_path("content_path");
+    let temp_path = make_temp_path("temp_path");
+    let old = SystemTime::now() - hours(24 * 20);
+    // One file the writer's first round takes, a queue's worth, and EXTRA.
+    let count = 1 + ATIME_TOUCH_QUEUE_CAPACITY + EXTRA;
+    let digests = (0..count)
+        .map(|i| DigestInfo::try_new(&format!("{:064x}", i + 1), 4))
+        .collect::<Result<Vec<_>, _>>()?;
+    for (generation, digest) in (1..).zip(&digests) {
+        write_reload_file(&content_path, *digest, generation, b"abcd", old, old)?;
+    }
+    let fs_store =
+        FilesystemStore::<FileEntryImpl>::new(&atime_touch_spec(&content_path, &temp_path, 0))
+            .await?;
+    let store = Store::new(fs_store.clone());
+
+    // Hold the writer in its first blocking round, and record how many
+    // rounds ever run at once.
+    let rounds = Arc::new(AtomicU32::new(0));
+    let running = Arc::new(AtomicU32::new(0));
+    let peak = Arc::new(AtomicU32::new(0));
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let released = Mutex::new(released);
+    fs_store.set_before_atime_write_hook_for_test(Some(Arc::new({
+        let (rounds, running, peak) = (rounds.clone(), running.clone(), peak.clone());
+        move || {
+            let now_running = running.fetch_add(1, Ordering::SeqCst) + 1;
+            peak.fetch_max(now_running, Ordering::SeqCst);
+            if rounds.fetch_add(1, Ordering::SeqCst) == 0 {
+                released.lock().recv().ok();
+            }
+            running.fetch_sub(1, Ordering::SeqCst);
+        }
+    })));
+
+    // One `has` batch per file.
+    assert_eq!(store.has(digests[0]).await?, Some(4));
+    for _ in 0..500 {
+        if rounds.load(Ordering::SeqCst) > 0 {
+            break;
+        }
+        sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        rounds.load(Ordering::SeqCst),
+        1,
+        "the writer took the first batch"
+    );
+    for digest in &digests[1..] {
+        assert_eq!(store.has(*digest).await?, Some(4));
+    }
+    let stats = fs_store.atime_touch_stats();
+    assert_eq!(
+        stats.dropped.load(Ordering::Relaxed),
+        EXTRA as u64,
+        "the batches past the queue's capacity must be dropped and counted"
+    );
+    assert_eq!(
+        stats.blocking_runs.load(Ordering::Relaxed),
+        1,
+        "{count} has batches must not start more than the one blocking round"
+    );
+
+    release
+        .send(())
+        .map_err(|_| make_err!(Code::Internal, "the writer stopped waiting"))?;
+    let expected_written = (count - EXTRA) as u64;
+    for _ in 0..500 {
+        if stats.written.load(Ordering::Relaxed) >= expected_written {
+            break;
+        }
+        sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(stats.written.load(Ordering::Relaxed), expected_written);
+    assert_eq!(
+        stats.blocking_runs.load(Ordering::Relaxed),
+        2,
+        "the queued batches must be written in one more round"
+    );
+    assert_eq!(peak.load(Ordering::SeqCst), 1, "one round at a time");
     Ok(())
 }

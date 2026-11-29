@@ -61,7 +61,7 @@ use tracing::{debug, error, info, trace, warn};
 
 use crate::callback_utils::RemoveCallbackHolder;
 use crate::cas_utils::is_zero_digest;
-use crate::constants::FILESYSTEM_ATIME_TOUCH_INTERVAL;
+use crate::constants::{ATIME_TOUCH_QUEUE_CAPACITY, FILESYSTEM_ATIME_TOUCH_INTERVAL};
 
 // Default size to allocate memory of the buffer when reading files.
 const DEFAULT_BUFF_SIZE: usize = 32 * 1024;
@@ -1637,17 +1637,102 @@ fn set_file_atime(path: &OsStr, now: SystemTime) -> Result<(), std::io::Error> {
     std::fs::File::open(path)?.set_times(std::fs::FileTimes::new().set_accessed(now))
 }
 
-/// Writes the disk access time of each of `entries`' files, in the background
-/// and in one blocking task, so the `has` that found them does not wait. Each
-/// path is read under its entry's path lock, but the write runs after the lock
-/// is released: a file retired in between is gone from that path (a newer file
-/// for the key has another generation, so another path), and its write fails
-/// with not-found, which is logged at debug. Any other failure is logged at
-/// warn. A failed write never fails the `has`.
-fn touch_disk_atimes<Fe: FileEntry>(entries: Vec<Arc<Fe>>) {
-    background_spawn!("filesystem_store_touch_atimes", async move {
-        let mut paths = Vec::with_capacity(entries.len());
-        for entry in &entries {
+/// A test hook run by the access-time writer before each blocking write.
+#[derive(Default)]
+struct AtimeWriteHook(parking_lot::Mutex<Option<RetireRenameHookFn>>);
+
+impl Debug for AtimeWriteHook {
+    fn fmt(&self, f: &mut Formatter<'_>) -> core::fmt::Result {
+        f.debug_tuple("AtimeWriteHook")
+            .field(&self.0.lock().is_some())
+            .finish()
+    }
+}
+
+/// Counters of the access-time writes made for a store's `has`; see
+/// [`AtimeWriter`].
+#[derive(Debug, Default, MetricsComponent)]
+pub struct AtimeTouchStats {
+    #[metric(help = "Files whose access time a has wrote")]
+    pub written: AtomicU64,
+    #[metric(
+        help = "Files due an access-time write that a has dropped because the writer's queue was full"
+    )]
+    pub dropped: AtomicU64,
+    #[metric(help = "Blocking tasks the access-time writer ran")]
+    pub blocking_runs: AtomicU64,
+    before_write: AtimeWriteHook,
+}
+
+/// The one writer of disk access times for a store's `has`. A `has` puts the
+/// entries it found due (see [`AtimeTouchRecord`]) on a queue of at most
+/// [`ATIME_TOUCH_QUEUE_CAPACITY`] batches with `try_send`, never waiting; when
+/// the queue is full the batch is dropped and counted in
+/// [`AtimeTouchStats::dropped`], since an access time is only a hint for the
+/// next startup's order. A dropped file is not offered again until its
+/// interval has passed. A single task drains the queue and writes each round
+/// in one blocking task, so however many `has` batches arrive (as right after
+/// a restart, when every loaded entry is due), at most one blocking thread
+/// writes access times at a time. The queue holds weak references, so it never
+/// keeps an evicted entry, or its file, alive.
+#[derive(Debug)]
+struct AtimeWriter<Fe> {
+    queue: tokio::sync::mpsc::Sender<Vec<Weak<Fe>>>,
+    stats: Arc<AtimeTouchStats>,
+}
+
+impl<Fe: FileEntry> AtimeWriter<Fe> {
+    /// Starts the writer task, which ends when the store, and so the queue's
+    /// sender, is dropped.
+    fn start() -> Self {
+        let (queue, receiver) = tokio::sync::mpsc::channel(ATIME_TOUCH_QUEUE_CAPACITY);
+        let stats = Arc::new(AtimeTouchStats::default());
+        background_spawn!(
+            "filesystem_store_atime_writer",
+            run_atime_writer(receiver, stats.clone())
+        );
+        Self { queue, stats }
+    }
+
+    /// Queues `entries` for an access-time write, or drops them if the queue
+    /// is full.
+    fn offer(&self, entries: Vec<Weak<Fe>>) {
+        let count = entries.len() as u64;
+        if let Err(err) = self.queue.try_send(entries) {
+            self.stats.dropped.fetch_add(count, Ordering::Relaxed);
+            debug!(
+                files = count,
+                full = matches!(err, tokio::sync::mpsc::error::TrySendError::Full(_)),
+                "Dropped access-time writes after a has"
+            );
+        }
+    }
+}
+
+/// The loop of the [`AtimeWriter`] task. Each round takes every queued batch,
+/// reads the paths of the entries still alive under their path locks, and
+/// writes them in one blocking task, which it waits for before the next round.
+/// The write runs after the path locks are released: a file retired in
+/// between is gone from that path (a newer file for the key has another
+/// generation, so another path), and its write fails with not-found, which is
+/// logged at debug. Any other failure is logged at warn. Writing an explicit
+/// access time needs the file's owner (or `CAP_FOWNER`), which holds while
+/// nativelink writes its own files.
+async fn run_atime_writer<Fe: FileEntry>(
+    mut receiver: tokio::sync::mpsc::Receiver<Vec<Weak<Fe>>>,
+    stats: Arc<AtimeTouchStats>,
+) {
+    let mut batches = Vec::new();
+    while receiver
+        .recv_many(&mut batches, ATIME_TOUCH_QUEUE_CAPACITY)
+        .await
+        > 0
+    {
+        let mut paths = Vec::new();
+        for entry in batches.drain(..).flatten() {
+            let Some(entry) = entry.upgrade() else {
+                continue;
+            };
             paths.push(
                 entry
                     .get_encoded_file_path()
@@ -1657,12 +1742,22 @@ fn touch_disk_atimes<Fe: FileEntry>(entries: Vec<Arc<Fe>>) {
                     .into_owned(),
             );
         }
-        drop(entries);
-        let touched = spawn_blocking!("filesystem_store_touch_atimes", move || {
+        if paths.is_empty() {
+            continue;
+        }
+        stats.blocking_runs.fetch_add(1, Ordering::Relaxed);
+        let run_stats = stats.clone();
+        let written = spawn_blocking!("filesystem_store_atime_writer", move || {
+            let hook = run_stats.before_write.0.lock().clone();
+            if let Some(hook) = hook {
+                hook();
+            }
             let now = SystemTime::now();
             for path in paths {
                 match set_file_atime(&path, now) {
-                    Ok(()) => {}
+                    Ok(()) => {
+                        run_stats.written.fetch_add(1, Ordering::Relaxed);
+                    }
                     Err(err) if err.kind() == std::io::ErrorKind::NotFound => debug!(
                         ?err,
                         path = %path.display(),
@@ -1677,10 +1772,10 @@ fn touch_disk_atimes<Fe: FileEntry>(entries: Vec<Arc<Fe>>) {
             }
         })
         .await;
-        if let Err(err) = touched {
+        if let Err(err) = written {
             warn!(?err, "Task writing access times after a has did not finish");
         }
-    });
+    }
 }
 
 /// What [`FileEntry::try_unref_batch`] did with one entry.
@@ -3646,6 +3741,11 @@ pub struct FilesystemStore<Fe: FileEntry = FileEntryImpl> {
     /// available, but executable hardlink sources must not reuse stale files.
     #[cfg(unix)]
     executable_variants_enabled: bool,
+    /// Writes the disk access times of the files a `has` finds. See
+    /// [`AtimeWriter`].
+    atime_writer: AtimeWriter<Fe>,
+    #[metric(group = "atime_touches")]
+    atime_touch_stats: Arc<AtimeTouchStats>,
 }
 
 /// The per-digest executable-variant locks. The outer lock is sync and only
@@ -3934,6 +4034,7 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
             shared_context.content_path.clone(),
             shared_context.retirement_holder.clone(),
         ));
+        let atime_writer = AtimeWriter::start();
         Ok(Arc::new_cyclic(|weak_self| Self {
             shared_context,
             evicting_map,
@@ -3953,6 +4054,8 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
             executable_variants,
             #[cfg(unix)]
             executable_variants_enabled,
+            atime_touch_stats: atime_writer.stats.clone(),
+            atime_writer,
         }))
     }
 
@@ -3995,6 +4098,17 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
     /// Runs `hook` on the blocking pool after each successful retirement
     /// rename of this store, before the entry records its new path, so a test
     /// can stop a retirement at that point.
+    /// The counters of this store's access-time writes after a `has`.
+    pub fn atime_touch_stats(&self) -> &AtimeTouchStats {
+        &self.atime_touch_stats
+    }
+
+    /// Sets a hook the access-time writer runs on its blocking thread before
+    /// each round of writes, so a test can hold the writer.
+    pub fn set_before_atime_write_hook_for_test(&self, hook: Option<Arc<dyn Fn() + Send + Sync>>) {
+        *self.atime_touch_stats.before_write.0.lock() = hook;
+    }
+
     pub fn set_after_retire_rename_hook_for_test(&self, hook: Option<Arc<dyn Fn() + Send + Sync>>) {
         *self.shared_context.after_retire_rename.0.lock() = hook;
     }
@@ -4914,12 +5028,12 @@ impl<Fe: FileEntry> StoreDriver for FilesystemStore<Fe> {
         self.evicting_map
             .sizes_for_keys_visiting(own_keys.iter(), results, false /* peek */, |entry| {
                 if entry.atime_touch_record().claim(now_seconds) {
-                    atime_due.push(entry.clone());
+                    atime_due.push(Arc::downgrade(entry));
                 }
             })
             .await;
         if !atime_due.is_empty() {
-            touch_disk_atimes(atime_due);
+            self.atime_writer.offer(atime_due);
         }
         // We need to do a special pass to ensure our zero files exist.
         // If our results failed and the result was a zero file, we need to
