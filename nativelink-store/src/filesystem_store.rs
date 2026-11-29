@@ -2395,6 +2395,82 @@ pub fn key_and_generation_from_file_v2(
     Ok((key, generation))
 }
 
+/// One content file found at startup: its name, last access time, length
+/// and whether it is a file (rather than a per-version folder).
+type ScannedFile = (String, SystemTime, u64, bool);
+
+/// Splits a [`Version::V2`] name into the key part and its generation. A name
+/// that does not parse sorts as its own key at generation 0, and is rejected
+/// later by the regular parse.
+fn v2_key_and_generation(file_name: &str) -> (&str, u64) {
+    file_name
+        .rsplit_once('-')
+        .and_then(|(key, generation)| Some((key, generation.parse::<u64>().ok()?)))
+        .unwrap_or((file_name, 0))
+}
+
+/// The write order of a file: its generation for [`Version::V2`], and 0 for
+/// the older layouts, which carry none.
+fn generation_for_sort(file_name: &str, version: Version) -> u64 {
+    if version == Version::V2 {
+        v2_key_and_generation(file_name).1
+    } else {
+        0
+    }
+}
+
+/// Separates the newest generation of each key from the older generations of
+/// the same key, which can survive a crash before deferred cleanup.
+///
+/// The loader orders files by access time, and an older generation may have
+/// been read more recently than its replacement. Settling the generations up
+/// front keeps cache pressure during the load from evicting the newest file
+/// of a key and then letting an older one back in.
+fn split_superseded_generations(
+    mut file_infos: Vec<ScannedFile>,
+) -> (Vec<ScannedFile>, Vec<ScannedFile>) {
+    file_infos.sort_unstable_by(|(a, ..), (b, ..)| {
+        v2_key_and_generation(a).cmp(&v2_key_and_generation(b))
+    });
+    let mut newest = Vec::with_capacity(file_infos.len());
+    let mut older = Vec::new();
+    let mut file_infos = file_infos.into_iter().peekable();
+    while let Some(info) = file_infos.next() {
+        let key = v2_key_and_generation(&info.0).0;
+        let has_newer = file_infos
+            .peek()
+            .is_some_and(|next| v2_key_and_generation(&next.0).0 == key);
+        if has_newer {
+            older.push(info);
+        } else {
+            newest.push(info);
+        }
+    }
+    (newest, older)
+}
+
+/// The evicting-map age of a file loaded at startup: the signed number of
+/// seconds between the store's start (the map's anchor) and the file's last
+/// access. A file read before the start is in the past, so the value is
+/// negative, the same scale a runtime access uses (seconds elapsed after the
+/// anchor). An access time after the start is clamped to the anchor.
+pub fn seconds_since_anchor_for_atime(
+    file_name: &str,
+    atime: SystemTime,
+    anchor_time: SystemTime,
+) -> Result<i32, Error> {
+    if let Ok(age) = anchor_time.duration_since(atime) {
+        return Ok(i32::try_from(age.as_secs()).map_or(i32::MIN, |age| -age));
+    }
+    warn!(
+        %file_name,
+        atime = %Timestamp::try_from(atime)?,
+        anchor_time = %Timestamp::try_from(anchor_time)?,
+        "File access time newer than FilesystemStore start time",
+    );
+    Ok(0)
+}
+
 /// The number of files to read the metadata for at the same time when running
 /// `add_files_to_cache`.
 const SIMULTANEOUS_METADATA_READS: usize = 200;
@@ -2421,6 +2497,7 @@ async fn add_files_to_cache<Fe: FileEntry>(
         block_size: u64,
         anchor_time: &SystemTime,
         shared_context: &Arc<SharedContext>,
+        retire: bool,
     ) -> Result<Generation, Error> {
         let (key, generation) = match version {
             Version::Flat | Version::V1 => {
@@ -2441,23 +2518,21 @@ async fn add_files_to_cache<Fe: FileEntry>(
                 version,
             }),
         ));
-        let time_since_anchor = if let Ok(d) = anchor_time.duration_since(atime) {
-            d
-        } else {
-            warn!(
-                %file_name,
-                atime = %Timestamp::try_from(atime)?,
-                anchor_time = %Timestamp::try_from(*anchor_time)?,
-                "File access time newer than FilesystemStore start time",
-            );
-            Duration::ZERO
-        };
+        if retire {
+            // A newer generation of this key is on disk: drop this file
+            // without letting it into the map, where it could only add
+            // eviction pressure until that newer generation replaced it.
+            file_entry.unref().await;
+            return Ok(generation);
+        }
+        let seconds_since_anchor =
+            seconds_since_anchor_for_atime(file_name, atime, *anchor_time)?;
         let (inserted, _) = evicting_map
             .insert_with_time_if(
                 key.into_owned().into(),
                 file_entry.clone(),
                 |present_entry, new_entry| present_entry.generation() < new_entry.generation(),
-                i32::try_from(time_since_anchor.as_secs()).unwrap_or(i32::MAX),
+                seconds_since_anchor,
             )
             .await;
         if !inserted {
@@ -2589,83 +2664,84 @@ async fn add_files_to_cache<Fe: FileEntry>(
         Ok(())
     }
 
-    async fn add_folder_to_cache<Fe: FileEntry>(
-        evicting_map: &FsEvictingMap<'_, Fe>,
-        anchor_time: &SystemTime,
-        shared_context: &Arc<SharedContext>,
-        block_size: u64,
-        folder: &str,
-        file_type: FileType,
-        version: Version,
-    ) -> Result<Generation, Error> {
-        let mut file_infos = read_files(Some(folder), shared_context).await?;
-        // Load older generations first. Otherwise cache pressure could evict a
-        // newer generation before an older file for that key is encountered.
-        if version == Version::V2 {
-            file_infos.sort_by_cached_key(|(file_name, ..)| {
-                key_and_generation_from_file_v2(file_name, file_type)
-                    .map_or(Generation::new(0), |(_, generation)| generation)
-            });
-        }
-
-        let path_root = format!("{}/{folder}", shared_context.content_path);
-
-        let mut max_generation = 0;
-
-        for (file_name, atime, data_size, _) in file_infos.into_iter().filter(|x| x.3) {
-            let result = process_entry(
-                evicting_map,
-                &file_name,
-                file_type,
-                version,
-                atime,
-                data_size,
-                block_size,
-                anchor_time,
-                shared_context,
-            )
-            .await;
-
-            match result {
-                Ok(generation) => {
-                    max_generation = cmp::max(max_generation, generation.inner());
-                }
-                Err(err) => {
-                    warn!(?file_name, ?err, "Failed to add file to eviction cache",);
-                    // Ignore result.
-                    drop(fs::remove_file(format!("{path_root}/{file_name}")).await);
-                }
-            }
-        }
-        Ok(Generation::new(max_generation))
-    }
-
     if migrate {
         migrate_old_cache_1(shared_context, rename_fn).await?;
         migrate_old_cache_2(shared_context, rename_fn).await?;
     }
 
-    let mut max_generation = 0;
-    for (folder, file_type, version) in [
+    let folders = [
         ("", FileType::Digest, Version::Flat),
         (DIGEST_FOLDER_V1, FileType::Digest, Version::V1),
         (STR_FOLDER_V1, FileType::String, Version::V1),
         (DIGEST_FOLDER_V2, FileType::Digest, Version::V2),
         (STR_FOLDER_V2, FileType::String, Version::V2),
-    ] {
-        let generation = add_folder_to_cache(
-            evicting_map,
-            anchor_time,
-            shared_context,
-            block_size,
-            folder,
-            file_type,
-            version,
-        )
-        .await?;
-        max_generation = cmp::max(max_generation, generation.inner());
+    ];
+
+    // Every file of every folder, tagged with the index of its folder.
+    let mut live = Vec::new();
+    let mut superseded = Vec::new();
+    for (folder_index, (folder, _, version)) in folders.iter().enumerate() {
+        let file_infos: Vec<_> = read_files(Some(folder), shared_context)
+            .await?
+            .into_iter()
+            .filter(|x| x.3)
+            .collect();
+        if *version == Version::V2 {
+            let (newest, older) = split_superseded_generations(file_infos);
+            live.extend(newest.into_iter().map(|info| (folder_index, info)));
+            superseded.extend(older.into_iter().map(|info| (folder_index, info)));
+        } else {
+            live.extend(file_infos.into_iter().map(|info| (folder_index, info)));
+        }
     }
 
+    // Each insert becomes the newest entry of the evicting map, so the load
+    // order IS the eviction order after a restart. Load the least recently
+    // accessed file first, across all folders, so it is the first evicted.
+    // Ties (relatime keeps atime coarse) fall back to the write order. The
+    // atime comes from the stat the directory scan already made.
+    live.sort_by_cached_key(|(folder_index, (file_name, atime, ..))| {
+        (*atime, generation_for_sort(file_name, folders[*folder_index].2))
+    });
+
+    let mut max_generation = 0;
+    for (retire, (folder_index, (file_name, atime, data_size, _))) in superseded
+        .into_iter()
+        .map(|entry| (true, entry))
+        .chain(live.into_iter().map(|entry| (false, entry)))
+    {
+        let (folder, file_type, version) = folders[folder_index];
+        let result = process_entry(
+            evicting_map,
+            &file_name,
+            file_type,
+            version,
+            atime,
+            data_size,
+            block_size,
+            anchor_time,
+            shared_context,
+            retire,
+        )
+        .await;
+
+        match result {
+            Ok(generation) => {
+                max_generation = cmp::max(max_generation, generation.inner());
+            }
+            Err(err) => {
+                warn!(?file_name, ?err, "Failed to add file to eviction cache",);
+                // Ignore result.
+                drop(
+                    fs::remove_file(format!(
+                        "{}/{folder}/{file_name}",
+                        shared_context.content_path
+                    ))
+                    .await,
+                );
+            }
+        }
+    }
     Ok(Generation::new(max_generation.checked_add(1).ok_or_else(
         || {
             make_err!(
