@@ -20,6 +20,7 @@ pub mod cas_utils;
 pub mod common_s3_utils;
 pub mod completeness_checking_store;
 pub mod compression_store;
+pub mod constants;
 pub mod dedup_store;
 pub mod default_store_factory;
 pub mod existence_cache_store;
