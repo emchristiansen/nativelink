@@ -45,7 +45,7 @@ use nativelink_config::cas_server::{
     Buck2FileCaptureConfig, DiskEnforcement, EnvironmentSource, MemoryEnforcement,
     ResourceEnforcementConfig, UploadActionResultConfig, UploadCacheResultsStrategy,
 };
-use nativelink_error::{Code, Error, ResultExt, make_err, make_input_err};
+use nativelink_error::{Code, Error, ErrorContext, ResultExt, make_err, make_input_err};
 use nativelink_metric::MetricsComponent;
 use nativelink_proto::build::bazel::remote::execution::v2::{
     Action, ActionResult as ProtoActionResult, Command as ProtoCommand,
@@ -64,13 +64,13 @@ use nativelink_store::filesystem_store::{FileEntry, FileEntryImpl, FilesystemSto
 use nativelink_store::grpc_store::GrpcStore;
 use nativelink_util::action_messages::{
     ActionInfo, ActionResult, DirectoryInfo, ExecutionMetadata, FileInfo, NameOrPath, OperationId,
-    STORE_UNREACHABLE_ERROR_TIP, SymlinkInfo, to_execute_response,
+    STORE_UNREACHABLE_ERROR_TIP, SymlinkInfo, to_execute_response, uncacheable_by_platform,
 };
 use nativelink_util::common::{DigestInfo, fs};
 use nativelink_util::digest_hasher::{DigestHasher, DigestHasherFunc};
 use nativelink_util::metrics::{INPUT_MOUNT_METRICS, record_input_relink, record_prepare_retry};
 use nativelink_util::metrics_utils::{AsyncCounterWrapper, CounterWithTime};
-use nativelink_util::store_trait::{Store, StoreLike, UploadSizeInfo};
+use nativelink_util::store_trait::{Store, StoreKey, StoreLike, UploadSizeInfo};
 use nativelink_util::task::JoinHandleDropGuard;
 use nativelink_util::{background_spawn, spawn, spawn_blocking};
 use parking_lot::Mutex;
@@ -148,7 +148,7 @@ const SIGKILL_NUMBER: i32 = 9;
 pub use nativelink_util::action_messages::MISSING_INPUT_ERROR_TIP;
 
 fn tag_missing_input(err: Error) -> Error {
-    if err.code == Code::NotFound {
+    if err.code == Code::NotFound && matches!(err.context, ErrorContext::MissingDigest { .. }) {
         err.append(MISSING_INPUT_ERROR_TIP)
     } else {
         err
@@ -1063,6 +1063,20 @@ enum SideChannelFailureReason {
 struct SideChannelInfo {
     /// If the task should be considered a failure and why.
     failure: Option<SideChannelFailureReason>,
+    /// Peak device memory the action held on its GPU, in KiB, when whatever
+    /// wraps the action measured it. The worker reads no device itself; it
+    /// carries the figure to the scheduler in the action's resource usage.
+    #[serde(default)]
+    peak_gpu_memory_kb: Option<u64>,
+}
+
+/// What a side channel file said about the action that wrote it.
+#[derive(Debug, Default)]
+struct SideChannelReport {
+    /// The failure to record against the action, when the file names one.
+    error: Option<Error>,
+    /// Zero when the file states none.
+    peak_gpu_memory_kb: u64,
 }
 
 fn action_supports_persistent_workers(
@@ -1411,6 +1425,11 @@ fn download_to_directory_with_mounts<'a>(
             downloads,
         )
         .await?;
+
+        // Inputs resolved straight from the fast tier never reach the CAS,
+        // which would then see them as idle and evict them first. Mark the
+        // whole tree used there, rate-limited and in the background.
+        cas_store.touch_slow_store(files.iter().map(|file| StoreKey::Digest(file.digest)));
 
         let (exec_files, plain_files): (Vec<_>, Vec<_>) =
             files.into_iter().partition(|file| file.executable);
@@ -2329,7 +2348,7 @@ async fn upload_file(
             // Only upload if the digest doesn't already exist, this should be
             // a much cheaper operation than an upload.
             let cas_store = cas_store.as_store_driver_pin();
-            let store_key: nativelink_util::store_trait::StoreKey<'_> = digest.into();
+            let store_key: StoreKey<'_> = digest.into();
             let has_start = std::time::Instant::now();
             if cas_store
                 .has(store_key.borrow())
@@ -2617,7 +2636,7 @@ async fn process_side_channel_file(
     side_channel_file: Cow<'_, OsStr>,
     args: &[&OsStr],
     timeout: Duration,
-) -> Result<Option<Error>, Error> {
+) -> Result<SideChannelReport, Error> {
     let mut json_contents = String::new();
     {
         // Note: Scoping `file_slot` allows the file_slot semaphore to be released faster.
@@ -2628,7 +2647,7 @@ async fn process_side_channel_file(
                     return Err(e).err_tip(|| "Error opening side channel file");
                 }
                 // Note: If file does not exist, it's ok. Users are not required to create this file.
-                return Ok(None);
+                return Ok(SideChannelReport::default());
             }
         };
         file_slot
@@ -2640,7 +2659,7 @@ async fn process_side_channel_file(
     let side_channel_info: SideChannelInfo = serde_json5::from_str(&json_contents)
         .map_err(Error::from)
         .err_tip(|| "Could not convert contents of side channel file (json) to SideChannelInfo")?;
-    Ok(side_channel_info.failure.map(|failure| match failure {
+    let error = side_channel_info.failure.map(|failure| match failure {
         SideChannelFailureReason::Timeout => {
             let join_args = args.join(OsStr::new(" "));
             let command = join_args.to_string_lossy();
@@ -2654,7 +2673,11 @@ async fn process_side_channel_file(
                 ),
             )
         }
-    }))
+    });
+    Ok(SideChannelReport {
+        error,
+        peak_gpu_memory_kb: side_channel_info.peak_gpu_memory_kb.unwrap_or(0),
+    })
 }
 
 async fn do_cleanup(
@@ -2750,6 +2773,14 @@ pub trait RunningAction: Sync + Send + Sized + Unpin + 'static {
 
     /// Returns the work directory of the action.
     fn get_work_directory(&self) -> &String;
+
+    /// Whether the action is `REv2` `Action.do_not_cache`: "the Action's result
+    /// cannot be cached". The worker then writes its result to neither the
+    /// action cache nor the historical results. (`ExecuteRequest.skip_cache_lookup`
+    /// alone does not count: such a result may still be cached.)
+    fn do_not_cache(&self) -> bool {
+        false
+    }
 }
 
 /// What an action wrote to stdout or stderr: in memory when small, on disk
@@ -2970,6 +3001,12 @@ pub struct RunningActionImpl {
     /// The sampler's latest memory figure and the pressure monitor's kill
     /// request; see [`ActionMemoryWatch`].
     memory_watch: Arc<ActionMemoryWatch>,
+    /// The action's `REv2` `Action.do_not_cache`. Its result is never written
+    /// to the action cache or the historical results.
+    do_not_cache: bool,
+    /// The Command's platform carries the `nativelink-uncacheable` property; set when
+    /// `prepare_action` loads the Command, which `execute` later takes from the state.
+    command_uncacheable: AtomicBool,
 }
 
 impl RunningActionImpl {
@@ -3033,7 +3070,16 @@ impl RunningActionImpl {
             // Only needs to be cleaned up after a prepare_action call, set there.
             did_cleanup: AtomicBool::new(true),
             memory_watch: Arc::new(ActionMemoryWatch::default()),
+            do_not_cache: false,
+            command_uncacheable: AtomicBool::new(false),
         }
+    }
+
+    /// Marks the action as `REv2` `do_not_cache` (see [`RunningAction::do_not_cache`]).
+    #[must_use]
+    pub const fn with_do_not_cache(mut self, do_not_cache: bool) -> Self {
+        self.do_not_cache = do_not_cache;
+        self
     }
 
     #[allow(
@@ -3399,6 +3445,16 @@ impl RunningActionImpl {
                 .await?;
         }
         debug!(?command, "Worker received command");
+        if let Some(platform) = command.platform.as_ref()
+            && uncacheable_by_platform(
+                platform
+                    .properties
+                    .iter()
+                    .map(|property| (property.name.as_str(), property.value.as_str())),
+            )
+        {
+            self.command_uncacheable.store(true, Ordering::Release);
+        }
         {
             let mut state = self.state.lock();
             state.command_proto = Some(command);
@@ -4335,7 +4391,7 @@ impl RunningActionImpl {
                             )
                         });
                     let fetched_input = self.state.lock().input_bytes;
-                    let resource_usage = Some(ActionResourceUsage {
+                    let mut resource_usage = Some(ActionResourceUsage {
                         peak_memory_kb: sampled_usage.peak_memory_kb,
                         cpu_time_ms: sampled_usage.cpu_time_ms,
                         // An action too short to catch a sample leaves both at
@@ -4364,12 +4420,16 @@ impl RunningActionImpl {
                     // log something useful instead of repeating same ?arg
                     info!(?exit_code, outcome = outcome.as_str_name(), "Command complete");
 
-                    let maybe_error_override = if let Some(side_channel_file) = maybe_side_channel_file {
+                    let side_channel = if let Some(side_channel_file) = maybe_side_channel_file {
                         process_side_channel_file(side_channel_file.clone(), &args, requested_timeout).await
                         .err_tip(|| format!("Error processing side channel file: {}", side_channel_file.display()))?
                     } else {
-                        None
+                        SideChannelReport::default()
                     };
+                    if let Some(usage) = resource_usage.as_mut() {
+                        usage.peak_gpu_memory_kb = side_channel.peak_gpu_memory_kb;
+                    }
+                    let maybe_error_override = side_channel.error;
                     {
                         let mut state = self.state.lock();
                         state.error = Error::merge_option(state.error.take(), maybe_error_override);
@@ -5054,6 +5114,23 @@ impl RunningAction for RunningActionImpl {
 
     fn get_work_directory(&self) -> &String {
         &self.work_directory
+    }
+
+    fn do_not_cache(&self) -> bool {
+        if self.do_not_cache {
+            return true;
+        }
+        // The `nativelink-uncacheable` platform property, on the Action (with the
+        // scheduler's view merged in) or on the Command, counts the same.
+        if uncacheable_by_platform(
+            self.action_info
+                .platform_properties
+                .iter()
+                .map(|(name, value)| (name.as_str(), value.as_str())),
+        ) {
+            return true;
+        }
+        self.command_uncacheable.load(Ordering::Acquire)
     }
 }
 
@@ -5950,7 +6027,7 @@ impl RunningActionsManagerImpl {
         &self,
         start_execute: StartExecute,
         queued_timestamp: SystemTime,
-    ) -> impl Future<Output = Result<ActionInfo, Error>> + '_ {
+    ) -> impl Future<Output = Result<(ActionInfo, bool), Error>> + '_ {
         self.metrics.create_action_info.wrap(async move {
             let execute_request = start_execute
                 .execute_request
@@ -5966,6 +6043,7 @@ impl RunningActionsManagerImpl {
                 .await
                 .err_tip(|| "During start_action")
                 .map_err(tag_missing_input)?;
+            let do_not_cache = action.do_not_cache;
             let mut action_info = ActionInfo::try_from_action_and_execute_request(
                 execute_request,
                 action,
@@ -5989,7 +6067,7 @@ impl RunningActionsManagerImpl {
                         .insert(property.name, property.value);
                 }
             }
-            Ok(action_info)
+            Ok((action_info, do_not_cache))
         })
     }
 
@@ -6292,7 +6370,8 @@ impl RunningActionsManager for RunningActionsManagerImpl {
                     .unwrap_or(SystemTime::UNIX_EPOCH);
                 let operation_id = start_execute
                     .operation_id.as_str().into();
-                let action_info = self.create_action_info(start_execute, queued_timestamp).await?;
+                let (action_info, do_not_cache) =
+                    self.create_action_info(start_execute, queued_timestamp).await?;
                 debug!(
                     ?action_info,
                     "Worker received action",
@@ -6337,7 +6416,7 @@ impl RunningActionsManager for RunningActionsManagerImpl {
                     action_info,
                     timeout,
                     self.clone(),
-                ));
+                ).with_do_not_cache(do_not_cache));
                 {
                     let mut running_actions = self.running_actions.lock();
                     // Check if action already exists and is still alive
@@ -6541,6 +6620,28 @@ mod tests {
     use pretty_assertions::assert_eq;
 
     use super::*;
+
+    #[test]
+    fn only_missing_digest_is_tagged_as_missing_input() {
+        let local_error = make_err!(Code::NotFound, "No such file or directory (os error 2)")
+            .append("Could not open worker input path");
+        assert_eq!(tag_missing_input(local_error.clone()), local_error);
+        let missing = make_err!(Code::NotFound, "CAS blob missing").with_context(
+            ErrorContext::MissingDigest {
+                hash: "abc".to_string(),
+                size: 42,
+            },
+        );
+        assert_eq!(
+            tag_missing_input(missing.clone()),
+            missing.clone().append(MISSING_INPUT_ERROR_TIP)
+        );
+        let other_error = Error {
+            code: Code::Unavailable,
+            ..missing
+        };
+        assert_eq!(tag_missing_input(other_error.clone()), other_error);
+    }
 
     fn test_digest(first_byte: u8) -> DigestInfo {
         let mut hash = [0u8; 32];

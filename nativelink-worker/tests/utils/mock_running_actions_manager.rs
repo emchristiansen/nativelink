@@ -129,6 +129,13 @@ impl MockRunningActionsManager {
         }
     }
 
+    /// Whether a call is already waiting (none is consumed when there is none).
+    pub(crate) fn has_pending_call(&self) -> bool {
+        self.rx_call
+            .try_lock()
+            .is_some_and(|rx_call| !rx_call.is_empty())
+    }
+
     pub(crate) async fn expect_kill_all(&self) {
         let mut rx_kill_all_lock = self.rx_kill_all.lock().await;
         rx_kill_all_lock
@@ -228,6 +235,8 @@ enum RunningActionReturns {
 
 #[derive(Debug)]
 pub(crate) struct MockRunningAction {
+    /// What `do_not_cache` answers.
+    do_not_cache: core::sync::atomic::AtomicBool,
     rx_call: Mutex<mpsc::UnboundedReceiver<RunningActionCalls>>,
     tx_call: mpsc::UnboundedSender<RunningActionCalls>,
 
@@ -250,7 +259,14 @@ impl MockRunningAction {
             tx_call,
             rx_resp: Mutex::new(rx_resp),
             tx_resp,
+            do_not_cache: core::sync::atomic::AtomicBool::new(false),
         }
+    }
+
+    /// Makes the action answer `do_not_cache` with `value`, as an `Action.do_not_cache` one would.
+    pub(crate) fn set_do_not_cache(&self, value: bool) {
+        self.do_not_cache
+            .store(value, core::sync::atomic::Ordering::Relaxed);
     }
 
     pub(crate) async fn simple_expect_get_finished_result(
@@ -465,5 +481,9 @@ impl RunningAction for MockRunningAction {
 
     fn get_work_directory(&self) -> &String {
         unreachable!();
+    }
+
+    fn do_not_cache(&self) -> bool {
+        self.do_not_cache.load(core::sync::atomic::Ordering::Relaxed)
     }
 }

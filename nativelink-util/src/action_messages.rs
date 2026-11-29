@@ -20,7 +20,7 @@ use core::time::Duration;
 use std::collections::HashMap;
 use std::time::SystemTime;
 
-use humantime::format_duration;
+use jiff::Span;
 use nativelink_error::{Error, ErrorContext, ResultExt, error_if, make_input_err};
 use nativelink_metric::{
     MetricFieldData, MetricKind, MetricPublishKnownKindData, MetricsComponent, publish,
@@ -69,6 +69,18 @@ pub const DEFAULT_EXECUTION_PRIORITY: i32 = 0;
 
 /// Exit code sent if there is an internal error.
 pub const INTERNAL_ERROR_EXIT_CODE: i32 = -178;
+
+/// A platform property that makes an action uncacheable, as `Action.do_not_cache` does:
+/// no cache lookup, no merge with an in-flight run, and no action-cache write. For clients
+/// that cannot set `do_not_cache` (Buck2 always sends it false). The scheduler must list it
+/// with `ignore`, or no worker matches the action.
+pub const UNCACHEABLE_PLATFORM_PROPERTY: &str = "nativelink-uncacheable";
+
+/// Whether the platform properties ask for an uncacheable action
+/// ([`UNCACHEABLE_PLATFORM_PROPERTY`] set to `true`).
+pub fn uncacheable_by_platform<'a>(mut properties: impl Iterator<Item = (&'a str, &'a str)>) -> bool {
+    properties.any(|(name, value)| name == UNCACHEABLE_PLATFORM_PROPERTY && value == "true")
+}
 
 /// Holds an id that is unique to the client for a requested operation.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -911,7 +923,7 @@ pub fn to_execute_response(action_result: ActionResult) -> ExecuteResponse {
         let mut logs = HashMap::with_capacity(server_logs.len());
         for (k, v) in server_logs {
             logs.insert(
-                k.clone(),
+                k,
                 LogFile {
                     digest: Some(v.into()),
                     human_readable: false,
@@ -1209,7 +1221,7 @@ impl Display for ActionState {
             self.stage.name(),
             self.last_transition_timestamp.elapsed().map_or_else(
                 |_| "<unknown duration>".to_string(),
-                |d| { format_duration(d).to_string() }
+                |d| { format!("{}", Span::try_from(d).unwrap_or_default()) }
             ),
             self.client_operation_id,
             self.action_digest

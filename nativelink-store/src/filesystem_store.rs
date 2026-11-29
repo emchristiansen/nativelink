@@ -15,15 +15,17 @@
 use core::cmp;
 use core::fmt::{Debug, Display, Formatter};
 use core::pin::Pin;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use core::time::Duration;
 use std::borrow::Cow;
 #[cfg(unix)]
 use std::collections::HashMap;
+use std::collections::VecDeque;
 use std::ffi::{OsStr, OsString};
 use std::io::SeekFrom;
+use std::panic::AssertUnwindSafe;
 use std::sync::{Arc, Weak};
-use std::time::SystemTime;
+use std::time::{Instant, SystemTime};
 
 use async_lock::RwLock;
 #[cfg(unix)]
@@ -31,7 +33,8 @@ use async_lock::{Mutex, MutexGuardArc};
 use async_trait::async_trait;
 use bytes::{Bytes, BytesMut};
 use futures::stream::{StreamExt, TryStreamExt};
-use futures::{Future, TryFutureExt};
+use futures::{Future, FutureExt, TryFutureExt};
+use jiff::Timestamp;
 use nativelink_config::stores::FilesystemSpec;
 use nativelink_error::{Code, Error, ResultExt, make_err};
 use nativelink_metric::MetricsComponent;
@@ -39,7 +42,9 @@ use nativelink_util::buf_channel::{
     DropCloserReadHalf, DropCloserWriteHalf, make_buf_channel_pair,
 };
 use nativelink_util::common::{DigestInfo, fs};
-use nativelink_util::evicting_map::{EvictingMap, EvictionSnapshot, InsertCleanup, LenEntry};
+use nativelink_util::evicting_map::{
+    EvictingMap, EvictionSnapshot, InsertCleanup, LenEntry, RemoveFuture,
+};
 use nativelink_util::fs::FileSlot;
 use nativelink_util::health_utils::{HealthRegistryBuilder, HealthStatus, HealthStatusIndicator};
 #[cfg(unix)]
@@ -47,7 +52,7 @@ use nativelink_util::store_trait::RemoveItemCallback;
 use nativelink_util::store_trait::{
     RemoveCallback, StoreDriver, StoreKey, StoreKeyBorrow, StoreOptimizations, UploadSizeInfo,
 };
-use nativelink_util::{background_spawn, spawn_blocking};
+use nativelink_util::{background_spawn, background_spawn_blocking, spawn_blocking};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeekExt, AsyncWriteExt, Take};
 use tokio::sync::Semaphore;
 use tokio::time::timeout;
@@ -56,6 +61,7 @@ use tracing::{debug, error, info, trace, warn};
 
 use crate::callback_utils::RemoveCallbackHolder;
 use crate::cas_utils::is_zero_digest;
+use crate::constants::{ATIME_TOUCH_QUEUE_CAPACITY, FILESYSTEM_ATIME_TOUCH_INTERVAL};
 
 // Default size to allocate memory of the buffer when reading files.
 const DEFAULT_BUFF_SIZE: usize = 32 * 1024;
@@ -93,6 +99,12 @@ pub enum FileType {
     String,
 }
 
+#[derive(Clone, Copy, Debug)]
+enum RetirementKind {
+    Rename,
+    Variant,
+}
+
 #[derive(Debug, MetricsComponent)]
 pub struct SharedContext {
     // Used in testing to know how many active drop() spawns are running.
@@ -105,6 +117,1352 @@ pub struct SharedContext {
     temp_path: String,
     #[metric(help = "Path to the configured content path")]
     content_path: String,
+    /// Files of retired entries waiting to be deleted. See
+    /// [`SharedContext::retire_file`].
+    retired_files: parking_lot::Mutex<RetiredFiles>,
+    /// Admits one retirement operation of this store at a time. See
+    /// [`SharedContext::retire_blocking`].
+    retirement: Arc<Semaphore>,
+    /// The operation holding `retirement`, if any. Diagnostic only: the
+    /// retirement drain names it in its backlog report while a unit is
+    /// pending (see [`RetirementQueue::report_backlog`]).
+    retirement_holder: RetirementHolderSlot,
+    /// Retirements waiting for `retirement`, and when the waiting warning is
+    /// due. Diagnostic only: see [`RetirementWaiters`].
+    retirement_waiters: Arc<RetirementWaiters>,
+    /// Test hook run on the blocking pool right after a retirement rename
+    /// has succeeded and before its new path is recorded. See
+    /// [`FilesystemStore::set_after_retire_rename_hook_for_test`].
+    after_retire_rename: RetireRenameHook,
+    /// Test hook run on the blocking pool by every admitted retirement
+    /// operation, before it runs. See
+    /// [`FilesystemStore::set_before_retirement_operation_hook_for_test`].
+    before_retirement_operation: RetireRenameHook,
+    /// Retirement operations from their submission to the blocking pool to
+    /// the end of their closure. See [`SharedContext::retire_blocking`].
+    retirement_operations: Arc<BlockingOccupancy>,
+    /// Retired-file drains from their submission to the blocking pool to
+    /// their end. See [`SharedContext::retire_file`].
+    file_deletions: Arc<BlockingOccupancy>,
+}
+
+/// The store's current retirement-admission holder, shared by its
+/// [`SharedContext`] (which sets it) and its [`RetirementQueue`] (which
+/// reports it). Ported from the holder diagnostic of nix-config 530c24d7,
+/// without its timer: a retirement waiting for the admission arms no timer,
+/// so a retirement future carried to another runtime (a requeued unit) holds
+/// no timer of a runtime that may have shut down.
+type RetirementHolderSlot = Arc<parking_lot::Mutex<Option<RetirementHolder>>>;
+
+/// Numbers retirement admissions for [`RetirementHolder::operation_id`].
+static NEXT_RETIREMENT_ID: AtomicU64 = AtomicU64::new(0);
+
+/// A snapshot of the operation that took the retirement admission, not proof
+/// that it is inside a system call now.
+#[derive(Clone, Debug)]
+struct RetirementHolder {
+    operation_id: u64,
+    write_id: Option<u64>,
+    write_key: Option<String>,
+    kind: RetirementKind,
+    acquired: Instant,
+    /// A waiting retirement's warning named this holder (see
+    /// [`RetirementWaiters`]), so its release is reported too.
+    reported: bool,
+}
+
+/// The retirement admission and its holder record. It lives with the
+/// admission in the blocking closure, including after the caller is
+/// cancelled, and clears the record before releasing the admission.
+struct RetirementAdmission {
+    holder: RetirementHolderSlot,
+    permit: Option<tokio::sync::OwnedSemaphorePermit>,
+}
+
+impl Drop for RetirementAdmission {
+    fn drop(&mut self) {
+        let reported = self
+            .holder
+            .lock()
+            .take()
+            .filter(|holder| holder.reported)
+            .map(|holder| (holder.operation_id, holder.acquired.elapsed().as_millis()));
+        // The record is cleared before the admission is released, and the
+        // warning is logged after both, holding neither.
+        drop(self.permit.take());
+        if let Some((holder_operation_id, held_ms)) = reported {
+            warn!(
+                holder_operation_id,
+                held_ms, "Reported filesystem retirement admission holder released"
+            );
+        }
+    }
+}
+
+/// How long a retirement waits for the admission before it is reported, and
+/// how often waits are checked. See [`RetirementWaiters`].
+const RETIREMENT_WAIT_WARNING: Duration = Duration::from_secs(5);
+const RETIREMENT_WAIT_CHECK: Duration = Duration::from_secs(1);
+
+/// One retirement waiting for the admission.
+#[derive(Clone, Debug)]
+struct RetirementWaiter {
+    write_id: Option<u64>,
+    kind: RetirementKind,
+    since: Instant,
+}
+
+/// The retirements of a store waiting for its admission, ported from the
+/// per-waiter warning of the holder diagnostic in nix-config 530c24d7.
+///
+/// There, each waiting retirement armed a 5 s timer inside its own future and
+/// logged a warning naming the holder, at most once per holder, then waited on
+/// in place. A retirement future can be requeued by a cancelled drain and
+/// polled again on another runtime, where a timer of the first runtime
+/// panics. Here a waiting retirement only registers itself (it arms no
+/// timer); the store's own watch task ([`watch_retirement_waiters`]) checks
+/// the waiters every [`RETIREMENT_WAIT_CHECK`] and, once one has waited
+/// [`RETIREMENT_WAIT_WARNING`], logs that warning with the same fields and
+/// limit. The release of a reported holder is logged by
+/// [`RetirementAdmission`]. Diagnostic only: nothing here admits, orders or
+/// cancels a retirement.
+///
+/// The watch task runs on the runtime that started it and ends with that
+/// runtime, which can shut down while the store is still in use (a store
+/// shared across runtimes). Each waiting retirement therefore starts the
+/// watch task on its own runtime if none is running (see
+/// [`SharedContext::watch_retirement_waiters`]), both when it starts waiting
+/// and whenever a watch task ends while it waits ([`RetirementWatch`] wakes
+/// it through `watch_ended`, which arms no timer); a restart is logged.
+#[derive(Debug)]
+struct RetirementWaiters {
+    waiting: parking_lot::Mutex<HashMap<u64, RetirementWaiter>>,
+    warning_ms: AtomicU64,
+    check_ms: AtomicU64,
+    /// Whether a watch task is running: set when one is started, cleared when
+    /// its future is dropped (it returns or panics, or its runtime shuts
+    /// down).
+    watching: AtomicBool,
+    /// Watch tasks started for this store, including the first.
+    watch_starts: AtomicU64,
+    /// Notified when a watch task ends, so that waiting retirements start
+    /// another (see [`SharedContext::acquire_retirement_admission`]).
+    watch_ended: tokio::sync::Notify,
+    /// Test hook run by [`RetirementWaiters::warn_once_per_holder`] right
+    /// after it selects a waiter. See
+    /// [`FilesystemStore::set_retirement_wait_selected_hook_for_test`].
+    selected: RetireRenameHook,
+}
+
+impl Default for RetirementWaiters {
+    fn default() -> Self {
+        Self {
+            waiting: parking_lot::Mutex::default(),
+            warning_ms: AtomicU64::new(
+                u64::try_from(RETIREMENT_WAIT_WARNING.as_millis()).unwrap_or(u64::MAX),
+            ),
+            check_ms: AtomicU64::new(
+                u64::try_from(RETIREMENT_WAIT_CHECK.as_millis()).unwrap_or(u64::MAX),
+            ),
+            watching: AtomicBool::new(false),
+            watch_starts: AtomicU64::new(0),
+            watch_ended: tokio::sync::Notify::new(),
+            selected: RetireRenameHook::default(),
+        }
+    }
+}
+
+/// Registers a waiting retirement until dropped: when it is admitted, or when
+/// its future is dropped while it waits.
+struct WaitingRetirement<'a> {
+    waiters: &'a RetirementWaiters,
+    operation_id: u64,
+}
+
+impl Drop for WaitingRetirement<'_> {
+    fn drop(&mut self) {
+        self.waiters.waiting.lock().remove(&self.operation_id);
+    }
+}
+
+impl RetirementWaiters {
+    fn wait(&self, operation_id: u64, waiter: RetirementWaiter) -> WaitingRetirement<'_> {
+        self.waiting.lock().insert(operation_id, waiter);
+        WaitingRetirement {
+            waiters: self,
+            operation_id,
+        }
+    }
+
+    fn check_every(&self) -> Duration {
+        Duration::from_millis(self.check_ms.load(Ordering::Relaxed))
+    }
+
+    /// Logs the longest-waiting retirement past the warning threshold, naming
+    /// the holder, unless that holder has already been reported.
+    ///
+    /// The waiter is selected, and the holder read and marked reported, under
+    /// the waiters' lock, taken before the holder's (the only place both are
+    /// held; nothing takes them in the other order). A selected waiter is
+    /// therefore still waiting while the holder is read: it cannot have been
+    /// cancelled, nor admitted (a retirement leaves the waiters before it
+    /// publishes itself as the holder, see [`SharedContext::retire_blocking`]),
+    /// so it is never reported as waiting on itself, and a waiter that is
+    /// gone never uses up the next holder's one warning. The warning is
+    /// logged after both locks are released.
+    fn warn_once_per_holder(&self, holder: &RetirementHolderSlot) {
+        let warning = Duration::from_millis(self.warning_ms.load(Ordering::Relaxed));
+        let report = {
+            let waiting = self.waiting.lock();
+            let Some((operation_id, waiter)) = waiting
+                .iter()
+                .max_by_key(|(_, waiter)| waiter.since.elapsed())
+                .filter(|(_, waiter)| waiter.since.elapsed() >= warning)
+                .map(|(operation_id, waiter)| (*operation_id, waiter.clone()))
+            else {
+                return;
+            };
+            let selected = self.selected.0.lock().clone();
+            if let Some(selected) = selected {
+                selected();
+            }
+            let mut holder = holder.lock();
+            holder.as_mut().and_then(|holder| {
+                if holder.reported {
+                    None
+                } else {
+                    holder.reported = true;
+                    Some((operation_id, waiter, holder.clone()))
+                }
+            })
+        };
+        if let Some((operation_id, waiter, holder)) = report {
+            warn!(
+                operation_id,
+                write_id = ?waiter.write_id,
+                kind = ?waiter.kind,
+                waited_ms = waiter.since.elapsed().as_millis(),
+                holder = ?(
+                    holder.operation_id,
+                    holder.write_id,
+                    holder.write_key.as_deref(),
+                    holder.kind,
+                    holder.acquired.elapsed().as_millis()
+                ),
+                "Filesystem retirement admission is still waiting; holder is a point-in-time snapshot"
+            );
+        }
+    }
+}
+
+/// The store's running watch task, owned by its future: marks it as no
+/// longer running once that future is dropped, whether it returned or
+/// panicked, its runtime shut down, or it was dropped before its first poll,
+/// and wakes the waiting retirements so that one of them starts another.
+struct RetirementWatch(Weak<SharedContext>);
+
+impl Drop for RetirementWatch {
+    fn drop(&mut self) {
+        if let Some(context) = self.0.upgrade() {
+            let waiters = &context.retirement_waiters;
+            waiters.watching.store(false, Ordering::Release);
+            waiters.watch_ended.notify_waiters();
+        }
+    }
+}
+
+/// The store's watch task for [`RetirementWaiters`]. It holds the store's
+/// context weakly and ends once the store is gone (or with its runtime).
+/// Started by [`SharedContext::watch_retirement_waiters`].
+async fn watch_retirement_waiters(watch: RetirementWatch) {
+    let context = watch.0.clone();
+    loop {
+        let Some(every) = context
+            .upgrade()
+            .map(|c| c.retirement_waiters.check_every())
+        else {
+            return;
+        };
+        tokio::time::sleep(every).await;
+        let Some(context) = context.upgrade() else {
+            return;
+        };
+        context
+            .retirement_waiters
+            .warn_once_per_holder(&context.retirement_holder);
+    }
+}
+
+/// Counts the blocking-pool closures of one kind that have been submitted and
+/// have not ended, and the most there have been at once. Each such closure
+/// holds, or is queued for, a blocking-pool thread.
+#[derive(Debug, Default)]
+struct BlockingOccupancy {
+    running: AtomicU64,
+    peak: AtomicU64,
+}
+
+impl BlockingOccupancy {
+    fn enter(self: &Arc<Self>) -> OccupancyGuard {
+        let running = self.running.fetch_add(1, Ordering::SeqCst) + 1;
+        self.peak.fetch_max(running, Ordering::SeqCst);
+        OccupancyGuard(self.clone())
+    }
+
+    fn peak(&self) -> u64 {
+        self.peak.load(Ordering::SeqCst)
+    }
+}
+
+/// One closure counted by a [`BlockingOccupancy`] until dropped.
+struct OccupancyGuard(Arc<BlockingOccupancy>);
+
+impl Drop for OccupancyGuard {
+    fn drop(&mut self) {
+        self.0.running.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Peak counts of a store's retirement closures on the blocking pool. See
+/// [`SharedContext::peak_blocking_retirement_for_test`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BlockingRetirementPeak {
+    /// Most retirement operations (renames, variant unlinks) submitted and
+    /// unfinished at once.
+    pub operations: u64,
+    /// Most retired-file drains submitted and unfinished at once.
+    pub file_deletions: u64,
+}
+
+type RetireRenameHookFn = Arc<dyn Fn() + Send + Sync>;
+
+#[derive(Default)]
+struct RetireRenameHook(parking_lot::Mutex<Option<RetireRenameHookFn>>);
+
+impl Debug for RetireRenameHook {
+    fn fmt(&self, f: &mut Formatter<'_>) -> core::fmt::Result {
+        f.debug_tuple("RetireRenameHook")
+            .field(&self.0.lock().is_some())
+            .finish()
+    }
+}
+
+/// The files of retired entries that are waiting to be deleted, and whether a
+/// drain task is deleting them.
+#[derive(Debug, Default)]
+struct RetiredFiles {
+    paths: VecDeque<OsString>,
+    draining: bool,
+}
+
+impl SharedContext {
+    fn new(temp_path: String, content_path: String) -> Self {
+        Self {
+            active_drop_spawns: AtomicU64::new(0),
+            temp_path,
+            content_path,
+            retired_files: parking_lot::Mutex::default(),
+            retirement: Arc::new(Semaphore::new(1)),
+            retirement_holder: Arc::default(),
+            retirement_waiters: Arc::default(),
+            after_retire_rename: RetireRenameHook::default(),
+            before_retirement_operation: RetireRenameHook::default(),
+            retirement_operations: Arc::default(),
+            file_deletions: Arc::default(),
+        }
+    }
+
+    /// The most retirement closures of this store that have been on the
+    /// blocking pool at once: submitted, and not yet at their end.
+    pub fn peak_blocking_retirement_for_test(&self) -> BlockingRetirementPeak {
+        BlockingRetirementPeak {
+            operations: self.retirement_operations.peak(),
+            file_deletions: self.file_deletions.peak(),
+        }
+    }
+
+    fn after_retire_rename(&self) {
+        let hook = self.after_retire_rename.0.lock().clone();
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+
+    /// Starts the watch task for this store's waiting retirements
+    /// ([`RetirementWaiters`]) on the current runtime, unless one is running.
+    /// A start after the first means an earlier watch task ended while the
+    /// store stayed in use (its runtime shut down, or it panicked); it is
+    /// logged. Outside a Tokio runtime this starts nothing and leaves the
+    /// flag alone, so it never keeps a caller on a runtime from starting one.
+    fn watch_retirement_waiters(self: &Arc<Self>) {
+        let waiters = &self.retirement_waiters;
+        if tokio::runtime::Handle::try_current().is_err() {
+            return;
+        }
+        if waiters.watching.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let starts = waiters.watch_starts.fetch_add(1, Ordering::Relaxed) + 1;
+        if starts > 1 {
+            warn!(
+                temp_path = %self.temp_path,
+                watch_starts = starts,
+                "Filesystem retirement wait watch task had ended while the store stayed in use; restarted on the current runtime"
+            );
+        }
+        background_spawn!(
+            "filesystem_store_retirement_watch",
+            watch_retirement_waiters(RetirementWatch(Arc::downgrade(self)))
+        );
+    }
+
+    /// Waits for this store's retirement admission, keeping a watch task
+    /// running for the waiting retirements meanwhile: one is started on this
+    /// runtime now if none is running, and again whenever a running one ends
+    /// while this waits (its runtime shut down while this one survives). The
+    /// wake-up is registered before the check, so an end between the two is
+    /// not missed. The same acquire future is kept throughout, so the waiter
+    /// keeps its place in the admission's queue; dropping this future drops
+    /// it, as before.
+    async fn acquire_retirement_admission(
+        self: &Arc<Self>,
+    ) -> Result<tokio::sync::OwnedSemaphorePermit, Error> {
+        let acquire = self.retirement.clone().acquire_owned();
+        tokio::pin!(acquire);
+        loop {
+            let watch_ended = self.retirement_waiters.watch_ended.notified();
+            tokio::pin!(watch_ended);
+            watch_ended.as_mut().enable();
+            self.watch_retirement_waiters();
+            tokio::select! {
+                biased;
+                permit = &mut acquire => {
+                    return permit.map_err(|err| Error::from_std_err(Code::Internal, &err));
+                }
+                () = &mut watch_ended => {}
+            }
+        }
+    }
+
+    /// Runs `operation`, a retirement operation of this store, on the
+    /// blocking pool once no other one is running: the rename of an evicted
+    /// entry's file into the temp directory ([`FileEntryImpl::unref`]) or the
+    /// unlink of an evicted digest's executable variant
+    /// ([`ExecutableVariantRemover`]).
+    ///
+    /// The kernel performs one rename between two directories at a time per
+    /// filesystem, and one unlink at a time per directory. Evictions retire
+    /// thousands of entries at once, and several cleanups can overlap (each
+    /// write retires what its insertion displaced after releasing its write
+    /// permit); admitted together, each waiting operation held a
+    /// blocking-pool thread, until none was left for any other file
+    /// operation in the process, while retiring nothing faster. Waiting here
+    /// holds no thread. The admission moves into the blocking closure, so the
+    /// next operation starts only when this one has really finished, even if
+    /// the caller is dropped meanwhile; a closure dropped before it starts
+    /// releases it unrun. It takes no open-file permit: a rename or an unlink
+    /// opens no file, and waiting for one while admitted could hold every
+    /// retirement of the store behind the writers whose files it retires.
+    ///
+    /// One operation may rename several entries' files in a row (up to
+    /// [`RETIREMENT_RENAME_BATCH`], see [`FileEntry::try_unref_batch`]): it
+    /// still holds one thread and one admission, so the protections above
+    /// are unchanged, and the wait for the admission and for a blocking-pool
+    /// thread is paid once per batch instead of once per file.
+    async fn retire_blocking<T: Send + 'static>(
+        self: &Arc<Self>,
+        kind: RetirementKind,
+        operation: impl FnOnce() -> T + Send + 'static,
+    ) -> Result<T, Error> {
+        let trace = RETIRE_TRACE.try_with(Arc::clone).ok();
+        if let Some(trace) = &trace {
+            trace.retirement_detail(match kind {
+                RetirementKind::Rename => "rename_admission",
+                RetirementKind::Variant => "variant_admission",
+            });
+        }
+        let operation_id = NEXT_RETIREMENT_ID.fetch_add(1, Ordering::Relaxed);
+        let waiting = self.retirement_waiters.wait(
+            operation_id,
+            RetirementWaiter {
+                write_id: trace.as_ref().map(|t| t.id),
+                kind,
+                since: Instant::now(),
+            },
+        );
+        let permit = self.acquire_retirement_admission().await?;
+        drop(waiting);
+        *self.retirement_holder.lock() = Some(RetirementHolder {
+            operation_id,
+            write_id: trace.as_ref().map(|t| t.id),
+            write_key: trace.as_ref().map(|t| t.key.clone()),
+            kind,
+            acquired: Instant::now(),
+            reported: false,
+        });
+        let admission = RetirementAdmission {
+            holder: self.retirement_holder.clone(),
+            permit: Some(permit),
+        };
+        if let Some(trace) = &trace {
+            trace.retirement_detail(match kind {
+                RetirementKind::Rename => "rename_queue",
+                RetirementKind::Variant => "variant_queue",
+            });
+        }
+        let occupied = self.retirement_operations.enter();
+        let before_operation = self.before_retirement_operation.0.lock().clone();
+        spawn_blocking!("filesystem_store_retire", move || {
+            // Dropped in reverse: the closure stops counting as occupied
+            // before its admission lets the next operation be submitted.
+            let _admission = admission;
+            let _occupied = occupied;
+            if let Some(trace) = &trace {
+                trace.retirement_detail(match kind {
+                    RetirementKind::Rename => "rename_operation",
+                    RetirementKind::Variant => "variant_operation",
+                });
+            }
+            if let Some(before_operation) = &before_operation {
+                before_operation();
+            }
+            let result = operation();
+            if let Some(trace) = &trace {
+                trace.retirement_detail(match kind {
+                    RetirementKind::Rename => "rename_completion_handoff",
+                    RetirementKind::Variant => "variant_completion_handoff",
+                });
+            }
+            result
+        })
+        .await
+        .map_err(Error::from)
+    }
+
+    /// Deletes the file of a retired entry, in the background.
+    ///
+    /// Retired files are deleted one at a time, in the order they were
+    /// retired, by at most one drain task per store. Nearly all of them are in
+    /// the store's temp directory, which an eviction fills with one file per
+    /// evicted entry (thousands at once), and the kernel performs only one
+    /// unlink at a time in a directory: each holds the directory's inode lock.
+    /// A task per file, as before, put one blocking-pool thread per file to
+    /// sleep on that lock, until no thread was left for any other file
+    /// operation in the process (reads, writes and fsyncs of every store and
+    /// the worker), while deleting no faster than one thread does.
+    fn retire_file(self: &Arc<Self>, file_path: OsString) {
+        let mut retired_files = self.retired_files.lock();
+        retired_files.paths.push_back(file_path);
+        if retired_files.draining {
+            // The running drain takes the file before it can find the queue
+            // empty: both happen under this lock.
+            return;
+        }
+        retired_files.draining = true;
+        drop(retired_files);
+        let drain = RetiredFileDrain {
+            occupied: Some(self.file_deletions.enter()),
+            shared_context: self.clone(),
+            finished: false,
+        };
+        background_spawn_blocking!("filesystem_delete_files", move || drain.run());
+    }
+}
+
+/// The one task allowed to delete a store's retired files, while it exists.
+/// Dropping it unfinished (its blocking closure was dropped without running
+/// to the end, e.g. at runtime shutdown) lets the next retired file start a
+/// new drain, which also deletes the files this one left queued.
+struct RetiredFileDrain {
+    /// Released under the queue's lock just before `draining` is cleared, so
+    /// a successor drain is counted only after this one has stopped.
+    occupied: Option<OccupancyGuard>,
+    shared_context: Arc<SharedContext>,
+    finished: bool,
+}
+
+impl RetiredFileDrain {
+    fn run(mut self) {
+        loop {
+            let file_path = {
+                let mut retired_files = self.shared_context.retired_files.lock();
+                let Some(file_path) = retired_files.paths.pop_front() else {
+                    self.occupied = None;
+                    retired_files.draining = false;
+                    self.finished = true;
+                    return;
+                };
+                file_path
+            };
+            // Deliberately NOT `fs::remove_file`: unlinking opens no file, so
+            // it needs no open-file permit, and waiting for one here could
+            // hold the drain behind the writers whose files it is deleting.
+            match std::fs::remove_file(&file_path) {
+                Ok(()) => debug!(?file_path, "File deleted"),
+                // The file already being gone is the desired end state of a
+                // delete, not a failure — e.g. an entry marked Temp after an
+                // already-gone unref points at a path that was never created.
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    debug!(?file_path, "File already gone, nothing to delete");
+                }
+                Err(err) => error!(?file_path, ?err, "Failed to delete file"),
+            }
+            // .fetch_sub returns previous value, so we subtract one to get approximate current value
+            let current_active_drop_spawns = self
+                .shared_context
+                .active_drop_spawns
+                .fetch_sub(1, Ordering::Relaxed)
+                - 1;
+            debug!(
+                ?current_active_drop_spawns,
+                ?file_path,
+                "Dropped a filesystem_delete_file"
+            );
+        }
+    }
+}
+
+impl Drop for RetiredFileDrain {
+    fn drop(&mut self) {
+        if !self.finished {
+            let mut retired_files = self.shared_context.retired_files.lock();
+            self.occupied = None;
+            retired_files.draining = false;
+        }
+    }
+}
+
+/// One piece of the cleanup owed to entries that left a store's map.
+enum RetirementUnit<Fe> {
+    /// A remove callback of an entry (for the CAS, deleting its executable
+    /// variant). It runs as returned by the map.
+    Callback(RemoveFuture),
+    /// An entry to `unref()`: its file is renamed into the temp directory and
+    /// deleted once the last reader drops it.
+    Unref(Arc<Fe>),
+}
+
+struct RetirementState<Fe> {
+    units: VecDeque<RetirementUnit<Fe>>,
+    /// Whether a [`RetirementDrain`] is running.
+    draining: bool,
+    /// Bytes (as the map counts them) of the `Unref` units queued or in
+    /// progress. Released when the unit's rename has finished or the unit has
+    /// been handed to a detached task (see [`RetirementDrain::run`]).
+    queued_bytes: u64,
+    /// Bytes reserved by writes that have not yet published or failed.
+    reserved_bytes: u64,
+    /// Largest `queued_bytes + reserved_bytes` seen right after a change.
+    peak_bytes: u64,
+    /// `None` (the default): reservations are only counted, never waited
+    /// for. `Some(cap)`: see [`RetirementQueue::reserve`].
+    cap: Option<u64>,
+    /// Unrefs handed to detached tasks that have not finished.
+    detached_in_flight: u64,
+    detached_total: u64,
+    /// Detached unrefs whose task has been polled at least once.
+    detached_started_total: u64,
+    /// Detached unrefs dropped unfinished and put back on the queue.
+    requeued_detached_total: u64,
+    /// Units whose future panicked, abandoned by the drain (see
+    /// [`RetirementDrain::run`]).
+    panicked_units_total: u64,
+    /// Reservations currently asleep waiting for space.
+    waiting_reservations: u64,
+}
+
+/// Counts one reservation asleep in [`RetirementQueue::reserve`] until it
+/// wakes or is cancelled.
+struct WaitingReservation<'a, Fe>(&'a parking_lot::Mutex<RetirementState<Fe>>);
+
+impl<Fe> Drop for WaitingReservation<'_, Fe> {
+    fn drop(&mut self) {
+        self.0.lock().waiting_reservations -= 1;
+    }
+}
+
+impl<Fe> RetirementState<Fe> {
+    fn note_peak(&mut self) {
+        self.peak_bytes = self
+            .peak_bytes
+            .max(self.queued_bytes.saturating_add(self.reserved_bytes));
+    }
+
+    fn settled(&self) -> bool {
+        self.units.is_empty() && !self.draining && self.detached_in_flight == 0
+    }
+}
+
+/// The retirement of entries that left a filesystem store's map, kept off the
+/// paths that evicted them.
+///
+/// An insertion that crosses `max_bytes` evicts down to `max_bytes -
+/// evict_bytes`, and the release of an action's input leases can evict an
+/// even larger batch (a leased entry cannot be evicted, so the map can be
+/// over its limit when the leases end). Each evicted entry's file has to be
+/// renamed into the temp directory, one rename at a time (see
+/// [`SharedContext::retire_blocking`]). Run by the writer, or by the action
+/// teardown that released the leases, that batch held the writer or the
+/// teardown for all of it, and every concurrent writer that queued behind it
+/// for the retirement admission. Here the cleanup is queued instead, and one
+/// drain task per store runs it, in order: each cleanup's remove callbacks,
+/// then its unrefs, as [`InsertCleanup`] runs them. Consecutive unrefs run as
+/// one batch of up to `RETIREMENT_RENAME_BATCH` renames in one admitted
+/// operation; a batch never spans a remove callback, so the order is kept.
+///
+/// Contracts:
+/// - Enqueueing cannot fail and does not wait. An entry is out of the map
+///   before its cleanup is queued, so lookups miss it as before.
+/// - The drain never waits for an entry's path lock: if a reader holds it,
+///   the drain hands that entry's `unref()` to a detached task and moves on.
+///   It waits only for the retirement admission, whose holders are running
+///   renames and unlinks, and for an executable-variant lease, whose holders
+///   are running variant copies. Neither waits for the drain or for a
+///   reservation, so no cycle runs through the drain.
+/// - A drain dropped unfinished (its task was cancelled, e.g. at runtime
+///   shutdown) puts the unit it was running back at the head of the queue, so
+///   no unit is silently lost; the next enqueue starts a new drain. Units
+///   still queued when the store is dropped are never run: their files stay
+///   at their content paths and are indexed again at the next startup, and
+///   files already renamed into the temp directory are deleted by the startup
+///   prune of that directory.
+pub struct RetirementQueue<Fe> {
+    state: parking_lot::Mutex<RetirementState<Fe>>,
+    /// The store's content path, naming the store in backlog reports.
+    content_path: String,
+    /// The store's retirement-admission holder, named in backlog reports.
+    holder: RetirementHolderSlot,
+    /// How long a drain runs between backlog reports, in milliseconds. See
+    /// [`RetirementDrain::run`].
+    report_every_ms: AtomicU64,
+    /// Woken whenever `queued_bytes` or `reserved_bytes` decreases.
+    space_freed: tokio::sync::Notify,
+    /// Woken whenever the queue may have become settled.
+    settled: tokio::sync::Notify,
+}
+
+impl<Fe> Debug for RetirementQueue<Fe> {
+    fn fmt(&self, f: &mut Formatter<'_>) -> core::fmt::Result {
+        let state = self.state.lock();
+        f.debug_struct("RetirementQueue")
+            .field("units", &state.units.len())
+            .field("draining", &state.draining)
+            .field("queued_bytes", &state.queued_bytes)
+            .field("reserved_bytes", &state.reserved_bytes)
+            .field("cap", &state.cap)
+            .field("detached_in_flight", &state.detached_in_flight)
+            .finish()
+    }
+}
+
+/// A snapshot of a store's retirement accounting, for tests and diagnostics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RetirementAccounting {
+    pub queued_units: usize,
+    pub queued_bytes: u64,
+    pub reserved_bytes: u64,
+    pub peak_bytes: u64,
+    pub draining: bool,
+    pub detached_in_flight: u64,
+    pub detached_total: u64,
+    pub detached_started_total: u64,
+    pub requeued_detached_total: u64,
+    pub panicked_units_total: u64,
+    pub waiting_reservations: u64,
+}
+
+/// How long a drain runs before it reports the backlog, and between reports.
+///
+/// Production exports no metrics by default, so the journal is where a drain
+/// that has fallen behind shows; a drain that keeps up within this time logs
+/// nothing above debug.
+const RETIREMENT_REPORT_EVERY: Duration = Duration::from_secs(10);
+
+/// The most consecutive `Unref` units a retirement drain renames in one
+/// admitted retirement operation, that is one blocking-pool task (see
+/// [`FileEntry::try_unref_batch`]).
+///
+/// One operation per unit made the drain pay a blocking-pool round trip per
+/// evicted file. On a busy worker (256 actions at once, all using the
+/// blocking pool) each submission waits behind other file operations, and
+/// the drain retired about 1,800 files a second, slower than they were
+/// inserted, while the renames themselves take microseconds. A batch pays
+/// that wait once for this many files. It also bounds how many evicted
+/// entries' path locks one operation holds, and so how long a reader of an
+/// evicted entry can wait behind the renames before its own: at most this
+/// many renames.
+const RETIREMENT_RENAME_BATCH: usize = 256;
+
+impl<Fe: FileEntry> RetirementQueue<Fe> {
+    fn new(content_path: String, holder: RetirementHolderSlot) -> Self {
+        Self {
+            content_path,
+            holder,
+            report_every_ms: AtomicU64::new(
+                u64::try_from(RETIREMENT_REPORT_EVERY.as_millis()).unwrap_or(u64::MAX),
+            ),
+            state: parking_lot::Mutex::new(RetirementState {
+                units: VecDeque::new(),
+                draining: false,
+                queued_bytes: 0,
+                reserved_bytes: 0,
+                peak_bytes: 0,
+                cap: None,
+                detached_in_flight: 0,
+                detached_total: 0,
+                detached_started_total: 0,
+                requeued_detached_total: 0,
+                panicked_units_total: 0,
+                waiting_reservations: 0,
+            }),
+            space_freed: tokio::sync::Notify::new(),
+            settled: tokio::sync::Notify::new(),
+        }
+    }
+
+    /// Queues `callbacks`, then the unrefs of `entries`, and starts a drain if
+    /// none is running and anything is queued, including units an earlier
+    /// drain left when it was dropped.
+    fn enqueue(self: &Arc<Self>, callbacks: Vec<RemoveFuture>, entries: Vec<Arc<Fe>>) {
+        let mut state = self.state.lock();
+        state
+            .units
+            .extend(callbacks.into_iter().map(RetirementUnit::Callback));
+        for entry in entries {
+            state.queued_bytes = state.queued_bytes.saturating_add(entry.len());
+            state.units.push_back(RetirementUnit::Unref(entry));
+        }
+        state.note_peak();
+        if state.draining || state.units.is_empty() {
+            // The running drain takes these units before it can find the
+            // queue empty: both happen under this lock.
+            return;
+        }
+        state.draining = true;
+        drop(state);
+        self.spawn_drain();
+    }
+
+    /// Starts a drain. The caller has just set `draining` under the lock.
+    fn spawn_drain(self: &Arc<Self>) {
+        let drain = RetirementDrain {
+            queue: self.clone(),
+            current: Vec::new(),
+            finished: false,
+        };
+        background_spawn!("filesystem_store_retirement_drain", drain.run());
+    }
+
+    fn enqueue_cleanup(self: &Arc<Self>, cleanup: InsertCleanup<Arc<Fe>>) {
+        let (callbacks, entries) = cleanup.into_parts();
+        self.enqueue(callbacks, entries);
+    }
+
+    fn release_queued(&self, bytes: u64) {
+        let mut state = self.state.lock();
+        state.queued_bytes = state.queued_bytes.saturating_sub(bytes);
+        drop(state);
+        self.space_freed.notify_waiters();
+    }
+
+    /// Reserves `bytes` for a write about to create its temp file. The caller
+    /// must hold no open-file permit, write permit, entry of this store or
+    /// executable-variant lease while it waits here.
+    ///
+    /// Without a cap this never waits. With `Some(cap)`, it waits until the
+    /// reservation fits: `queued + reserved + bytes <= cap`, or nothing is
+    /// queued or reserved (so a write larger than `cap` waits for an empty
+    /// queue instead of forever). The check and the reservation happen under
+    /// one lock, so simultaneous writes cannot all pass the same check.
+    async fn reserve(self: &Arc<Self>, bytes: u64) -> SpaceReservation<Fe> {
+        loop {
+            let notified = self.space_freed.notified();
+            tokio::pin!(notified);
+            // Registered before the check, so a release between the check
+            // and the wait still wakes this waiter.
+            notified.as_mut().enable();
+            {
+                let mut state = self.state.lock();
+                let used = state.queued_bytes.saturating_add(state.reserved_bytes);
+                let fits = match state.cap {
+                    None => true,
+                    Some(cap) => used == 0 || used.saturating_add(bytes) <= cap,
+                };
+                if fits {
+                    state.reserved_bytes = state.reserved_bytes.saturating_add(bytes);
+                    state.note_peak();
+                    return SpaceReservation {
+                        queue: self.clone(),
+                        bytes,
+                    };
+                }
+                // The queued bytes this write waits for may belong to units
+                // an earlier drain left when it was dropped. No write that
+                // waits here can enqueue and restart one, so start it here.
+                let restart = !state.draining && !state.units.is_empty();
+                if restart {
+                    state.draining = true;
+                }
+                state.waiting_reservations += 1;
+                drop(state);
+                if restart {
+                    self.spawn_drain();
+                }
+            }
+            let waiting = WaitingReservation(&self.state);
+            notified.await;
+            drop(waiting);
+        }
+    }
+
+    fn report_every(&self) -> Duration {
+        Duration::from_millis(self.report_every_ms.load(Ordering::Relaxed))
+    }
+
+    /// Logs a running drain's backlog at info level. `pending` is the kind
+    /// of the unit the drain is waiting for and when it started, if it is
+    /// waiting for one.
+    fn report_backlog(
+        &self,
+        started: Instant,
+        units_run: u64,
+        unref_bytes: u64,
+        pending: Option<(&'static str, Instant)>,
+    ) {
+        let backlog = self.accounting();
+        let (pending_unit, pending_ms) = match pending {
+            Some((kind, since)) => (kind, since.elapsed().as_millis()),
+            None => ("none", 0),
+        };
+        let holder = self.holder.lock().clone().map(|h| {
+            (
+                h.operation_id,
+                h.write_id,
+                h.write_key,
+                h.kind,
+                h.acquired.elapsed().as_millis(),
+            )
+        });
+        info!(
+            store = %self.content_path,
+            units_run,
+            unref_bytes,
+            elapsed_ms = started.elapsed().as_millis(),
+            pending_unit = %pending_unit,
+            pending_ms,
+            queued_units = backlog.queued_units,
+            queued_bytes = backlog.queued_bytes,
+            detached_in_flight = backlog.detached_in_flight,
+            holder = ?holder,
+            "Filesystem store retirement backlog"
+        );
+    }
+
+    fn accounting(&self) -> RetirementAccounting {
+        let state = self.state.lock();
+        RetirementAccounting {
+            queued_units: state.units.len(),
+            queued_bytes: state.queued_bytes,
+            reserved_bytes: state.reserved_bytes,
+            peak_bytes: state.peak_bytes,
+            draining: state.draining,
+            detached_in_flight: state.detached_in_flight,
+            detached_total: state.detached_total,
+            detached_started_total: state.detached_started_total,
+            requeued_detached_total: state.requeued_detached_total,
+            panicked_units_total: state.panicked_units_total,
+            waiting_reservations: state.waiting_reservations,
+        }
+    }
+
+    async fn wait_settled(&self) {
+        loop {
+            let notified = self.settled.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.state.lock().settled() {
+                return;
+            }
+            notified.await;
+        }
+    }
+
+    /// Hands `entry`'s `unref()` to a detached task, which waits for the
+    /// reader holding its path lock. Its queued bytes are released by the
+    /// caller: from here on the file is held by a reader, as any file a reader
+    /// holds.
+    ///
+    /// The obligation is owned by a [`DetachedUnref`] created here, before
+    /// the task is spawned, and moved into it. Dropped unfinished — before its
+    /// first poll or while waiting, e.g. because its runtime shut down — it
+    /// puts the entry back on the queue with its bytes, so neither the count
+    /// nor the unref is lost; the next enqueue starts a drain to run it.
+    fn detach_unref(self: &Arc<Self>, entry: Arc<Fe>) {
+        {
+            let mut state = self.state.lock();
+            state.detached_in_flight += 1;
+            state.detached_total += 1;
+        }
+        let detached = DetachedUnref {
+            queue: self.clone(),
+            bytes: entry.len(),
+            entry: Some(entry),
+        };
+        background_spawn!("filesystem_store_detached_unref", detached.run());
+    }
+}
+
+/// A detached `unref()` that is owed until it has finished. See
+/// [`RetirementQueue::detach_unref`].
+struct DetachedUnref<Fe> {
+    queue: Arc<RetirementQueue<Fe>>,
+    /// The entry's size as the map counts it.
+    bytes: u64,
+    /// Taken once the unref has finished.
+    entry: Option<Arc<Fe>>,
+}
+
+impl<Fe: FileEntry> DetachedUnref<Fe> {
+    async fn run(mut self) {
+        self.queue.state.lock().detached_started_total += 1;
+        if let Some(entry) = self.entry.as_ref() {
+            entry.unref().await;
+        }
+        self.entry = None;
+    }
+}
+
+impl<Fe> Drop for DetachedUnref<Fe> {
+    fn drop(&mut self) {
+        let mut state = self.queue.state.lock();
+        state.detached_in_flight -= 1;
+        if let Some(entry) = self.entry.take() {
+            // Unfinished: the unref is owed again. `unref()` is safe to run
+            // again: it either renamed and recorded the new path, or did
+            // neither (see `unref_locked`).
+            state.queued_bytes = state.queued_bytes.saturating_add(self.bytes);
+            state.units.push_back(RetirementUnit::Unref(entry));
+            state.requeued_detached_total += 1;
+            state.note_peak();
+        }
+        drop(state);
+        self.queue.settled.notify_waiters();
+        // A requeued unref is owed by no running drain until one starts; wake
+        // waiting reservations so one can start it.
+        self.queue.space_freed.notify_waiters();
+    }
+}
+
+/// Bytes a write has reserved with [`RetirementQueue::reserve`]; released when
+/// dropped, once the write has published its file (the map counts it from
+/// then on) or has failed.
+#[must_use]
+pub struct SpaceReservation<Fe> {
+    queue: Arc<RetirementQueue<Fe>>,
+    bytes: u64,
+}
+
+impl<Fe> Debug for SpaceReservation<Fe> {
+    fn fmt(&self, f: &mut Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("SpaceReservation")
+            .field("bytes", &self.bytes)
+            .finish()
+    }
+}
+
+impl<Fe> Drop for SpaceReservation<Fe> {
+    fn drop(&mut self) {
+        let mut state = self.queue.state.lock();
+        state.reserved_bytes = state.reserved_bytes.saturating_sub(self.bytes);
+        drop(state);
+        self.queue.space_freed.notify_waiters();
+    }
+}
+
+/// The one task allowed to run a store's queued retirement, while it exists.
+struct RetirementDrain<Fe> {
+    queue: Arc<RetirementQueue<Fe>>,
+    /// The units being run: one callback, or a batch of up to
+    /// [`RETIREMENT_RENAME_BATCH`] consecutive unrefs. Taken off the queue,
+    /// but put back at its head, in order, if the drain is dropped before
+    /// they have finished.
+    current: Vec<RetirementUnit<Fe>>,
+    finished: bool,
+}
+
+impl<Fe: FileEntry> RetirementDrain<Fe> {
+    /// Runs queued units until the queue is empty.
+    ///
+    /// A run that lasts longer than the queue's report interval
+    /// ([`RETIREMENT_REPORT_EVERY`] by default) logs the backlog at info level
+    /// once per interval while it runs, and a summary when it catches up, so
+    /// a drain that has fallen behind is visible in the journal before it
+    /// shows as disk use. The interval is timed while a unit is pending, not
+    /// only between units: a unit stalled in the retirement admission, a
+    /// rename or a remove callback still produces a report per interval,
+    /// naming the pending unit's kind and how long it has been pending.
+    /// Reporting never cancels or restarts the unit. Shorter runs log their
+    /// summary at debug level.
+    ///
+    /// "Caught up" means the drain's queue is empty. Unrefs handed to
+    /// detached tasks may still be pending, and deleting renamed files is a
+    /// separate queue: it is not a receipt that the store's files are gone.
+    async fn run(mut self) {
+        let started = Instant::now();
+        let mut last_report = started;
+        let mut units_run: u64 = 0;
+        let mut unref_bytes: u64 = 0;
+        loop {
+            {
+                let mut state = self.queue.state.lock();
+                let Some(unit) = state.units.pop_front() else {
+                    state.draining = false;
+                    self.finished = true;
+                    drop(state);
+                    self.queue.settled.notify_waiters();
+                    self.report_caught_up(started, units_run, unref_bytes);
+                    return;
+                };
+                let batch = Fe::BATCHES_UNREFS && matches!(unit, RetirementUnit::Unref(_));
+                self.current.push(unit);
+                // Consecutive unrefs run as one batch; a callback runs alone,
+                // so the queue's order is kept.
+                while batch
+                    && self.current.len() < RETIREMENT_RENAME_BATCH
+                    && matches!(state.units.front(), Some(RetirementUnit::Unref(_)))
+                {
+                    self.current.extend(state.units.pop_front());
+                }
+            }
+            let unit_started = Instant::now();
+            let outcome = {
+                // `self.current` stays in place while its units run, so a
+                // drain dropped meanwhile puts them back on the queue (see
+                // `Drop`).
+                let (pending_unit, unit) = match self.current.as_mut_slice() {
+                    [RetirementUnit::Callback(callback)] => (
+                        "callback",
+                        futures::future::Either::Left(async move {
+                            callback.as_mut().await;
+                            None
+                        }),
+                    ),
+                    units => {
+                        let entries: Vec<Arc<Fe>> = units
+                            .iter()
+                            .map(|unit| match unit {
+                                RetirementUnit::Unref(entry) => entry.clone(),
+                                RetirementUnit::Callback(_) => {
+                                    unreachable!("a batch holds only unrefs")
+                                }
+                            })
+                            .collect();
+                        (
+                            "unref",
+                            futures::future::Either::Right(async move {
+                                Some(Fe::try_unref_batch(&entries).await)
+                            }),
+                        )
+                    }
+                };
+                // A unit whose future panics can never be polled again. Caught
+                // here, the drain abandons it and goes on to the units behind
+                // it; uncaught, the drain's `Drop` would put the panicked unit
+                // back at the queue's head, and every later drain would panic
+                // on it and never reach the rest. Unwind safety: the abandoned
+                // future is dropped, never observed again, and the state it
+                // shares with the store is behind locks that do not poison.
+                let unit = AssertUnwindSafe(unit).catch_unwind();
+                tokio::pin!(unit);
+                loop {
+                    let next_report =
+                        tokio::time::Instant::from_std(last_report + self.queue.report_every());
+                    tokio::select! {
+                        biased;
+                        outcome = &mut unit => break outcome,
+                        () = tokio::time::sleep_until(next_report) => {
+                            last_report = Instant::now();
+                            self.queue.report_backlog(
+                                started,
+                                units_run,
+                                unref_bytes,
+                                Some((pending_unit, unit_started)),
+                            );
+                        }
+                    }
+                }
+            };
+            let units = core::mem::take(&mut self.current);
+            let mut count = units.len() as u64;
+            match outcome {
+                Ok(Some(outcomes)) => {
+                    let mut bytes: u64 = 0;
+                    let mut not_run = Vec::new();
+                    for (unit, outcome) in units.into_iter().zip(outcomes) {
+                        let RetirementUnit::Unref(entry) = unit else {
+                            continue;
+                        };
+                        match outcome {
+                            UnrefOutcome::Retired => {
+                                bytes = bytes.saturating_add(entry.len());
+                            }
+                            UnrefOutcome::Busy => {
+                                bytes = bytes.saturating_add(entry.len());
+                                self.queue.detach_unref(entry);
+                            }
+                            UnrefOutcome::Panicked(message) => {
+                                // Its bytes are released there, once.
+                                self.abandon_panicked(
+                                    Some(&RetirementUnit::Unref(entry)),
+                                    Some(message.as_str()),
+                                    unit_started,
+                                );
+                            }
+                            UnrefOutcome::NotRun => not_run.push(RetirementUnit::Unref(entry)),
+                        }
+                    }
+                    self.queue.release_queued(bytes);
+                    unref_bytes = unref_bytes.saturating_add(bytes);
+                    if !not_run.is_empty() {
+                        // Never attempted: still owed, with their bytes, at
+                        // the head of the queue in their order.
+                        let requeued = not_run.len();
+                        count -= requeued as u64;
+                        let stalled = count == 0;
+                        {
+                            let mut state = self.queue.state.lock();
+                            for unit in not_run.into_iter().rev() {
+                                state.units.push_front(unit);
+                            }
+                        }
+                        if stalled {
+                            // Nothing in the batch ran (its blocking task
+                            // never started, e.g. at runtime shutdown).
+                            // Stop as a dropped drain does, so the next
+                            // enqueue or reservation starts a new one,
+                            // instead of retrying at once.
+                            warn!(
+                                store = %self.queue.content_path,
+                                requeued,
+                                "Filesystem store retirement batch did not run; its unrefs are queued again"
+                            );
+                            return;
+                        }
+                        warn!(
+                            store = %self.queue.content_path,
+                            requeued,
+                            "Filesystem store retirement batch stopped early; its remaining unrefs are queued again"
+                        );
+                    }
+                }
+                Err(panic) => {
+                    let message = panic
+                        .downcast_ref::<&str>()
+                        .map(|message| (*message).to_string())
+                        .or_else(|| panic.downcast_ref::<String>().cloned());
+                    for unit in &units {
+                        self.abandon_panicked(Some(unit), message.as_deref(), unit_started);
+                    }
+                }
+                Ok(None) => {}
+            }
+            units_run += count;
+            if last_report.elapsed() >= self.queue.report_every() {
+                last_report = Instant::now();
+                self.queue
+                    .report_backlog(started, units_run, unref_bytes, None);
+            }
+        }
+    }
+
+    /// Accounts for a unit whose future panicked, which the drain abandons.
+    ///
+    /// A callback's future is the work itself: once it has panicked it cannot
+    /// be polled again (unlike a cancelled callback, which `Drop` requeues and
+    /// a later drain resumes), so the work it still owed (for the CAS, deleting
+    /// an executable variant) is not done. An unref's file is not retired by
+    /// this drain: the entry has already left the map, so its file stays where
+    /// the panic left it, in the content directory (which the store loads
+    /// again when it next starts) or in the temp directory (which it clears).
+    /// Either way the unit is counted in
+    /// [`RetirementAccounting::panicked_units_total`] and named in an error,
+    /// and an unref's bytes are released so the queue does not count them as
+    /// owed forever.
+    fn abandon_panicked(
+        &self,
+        unit: Option<&RetirementUnit<Fe>>,
+        message: Option<&str>,
+        unit_started: Instant,
+    ) {
+        let (pending_unit, abandoned_bytes, unref_key) = match unit {
+            Some(RetirementUnit::Callback(_)) => ("callback", 0, None),
+            Some(RetirementUnit::Unref(entry)) => (
+                "unref",
+                entry.len(),
+                entry
+                    .get_encoded_file_path()
+                    .try_read()
+                    .map(|path| format!("{:?}", path.key)),
+            ),
+            None => ("none", 0, None),
+        };
+        self.queue.state.lock().panicked_units_total += 1;
+        if abandoned_bytes > 0 {
+            self.queue.release_queued(abandoned_bytes);
+        }
+        error!(
+            store = %self.queue.content_path,
+            pending_unit,
+            pending_ms = unit_started.elapsed().as_millis(),
+            abandoned_bytes,
+            ?unref_key,
+            panic = ?message,
+            "Filesystem store retirement unit panicked; the drain abandons it and continues"
+        );
+    }
+
+    fn report_caught_up(&self, started: Instant, units_run: u64, unref_bytes: u64) {
+        let elapsed = started.elapsed();
+        let detached_in_flight = self.queue.accounting().detached_in_flight;
+        if elapsed >= self.queue.report_every() {
+            info!(
+                store = %self.queue.content_path,
+                units_run,
+                unref_bytes,
+                elapsed_ms = elapsed.as_millis(),
+                detached_in_flight,
+                "Filesystem store retirement drain caught up"
+            );
+        } else {
+            debug!(
+                store = %self.queue.content_path,
+                units_run,
+                unref_bytes,
+                elapsed_ms = elapsed.as_millis(),
+                detached_in_flight,
+                "Filesystem store retirement drain caught up"
+            );
+        }
+    }
+}
+
+impl<Fe> Drop for RetirementDrain<Fe> {
+    fn drop(&mut self) {
+        if self.finished {
+            return;
+        }
+        let mut state = self.queue.state.lock();
+        for unit in self.current.drain(..).rev() {
+            state.units.push_front(unit);
+        }
+        state.draining = false;
+        drop(state);
+        // A reservation may be asleep waiting for this drain to free space,
+        // and with it gone none will be freed: wake it to recheck, find the
+        // queue idle with units left and start a drain itself (see
+        // `RetirementQueue::reserve`).
+        self.queue.space_freed.notify_waiters();
+    }
 }
 
 #[derive(Eq, PartialEq, Debug)]
@@ -185,9 +1543,9 @@ impl Drop for EncodedFilePath {
         }
 
         let file_path = self.get_file_path().to_os_string();
-        let shared_context = self.shared_context.clone();
         // .fetch_add returns previous value, so we add one to get approximate current value
-        let current_active_drop_spawns = shared_context
+        let current_active_drop_spawns = self
+            .shared_context
             .active_drop_spawns
             .fetch_add(1, Ordering::Relaxed)
             + 1;
@@ -196,28 +1554,7 @@ impl Drop for EncodedFilePath {
             ?file_path,
             "Spawned a filesystem_delete_file"
         );
-        background_spawn!("filesystem_delete_file", async move {
-            match fs::remove_file(&file_path).await {
-                Ok(()) => debug!(?file_path, "File deleted"),
-                // The file already being gone is the desired end state of a
-                // delete, not a failure — e.g. an entry marked Temp after an
-                // already-gone unref points at a path that was never created.
-                Err(err) if err.code == Code::NotFound => {
-                    debug!(?file_path, "File already gone, nothing to delete");
-                }
-                Err(err) => error!(?file_path, ?err, "Failed to delete file"),
-            }
-            // .fetch_sub returns previous value, so we subtract one to get approximate current value
-            let current_active_drop_spawns = shared_context
-                .active_drop_spawns
-                .fetch_sub(1, Ordering::Relaxed)
-                - 1;
-            debug!(
-                ?current_active_drop_spawns,
-                ?file_path,
-                "Dropped a filesystem_delete_file"
-            );
-        });
+        self.shared_context.retire_file(file_path);
     }
 }
 
@@ -255,6 +1592,209 @@ fn to_full_path_from_key(
     .into()
 }
 
+/// When [`FilesystemStore`]'s `has` last wrote a file's disk access time, in
+/// whole seconds since the Unix epoch; 0 if it has not since the entry was
+/// made. It limits those writes to one per file per
+/// [`FILESYSTEM_ATIME_TOUCH_INTERVAL`].
+///
+/// The startup scan rebuilds the eviction order from the files' access times.
+/// A `has` promotes an entry in the in-memory order without opening its file,
+/// so without this a blob that is only ever asked about (a worker's fast-tier
+/// hit touching the server's CAS, which arrives as `FindMissingBlobs`) keeps
+/// its old access time and is evicted first after the next restart.
+#[derive(Debug, Default)]
+pub struct AtimeTouchRecord(AtomicU64);
+
+impl AtimeTouchRecord {
+    /// A record for a file whose access time is now, such as one just written.
+    pub fn touched_now() -> Self {
+        Self(AtomicU64::new(unix_seconds(SystemTime::now())))
+    }
+
+    /// Whether the file is due an access-time write at `now_seconds`, taking
+    /// the write if so: of concurrent callers, at most one gets `true`.
+    fn claim(&self, now_seconds: u64) -> bool {
+        let last = self.0.load(Ordering::Relaxed);
+        if last != 0 && now_seconds.saturating_sub(last) < FILESYSTEM_ATIME_TOUCH_INTERVAL.as_secs()
+        {
+            return false;
+        }
+        self.0
+            .compare_exchange(last, now_seconds, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+    }
+}
+
+fn unix_seconds(time: SystemTime) -> u64 {
+    time.duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs())
+}
+
+/// Sets the access time of the file at `path` to `now`, leaving its
+/// modification time alone. Opening the file read-only does not itself change
+/// its access time.
+fn set_file_atime(path: &OsStr, now: SystemTime) -> Result<(), std::io::Error> {
+    std::fs::File::open(path)?.set_times(std::fs::FileTimes::new().set_accessed(now))
+}
+
+/// A test hook run by the access-time writer before each blocking write.
+#[derive(Default)]
+struct AtimeWriteHook(parking_lot::Mutex<Option<RetireRenameHookFn>>);
+
+impl Debug for AtimeWriteHook {
+    fn fmt(&self, f: &mut Formatter<'_>) -> core::fmt::Result {
+        f.debug_tuple("AtimeWriteHook")
+            .field(&self.0.lock().is_some())
+            .finish()
+    }
+}
+
+/// Counters of the access-time writes made for a store's `has`; see
+/// [`AtimeWriter`].
+#[derive(Debug, Default, MetricsComponent)]
+pub struct AtimeTouchStats {
+    #[metric(help = "Files whose access time a has wrote")]
+    pub written: AtomicU64,
+    #[metric(
+        help = "Files due an access-time write that a has dropped because the writer's queue was full"
+    )]
+    pub dropped: AtomicU64,
+    #[metric(help = "Blocking tasks the access-time writer ran")]
+    pub blocking_runs: AtomicU64,
+    before_write: AtimeWriteHook,
+}
+
+/// The one writer of disk access times for a store's `has`. A `has` puts the
+/// entries it found due (see [`AtimeTouchRecord`]) on a queue of at most
+/// [`ATIME_TOUCH_QUEUE_CAPACITY`] batches with `try_send`, never waiting; when
+/// the queue is full the batch is dropped and counted in
+/// [`AtimeTouchStats::dropped`], since an access time is only a hint for the
+/// next startup's order. A dropped file is not offered again until its
+/// interval has passed. A single task drains the queue and writes each round
+/// in one blocking task, so however many `has` batches arrive (as right after
+/// a restart, when every loaded entry is due), at most one blocking thread
+/// writes access times at a time. The queue holds weak references, so it never
+/// keeps an evicted entry, or its file, alive.
+#[derive(Debug)]
+struct AtimeWriter<Fe> {
+    queue: tokio::sync::mpsc::Sender<Vec<Weak<Fe>>>,
+    stats: Arc<AtimeTouchStats>,
+}
+
+impl<Fe: FileEntry> AtimeWriter<Fe> {
+    /// Starts the writer task, which ends when the store, and so the queue's
+    /// sender, is dropped.
+    fn start() -> Self {
+        let (queue, receiver) = tokio::sync::mpsc::channel(ATIME_TOUCH_QUEUE_CAPACITY);
+        let stats = Arc::new(AtimeTouchStats::default());
+        background_spawn!(
+            "filesystem_store_atime_writer",
+            run_atime_writer(receiver, stats.clone())
+        );
+        Self { queue, stats }
+    }
+
+    /// Queues `entries` for an access-time write, or drops them if the queue
+    /// is full.
+    fn offer(&self, entries: Vec<Weak<Fe>>) {
+        let count = entries.len() as u64;
+        if let Err(err) = self.queue.try_send(entries) {
+            self.stats.dropped.fetch_add(count, Ordering::Relaxed);
+            debug!(
+                files = count,
+                full = matches!(err, tokio::sync::mpsc::error::TrySendError::Full(_)),
+                "Dropped access-time writes after a has"
+            );
+        }
+    }
+}
+
+/// The loop of the [`AtimeWriter`] task. Each round takes every queued batch,
+/// reads the paths of the entries still alive under their path locks, and
+/// writes them in one blocking task, which it waits for before the next round.
+/// The write runs after the path locks are released: a file retired in
+/// between is gone from that path (a newer file for the key has another
+/// generation, so another path), and its write fails with not-found, which is
+/// logged at debug. Any other failure is logged at warn. Writing an explicit
+/// access time needs the file's owner (or `CAP_FOWNER`), which holds while
+/// nativelink writes its own files.
+async fn run_atime_writer<Fe: FileEntry>(
+    mut receiver: tokio::sync::mpsc::Receiver<Vec<Weak<Fe>>>,
+    stats: Arc<AtimeTouchStats>,
+) {
+    let mut batches = Vec::new();
+    while receiver
+        .recv_many(&mut batches, ATIME_TOUCH_QUEUE_CAPACITY)
+        .await
+        > 0
+    {
+        let mut paths = Vec::new();
+        for entry in batches.drain(..).flatten() {
+            let Some(entry) = entry.upgrade() else {
+                continue;
+            };
+            paths.push(
+                entry
+                    .get_encoded_file_path()
+                    .read()
+                    .await
+                    .get_file_path()
+                    .into_owned(),
+            );
+        }
+        if paths.is_empty() {
+            continue;
+        }
+        stats.blocking_runs.fetch_add(1, Ordering::Relaxed);
+        let run_stats = stats.clone();
+        let written = spawn_blocking!("filesystem_store_atime_writer", move || {
+            let hook = run_stats.before_write.0.lock().clone();
+            if let Some(hook) = hook {
+                hook();
+            }
+            let now = SystemTime::now();
+            for path in paths {
+                match set_file_atime(&path, now) {
+                    Ok(()) => {
+                        run_stats.written.fetch_add(1, Ordering::Relaxed);
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => debug!(
+                        ?err,
+                        path = %path.display(),
+                        "File retired before its access time was written"
+                    ),
+                    Err(err) => warn!(
+                        ?err,
+                        path = %path.display(),
+                        "Writing a file's access time after a has failed"
+                    ),
+                }
+            }
+        })
+        .await;
+        if let Err(err) = written {
+            warn!(?err, "Task writing access times after a has did not finish");
+        }
+    }
+}
+
+/// What [`FileEntry::try_unref_batch`] did with one entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UnrefOutcome {
+    /// Retired: its file was renamed (or was already gone or already a temp
+    /// file), or the rename failed and was logged, as [`FileEntry::try_unref`]
+    /// does.
+    Retired,
+    /// A reader held its path lock; nothing was done to it.
+    Busy,
+    /// Its retirement panicked part-way; where its file is depends on how far
+    /// it got. The message names the failure.
+    Panicked(String),
+    /// Not attempted (an earlier entry of the batch panicked, or the batch's
+    /// blocking task never ran): nothing was done to it and it is still owed.
+    NotRun,
+}
+
 pub trait FileEntry: LenEntry + Send + Sync + Debug + 'static {
     /// Responsible for creating the underlying `FileEntry`.
     fn create(
@@ -288,6 +1828,53 @@ pub trait FileEntry: LenEntry + Send + Sync + Debug + 'static {
     /// Gets the underlying `EncodedfilePath`.
     fn get_encoded_file_path(&self) -> &RwLock<EncodedFilePath>;
 
+    /// When `has` last wrote this entry's disk access time; see
+    /// [`AtimeTouchRecord`].
+    fn atime_touch_record(&self) -> &AtimeTouchRecord;
+
+    /// Like [`LenEntry::unref`], but returns `false` at once, having done
+    /// nothing, if it would first have to wait for the entry's path lock (a
+    /// reader is using the file). The retirement drain uses it so that it
+    /// never waits behind a reader; see [`RetirementQueue`]. The default waits
+    /// like `unref()`, for entry types without a path lock.
+    fn try_unref(&self) -> impl Future<Output = bool> + Send {
+        async move {
+            self.unref().await;
+            true
+        }
+    }
+
+    /// Whether the retirement drain hands this type's consecutive unrefs to
+    /// [`Self::try_unref_batch`] in batches of up to
+    /// `RETIREMENT_RENAME_BATCH` (256). If not (the default), it runs each one
+    /// alone with [`Self::try_unref`], so a unit whose future panics is
+    /// abandoned alone (see [`RetirementQueue`]).
+    /// [`FileEntryImpl`] batches: its batch does its fallible work on the
+    /// blocking pool, where a panic is reported as a failed join instead.
+    const BATCHES_UNREFS: bool = false;
+
+    /// [`Self::try_unref`] for each of `entries`, all of one store, in order,
+    /// returning one [`UnrefOutcome`] per entry. The retirement drain uses it
+    /// for a batch of consecutive unrefs when [`Self::BATCHES_UNREFS`] is set.
+    /// The default runs them one after another; [`FileEntryImpl`] renames all
+    /// the entries it can lock in one admitted retirement operation.
+    fn try_unref_batch(entries: &[Arc<Self>]) -> impl Future<Output = Vec<UnrefOutcome>> + Send
+    where
+        Self: Sized,
+    {
+        async move {
+            let mut outcomes = Vec::with_capacity(entries.len());
+            for entry in entries {
+                outcomes.push(if entry.try_unref().await {
+                    UnrefOutcome::Retired
+                } else {
+                    UnrefOutcome::Busy
+                });
+            }
+            outcomes
+        }
+    }
+
     /// Returns a reader that will read part of the underlying file.
     fn read_file_part(
         &self,
@@ -314,18 +1901,26 @@ pub trait FileEntry: LenEntry + Send + Sync + Debug + 'static {
 pub struct FileEntryImpl {
     data_size: u64,
     block_size: u64,
-    // We lock around this as it gets rewritten when we move between temp and content types
-    encoded_file_path: RwLock<EncodedFilePath>,
+    // We lock around this as it gets rewritten when we move between temp and content types.
+    // Shared so that a retirement rename can own the write guard until it has
+    // recorded the file's new path (see `unref_locked`).
+    encoded_file_path: Arc<RwLock<EncodedFilePath>>,
     generation: Generation,
+    atime_touch: AtimeTouchRecord,
 }
 
 impl FileEntryImpl {
     pub fn get_shared_context_for_test(&mut self) -> Arc<SharedContext> {
-        self.encoded_file_path.get_mut().shared_context.clone()
+        self.encoded_file_path
+            .read_blocking()
+            .shared_context
+            .clone()
     }
 }
 
 impl FileEntry for FileEntryImpl {
+    const BATCHES_UNREFS: bool = true;
+
     fn create(
         data_size: u64,
         block_size: u64,
@@ -335,8 +1930,9 @@ impl FileEntry for FileEntryImpl {
         Self {
             data_size,
             block_size,
-            encoded_file_path,
+            encoded_file_path: Arc::new(encoded_file_path),
             generation,
+            atime_touch: AtimeTouchRecord::default(),
         }
     }
 
@@ -370,16 +1966,15 @@ impl FileEntry for FileEntryImpl {
             })
             .await?;
 
-        Ok((
-            <Self as FileEntry>::create(
-                0, /* Unknown yet, we will fill it in later */
-                block_size,
-                generation,
-                RwLock::new(encoded_file_path),
-            ),
-            temp_file_result,
-            temp_full_path,
-        ))
+        let mut entry = <Self as FileEntry>::create(
+            0, /* Unknown yet, we will fill it in later */
+            block_size,
+            generation,
+            RwLock::new(encoded_file_path),
+        );
+        // A new file's access time is its creation time.
+        entry.atime_touch = AtimeTouchRecord::touched_now();
+        Ok((entry, temp_file_result, temp_full_path))
     }
 
     fn data_size(&self) -> u64 {
@@ -400,6 +1995,68 @@ impl FileEntry for FileEntryImpl {
 
     fn get_encoded_file_path(&self) -> &RwLock<EncodedFilePath> {
         &self.encoded_file_path
+    }
+
+    fn atime_touch_record(&self) -> &AtimeTouchRecord {
+        &self.atime_touch
+    }
+
+    async fn try_unref(&self) -> bool {
+        let Some(encoded_file_path) = self.encoded_file_path.try_write_arc() else {
+            return false;
+        };
+        unref_locked(encoded_file_path).await;
+        true
+    }
+
+    /// Renames the files of all of `entries` in one admitted retirement
+    /// operation, in order. Each entry's path lock is taken inside that
+    /// operation, without waiting, just before its rename, and released as
+    /// soon as the rename is recorded: an entry a reader holds is `Busy` and
+    /// untouched, as in [`Self::try_unref`], and an operation that never
+    /// starts locks nothing (every entry is `NotRun`).
+    async fn try_unref_batch(entries: &[Arc<Self>]) -> Vec<UnrefOutcome> {
+        // The store's context, from any entry no one is renaming. A shared
+        // lock taken and dropped at once: it never waits.
+        let Some(shared_context) = entries.iter().find_map(|entry| {
+            entry
+                .encoded_file_path
+                .try_read()
+                .map(|path| path.shared_context.clone())
+        }) else {
+            // Every entry's lock is held for writing, by retirements of
+            // their own: each is busy, as `try_unref` would find it.
+            return vec![UnrefOutcome::Busy; entries.len()];
+        };
+        let locks: Vec<_> = entries
+            .iter()
+            .map(|entry| entry.encoded_file_path.clone())
+            .collect();
+        let count = locks.len();
+        let progress = Arc::new(BatchProgress::default());
+        let renamed = shared_context
+            .retire_blocking(RetirementKind::Rename, {
+                let progress = progress.clone();
+                move || unref_batch_blocking(&locks, &progress)
+            })
+            .await;
+        retirement_detail("entry_after_rename");
+        match renamed {
+            Ok(outcomes) => outcomes,
+            Err(err) => {
+                // The operation panicked part-way, or never ran. The entries
+                // it finished are retired; the one it had started panicked;
+                // the rest were never touched.
+                let done = progress.done.lock().clone();
+                let started = progress.started.load(Ordering::Acquire);
+                let mut outcomes = done;
+                if started > outcomes.len() {
+                    outcomes.push(UnrefOutcome::Panicked(format!("{err:?}")));
+                }
+                outcomes.resize(count, UnrefOutcome::NotRun);
+                outcomes
+            }
+        }
     }
 
     fn read_file_part(
@@ -746,38 +2403,132 @@ impl LenEntry for FileEntryImpl {
     // target file location to the new temp file. `unref()` should only ever be called once.
     #[inline]
     async fn unref(&self) {
-        let mut encoded_file_path = self.encoded_file_path.write().await;
-        if encoded_file_path.path_type == PathType::Temp {
-            // We are already a temp file that is now marked for deletion on drop.
-            // This is very rare, but most likely the rename into the content path failed.
-            warn!(
-                key = ?encoded_file_path.key,
-                "File is already a temp file",
-            );
-            return;
-        }
-        let from_path = encoded_file_path.get_file_path();
-        let new_key = make_temp_key(&encoded_file_path.key);
+        retirement_detail("entry_path_lock");
+        let encoded_file_path = self.encoded_file_path.write_arc().await;
+        unref_locked(encoded_file_path).await;
+    }
+}
 
-        let to_path = to_full_path_from_key(
-            &encoded_file_path.shared_context.temp_path,
-            &new_key,
-            encoded_file_path.generation,
-            // Legacy files may survive a failed migration, but only the new
-            // temporary directories are guaranteed to exist on this startup.
-            Version::V2,
+/// The body of [`FileEntryImpl::unref`], once its path lock is held.
+///
+/// The rename and the change of the entry's path to the file's new name are
+/// one operation: the owned path guard moves into the admitted blocking
+/// closure, which renames the file and records where it went before it
+/// releases the guard. Cancelling this future therefore cannot separate them.
+/// Dropped before the closure starts (while waiting for the admission), the
+/// closure is dropped unrun with the guard: nothing was renamed and the entry
+/// still names its content file, so a later `unref()` starts over. Once the
+/// closure runs, it finishes, renamed or not, and the entry names wherever the
+/// file is; a later `unref()` finds it already `Temp`. Readers wait for the
+/// guard, so no reader resolves the path between the rename and its record.
+async fn unref_locked(encoded_file_path: async_lock::RwLockWriteGuardArc<EncodedFilePath>) {
+    if encoded_file_path.path_type == PathType::Temp {
+        // Already retired: renamed by an earlier unref, possibly one whose
+        // caller was cancelled after the rename, or the rename into the
+        // content path failed.
+        debug!(
+            key = ?encoded_file_path.key,
+            "File is already a temp file",
         );
+        return;
+    }
+    let shared_context = encoded_file_path.shared_context.clone();
+    let renamed = shared_context
+        .retire_blocking(RetirementKind::Rename, move || {
+            rename_and_record(encoded_file_path);
+        })
+        .await;
+    retirement_detail("entry_after_rename");
+    if let Err(err) = renamed {
+        // The blocking task could not be joined (e.g. runtime shutdown) or
+        // the admission is closed. Whatever the closure did, it recorded.
+        warn!(?err, "Retirement rename task did not report");
+    }
+}
 
-        if let Err(err) = fs::rename(&from_path, &to_path).await {
-            // ENOENT from rename is ambiguous: the source may be gone, or
-            // a directory component of the destination (the temp dir) may
-            // be missing. Confirm the source is genuinely gone before
-            // treating it as benign — otherwise a removed temp dir would
-            // flip an intact content file to Temp and orphan it on disk.
-            let source_gone = err.code == Code::NotFound
+/// How far a batch's blocking closure ([`unref_batch_blocking`]) got, read
+/// by its caller when the closure did not return (it panicked).
+#[derive(Debug, Default)]
+struct BatchProgress {
+    /// Entries the closure has started on.
+    started: AtomicUsize,
+    /// The outcomes of the entries it has finished, in order.
+    done: parking_lot::Mutex<Vec<UnrefOutcome>>,
+}
+
+/// The blocking body of [`FileEntryImpl::try_unref_batch`], run under the
+/// store's retirement admission: for each entry in order, takes its path
+/// lock without waiting (`Busy` if a reader holds it), and unless it is
+/// already a temp file renames its file and records the new path
+/// ([`rename_and_record`]), releasing the lock before the next entry. Each
+/// entry's start and outcome go into `progress` as it goes, so a panic
+/// part-way leaves a record of which entries were retired, which one
+/// panicked, and which were never touched.
+fn unref_batch_blocking(
+    locks: &[Arc<RwLock<EncodedFilePath>>],
+    progress: &BatchProgress,
+) -> Vec<UnrefOutcome> {
+    for lock in locks {
+        progress.started.fetch_add(1, Ordering::AcqRel);
+        let outcome = match lock.try_write_arc() {
+            None => UnrefOutcome::Busy,
+            Some(encoded_file_path) => {
+                if encoded_file_path.path_type == PathType::Temp {
+                    debug!(
+                        key = ?encoded_file_path.key,
+                        "File is already a temp file",
+                    );
+                } else {
+                    rename_and_record(encoded_file_path);
+                }
+                UnrefOutcome::Retired
+            }
+        };
+        progress.done.lock().push(outcome);
+    }
+    progress.done.lock().clone()
+}
+
+/// Renames the entry's content file into the temp directory and records the
+/// outcome in the entry, under the entry's path write guard. Runs on the
+/// blocking pool under the store's retirement admission.
+fn rename_and_record(mut encoded_file_path: async_lock::RwLockWriteGuardArc<EncodedFilePath>) {
+    let from_path = encoded_file_path.get_file_path().into_owned();
+    let new_key = make_temp_key(&encoded_file_path.key);
+    let to_path = to_full_path_from_key(
+        &encoded_file_path.shared_context.temp_path,
+        &new_key,
+        encoded_file_path.generation,
+        // Legacy files may survive a failed migration, but only the new
+        // temporary directories are guaranteed to exist on this startup.
+        Version::V2,
+    );
+    let renamed = std::fs::rename(&from_path, &to_path);
+    if renamed.is_ok() {
+        encoded_file_path.shared_context.after_retire_rename();
+    }
+    match renamed {
+        Ok(()) => {
+            debug!(
+                key = ?encoded_file_path.key,
+                ?from_path,
+                ?to_path,
+                "Renamed file (unref)",
+            );
+            encoded_file_path.path_type = PathType::Temp;
+            encoded_file_path.key = new_key;
+            encoded_file_path.version = Version::V2;
+        }
+        Err(err) => {
+            // ENOENT from rename is ambiguous: the source may be gone, or a
+            // directory component of the destination (the temp dir) may be
+            // missing. Confirm the source is genuinely gone before treating
+            // it as benign — otherwise a removed temp dir would flip an
+            // intact content file to Temp and orphan it on disk.
+            let source_gone = err.kind() == std::io::ErrorKind::NotFound
                 && matches!(
-                    fs::metadata(&from_path).await,
-                    Err(meta_err) if meta_err.code == Code::NotFound
+                    std::fs::metadata(&from_path),
+                    Err(meta_err) if meta_err.kind() == std::io::ErrorKind::NotFound
                 );
             if source_gone {
                 // The file is already gone — typically another thread's
@@ -806,16 +2557,6 @@ impl LenEntry for FileEntryImpl {
                     "Failed to rename file",
                 );
             }
-        } else {
-            debug!(
-                key = ?encoded_file_path.key,
-                ?from_path,
-                ?to_path,
-                "Renamed file (unref)",
-            );
-            encoded_file_path.path_type = PathType::Temp;
-            encoded_file_path.key = new_key;
-            encoded_file_path.version = Version::V2;
         }
     }
 }
@@ -849,6 +2590,82 @@ pub fn key_and_generation_from_file_v2(
     Ok((key, generation))
 }
 
+/// One content file found at startup: its name, last access time, length
+/// and whether it is a file (rather than a per-version folder).
+type ScannedFile = (String, SystemTime, u64, bool);
+
+/// Splits a [`Version::V2`] name into the key part and its generation. A name
+/// that does not parse sorts as its own key at generation 0, and is rejected
+/// later by the regular parse.
+fn v2_key_and_generation(file_name: &str) -> (&str, u64) {
+    file_name
+        .rsplit_once('-')
+        .and_then(|(key, generation)| Some((key, generation.parse::<u64>().ok()?)))
+        .unwrap_or((file_name, 0))
+}
+
+/// The write order of a file: its generation for [`Version::V2`], and 0 for
+/// the older layouts, which carry none.
+fn generation_for_sort(file_name: &str, version: Version) -> u64 {
+    if version == Version::V2 {
+        v2_key_and_generation(file_name).1
+    } else {
+        0
+    }
+}
+
+/// Separates the newest generation of each key from the older generations of
+/// the same key, which can survive a crash before deferred cleanup.
+///
+/// The loader orders files by access time, and an older generation may have
+/// been read more recently than its replacement. Settling the generations up
+/// front keeps cache pressure during the load from evicting the newest file
+/// of a key and then letting an older one back in.
+fn split_superseded_generations(
+    mut file_infos: Vec<ScannedFile>,
+) -> (Vec<ScannedFile>, Vec<ScannedFile>) {
+    file_infos.sort_unstable_by(|(a, ..), (b, ..)| {
+        v2_key_and_generation(a).cmp(&v2_key_and_generation(b))
+    });
+    let mut newest = Vec::with_capacity(file_infos.len());
+    let mut older = Vec::new();
+    let mut file_infos = file_infos.into_iter().peekable();
+    while let Some(info) = file_infos.next() {
+        let key = v2_key_and_generation(&info.0).0;
+        let has_newer = file_infos
+            .peek()
+            .is_some_and(|next| v2_key_and_generation(&next.0).0 == key);
+        if has_newer {
+            older.push(info);
+        } else {
+            newest.push(info);
+        }
+    }
+    (newest, older)
+}
+
+/// The evicting-map age of a file loaded at startup: the signed number of
+/// seconds between the store's start (the map's anchor) and the file's last
+/// access. A file read before the start is in the past, so the value is
+/// negative, the same scale a runtime access uses (seconds elapsed after the
+/// anchor). An access time after the start is clamped to the anchor.
+pub fn seconds_since_anchor_for_atime(
+    file_name: &str,
+    atime: SystemTime,
+    anchor_time: SystemTime,
+) -> Result<i32, Error> {
+    if let Ok(age) = anchor_time.duration_since(atime) {
+        return Ok(i32::try_from(age.as_secs()).map_or(i32::MIN, |age| -age));
+    }
+    warn!(
+        %file_name,
+        atime = %Timestamp::try_from(atime)?,
+        anchor_time = %Timestamp::try_from(anchor_time)?,
+        "File access time newer than FilesystemStore start time",
+    );
+    Ok(0)
+}
+
 /// The number of files to read the metadata for at the same time when running
 /// `add_files_to_cache`.
 const SIMULTANEOUS_METADATA_READS: usize = 200;
@@ -875,6 +2692,7 @@ async fn add_files_to_cache<Fe: FileEntry>(
         block_size: u64,
         anchor_time: &SystemTime,
         shared_context: &Arc<SharedContext>,
+        retire: bool,
     ) -> Result<Generation, Error> {
         let (key, generation) = match version {
             Version::Flat | Version::V1 => {
@@ -895,23 +2713,20 @@ async fn add_files_to_cache<Fe: FileEntry>(
                 version,
             }),
         ));
-        let time_since_anchor = if let Ok(d) = anchor_time.duration_since(atime) {
-            d
-        } else {
-            warn!(
-                %file_name,
-                atime = %humantime::format_rfc3339(atime),
-                anchor_time = %humantime::format_rfc3339(*anchor_time),
-                "File access time newer than FilesystemStore start time",
-            );
-            Duration::ZERO
-        };
+        if retire {
+            // A newer generation of this key is on disk: drop this file
+            // without letting it into the map, where it could only add
+            // eviction pressure until that newer generation replaced it.
+            file_entry.unref().await;
+            return Ok(generation);
+        }
+        let seconds_since_anchor = seconds_since_anchor_for_atime(file_name, atime, *anchor_time)?;
         let (inserted, _) = evicting_map
             .insert_with_time_if(
                 key.into_owned().into(),
                 file_entry.clone(),
                 |present_entry, new_entry| present_entry.generation() < new_entry.generation(),
-                i32::try_from(time_since_anchor.as_secs()).unwrap_or(i32::MAX),
+                seconds_since_anchor,
             )
             .await;
         if !inserted {
@@ -1043,83 +2858,88 @@ async fn add_files_to_cache<Fe: FileEntry>(
         Ok(())
     }
 
-    async fn add_folder_to_cache<Fe: FileEntry>(
-        evicting_map: &FsEvictingMap<'_, Fe>,
-        anchor_time: &SystemTime,
-        shared_context: &Arc<SharedContext>,
-        block_size: u64,
-        folder: &str,
-        file_type: FileType,
-        version: Version,
-    ) -> Result<Generation, Error> {
-        let mut file_infos = read_files(Some(folder), shared_context).await?;
-        // Load older generations first. Otherwise cache pressure could evict a
-        // newer generation before an older file for that key is encountered.
-        if version == Version::V2 {
-            file_infos.sort_by_cached_key(|(file_name, ..)| {
-                key_and_generation_from_file_v2(file_name, file_type)
-                    .map_or(Generation::new(0), |(_, generation)| generation)
-            });
-        }
-
-        let path_root = format!("{}/{folder}", shared_context.content_path);
-
-        let mut max_generation = 0;
-
-        for (file_name, atime, data_size, _) in file_infos.into_iter().filter(|x| x.3) {
-            let result = process_entry(
-                evicting_map,
-                &file_name,
-                file_type,
-                version,
-                atime,
-                data_size,
-                block_size,
-                anchor_time,
-                shared_context,
-            )
-            .await;
-
-            match result {
-                Ok(generation) => {
-                    max_generation = cmp::max(max_generation, generation.inner());
-                }
-                Err(err) => {
-                    warn!(?file_name, ?err, "Failed to add file to eviction cache",);
-                    // Ignore result.
-                    drop(fs::remove_file(format!("{path_root}/{file_name}")).await);
-                }
-            }
-        }
-        Ok(Generation::new(max_generation))
-    }
-
     if migrate {
         migrate_old_cache_1(shared_context, rename_fn).await?;
         migrate_old_cache_2(shared_context, rename_fn).await?;
     }
 
-    let mut max_generation = 0;
-    for (folder, file_type, version) in [
+    let folders = [
         ("", FileType::Digest, Version::Flat),
         (DIGEST_FOLDER_V1, FileType::Digest, Version::V1),
         (STR_FOLDER_V1, FileType::String, Version::V1),
         (DIGEST_FOLDER_V2, FileType::Digest, Version::V2),
         (STR_FOLDER_V2, FileType::String, Version::V2),
-    ] {
-        let generation = add_folder_to_cache(
-            evicting_map,
-            anchor_time,
-            shared_context,
-            block_size,
-            folder,
-            file_type,
-            version,
-        )
-        .await?;
-        max_generation = cmp::max(max_generation, generation.inner());
+    ];
+
+    // Every file of every folder, tagged with the index of its folder.
+    let mut live = Vec::new();
+    let mut superseded = Vec::new();
+    for (folder_index, (folder, _, version)) in folders.iter().enumerate() {
+        let file_infos: Vec<_> = read_files(Some(folder), shared_context)
+            .await?
+            .into_iter()
+            .filter(|x| x.3)
+            .collect();
+        if *version == Version::V2 {
+            let (newest, older) = split_superseded_generations(file_infos);
+            live.extend(newest.into_iter().map(|info| (folder_index, info)));
+            superseded.extend(older.into_iter().map(|info| (folder_index, info)));
+        } else {
+            live.extend(file_infos.into_iter().map(|info| (folder_index, info)));
+        }
     }
 
+    // Each insert becomes the newest entry of the evicting map, so the load
+    // order IS the eviction order after a restart. Load the least recently
+    // accessed file first, across all folders, so it is the first evicted.
+    // Ties (relatime keeps atime coarse) fall back to the write order. The
+    // atime comes from the stat the directory scan already made.
+    live.sort_by_cached_key(|(folder_index, (file_name, atime, ..))| {
+        (
+            *atime,
+            generation_for_sort(file_name, folders[*folder_index].2),
+        )
+    });
+
+    let mut max_generation = 0;
+    for (retire, (folder_index, (file_name, atime, data_size, _))) in superseded
+        .into_iter()
+        .map(|entry| (true, entry))
+        .chain(live.into_iter().map(|entry| (false, entry)))
+    {
+        let (folder, file_type, version) = folders[folder_index];
+        let result = process_entry(
+            evicting_map,
+            &file_name,
+            file_type,
+            version,
+            atime,
+            data_size,
+            block_size,
+            anchor_time,
+            shared_context,
+            retire,
+        )
+        .await;
+
+        match result {
+            Ok(generation) => {
+                max_generation = cmp::max(max_generation, generation.inner());
+            }
+            Err(err) => {
+                warn!(?file_name, ?err, "Failed to add file to eviction cache",);
+                // Ignore result.
+                // The flat folder is the content path itself.
+                let content_path = &shared_context.content_path;
+                let path = if folder.is_empty() {
+                    format!("{content_path}/{file_name}")
+                } else {
+                    format!("{content_path}/{folder}/{file_name}")
+                };
+                drop(fs::remove_file(path).await);
+            }
+        }
+    }
     Ok(Generation::new(max_generation.checked_add(1).ok_or_else(
         || {
             make_err!(
@@ -1316,6 +3136,328 @@ where
     Ok(false)
 }
 
+/// A stage of one `update` or `update_oneshot` write, for [`WriteTrace`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WritePhase {
+    /// `update` waiting for the first data before it takes a temp file.
+    AwaitData,
+    /// Creating and opening the temp file, including its open-file permit.
+    CreateTemp,
+    /// Receiving (for `update`) and writing the data into the temp file.
+    Write,
+    /// Comparing the upload with the key's stored file, in a detached task.
+    DuplicateCheck,
+    /// The duplicate check has ended; its result waits for the caller.
+    DuplicateChecked,
+    /// Waiting for a `max_concurrent_writes` permit.
+    WritePermit,
+    /// Flushing the temp file, in the detached finalizer like every stage
+    /// after it.
+    Flush,
+    /// `flush_durably`.
+    Sync,
+    /// Making the temp file read-only.
+    Chmod,
+    /// `publish_file`: the entry's path lock, the rename and the map
+    /// insertion.
+    Publish,
+    /// Retiring the files the publication displaced or superseded.
+    Retire,
+    /// The write has ended; its outcome says how.
+    Ended,
+}
+
+impl WritePhase {
+    const fn name(self) -> &'static str {
+        match self {
+            Self::AwaitData => "await_data",
+            Self::CreateTemp => "create_temp",
+            Self::Write => "write",
+            Self::DuplicateCheck => "duplicate_check",
+            Self::DuplicateChecked => "duplicate_checked",
+            Self::WritePermit => "write_permit",
+            Self::Flush => "flush",
+            Self::Sync => "sync",
+            Self::Chmod => "chmod",
+            Self::Publish => "publish",
+            Self::Retire => "retire",
+            Self::Ended => "ended",
+        }
+    }
+
+    /// Whether the stage is one of the store's detached tasks, which
+    /// dropping the caller does not cancel, so the write's own stages go on
+    /// without the caller. For any other stage, dropping the caller ends the
+    /// write's stages, though a blocking operation it already started (such
+    /// as the temp file's open) still runs to its end.
+    const fn detached(self) -> bool {
+        matches!(
+            self,
+            Self::DuplicateCheck
+                | Self::Flush
+                | Self::Sync
+                | Self::Chmod
+                | Self::Publish
+                | Self::Retire
+        )
+    }
+}
+
+/// Where one write's time goes, measured on the monotonic clock, so that a
+/// write whose caller stopped waiting (an RPC deadline, for one) shows which
+/// stage it was in and whether that stage is detached, and the detached part
+/// of it reports how it ended. It records this one write only: it says
+/// nothing about other writes of the key, nor about what the map holds now.
+/// Nothing here changes what the write does or when.
+#[derive(Debug)]
+struct WriteTrace {
+    /// Tells apart concurrent writes of one key.
+    id: u64,
+    key: String,
+    started: Instant,
+    state: parking_lot::Mutex<WriteTraceState>,
+}
+
+tokio::task_local! {
+    static RETIRE_TRACE: Arc<WriteTrace>;
+}
+
+fn retirement_detail(stage: &'static str) {
+    let _ = RETIRE_TRACE.try_with(|trace| trace.retirement_detail(stage));
+}
+
+#[derive(Debug)]
+struct WriteTraceState {
+    phase: WritePhase,
+    phase_started: Instant,
+    retirement_stage: Option<(&'static str, usize, Instant)>,
+    /// The stages finished so far, in order, with how long each took.
+    finished: Vec<(WritePhase, Duration)>,
+    /// The duplicate check's answer, once it has one.
+    duplicate: Option<bool>,
+    /// The duplicate check's failure, if it failed, as the write's outcome
+    /// would report it.
+    duplicate_failure: Option<String>,
+    /// Whether this write's publication inserted its file into the map. A
+    /// newer generation may have displaced it since; this is not whether the
+    /// key is stored now. It is set once `publish_file` has returned, so
+    /// during [`WritePhase::Publish`] the insertion may already have
+    /// happened while this is still false.
+    inserted: bool,
+    /// How the write ended, once it has.
+    outcome: Option<String>,
+    /// Whether the caller was dropped before the write returned to it.
+    caller_gone: bool,
+}
+
+impl WriteTraceState {
+    fn finished_stages(&self) -> String {
+        use core::fmt::Write as _;
+        let mut stages = String::new();
+        for (phase, took) in &self.finished {
+            if !stages.is_empty() {
+                stages.push(' ');
+            }
+            // Writing to a `String` cannot fail.
+            let _ = write!(stages, "{}={:.3}ms", phase.name(), took.as_secs_f64() * 1e3);
+        }
+        stages
+    }
+}
+
+impl WriteTrace {
+    fn start(key: &StoreKey<'_>, phase: WritePhase) -> Arc<Self> {
+        static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+        let now = Instant::now();
+        Arc::new(Self {
+            id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
+            key: key.as_str().into_owned(),
+            started: now,
+            state: parking_lot::Mutex::new(WriteTraceState {
+                phase,
+                phase_started: now,
+                retirement_stage: None,
+                finished: Vec::new(),
+                duplicate: None,
+                duplicate_failure: None,
+                inserted: false,
+                outcome: None,
+                caller_gone: false,
+            }),
+        })
+    }
+
+    fn enter(&self, phase: WritePhase) {
+        self.enter_locked(&mut self.state.lock(), phase);
+    }
+
+    fn enter_locked(&self, state: &mut WriteTraceState, phase: WritePhase) {
+        let now = Instant::now();
+        let left = core::mem::replace(&mut state.phase, phase);
+        let took = now.saturating_duration_since(state.phase_started);
+        state.finished.push((left, took));
+        state.phase_started = now;
+        trace!(
+            key = %self.key,
+            phase = %phase.name(),
+            write_id = self.id,
+            "Filesystem store write stage"
+        );
+    }
+
+    /// Records the duplicate check's answer. With the caller already gone,
+    /// nothing takes the answer up, so the write ends here; if the caller goes
+    /// later, before taking the answer up, [`Self::caller_gone`] ends it.
+    fn duplicate_checked(&self, is_duplicate: &Result<bool, Error>) {
+        let outcome = {
+            let mut state = self.state.lock();
+            state.duplicate = is_duplicate.as_ref().ok().copied();
+            state.duplicate_failure = is_duplicate
+                .as_ref()
+                .err()
+                .map(|err| format!("duplicate check failed: {err:?}"));
+            self.enter_locked(&mut state, WritePhase::DuplicateChecked);
+            state.caller_gone.then(|| {
+                Self::untaken_outcome(
+                    &state,
+                    "not inserted: no caller took up the duplicate check".to_owned(),
+                )
+            })
+        };
+        if let Some(outcome) = outcome {
+            self.end(outcome);
+        }
+    }
+
+    /// The outcome of a write whose duplicate check answered but whose caller
+    /// never took the answer up: the check's own failure or match, if it had
+    /// one, else `otherwise`. Both orders of the answer and the caller's going
+    /// report it alike.
+    fn untaken_outcome(state: &WriteTraceState, otherwise: String) -> String {
+        if let Some(failure) = &state.duplicate_failure {
+            failure.clone()
+        } else if state.duplicate == Some(true) {
+            "duplicate of the stored file".to_owned()
+        } else {
+            otherwise
+        }
+    }
+
+    fn inserted(&self) {
+        self.state.lock().inserted = true;
+    }
+
+    fn retirement_stage(&self, stage: &'static str, count: usize) {
+        self.state.lock().retirement_stage = Some((stage, count, Instant::now()));
+    }
+
+    fn retirement_detail(&self, stage: &'static str) {
+        let mut trace_state = self.state.lock();
+        let count = trace_state
+            .retirement_stage
+            .map_or(0, |(_, count, _)| count);
+        trace_state.retirement_stage = Some((stage, count, Instant::now()));
+    }
+
+    /// Records how the detached part of the write ended, and reports it if
+    /// the caller is gone, as nobody else will.
+    fn end(&self, outcome: String) {
+        let mut state = self.state.lock();
+        self.enter_locked(&mut state, WritePhase::Ended);
+        if state.caller_gone {
+            warn!(
+                key = %self.key,
+                write_id = self.id,
+                elapsed_ms = self.started.elapsed().as_millis(),
+                inserted = state.inserted,
+                outcome = %outcome,
+                stages = %state.finished_stages(),
+                "Filesystem store write ended after its caller stopped waiting"
+            );
+        }
+        state.outcome = Some(outcome);
+    }
+
+    /// Records that the caller stopped waiting, and reports where the write
+    /// was. Outside the detached stages nothing of the write goes on without
+    /// its caller (a finished duplicate check's answer, for one, is never
+    /// taken up), so the write ends here, under the same lock that a detached
+    /// stage ending takes: whichever comes second sees the first.
+    fn caller_gone(&self) {
+        let mut state = self.state.lock();
+        state.caller_gone = true;
+        let dropped_in = state.phase;
+        let phase_ms = state.phase_started.elapsed().as_millis();
+        let retirement = state
+            .retirement_stage
+            .map(|(stage, count, started)| (stage, count, started.elapsed().as_millis()));
+        if !dropped_in.detached() && dropped_in != WritePhase::Ended {
+            let stopped = format!(
+                "not inserted: its caller stopped waiting in {}",
+                dropped_in.name()
+            );
+            let outcome = if dropped_in == WritePhase::DuplicateChecked {
+                Self::untaken_outcome(&state, stopped)
+            } else {
+                stopped
+            };
+            self.enter_locked(&mut state, WritePhase::Ended);
+            state.outcome = Some(outcome);
+        }
+        warn!(
+            key = %self.key,
+            phase = %dropped_in.name(),
+            detached_stage = dropped_in.detached(),
+            inserted = state.inserted,
+            write_id = self.id,
+            elapsed_ms = self.started.elapsed().as_millis(),
+            phase_ms,
+            retirement = ?retirement,
+            duplicate = ?state.duplicate,
+            outcome = ?state.outcome,
+            stages = %state.finished_stages(),
+            "Caller stopped waiting for a filesystem store write"
+        );
+    }
+
+    fn returned(&self, result: Result<(), &Error>) {
+        let state = self.state.lock();
+        debug!(
+            key = %self.key,
+            phase = %state.phase.name(),
+            inserted = state.inserted,
+            write_id = self.id,
+            elapsed_ms = self.started.elapsed().as_millis(),
+            duplicate = ?state.duplicate,
+            outcome = ?state.outcome,
+            ?result,
+            stages = %state.finished_stages(),
+            "Filesystem store write returned"
+        );
+    }
+}
+
+/// Held by the caller of one write. Dropped without [`Self::returned`], it
+/// reports that the caller stopped waiting, and where the write was.
+#[derive(Debug)]
+struct CallerWaiting(Option<Arc<WriteTrace>>);
+
+impl CallerWaiting {
+    fn returned<T>(mut self, result: &Result<T, Error>) {
+        if let Some(trace) = self.0.take() {
+            trace.returned(result.as_ref().map(|_| ()));
+        }
+    }
+}
+
+impl Drop for CallerWaiting {
+    fn drop(&mut self) {
+        if let Some(trace) = self.0.take() {
+            trace.caller_gone();
+        }
+    }
+}
+
 /// What is left once a file is published, none of it part of publishing it.
 #[must_use = "displaced or superseded files are only retired when this is run"]
 #[derive(Debug)]
@@ -1330,12 +3472,21 @@ enum AfterPublication<Fe> {
 }
 
 impl<Fe: FileEntry> AfterPublication<Fe> {
-    /// Retires the displaced or superseded files. This waits for open-file
-    /// permits (`unref()` renames them into the temp directory).
-    async fn run(self) {
+    /// Queues the retirement of the displaced or superseded files on the
+    /// store's [`RetirementQueue`] and returns the number of units queued,
+    /// without waiting for any of them.
+    fn defer(self, retirement: &Arc<RetirementQueue<Fe>>) -> usize {
         match self {
-            Self::Inserted(cleanup) => drop(cleanup.run().await),
-            Self::Superseded(entry) => entry.unref().await,
+            Self::Inserted(cleanup) => {
+                let (callbacks, entries) = cleanup.into_parts();
+                let units = callbacks.len() + entries.len();
+                retirement.enqueue(callbacks, entries);
+                units
+            }
+            Self::Superseded(entry) => {
+                retirement.enqueue(Vec::new(), vec![entry]);
+                1
+            }
         }
     }
 }
@@ -1419,14 +3570,59 @@ async fn publish_file<Fe: FileEntry>(
 /// the startup `remove_dir_all`, so it grows without bound at runtime (#2474).
 /// Tying its lifetime to the primary entry instead bounds total disk use to
 /// roughly `2 * max_bytes` in the worst case (every blob also executable).
+///
+/// A variant is named by its digest alone and serves whichever generation of
+/// the digest is resident, while a callback names only the key it was
+/// registered for. A callback can run long after its entry left the map (it
+/// waits for retirement admission behind earlier retirements), by which time
+/// the digest may be resident again with a variant a worker is about to
+/// hardlink. So the callback deletes the variant only when no generation of
+/// the digest is resident, decided under the digest's
+/// [`ExecutableVariantLease`] and held through the unlink:
+///
+/// - Materialization holds the same lease, so the unlink never races a
+///   variant being published.
+/// - Fast-path readers return an existing variant only for a digest they saw
+///   resident and then saw with its lease free
+///   ([`FilesystemStore::variants_servable_without_lease`]). Such a reader
+///   looked before this callback took the lease, and a caller that keeps the
+///   digest resident (a worker leases its inputs) is still resident when the
+///   callback checks, so the variant is kept. A lease on a digest that is not
+///   resident does not protect its variant: this callback may already be
+///   waiting to delete it, so such a reader takes the per-digest path, whose
+///   caller populates the digest first.
+/// - A resident generation's own removal later retires the variant.
+/// - A digest with no recorded variant ([`ExecutableVariants`]) has nothing
+///   to delete: the callback returns under the lease, with no blocking-pool
+///   operation.
+///
+/// Cancelled before its unlink starts, the callback deletes nothing: the
+/// variant stays until the digest's next removal or the startup wipe, and a
+/// newer generation never loses its variant to it.
 #[cfg(unix)]
 #[derive(Debug)]
-struct ExecutableVariantRemover {
+struct ExecutableVariantRemover<Fe: FileEntry> {
     content_path: String,
+    shared_context: Arc<SharedContext>,
+    executable_locks: Arc<ExecutableLocks>,
+    executable_variants: Arc<ExecutableVariants>,
+    /// Weak because the map owns this callback.
+    evicting_map: Weak<FsEvictingMap<'static, Fe>>,
+}
+
+/// What an [`ExecutableVariantRemover`] did with a variant.
+#[cfg(unix)]
+#[derive(Debug)]
+enum VariantRetirement {
+    Deleted,
+    /// No variant was ever materialized, or it was already deleted.
+    Absent,
+    /// A generation of the digest is resident again and owns the variant.
+    KeptForResidentGeneration,
 }
 
 #[cfg(unix)]
-impl RemoveItemCallback for ExecutableVariantRemover {
+impl<Fe: FileEntry> RemoveItemCallback for ExecutableVariantRemover<Fe> {
     fn callback<'a>(
         &'a self,
         store_key: StoreKey<'a>,
@@ -1439,13 +3635,58 @@ impl RemoveItemCallback for ExecutableVariantRemover {
                 "{}{EXECUTABLE_DIR_SUFFIX}/{DIGEST_FOLDER_V2}/{digest}",
                 self.content_path
             );
-            match fs::remove_file(&variant_path).await {
-                Ok(()) => debug!(
+            retirement_detail("variant_lease");
+            let lease = ExecutableVariantLease::acquire(&self.executable_locks, digest).await;
+            if !self.executable_variants.lock().contains(&digest) {
+                // No variant of this digest was materialized since the
+                // startup wipe, or its deletion has been recorded, and none
+                // can be materialized while this holds the lease: nothing to
+                // delete, so no blocking-pool operation (see
+                // [`ExecutableVariants`]).
+                return;
+            }
+            let evicting_map = self.evicting_map.clone();
+            let executable_variants = self.executable_variants.clone();
+            let retired = self
+                .shared_context
+                .retire_blocking(RetirementKind::Variant, {
+                    let variant_path = variant_path.clone();
+                    move || {
+                        // Released only once the unlink has really ended, even
+                        // if this callback is cancelled meanwhile.
+                        let _lease = lease;
+                        let key = StoreKey::Digest(digest);
+                        if evicting_map
+                            .upgrade()
+                            .is_some_and(|map| map.is_resident(&key))
+                        {
+                            return Ok(VariantRetirement::KeptForResidentGeneration);
+                        }
+                        let retirement = match std::fs::remove_file(&variant_path) {
+                            Ok(()) => VariantRetirement::Deleted,
+                            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                                VariantRetirement::Absent
+                            }
+                            Err(err) => return Err(Error::from(err)),
+                        };
+                        // Still under the lease, after the unlink.
+                        executable_variants.lock().remove(&digest);
+                        Ok(retirement)
+                    }
+                })
+                .await
+                .and_then(|retired| retired);
+            retirement_detail("callback_after_variant");
+            match retired {
+                Ok(VariantRetirement::Deleted) => debug!(
                     ?variant_path,
                     "Deleted executable variant for evicted digest"
                 ),
-                // Common case: no variant was ever materialized for this digest.
-                Err(err) if err.code == Code::NotFound => {}
+                Ok(VariantRetirement::Absent) => {}
+                Ok(VariantRetirement::KeptForResidentGeneration) => debug!(
+                    ?variant_path,
+                    "Kept executable variant of a digest that is resident again"
+                ),
                 Err(err) => warn!(
                     ?variant_path,
                     ?err,
@@ -1470,6 +3711,9 @@ pub struct FilesystemStore<Fe: FileEntry = FileEntryImpl> {
     /// per-blob `posix_fadvise(DONTNEED)` calls are skipped.
     evict_page_cache: bool,
     weak_self: Weak<Self>,
+    /// Where entries that left `evicting_map` through an insertion or a
+    /// lease release wait to be retired. See [`RetirementQueue`].
+    retirement: Arc<RetirementQueue<Fe>>,
     rename_fn: fn(&OsStr, &OsStr) -> Result<(), std::io::Error>,
     /// Limits concurrent write operations to prevent disk I/O saturation.
     /// A permit covers a write's flush, fsync and rename, so it is owned by
@@ -1489,11 +3733,19 @@ pub struct FilesystemStore<Fe: FileEntry = FileEntryImpl> {
     /// opened exactly once. See [`ExecutableVariantLease`].
     #[cfg(unix)]
     executable_locks: Arc<ExecutableLocks>,
+    /// See [`ExecutableVariants`].
+    #[cfg(unix)]
+    executable_variants: Arc<ExecutableVariants>,
     /// False when the startup wipe could not safely remove old executable
     /// variants from a read-only filesystem. Ordinary CAS reads remain
     /// available, but executable hardlink sources must not reuse stale files.
     #[cfg(unix)]
     executable_variants_enabled: bool,
+    /// Writes the disk access times of the files a `has` finds. See
+    /// [`AtimeWriter`].
+    atime_writer: AtimeWriter<Fe>,
+    #[metric(group = "atime_touches")]
+    atime_touch_stats: Arc<AtimeTouchStats>,
 }
 
 /// The per-digest executable-variant locks. The outer lock is sync and only
@@ -1502,7 +3754,27 @@ pub struct FilesystemStore<Fe: FileEntry = FileEntryImpl> {
 #[cfg(unix)]
 type ExecutableLocks = std::sync::Mutex<HashMap<DigestInfo, Arc<Mutex<()>>>>;
 
-/// Exclusive right to materialize one digest's executable variant.
+/// The digests whose executable variant this store may have on disk: every
+/// digest whose variant it has materialized (or found on disk under the
+/// lease) since the startup wipe emptied the directory, less those whose
+/// variant its [`ExecutableVariantRemover`] has since deleted or found
+/// absent. A digest is added under its [`ExecutableVariantLease`] before a
+/// materialization can publish the file, and removed only under the lease
+/// after the unlink, so a digest that is not here has no variant on disk
+/// that this store made (one deleted from outside the store only leaves its
+/// digest here, costing one unlink that finds nothing).
+///
+/// It lets the remover skip the blocking-pool unlink for the evicted digests
+/// that never had a variant, nearly all of them: one blocking-pool round
+/// trip per evicted entry made the retirement drain fall behind on a busy
+/// worker (see [`RETIREMENT_RENAME_BATCH`]). Its size is bounded by the
+/// number of variants on disk.
+#[cfg(unix)]
+type ExecutableVariants = parking_lot::Mutex<std::collections::HashSet<DigestInfo>>;
+
+/// Exclusive right to materialize or delete one digest's executable variant.
+/// Materialization and [`ExecutableVariantRemover`] both hold it, and readers
+/// that skip it check that no one holds it ([`FilesystemStore::variants_servable_without_lease`]).
 ///
 /// A lease holds the digest's lock *and* that lock is still the digest's
 /// entry in [`ExecutableLocks`]. Only a lease removes the entry, when it is
@@ -1517,9 +3789,9 @@ type ExecutableLocks = std::sync::Mutex<HashMap<DigestInfo, Arc<Mutex<()>>>>;
 /// it first, whose lease then retires the entry. Cancelling a queued caller
 /// only drops its claim on the lock.
 ///
-/// The lease moves into the blocking task that does the copy. That task runs
-/// to completion even when its caller is cancelled, and the lease is released
-/// only when the task — the actual writer — has finished.
+/// The lease moves into the blocking task that does the copy or the unlink.
+/// That task runs to completion even when its caller is cancelled, and the
+/// lease is released only when the task — the actual writer — has finished.
 #[cfg(unix)]
 struct ExecutableVariantLease {
     locks: Arc<ExecutableLocks>,
@@ -1682,6 +3954,16 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
         // ordinary CAS reads remain enabled but executable variants do not.
         // Unix-only: the executable bit (and the ETXTBSY race it guards
         // against) does not apply on Windows.
+        let shared_context = Arc::new(SharedContext::new(
+            spec.temp_path.clone(),
+            spec.content_path.clone(),
+        ));
+        shared_context.watch_retirement_waiters();
+        #[cfg(unix)]
+        let executable_locks = Arc::<ExecutableLocks>::default();
+        #[cfg(unix)]
+        let executable_variants = Arc::<ExecutableVariants>::default();
+
         #[cfg(unix)]
         let executable_variants_enabled = {
             let enabled = prepare_executable_dir(&spec.content_path).await?;
@@ -1698,17 +3980,15 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
                 evicting_map.add_remove_callback(RemoveCallbackHolder::new(Arc::new(
                     ExecutableVariantRemover {
                         content_path: spec.content_path.clone(),
+                        shared_context: shared_context.clone(),
+                        executable_locks: executable_locks.clone(),
+                        executable_variants: executable_variants.clone(),
+                        evicting_map: Arc::downgrade(&evicting_map),
                     },
                 )));
             }
             enabled
         };
-
-        let shared_context = Arc::new(SharedContext {
-            active_drop_spawns: AtomicU64::new(0),
-            temp_path: spec.temp_path.clone(),
-            content_path: spec.content_path.clone(),
-        });
 
         let block_size = if spec.block_size == 0 {
             DEFAULT_BLOCK_SIZE
@@ -1750,6 +4030,11 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
             })
             .ok();
 
+        let retirement = Arc::new(RetirementQueue::new(
+            shared_context.content_path.clone(),
+            shared_context.retirement_holder.clone(),
+        ));
+        let atime_writer = AtimeWriter::start();
         Ok(Arc::new_cyclic(|weak_self| Self {
             shared_context,
             evicting_map,
@@ -1757,15 +4042,20 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
             read_buffer_size,
             evict_page_cache: spec.evict_page_cache,
             weak_self: weak_self.clone(),
+            retirement,
             rename_fn,
             next_generation: AtomicU64::new(next_generation.inner()),
             write_semaphore,
             #[cfg(target_os = "macos")]
             flush_coalescer,
             #[cfg(unix)]
-            executable_locks: Arc::default(),
+            executable_locks,
+            #[cfg(unix)]
+            executable_variants,
             #[cfg(unix)]
             executable_variants_enabled,
+            atime_touch_stats: atime_writer.stats.clone(),
+            atime_writer,
         }))
     }
 
@@ -1774,17 +4064,134 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
     }
 
     /// Reserve a digest before it is populated so active action inputs cannot
-    /// be evicted while they are being materialized.
+    /// be evicted while they are being materialized. The lease does not make
+    /// an absent digest resident: until it is populated, its executable
+    /// variant is not served (see [`Self::get_executable_hardlink_source`]).
     pub fn lease_digest(&self, digest: &DigestInfo) {
         let key: StoreKey<'static> = (*digest).into();
         self.evicting_map.lease_key(StoreKeyBorrow::from(key));
     }
 
     /// Release a batch of action-input leases and trim retained entries once.
+    ///
+    /// The entries the release evicts are retired by the store's
+    /// [`RetirementQueue`]; this does not wait for them.
     pub async fn release_digests(&self, digests: &[DigestInfo]) {
-        self.evicting_map
-            .release_keys(digests.iter().map(|digest| StoreKey::Digest(*digest)))
-            .await;
+        let cleanup = self
+            .evicting_map
+            .release_keys_deferring_cleanup(digests.iter().map(|digest| StoreKey::Digest(*digest)));
+        self.retirement.enqueue_cleanup(cleanup);
+    }
+
+    /// Waits until every retirement queued so far, including unrefs handed to
+    /// detached tasks, has finished. For tests that check the effects of an
+    /// eviction after the write or release that caused it has returned.
+    pub async fn retirement_settled_for_test(&self) {
+        self.retirement.wait_settled().await;
+    }
+
+    /// The store's retirement accounting. See [`RetirementQueue`].
+    pub fn retirement_accounting(&self) -> RetirementAccounting {
+        self.retirement.accounting()
+    }
+
+    /// Runs `hook` on the blocking pool after each successful retirement
+    /// rename of this store, before the entry records its new path, so a test
+    /// can stop a retirement at that point.
+    /// The counters of this store's access-time writes after a `has`.
+    pub fn atime_touch_stats(&self) -> &AtimeTouchStats {
+        &self.atime_touch_stats
+    }
+
+    /// Sets a hook the access-time writer runs on its blocking thread before
+    /// each round of writes, so a test can hold the writer.
+    pub fn set_before_atime_write_hook_for_test(&self, hook: Option<Arc<dyn Fn() + Send + Sync>>) {
+        *self.atime_touch_stats.before_write.0.lock() = hook;
+    }
+
+    pub fn set_after_retire_rename_hook_for_test(&self, hook: Option<Arc<dyn Fn() + Send + Sync>>) {
+        *self.shared_context.after_retire_rename.0.lock() = hook;
+    }
+
+    /// Hands `entry` to a detached `unref()`, as the drain does for an entry a
+    /// reader holds, so a test can cancel that task. `entry` must already be
+    /// out of the map.
+    pub fn detach_unref_for_test(&self, entry: Arc<Fe>) {
+        self.retirement.detach_unref(entry);
+    }
+
+    /// See [`SharedContext::peak_blocking_retirement_for_test`].
+    pub fn peak_blocking_retirement_for_test(&self) -> BlockingRetirementPeak {
+        self.shared_context.peak_blocking_retirement_for_test()
+    }
+
+    /// Retirements of this store currently waiting for its admission.
+    pub fn waiting_retirements_for_test(&self) -> usize {
+        self.shared_context.retirement_waiters.waiting.lock().len()
+    }
+
+    /// Sets how long a retirement waits for the admission before it is
+    /// reported, and how often waits are checked. Takes effect from the watch
+    /// task's next check.
+    pub fn set_retirement_wait_warning_for_test(&self, after: Duration, check_every: Duration) {
+        let waiters = &self.shared_context.retirement_waiters;
+        waiters.warning_ms.store(
+            u64::try_from(after.as_millis()).unwrap_or(u64::MAX),
+            Ordering::Relaxed,
+        );
+        waiters.check_ms.store(
+            u64::try_from(check_every.as_millis().max(1)).unwrap_or(u64::MAX),
+            Ordering::Relaxed,
+        );
+    }
+
+    /// Runs `hook` in the store's waiting-retirement check right after it has
+    /// selected a waiter, before it reads the holder, so a test can act in
+    /// that gap.
+    pub fn set_retirement_wait_selected_hook_for_test(
+        &self,
+        hook: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) {
+        *self.shared_context.retirement_waiters.selected.0.lock() = hook;
+    }
+
+    /// Runs `hook` on the blocking pool in every admitted retirement operation
+    /// (a rename or a variant unlink) of this store, before the operation, so
+    /// a test can hold the admission in an actual operation.
+    pub fn set_before_retirement_operation_hook_for_test(
+        &self,
+        hook: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) {
+        *self.shared_context.before_retirement_operation.0.lock() = hook;
+    }
+
+    /// Sets how long a retirement drain runs between backlog reports (see
+    /// [`RetirementDrain::run`]), so a test can see a report without waiting
+    /// [`RETIREMENT_REPORT_EVERY`].
+    ///
+    /// # Panics
+    ///
+    /// If `every` is shorter than a millisecond: a drain waiting for a unit
+    /// reports once per interval, and a zero interval would report without
+    /// pause.
+    pub fn set_retirement_report_interval_for_test(&self, every: Duration) {
+        assert!(
+            every >= Duration::from_millis(1),
+            "retirement report interval {every:?} is shorter than 1ms"
+        );
+        self.retirement.report_every_ms.store(
+            u64::try_from(every.as_millis()).unwrap_or(u64::MAX),
+            Ordering::Relaxed,
+        );
+    }
+
+    /// Sets the cap on queued plus reserved bytes that writes wait for (see
+    /// [`RetirementQueue::reserve`]). `None`, the default, makes reservations
+    /// count only. No configuration sets it: enabling it is a separate
+    /// decision.
+    pub fn set_retirement_reservation_cap(&self, cap: Option<u64>) {
+        self.retirement.state.lock().cap = cap;
+        self.retirement.space_freed.notify_waiters();
     }
 
     fn get_and_update_generation(&self) -> Result<Generation, Error> {
@@ -1829,6 +4236,13 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
     /// A variant whose blob is no longer indexed is reported `NotFound`, not
     /// handed out: the caller then fills the fast store again, which puts the
     /// blob back in the index so its next eviction deletes the variant too.
+    ///
+    /// Each result is otherwise what [`Self::get_executable_hardlink_source`]
+    /// returns for its digest, under the same lifetime precondition. That
+    /// index check comes after the stat, so on its own it cannot exclude a
+    /// variant whose deletion had started before the digest was indexed
+    /// again; `materialized_variants` already counts only digests seen
+    /// resident before their lease was seen free.
     pub async fn get_executable_hardlink_sources(
         &self,
         digests: &[DigestInfo],
@@ -1868,14 +4282,43 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
             .await
     }
 
+    /// Whether a reader that finds each digest's variant may return it without
+    /// taking its [`ExecutableVariantLease`]: a generation of the digest is
+    /// resident, and then no one holds the lease, that is, no one may be
+    /// materializing or deleting the variant. Both must be seen in that order
+    /// and *before* looking at the file: see [`ExecutableVariantRemover`],
+    /// which keeps the variant only if a generation is resident when it checks
+    /// under the lease. Seeing the lease free first would miss a removal that
+    /// took the lease, found no generation and is deleting the variant while
+    /// the digest is populated again.
+    #[cfg(unix)]
+    fn variants_servable_without_lease(&self, digests: &[DigestInfo]) -> Vec<bool> {
+        let resident: Vec<bool> = digests
+            .iter()
+            .map(|digest| self.evicting_map.is_resident(&StoreKey::Digest(*digest)))
+            .collect();
+        let locks = self
+            .executable_locks
+            .lock()
+            .expect("executable_locks poisoned");
+        digests
+            .iter()
+            .zip(resident)
+            .map(|(digest, resident)| resident && !locks.contains_key(digest))
+            .collect()
+    }
+
     /// Reports which digests already have an executable variant on disk, in one
-    /// batched existence check.
+    /// batched existence check. A digest that is not resident or whose lease is
+    /// held counts as a miss, so it takes the per-digest path, which waits for
+    /// the lease and needs the blob resident.
     #[cfg(unix)]
     async fn materialized_variants(&self, digests: &[DigestInfo]) -> Vec<Option<OsString>> {
         let paths: Vec<OsString> = digests
             .iter()
             .map(|digest| self.executable_variant_path(digest))
             .collect();
+        let servable = self.variants_servable_without_lease(digests);
 
         // Variants disabled and a failed batch are the same situation: nothing
         // is known to exist, so every digest takes the per-digest path, which
@@ -1892,7 +4335,8 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
         paths
             .into_iter()
             .zip(exists)
-            .map(|(path, hit)| hit.then_some(path))
+            .zip(servable)
+            .map(|((path, hit), servable)| (hit && servable).then_some(path))
             .collect()
     }
 
@@ -1919,6 +4363,20 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
     /// **once** — writer fd fsync'd and closed, then atomically renamed into
     /// place before the inode is ever hardlinked or executed — and hardlinking
     /// it thereafter keeps the per-action path hardlink-only.
+    ///
+    /// Lifetime: the result is a bare path, not a handle, and the variant is
+    /// deleted by a removal of the digest's entry (see
+    /// `ExecutableVariantRemover`). A caller that holds a lease on the
+    /// digest ([`Self::lease_digest`]) from before this call until it has
+    /// hardlinked the path, as a worker does for its action's inputs, finds
+    /// the variant still there despite automatic eviction and despite the
+    /// pending cleanup of an older removal: a path is returned only while a
+    /// generation of the digest is resident, and the lease keeps that
+    /// generation from being evicted. A digest that is leased but not resident
+    /// gets an error, not its existing variant, so the caller populates it
+    /// first. Nothing protects an unleased caller, an explicit removal of the
+    /// leased entry (such as dropping an entry whose file went missing), or
+    /// deletion from outside the store.
     #[cfg(unix)]
     pub async fn get_executable_hardlink_source(
         &self,
@@ -1933,40 +4391,56 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
         let variant_path = self.executable_variant_path(digest);
 
         // Fast path: the variant already exists, so the caller can hardlink it
-        // with no writable fd anywhere in sight.
-        if fs::metadata(&variant_path).await.is_ok() {
+        // with no writable fd anywhere in sight. Unless the digest is not
+        // resident or someone holds the lease: either may mean a removal is
+        // about to delete the file.
+        if self.variants_servable_without_lease(core::slice::from_ref(digest))[0]
+            && fs::metadata(&variant_path).await.is_ok()
+        {
             return Ok(variant_path);
         }
+
+        // Resolve the on-disk CAS blob (0o444) to copy from before taking the
+        // lease: resolving may reap an expired entry, whose removal callback
+        // takes this digest's lease. Must be present in this tier; callers
+        // populate the fast store first.
+        let file_entry = self
+            .get_file_entry_for_digest(digest)
+            .await
+            .err_tip(|| "Resolving CAS blob for executable variant")?;
 
         // Single-flight: exactly one task ever opens a writable fd for this
         // variant. Without this, a cold-cache burst of concurrent actions
         // would each open a writer for the same executable — the very window
         // ETXTBSY exploits.
         let lease = ExecutableVariantLease::acquire(&self.executable_locks, *digest).await;
+        // Recorded under the lease before the variant can be published (or
+        // when it is found below), so the digest's next removal deletes it.
+        // A failed copy leaves the digest recorded; that removal then finds
+        // nothing to delete.
+        self.executable_variants.lock().insert(*digest);
 
-        // Re-check: another task may have constructed it while we waited.
+        // Re-check: another task may have constructed it while we waited, and
+        // no removal can be deleting it while we hold the lease.
         if fs::metadata(&variant_path).await.is_ok() {
             return Ok(variant_path);
         }
 
         let result = self
-            .create_executable_variant(digest, &variant_path, lease)
+            .create_executable_variant(&file_entry, &variant_path, lease)
             .await;
 
-        // The digest may have been evicted mid-copy: its eviction callback ran
-        // before the rename published the variant, so nothing owns the file
-        // anymore. This orphans the variant from eviction accounting, but the
-        // race is rare enough (needs an eviction to land in the narrow window
-        // between rename and this check, on a digest's first-ever variant
-        // materialization) that it's a self-limiting leak, not a systemic one
-        // — cheaper to log and let this action succeed with the still-valid
-        // file than to fail an otherwise-successful action over it.
+        // The digest may have been removed mid-copy. Its removal callback then
+        // deletes the variant once this copy releases the lease, or, if it ran
+        // before the copy took the lease, left nothing to delete and this
+        // variant is untracked until the digest's next removal. A caller that
+        // keeps its inputs leased cannot see either: leased entries are not
+        // evicted.
         if result.is_ok() && self.evicting_map.get(&digest.into()).await.is_none() {
             warn!(
                 %digest,
                 ?variant_path,
-                "Digest evicted while materializing its executable variant; \
-                 variant is now untracked by eviction accounting"
+                "Digest removed while materializing its executable variant"
             );
         }
 
@@ -1986,21 +4460,15 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
             .await
     }
 
-    /// Materializes the 0o555 executable variant for `digest`, under `lease`,
-    /// which the blocking copy holds until it has finished.
+    /// Materializes the 0o555 executable variant of `file_entry`'s blob, under
+    /// `lease`, which the blocking copy holds until it has finished.
     #[cfg(unix)]
     async fn create_executable_variant(
         &self,
-        digest: &DigestInfo,
+        file_entry: &Fe,
         variant_path: &OsStr,
         lease: ExecutableVariantLease,
     ) -> Result<(), Error> {
-        // Resolve the on-disk CAS blob (0o444) to copy from. Must be present in
-        // this tier; callers populate the fast store first.
-        let file_entry = self
-            .get_file_entry_for_digest(digest)
-            .await
-            .err_tip(|| "Resolving CAS blob for executable variant")?;
         let src_path = file_entry
             .get_file_path_locked(|p| async move { Ok(p) })
             .await?;
@@ -2095,6 +4563,10 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
             .ok_or_else(|| make_err!(Code::NotFound, "{digest} not found in filesystem store. This may indicate the file was evicted due to cache pressure. Consider increasing 'max_bytes' in your filesystem store's eviction_policy configuration."))
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the reservation travels with the temp file it covers"
+    )]
     async fn update_file(
         self: Pin<&Self>,
         entry: Fe,
@@ -2102,7 +4574,10 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
         final_key: StoreKey<'static>,
         mut reader: DropCloserReadHalf,
         upload_size: UploadSizeInfo,
+        reservation: Option<SpaceReservation<Fe>>,
+        trace: &Arc<WriteTrace>,
     ) -> Result<u64, Error> {
+        trace.enter(WritePhase::Write);
         let mut data_size = 0;
         loop {
             let mut data = reader
@@ -2121,7 +4596,7 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
         }
 
         upload_size.validate_size(data_size)?;
-        self.finalize_temp_file(entry, temp_file, data_size, final_key)
+        self.finalize_temp_file(entry, temp_file, data_size, final_key, reservation, trace)
             .await?;
         Ok(data_size)
     }
@@ -2151,6 +4626,8 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
         mut temp_file: FileSlot,
         data_size: u64,
         final_key: StoreKey<'static>,
+        reservation: Option<SpaceReservation<Fe>>,
+        trace: &Arc<WriteTrace>,
     ) -> Result<(), Error> {
         let store = self
             .get_arc()
@@ -2162,10 +4639,14 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
         // gone, and then has to retire it, so like the publication it runs
         // in a detached task that the caller cannot cancel (see issue #495).
         // It holds no write permit, so it may wait for open-file permits.
-        let (is_duplicate, mut temp_file) =
+        trace.enter(WritePhase::DuplicateCheck);
+        // The reservation travels with the temp file: a caller cancelled
+        // while this task still holds the file leaves both to it.
+        let (is_duplicate, mut temp_file, reservation) =
             background_spawn!("filesystem_store_check_duplicate", {
                 let evicting_map = self.evicting_map.clone();
                 let (final_key, entry) = (final_key.clone(), entry.clone());
+                let trace = trace.clone();
                 async move {
                     let is_duplicate = check_duplicate_files_with(
                         &evicting_map,
@@ -2174,14 +4655,17 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
                         Some(&mut temp_file),
                     )
                     .await;
-                    (is_duplicate, temp_file)
+                    trace.duplicate_checked(&is_duplicate);
+                    (is_duplicate, temp_file, reservation)
                 }
             })
             .await
             .err_tip(|| "Failed to join duplicate check task in filesystem store")?;
         if is_duplicate? {
+            trace.end("duplicate of the stored file".to_owned());
             return Ok(());
         }
+        trace.enter(WritePhase::WritePermit);
         // Waiting for the permit may be cancelled: no protected work has
         // started yet.
         let permit = match &self.write_semaphore {
@@ -2190,6 +4674,8 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
             })?),
             None => None,
         };
+        trace.enter(WritePhase::Flush);
+        let trace = trace.clone();
         background_spawn!("filesystem_store_finalize_file", async move {
             let published: Result<AfterPublication<Fe>, Error> = async {
                 // tokio defers write errors to the next write or flush call, so without an explicit flush
@@ -2199,10 +4685,12 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
                     .flush()
                     .await
                     .err_tip(|| "Failed to flush in filesystem store")?;
+                trace.enter(WritePhase::Sync);
                 store
                     .flush_durably(&temp_file)
                     .await
                     .err_tip(|| "Failed to sync in filesystem store")?;
+                trace.enter(WritePhase::Chmod);
                 // Lock the blob down as read-only before publishing it, as
                 // `emplace_file` does, but through the open file: setting
                 // permissions by path would take another open-file permit.
@@ -2224,11 +4712,33 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
                 trace!(?temp_file, "Dropping file to finalize_temp_file");
                 drop(temp_file);
 
+                trace.enter(WritePhase::Publish);
                 publish_file(&store.evicting_map, store.rename_fn, final_key, entry).await
             }
             .await;
             drop(permit);
-            published?.run().await;
+            // Published (now counted by the map) or failed.
+            drop(reservation);
+            let published = match published {
+                Ok(published) => published,
+                Err(err) => {
+                    trace.end(format!("failed: {err:?}"));
+                    return Err(err);
+                }
+            };
+            let outcome = match &published {
+                AfterPublication::Inserted(_) => {
+                    trace.inserted();
+                    "inserted"
+                }
+                AfterPublication::Superseded(_) => "superseded by a newer generation",
+            };
+            // The write's retirement phase now only queues: the diagnostic
+            // records how many units it handed to the store's drain.
+            trace.enter(WritePhase::Retire);
+            let queued = published.defer(&store.retirement);
+            trace.retirement_stage("queued", queued);
+            trace.end(outcome.to_owned());
             Ok(())
         })
         .await
@@ -2237,6 +4747,7 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
 
     async fn emplace_file(&self, key: StoreKey<'static>, entry: Arc<Fe>) -> Result<(), Error> {
         let evicting_map = self.evicting_map.clone();
+        let retirement = self.retirement.clone();
         let rename_fn = self.rename_fn;
 
         // We need to guarantee that this will get to the end even if the parent future is dropped.
@@ -2280,8 +4791,7 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
 
             publish_file(&evicting_map, rename_fn, key, entry)
                 .await?
-                .run()
-                .await;
+                .defer(&retirement);
             Ok(())
         })
         .await
@@ -2352,6 +4862,29 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
         self.evicting_map.clone()
     }
 
+    /// Takes this store's retirement admission (see
+    /// [`SharedContext::retire_blocking`]) until the permit is dropped, so a
+    /// test can stand in for a slow earlier retirement without making one.
+    pub async fn hold_retirement_admission_for_test(&self) -> tokio::sync::OwnedSemaphorePermit {
+        self.shared_context
+            .retirement
+            .clone()
+            .acquire_owned()
+            .await
+            .expect("retirement admission is never closed")
+    }
+
+    /// Callers holding or queued for `digest`'s executable-variant lease, so a
+    /// test can tell when a caller is waiting behind another.
+    #[cfg(unix)]
+    pub fn executable_variant_lease_claims_for_test(&self, digest: &DigestInfo) -> usize {
+        self.executable_locks
+            .lock()
+            .expect("executable_locks poisoned")
+            .get(digest)
+            .map_or(0, |lock| Arc::strong_count(lock) - 1)
+    }
+
     /// Returns the number of device-wide durability barriers issued by this
     /// store's macOS flush coalescer. Exposed so the integration test can pin
     /// the batching behavior rather than only checking data correctness.
@@ -2360,6 +4893,87 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
         self.flush_coalescer
             .as_ref()
             .map(|coalescer| coalescer.full_flush_count.load(Ordering::Relaxed))
+    }
+
+    async fn update_traced(
+        self: Pin<&Self>,
+        key: StoreKey<'_>,
+        mut reader: DropCloserReadHalf,
+        upload_size: UploadSizeInfo,
+        trace: &Arc<WriteTrace>,
+    ) -> Result<u64, Error> {
+        let temp_key = make_temp_key(&key);
+
+        // There's a possibility of deadlock here where we take all of the
+        // file semaphores with make_and_open_file and the semaphores for
+        // whatever is populating reader is exhasted on the threads that
+        // have the FileSlots and not on those which can't.  To work around
+        // this we don't take the FileSlot until there's something on the
+        // reader available to know that the populator is active.
+        reader.peek().await?;
+
+        // Reserve before the temp file takes an open-file permit (see
+        // `RetirementQueue::reserve`). A write of unknown size reserves
+        // nothing: its size is known only once it has been written.
+        let reservation = match upload_size {
+            UploadSizeInfo::ExactSize(size) => Some(self.retirement.reserve(size).await),
+            UploadSizeInfo::MaxSize(_) => None,
+        };
+
+        trace.enter(WritePhase::CreateTemp);
+        let (entry, temp_file, temp_full_path) = self.make_temp_file(temp_key).await?;
+
+        self.update_file(
+            entry,
+            temp_file,
+            key.into_owned(),
+            reader,
+            upload_size,
+            reservation,
+            trace,
+        )
+        .await
+        .err_tip(|| {
+            format!(
+                "While processing with temp file {}",
+                temp_full_path.display()
+            )
+        })
+    }
+
+    async fn update_oneshot_traced(
+        self: Pin<&Self>,
+        key: StoreKey<'_>,
+        data: Bytes,
+        trace: &Arc<WriteTrace>,
+    ) -> Result<(), Error> {
+        let temp_key = make_temp_key(&key);
+        // Reserve before the temp file takes an open-file permit.
+        let reservation = self.retirement.reserve(data.len() as u64).await;
+        let (entry, mut temp_file, temp_full_path) = self
+            .make_temp_file(temp_key)
+            .await
+            .err_tip(|| "Failed to create temp file in filesystem store update_oneshot")?;
+
+        trace.enter(WritePhase::Write);
+        // Write directly without channel overhead
+        if !data.is_empty() {
+            temp_file
+                .write_all(&data)
+                .await
+                .err_tip(|| format!("Failed to write data to {}", temp_full_path.display()))?;
+        }
+
+        self.finalize_temp_file(
+            entry,
+            temp_file,
+            data.len() as u64,
+            key.into_owned(),
+            Some(reservation),
+            trace,
+        )
+        .await
+        .err_tip(|| "In filesystem store update_oneshot")
     }
 
     // Separated out so tests can use this
@@ -2403,9 +5017,24 @@ impl<Fe: FileEntry> StoreDriver for FilesystemStore<Fe> {
             .iter()
             .map(|sk| sk.borrow().into_owned())
             .collect::<Vec<_>>();
+        // A `has` promotes the entries it finds in the in-memory order. Write
+        // their files' disk access times too, which the startup scan orders
+        // by, at most once per file per `FILESYSTEM_ATIME_TOUCH_INTERVAL`, so
+        // the order survives a restart. A `has` from a client and one from a
+        // worker's fast-tier touch are treated alike, as the in-memory order
+        // treats them alike.
+        let now_seconds = unix_seconds(SystemTime::now());
+        let mut atime_due = Vec::new();
         self.evicting_map
-            .sizes_for_keys(own_keys.iter(), results, false /* peek */)
+            .sizes_for_keys_visiting(own_keys.iter(), results, false /* peek */, |entry| {
+                if entry.atime_touch_record().claim(now_seconds) {
+                    atime_due.push(Arc::downgrade(entry));
+                }
+            })
             .await;
+        if !atime_due.is_empty() {
+            self.atime_writer.offer(atime_due);
+        }
         // We need to do a special pass to ensure our zero files exist.
         // If our results failed and the result was a zero file, we need to
         // create the file by spec.
@@ -2441,26 +5070,11 @@ impl<Fe: FileEntry> StoreDriver for FilesystemStore<Fe> {
             return Ok(0);
         }
 
-        let temp_key = make_temp_key(&key);
-
-        // There's a possibility of deadlock here where we take all of the
-        // file semaphores with make_and_open_file and the semaphores for
-        // whatever is populating reader is exhasted on the threads that
-        // have the FileSlots and not on those which can't.  To work around
-        // this we don't take the FileSlot until there's something on the
-        // reader available to know that the populator is active.
-        reader.peek().await?;
-
-        let (entry, temp_file, temp_full_path) = self.make_temp_file(temp_key).await?;
-
-        self.update_file(entry, temp_file, key.into_owned(), reader, upload_size)
-            .await
-            .err_tip(|| {
-                format!(
-                    "While processing with temp file {}",
-                    temp_full_path.display()
-                )
-            })
+        let trace = WriteTrace::start(&key, WritePhase::AwaitData);
+        let caller = CallerWaiting(Some(trace.clone()));
+        let result = self.update_traced(key, reader, upload_size, &trace).await;
+        caller.returned(&result);
+        result
     }
 
     fn optimized_for(&self, optimization: StoreOptimizations) -> bool {
@@ -2476,23 +5090,11 @@ impl<Fe: FileEntry> StoreDriver for FilesystemStore<Fe> {
             return Ok(());
         }
 
-        let temp_key = make_temp_key(&key);
-        let (entry, mut temp_file, temp_full_path) = self
-            .make_temp_file(temp_key)
-            .await
-            .err_tip(|| "Failed to create temp file in filesystem store update_oneshot")?;
-
-        // Write directly without channel overhead
-        if !data.is_empty() {
-            temp_file
-                .write_all(&data)
-                .await
-                .err_tip(|| format!("Failed to write data to {}", temp_full_path.display()))?;
-        }
-
-        self.finalize_temp_file(entry, temp_file, data.len() as u64, key.into_owned())
-            .await
-            .err_tip(|| "In filesystem store update_oneshot")
+        let trace = WriteTrace::start(&key, WritePhase::CreateTemp);
+        let caller = CallerWaiting(Some(trace.clone()));
+        let result = self.update_oneshot_traced(key, data, &trace).await;
+        caller.returned(&result);
+        result
     }
 
     async fn update_with_whole_file(
@@ -2771,5 +5373,359 @@ mod executable_variant_lease_tests {
             drop(last);
             assert!(locks.lock().unwrap().is_empty(), "every lease retired");
         });
+    }
+}
+
+#[cfg(test)]
+mod retirement_admission_tests {
+    use core::time::Duration;
+    use std::sync::Arc;
+
+    use nativelink_error::Error;
+    use nativelink_macro::nativelink_test;
+    use nativelink_util::background_spawn;
+    use tokio::sync::oneshot;
+
+    use super::SharedContext;
+
+    /// A retirement operation that has started keeps the store's admission
+    /// after its caller is cancelled, until the operation itself returns, so
+    /// a cancelled caller never lets a second operation run alongside it.
+    /// Adapted from the independent review's probe (`t_d05da3eb`, run7610).
+    #[nativelink_test]
+    async fn started_retirement_keeps_admission_after_caller_abort() -> Result<(), Error> {
+        let ctx = Arc::new(SharedContext::new(String::new(), String::new()));
+        let (entered_tx, entered_rx) = oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let first = background_spawn!("first_retirement", {
+            let ctx = ctx.clone();
+            async move {
+                ctx.retire_blocking(super::RetirementKind::Rename, move || {
+                    entered_tx.send(()).unwrap();
+                    release_rx.recv().unwrap();
+                })
+                .await
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(5), entered_rx)
+            .await
+            .expect("the first operation never started")
+            .unwrap();
+        first.abort();
+        assert!(first.await.unwrap_err().is_cancelled());
+        assert_eq!(
+            ctx.retirement.available_permits(),
+            0,
+            "the started operation keeps admission"
+        );
+
+        let (second_tx, mut second_rx) = oneshot::channel();
+        let second = background_spawn!("second_retirement", {
+            let ctx = ctx.clone();
+            async move {
+                ctx.retire_blocking(super::RetirementKind::Rename, move || {
+                    second_tx.send(()).unwrap();
+                })
+                .await
+            }
+        });
+        for _ in 0..32 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            matches!(
+                second_rx.try_recv(),
+                Err(oneshot::error::TryRecvError::Empty)
+            ),
+            "a second operation ran while the first was still running"
+        );
+        release_tx.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), second_rx)
+            .await
+            .expect("the second operation never ran")
+            .unwrap();
+        second.await.unwrap()?;
+        assert_eq!(ctx.retirement.available_permits(), 1);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod write_trace_tests {
+    use std::borrow::Cow;
+
+    use nativelink_error::{Error, make_err};
+    use nativelink_util::store_trait::StoreKey;
+
+    use super::{CallerWaiting, WritePhase, WriteTrace};
+
+    fn trace_in(phase: WritePhase) -> (std::sync::Arc<WriteTrace>, CallerWaiting) {
+        let trace = WriteTrace::start(&StoreKey::Str(Cow::Borrowed("key")), WritePhase::CreateTemp);
+        trace.enter(phase);
+        let caller = CallerWaiting(Some(trace.clone()));
+        (trace, caller)
+    }
+
+    #[test]
+    fn retirement_stage_is_scoped_to_each_write_and_survives_caller_drop() {
+        let (first, caller) = trace_in(WritePhase::Retire);
+        let (second, second_caller) = trace_in(WritePhase::Retire);
+        first.retirement_stage("callbacks", 4);
+        second.retirement_stage("unrefs", 7);
+        drop(caller);
+        assert_eq!(
+            first
+                .state
+                .lock()
+                .retirement_stage
+                .map(|(stage, count, _)| (stage, count)),
+            Some(("callbacks", 4))
+        );
+        assert_eq!(
+            second
+                .state
+                .lock()
+                .retirement_stage
+                .map(|(stage, count, _)| (stage, count)),
+            Some(("unrefs", 7))
+        );
+        assert_ne!(first.id, second.id);
+        drop(second_caller);
+    }
+
+    #[nativelink_macro::nativelink_test]
+    async fn scoped_retirement_reports_admission_while_permit_is_held() {
+        use core::task::Poll;
+
+        use futures::poll;
+        let ctx = std::sync::Arc::new(super::SharedContext::new(String::new(), String::new()));
+        let permit = ctx.retirement.clone().acquire_owned().await.unwrap();
+        let (trace, caller) = trace_in(WritePhase::Retire);
+        trace.retirement_stage("callbacks", 3);
+        let future = super::RETIRE_TRACE.scope(
+            trace.clone(),
+            ctx.retire_blocking(super::RetirementKind::Rename, || ()),
+        );
+        tokio::pin!(future);
+        assert!(matches!(poll!(&mut future), Poll::Pending));
+        assert_eq!(
+            trace
+                .state
+                .lock()
+                .retirement_stage
+                .map(|(stage, count, _)| (stage, count)),
+            Some(("rename_admission", 3))
+        );
+        drop(caller);
+        drop(permit);
+        tokio::time::timeout(std::time::Duration::from_secs(5), future)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    #[nativelink_macro::nativelink_test]
+    async fn concurrent_scopes_keep_operation_and_admission_attributed() {
+        use std::time::Duration;
+        let ctx = std::sync::Arc::new(super::SharedContext::new(String::new(), String::new()));
+        let (first, first_caller) = trace_in(WritePhase::Retire);
+        let (second, second_caller) = trace_in(WritePhase::Retire);
+        first.retirement_stage("callbacks", 3);
+        second.retirement_stage("unrefs", 7);
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let first_task = tokio::spawn(super::RETIRE_TRACE.scope(first.clone(), {
+            let ctx = ctx.clone();
+            async move {
+                ctx.retire_blocking(super::RetirementKind::Rename, move || {
+                    entered_tx.send(()).unwrap();
+                    release_rx.recv().unwrap();
+                })
+                .await
+                .unwrap();
+            }
+        }));
+        tokio::time::timeout(Duration::from_secs(5), entered_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        let second_task = tokio::spawn(super::RETIRE_TRACE.scope(second.clone(), {
+            let ctx = ctx.clone();
+            async move {
+                ctx.retire_blocking(super::RetirementKind::Variant, || ())
+                    .await
+                    .unwrap();
+            }
+        }));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if second.state.lock().retirement_stage.map(|s| s.0) == Some("variant_admission") {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_ne!(first.id, second.id);
+        assert_eq!(
+            first.state.lock().retirement_stage.map(|(s, n, _)| (s, n)),
+            Some(("rename_operation", 3))
+        );
+        assert_eq!(
+            second.state.lock().retirement_stage.map(|(s, n, _)| (s, n)),
+            Some(("variant_admission", 7))
+        );
+        drop(first_caller);
+        drop(second_caller);
+        release_tx.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), first_task)
+            .await
+            .unwrap()
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), second_task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            first.state.lock().retirement_stage.map(|(s, _, _)| s),
+            Some("rename_completion_handoff")
+        );
+        assert_eq!(
+            second.state.lock().retirement_stage.map(|(s, _, _)| s),
+            Some("variant_completion_handoff")
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "needs its own current-thread runtime with exactly one blocking thread, which tokio's spawn_blocking occupies"
+    )]
+    fn queued_retirement_reports_queue_until_blocking_worker_is_available() {
+        use std::time::Duration;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+            let blocker = tokio::task::spawn_blocking(move || {
+                entered_tx.send(()).unwrap();
+                let _ = release_rx.recv_timeout(Duration::from_secs(5));
+            });
+            tokio::time::timeout(Duration::from_secs(5), entered_rx)
+                .await
+                .unwrap()
+                .unwrap();
+            let ctx = std::sync::Arc::new(super::SharedContext::new(String::new(), String::new()));
+            let (trace, caller) = trace_in(WritePhase::Retire);
+            trace.retirement_stage("unrefs", 2);
+            let future = super::RETIRE_TRACE.scope(
+                trace.clone(),
+                ctx.retire_blocking(super::RetirementKind::Rename, || ()),
+            );
+            tokio::pin!(future);
+            assert!(matches!(
+                futures::poll!(&mut future),
+                core::task::Poll::Pending
+            ));
+            assert_eq!(
+                trace.state.lock().retirement_stage.map(|(s, n, _)| (s, n)),
+                Some(("rename_queue", 2))
+            );
+            drop(caller);
+            release_tx.send(()).unwrap();
+            tokio::time::timeout(Duration::from_secs(5), future)
+                .await
+                .unwrap()
+                .unwrap();
+            blocker.await.unwrap();
+            assert_eq!(
+                trace.state.lock().retirement_stage.map(|(s, _, _)| s),
+                Some("rename_completion_handoff")
+            );
+        });
+    }
+
+    fn check_failure() -> Error {
+        make_err!(nativelink_error::Code::Internal, "check failed")
+    }
+
+    /// Either order reports a failed duplicate check as this same outcome.
+    fn check_failure_outcome() -> String {
+        format!("duplicate check failed: {:?}", check_failure())
+    }
+
+    fn end_of(trace: &WriteTrace) -> (WritePhase, Option<String>) {
+        let state = trace.state.lock();
+        (state.phase, state.outcome.clone())
+    }
+
+    /// The duplicate check answers, then the caller goes before taking the
+    /// answer up: the caller's going ends the write.
+    #[test]
+    fn caller_gone_after_the_duplicate_check_answered_ends_the_write() {
+        for (answer, outcome) in [
+            (
+                Ok(false),
+                "not inserted: its caller stopped waiting in duplicate_checked".to_owned(),
+            ),
+            (Ok(true), "duplicate of the stored file".to_owned()),
+            (Err(check_failure()), check_failure_outcome()),
+        ] {
+            let (trace, caller) = trace_in(WritePhase::DuplicateCheck);
+            trace.duplicate_checked(&answer);
+            assert_eq!(
+                end_of(&trace).1,
+                None,
+                "the caller may still take the answer up"
+            );
+            drop(caller);
+            assert_eq!(end_of(&trace), (WritePhase::Ended, Some(outcome)));
+        }
+    }
+
+    /// The caller goes while the duplicate check runs: the check's answer
+    /// ends the write.
+    #[test]
+    fn duplicate_check_answering_after_the_caller_went_ends_the_write() {
+        for (answer, outcome) in [
+            (
+                Ok(false),
+                "not inserted: no caller took up the duplicate check".to_owned(),
+            ),
+            (Ok(true), "duplicate of the stored file".to_owned()),
+            (Err(check_failure()), check_failure_outcome()),
+        ] {
+            let (trace, caller) = trace_in(WritePhase::DuplicateCheck);
+            drop(caller);
+            assert_eq!(
+                end_of(&trace),
+                (WritePhase::DuplicateCheck, None),
+                "the check goes on without the caller"
+            );
+            trace.duplicate_checked(&answer);
+            assert_eq!(end_of(&trace), (WritePhase::Ended, Some(outcome)));
+        }
+    }
+
+    /// A caller that took its result is not gone, and a detached stage does
+    /// not end with the caller.
+    #[test]
+    fn returned_caller_is_not_gone_and_detached_stages_outlive_the_caller() {
+        let (trace, caller) = trace_in(WritePhase::Publish);
+        caller.returned(&Ok::<(), Error>(()));
+        assert!(!trace.state.lock().caller_gone);
+        let (trace, caller) = trace_in(WritePhase::Retire);
+        drop(caller);
+        assert_eq!(end_of(&trace), (WritePhase::Retire, None));
+        trace.end("inserted".to_owned());
+        assert_eq!(
+            end_of(&trace),
+            (WritePhase::Ended, Some("inserted".to_owned()))
+        );
     }
 }

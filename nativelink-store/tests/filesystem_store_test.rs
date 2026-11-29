@@ -14,7 +14,7 @@
 
 use core::fmt::{Debug, Formatter};
 use core::marker::PhantomData;
-use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use core::time::Duration;
 use std::borrow::Cow;
 use std::ffi::{OsStr, OsString};
@@ -30,10 +30,12 @@ use futures::{Future, FutureExt, poll};
 use nativelink_config::stores::{EvictionPolicy, FilesystemSpec};
 use nativelink_error::{Code, Error, ErrorContext, ResultExt, make_err};
 use nativelink_macro::nativelink_test;
+use nativelink_store::constants::ATIME_TOUCH_QUEUE_CAPACITY;
 use nativelink_store::filesystem_store::{
-    DIGEST_FOLDER_V1, DIGEST_FOLDER_V2, EncodedFilePath, FileEntry, FileEntryImpl, FileType,
-    FilesystemStore, Generation, STR_FOLDER_V1, STR_FOLDER_V2, check_duplicate_files,
-    key_and_generation_from_file_v2, make_temp_key,
+    AtimeTouchRecord, BlockingRetirementPeak, DIGEST_FOLDER_V1, DIGEST_FOLDER_V2, EncodedFilePath,
+    FileEntry, FileEntryImpl, FileType, FilesystemStore, Generation, STR_FOLDER_V1, STR_FOLDER_V2,
+    check_duplicate_files, key_and_generation_from_file_v2, make_temp_key,
+    seconds_since_anchor_for_atime,
 };
 use nativelink_util::buf_channel::make_buf_channel_pair;
 use nativelink_util::common::{DigestInfo, fs, make_temp_path};
@@ -144,6 +146,23 @@ impl<Hooks: FileEntryHooks + 'static + Sync + Send> FileEntry for TestFileEntry<
 
     fn get_encoded_file_path(&self) -> &RwLock<EncodedFilePath> {
         self.inner.as_ref().unwrap().get_encoded_file_path()
+    }
+
+    fn atime_touch_record(&self) -> &AtimeTouchRecord {
+        self.inner.as_ref().unwrap().atime_touch_record()
+    }
+
+    async fn try_unref(&self) -> bool {
+        // Like `FileEntryImpl`: give up at once while a reader holds the
+        // path, before running the hooks, so a hooked unref runs once. (A
+        // reader taking the lock between this check and the inner attempt
+        // makes the hooks run again in the detached unref.)
+        if self.get_encoded_file_path().try_write().is_none() {
+            return false;
+        }
+        Hooks::on_unref(self);
+        Hooks::on_unref_async(self).await;
+        self.inner.as_ref().unwrap().try_unref().await
     }
 
     fn generation(&self) -> Generation {
@@ -483,6 +502,10 @@ async fn temp_files_get_deleted_on_replace_test() -> Result<(), Error> {
 
     // Replace content.
     store.update_oneshot(digest1, VALUE2.into()).await?;
+    // The replaced generation is retired by the store's retirement drain,
+    // after the write has returned; looking before it settles raced it (this
+    // test failed three runs in six on the unchanged code).
+    store.retirement_settled_for_test().await;
 
     {
         // Replacing the content publishes a new generation, so re-discover it.
@@ -571,8 +594,8 @@ async fn file_continues_to_stream_on_content_replace_test() -> Result<(), Error>
     // Replace content.
     store.update_oneshot(digest1, VALUE2.into()).await?;
 
-    // Ensure we let any background tasks finish.
-    tokio::task::yield_now().await;
+    // The write queued the replaced entry's retirement; wait for it.
+    store.retirement_settled_for_test().await;
 
     {
         // Now ensure we only have 1 file in our temp path - we know it is a digest.
@@ -672,8 +695,8 @@ async fn file_gets_cleans_up_on_cache_eviction() -> Result<(), Error> {
     // Insert new content. This will evict the old item.
     store.update_oneshot(digest2, VALUE2.into()).await?;
 
-    // Ensure we let any background tasks finish.
-    tokio::task::yield_now().await;
+    // The write queued the evicted entry's retirement; wait for it.
+    store.retirement_settled_for_test().await;
 
     {
         // Now ensure we only have 1 file in our temp path - we know it is a digest.
@@ -803,6 +826,8 @@ async fn eviction_on_insert_calls_unref_once() -> Result<(), Error> {
         .update_oneshot(small_digest.borrow(), SMALL_VALUE.into())
         .await?;
     store.update_oneshot(big_digest, BIG_VALUE.into()).await?;
+    // The write queued the evicted entry's retirement; wait for it.
+    store.retirement_settled_for_test().await;
 
     {
         // Our first digest should have been unrefed exactly once.
@@ -2396,6 +2421,10 @@ async fn evicting_digest_deletes_its_executable_variant() -> Result<(), Error> {
     // max_count: 1 means inserting a second digest evicts the first from the
     // primary evicting_map, which must also delete digest1's `.exec` sibling.
     store.update_oneshot(digest2, VALUE2.into()).await?;
+    // The eviction's cleanup runs on the store's retirement drain, after the
+    // write has returned; checking before it settles raced it (this test
+    // failed two runs in three on the unchanged code).
+    store.retirement_settled_for_test().await;
 
     let err = fs::metadata(&variant_path)
         .await
@@ -2493,6 +2522,484 @@ async fn orphaned_executable_variant_is_a_miss() -> Result<(), Error> {
         .unwrap()
         .expect_err("an orphaned variant must not be handed out");
     assert_eq!(err.code, Code::NotFound, "{err:?}");
+    Ok(())
+}
+
+/// Waits until `store`'s map has no entries: a removal has taken its entry
+/// out, and its callbacks may still be waiting.
+#[cfg(target_family = "unix")]
+async fn wait_until_map_empty(store: &FilesystemStore<FileEntryImpl>) -> Result<(), Error> {
+    let evicting_map = store.get_evicting_map();
+    tokio::time::timeout(TASK_JOIN_LIMIT, async {
+        while evicting_map.len_for_test() != 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .map_err(|_| {
+        make_err!(
+            Code::DeadlineExceeded,
+            "the removal never took its entry out"
+        )
+    })
+}
+
+/// Starts removing `digest`'s only generation while an earlier retirement
+/// holds the store's retirement admission, and returns once the entry is out
+/// of the map: its executable-variant cleanup is now waiting for admission.
+#[cfg(target_family = "unix")]
+async fn start_delayed_removal(
+    store: &Arc<FilesystemStore<FileEntryImpl>>,
+    digest: DigestInfo,
+) -> Result<
+    (
+        tokio::sync::OwnedSemaphorePermit,
+        tokio::task::JoinHandle<bool>,
+    ),
+    Error,
+> {
+    let admission = store.hold_retirement_admission_for_test().await;
+    let removal = background_spawn!("delayed_removal", {
+        let evicting_map = store.get_evicting_map();
+        async move { evicting_map.remove(&StoreKey::Digest(digest)).await }
+    });
+    wait_until_map_empty(store).await?;
+    assert!(
+        !removal.is_finished(),
+        "the removal's cleanup must be waiting"
+    );
+    Ok((admission, removal))
+}
+
+/// Hardlinks `variant` the way a worker materializes an executable input, and
+/// checks the link's bytes and mode.
+#[cfg(target_family = "unix")]
+async fn hardlink_executable_input(variant: &OsStr, input: &str) -> Result<(), Error> {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::hard_link(variant, input).err_tip(|| "Hardlinking the executable variant")?;
+    assert_eq!(
+        read_file_contents(OsStr::new(input)).await?,
+        VALUE1.as_bytes()
+    );
+    let mode = std::fs::metadata(input)?.permissions().mode();
+    assert_eq!(mode & 0o777, 0o555, "executable input must be 0o555");
+    Ok(())
+}
+
+/// A removal's variant cleanup can wait for retirement admission long after
+/// its entry left the map. Meanwhile a worker may lease the digest, upload it
+/// again and resolve its executable variant (creating one, or finding one the
+/// old generation left). The old cleanup must not delete the variant the
+/// resident, leased generation's worker is about to hardlink.
+#[cfg(target_family = "unix")]
+async fn check_delayed_old_removal_keeps_new_generations_variant(
+    old_generation_had_variant: bool,
+) -> Result<(), Error> {
+    let content_path = make_temp_path("content_path");
+    let store = FilesystemStore::<FileEntryImpl>::new(&FilesystemSpec {
+        content_path: content_path.clone(),
+        temp_path: make_temp_path("temp_path"),
+        ..Default::default()
+    })
+    .await?;
+    let digest = DigestInfo::try_new(HASH1, VALUE1.len())?;
+    store.update_oneshot(digest, VALUE1.into()).await?;
+    if old_generation_had_variant {
+        store.get_executable_hardlink_source(&digest).await?;
+    }
+    let (admission, removal) = start_delayed_removal(&store, digest).await?;
+
+    store.lease_digest(&digest);
+    store.update_oneshot(digest, VALUE1.into()).await?;
+    let resolve = background_spawn!("resolve_new_generations_variant", {
+        let store = store.clone();
+        async move { store.get_executable_hardlink_source(&digest).await }
+    });
+    // Admit the old cleanup only once the worker has resolved its variant, or
+    // is queued for the variant lease behind someone holding it (the old
+    // cleanup is the only other claimant).
+    tokio::time::timeout(TASK_JOIN_LIMIT, async {
+        while !resolve.is_finished() && store.executable_variant_lease_claims_for_test(&digest) < 2
+        {
+            sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("the worker neither resolved its variant nor queued for it");
+    drop(admission);
+    assert!(join_bounded(removal).await);
+    let variant = join_bounded(resolve).await?;
+
+    assert!(
+        store
+            .get_evicting_map()
+            .is_resident(&StoreKey::Digest(digest)),
+        "the new, leased generation stays resident"
+    );
+    hardlink_executable_input(&variant, &format!("{content_path}-input")).await?;
+    store.release_digests(&[digest]).await;
+    Ok(())
+}
+
+#[cfg(target_family = "unix")]
+#[nativelink_test]
+async fn delayed_old_removal_keeps_variant_created_for_new_generation() -> Result<(), Error> {
+    check_delayed_old_removal_keeps_new_generations_variant(false).await
+}
+
+#[cfg(target_family = "unix")]
+#[nativelink_test]
+async fn delayed_old_removal_keeps_variant_reused_by_new_generation() -> Result<(), Error> {
+    check_delayed_old_removal_keeps_new_generations_variant(true).await
+}
+
+/// A variant whose digest is not resident again when its delayed cleanup is
+/// admitted is still deleted.
+#[cfg(target_family = "unix")]
+#[nativelink_test]
+async fn delayed_removal_deletes_variant_of_digest_not_resident() -> Result<(), Error> {
+    let content_path = make_temp_path("content_path");
+    let store = FilesystemStore::<FileEntryImpl>::new(&FilesystemSpec {
+        content_path: content_path.clone(),
+        temp_path: make_temp_path("temp_path"),
+        ..Default::default()
+    })
+    .await?;
+    let digest = DigestInfo::try_new(HASH1, VALUE1.len())?;
+    store.update_oneshot(digest, VALUE1.into()).await?;
+    let variant = store.get_executable_hardlink_source(&digest).await?;
+    let (admission, removal) = start_delayed_removal(&store, digest).await?;
+    drop(admission);
+    assert!(join_bounded(removal).await);
+    assert!(
+        !Path::new(&variant).exists(),
+        "the variant of a digest no longer resident must be deleted"
+    );
+    assert_eq!(executable_dir_entries(&content_path)?, Vec::<String>::new());
+    Ok(())
+}
+
+/// Cancelling a removal while its variant cleanup waits for admission deletes
+/// nothing and leaves the digest's variant lease free: a later generation
+/// resolves the variant at once, and that generation's removal deletes it.
+#[cfg(target_family = "unix")]
+#[nativelink_test]
+async fn cancelled_delayed_removal_leaves_variant_lease_free() -> Result<(), Error> {
+    let content_path = make_temp_path("content_path");
+    let store = FilesystemStore::<FileEntryImpl>::new(&FilesystemSpec {
+        content_path: content_path.clone(),
+        temp_path: make_temp_path("temp_path"),
+        ..Default::default()
+    })
+    .await?;
+    let digest = DigestInfo::try_new(HASH1, VALUE1.len())?;
+    store.update_oneshot(digest, VALUE1.into()).await?;
+    let variant = store.get_executable_hardlink_source(&digest).await?;
+    let (admission, removal) = start_delayed_removal(&store, digest).await?;
+    removal.abort();
+    let cancelled = tokio::time::timeout(TASK_JOIN_LIMIT, removal)
+        .await
+        .expect("cancelled removal did not finish within TASK_JOIN_LIMIT");
+    assert!(cancelled.is_err_and(|e| e.is_cancelled()));
+    drop(admission);
+
+    store.update_oneshot(digest, VALUE1.into()).await?;
+    let resolved = tokio::time::timeout(
+        Duration::from_secs(2),
+        store.get_executable_hardlink_source(&digest),
+    )
+    .await
+    .expect("the cancelled cleanup must not leave the variant lease held")?;
+    assert_eq!(resolved, variant);
+    hardlink_executable_input(&resolved, &format!("{content_path}-input")).await?;
+
+    assert!(
+        store
+            .get_evicting_map()
+            .remove(&StoreKey::Digest(digest))
+            .await
+    );
+    assert!(!Path::new(&variant).exists());
+    Ok(())
+}
+
+/// A remove callback that holds the cleanup of every entry removed after
+/// `key` in the same removal: removals run their entries' callbacks one at a
+/// time, so while this waits, a later entry's executable-variant cleanup has
+/// not started and holds no variant lease.
+#[cfg(target_family = "unix")]
+#[derive(Debug)]
+struct CleanupGate {
+    key: DigestInfo,
+    entered: Arc<Semaphore>,
+    release: Arc<Semaphore>,
+}
+
+#[cfg(target_family = "unix")]
+impl RemoveItemCallback for CleanupGate {
+    fn callback<'a>(
+        &'a self,
+        store_key: StoreKey<'a>,
+    ) -> core::pin::Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+        Box::pin(async move {
+            if store_key != StoreKey::Digest(self.key) {
+                return;
+            }
+            self.entered.add_permits(1);
+            drop(self.release.acquire().await);
+        })
+    }
+}
+
+/// Which source a worker's executable lookup goes through.
+#[cfg(target_family = "unix")]
+#[derive(Clone, Copy, Debug)]
+enum ExecutableLookup {
+    /// [`FilesystemStore::get_executable_hardlink_sources`], the worker's
+    /// batched input-tree path.
+    Batch,
+    /// [`FilesystemStore::get_executable_hardlink_source`].
+    Single,
+}
+
+#[cfg(target_family = "unix")]
+async fn lookup_executable(
+    store: &FilesystemStore<FileEntryImpl>,
+    lookup: ExecutableLookup,
+    digest: DigestInfo,
+) -> Result<OsString, Error> {
+    match lookup {
+        ExecutableLookup::Batch => store
+            .get_executable_hardlink_sources(&[digest])
+            .await
+            .pop()
+            .expect("one result per digest"),
+        ExecutableLookup::Single => store.get_executable_hardlink_source(&digest).await,
+    }
+}
+
+/// Resolves `digest`'s executable source the way the worker's
+/// `resolve_exec_files` does: a failed lookup means the blob is not resident,
+/// so the worker populates the fast store (here, uploads it again) and
+/// resolves once more. Returns the source and whether the first lookup
+/// already accepted it.
+#[cfg(target_family = "unix")]
+async fn resolve_executable_like_worker(
+    store: &FilesystemStore<FileEntryImpl>,
+    lookup: ExecutableLookup,
+    digest: DigestInfo,
+    value: &'static str,
+) -> Result<(OsString, bool), Error> {
+    if let Ok(source) = lookup_executable(store, lookup, digest).await {
+        return Ok((source, true));
+    }
+    store.update_oneshot(digest, value.into()).await?;
+    let source = store
+        .get_executable_hardlink_source(&digest)
+        .await
+        .err_tip(|| "Resolving executable variant after populating")?;
+    Ok((source, false))
+}
+
+/// Where the digest's primary entry stands when the worker resolves its
+/// executable source, after the digest's old removal has taken the entry out
+/// but before that removal's variant cleanup has started.
+#[cfg(target_family = "unix")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PrimaryAtLookup {
+    /// The worker's lease reserves the digest, but nothing put it back.
+    ReservedAbsent,
+    /// The worker leased the digest and uploaded it again.
+    Reinserted,
+}
+
+/// An eviction takes `digest`'s entry out of the map, but its
+/// executable-variant cleanup waits, before taking the variant lease, behind
+/// an earlier entry's cleanup. A worker then leases the digest, resolves its
+/// executable source and only later hardlinks it, after the old cleanup has
+/// run. The hardlink must find the variant: a source the worker accepted is
+/// one the old cleanup leaves in place.
+#[cfg(target_family = "unix")]
+async fn check_old_cleanup_before_variant_lease(
+    lookup: ExecutableLookup,
+    primary: PrimaryAtLookup,
+) -> Result<(), Error> {
+    use std::os::unix::fs::PermissionsExt;
+
+    const EARLIER: &str = "earlier-01";
+    const EXECUTABLE: &str = "executable";
+    const NEWCOMER: &str = "newcomer-entry";
+    const EARLIER_HASH: &str = "0123456789abcdef000000000000000000030000000000000123456789abcdef";
+    const NEWCOMER_HASH: &str = "0123456789abcdef000000000000000000040000000000000123456789abcdef";
+
+    let content_path = make_temp_path("content_path");
+    // With one-byte blocks the map holds exactly the blob sizes. The earlier
+    // and executable entries fit together; the newcomer's insertion evicts
+    // the earlier entry and then the executable one, in that order, in one
+    // removal.
+    let max_bytes = EARLIER.len() + EXECUTABLE.len() + 1;
+    assert!(EXECUTABLE.len() + NEWCOMER.len() >= max_bytes);
+    assert!(NEWCOMER.len() < max_bytes);
+    let store = FilesystemStore::<FileEntryImpl>::new(&FilesystemSpec {
+        content_path: content_path.clone(),
+        temp_path: make_temp_path("temp_path"),
+        block_size: 1,
+        eviction_policy: Some(EvictionPolicy {
+            max_bytes,
+            ..Default::default()
+        }),
+        ..Default::default()
+    })
+    .await?;
+    let earlier = DigestInfo::try_new(EARLIER_HASH, EARLIER.len())?;
+    let digest = DigestInfo::try_new(HASH1, EXECUTABLE.len())?;
+    let newcomer = DigestInfo::try_new(NEWCOMER_HASH, NEWCOMER.len())?;
+    let key = StoreKey::Digest(digest);
+
+    let entered = Arc::new(Semaphore::new(0));
+    let release = Arc::new(Semaphore::new(0));
+    store
+        .clone()
+        .register_remove_callback(Arc::new(CleanupGate {
+            key: earlier,
+            entered: entered.clone(),
+            release: release.clone(),
+        }))?;
+
+    store.update_oneshot(earlier, EARLIER.into()).await?;
+    store.update_oneshot(digest, EXECUTABLE.into()).await?;
+    let variant = store.get_executable_hardlink_source(&digest).await?;
+    assert!(Path::new(&variant).exists());
+
+    let eviction = background_spawn!("evicting_insertion", {
+        let store = store.clone();
+        async move { store.update_oneshot(newcomer, NEWCOMER.into()).await }
+    });
+    drop(
+        tokio::time::timeout(TASK_JOIN_LIMIT, entered.acquire())
+            .await
+            .expect("the eviction never reached the earlier entry's cleanup"),
+    );
+    assert!(!store.get_evicting_map().is_resident(&key));
+    assert_eq!(
+        store.executable_variant_lease_claims_for_test(&digest),
+        0,
+        "the old cleanup must not have taken the variant lease yet"
+    );
+    assert!(
+        Path::new(&variant).exists(),
+        "the old cleanup has deleted nothing yet"
+    );
+
+    store.lease_digest(&digest);
+    if primary == PrimaryAtLookup::Reinserted {
+        store.update_oneshot(digest, EXECUTABLE.into()).await?;
+    }
+    let (source, accepted_at_first_lookup) =
+        resolve_executable_like_worker(&store, lookup, digest, EXECUTABLE).await?;
+    assert_eq!(source, variant);
+    info!(
+        ?lookup,
+        ?primary,
+        accepted_at_first_lookup,
+        "resolved executable source before the old cleanup ran"
+    );
+
+    // The old cleanup now runs to completion before the worker hardlinks.
+    release.add_permits(1);
+    join_bounded(eviction).await?;
+
+    let input = format!("{content_path}-input");
+    let linked = fs::hard_link(&source, &input).await;
+    assert!(
+        linked.is_ok(),
+        "{lookup:?}/{primary:?}: the worker accepted {} at first lookup: \
+         {accepted_at_first_lookup}, but the old cleanup deleted it: {linked:?}",
+        Path::new(&source).display()
+    );
+    assert_eq!(
+        read_file_contents(OsStr::new(&input)).await?,
+        EXECUTABLE.as_bytes()
+    );
+    let mode = std::fs::metadata(&input)?.permissions().mode();
+    assert_eq!(mode & 0o777, 0o555, "executable input must be 0o555");
+    assert!(
+        store.get_evicting_map().is_resident(&key),
+        "the leased digest the worker linked from is resident"
+    );
+    store.release_digests(&[digest]).await;
+    Ok(())
+}
+
+#[cfg(target_family = "unix")]
+#[nativelink_test]
+async fn batch_lookup_of_reserved_absent_digest_survives_old_cleanup() -> Result<(), Error> {
+    check_old_cleanup_before_variant_lease(ExecutableLookup::Batch, PrimaryAtLookup::ReservedAbsent)
+        .await
+}
+
+#[cfg(target_family = "unix")]
+#[nativelink_test]
+async fn single_lookup_of_reserved_absent_digest_survives_old_cleanup() -> Result<(), Error> {
+    check_old_cleanup_before_variant_lease(
+        ExecutableLookup::Single,
+        PrimaryAtLookup::ReservedAbsent,
+    )
+    .await
+}
+
+#[cfg(target_family = "unix")]
+#[nativelink_test]
+async fn batch_lookup_of_reinserted_digest_survives_old_cleanup() -> Result<(), Error> {
+    check_old_cleanup_before_variant_lease(ExecutableLookup::Batch, PrimaryAtLookup::Reinserted)
+        .await
+}
+
+#[cfg(target_family = "unix")]
+#[nativelink_test]
+async fn single_lookup_of_reinserted_digest_survives_old_cleanup() -> Result<(), Error> {
+    check_old_cleanup_before_variant_lease(ExecutableLookup::Single, PrimaryAtLookup::Reinserted)
+        .await
+}
+
+/// Control for the tests above: when the old cleanup already holds the
+/// variant lease, a worker's lookup of the reserved but absent digest does not
+/// take the warm path. It populates the digest, and the cleanup, admitted
+/// afterwards, keeps the variant of the now-resident digest.
+#[cfg(target_family = "unix")]
+#[nativelink_test]
+async fn lookup_of_reserved_absent_digest_waits_for_cleanup_holding_variant_lease()
+-> Result<(), Error> {
+    let content_path = make_temp_path("content_path");
+    let store = FilesystemStore::<FileEntryImpl>::new(&FilesystemSpec {
+        content_path: content_path.clone(),
+        temp_path: make_temp_path("temp_path"),
+        ..Default::default()
+    })
+    .await?;
+    let digest = DigestInfo::try_new(HASH1, VALUE1.len())?;
+    store.update_oneshot(digest, VALUE1.into()).await?;
+    let variant = store.get_executable_hardlink_source(&digest).await?;
+    let (admission, removal) = start_delayed_removal(&store, digest).await?;
+    assert_eq!(store.executable_variant_lease_claims_for_test(&digest), 1);
+
+    store.lease_digest(&digest);
+    let first = store.get_executable_hardlink_sources(&[digest]).await;
+    assert!(
+        first[0].is_err(),
+        "a digest whose variant lease is held is not a warm hit: {first:?}"
+    );
+    store.update_oneshot(digest, VALUE1.into()).await?;
+    let resolve = background_spawn!("resolve_after_populate", {
+        let store = store.clone();
+        async move { store.get_executable_hardlink_source(&digest).await }
+    });
+    drop(admission);
+    assert!(join_bounded(removal).await);
+    let source = join_bounded(resolve).await?;
+    assert_eq!(source, variant);
+    hardlink_executable_input(&source, &format!("{content_path}-input")).await?;
+    store.release_digests(&[digest]).await;
     Ok(())
 }
 
@@ -3120,6 +3627,191 @@ async fn concurrent_upload_burst_round_trip_test() -> Result<(), Error> {
 ///
 /// This was mitigated by making file names unique using a generation counter.
 #[nativelink_test]
+async fn eviction_unref_blocked_in_the_drain_does_not_hold_the_writer() -> Result<(), Error> {
+    // Before the retirement drain, the writer retired what its insertion
+    // evicted and waited here; now it only queues that retirement.
+    static ENTERED: Semaphore = Semaphore::const_new(0);
+    static RELEASE: Semaphore = Semaphore::const_new(0);
+    struct Hooks;
+    impl FileEntryHooks for Hooks {
+        async fn on_unref_async<Fe: FileEntry>(entry: &Fe) {
+            if entry.len() == VALUE1.len() as u64 {
+                ENTERED.add_permits(1);
+                let permit = RELEASE.acquire().await.unwrap();
+                permit.forget();
+            }
+        }
+    }
+    let digest1 = DigestInfo::try_new(HASH1, VALUE1.len())?;
+    let other = "y".repeat(64);
+    let digest2 = DigestInfo::try_new(HASH2, other.len())?;
+    let store = Arc::new(
+        FilesystemStore::<TestFileEntry<Hooks>>::new(&FilesystemSpec {
+            content_path: make_temp_path("diagnostic-content"),
+            temp_path: make_temp_path("diagnostic-temp"),
+            eviction_policy: Some(EvictionPolicy {
+                max_count: 1,
+                ..Default::default()
+            }),
+            block_size: 1,
+            ..Default::default()
+        })
+        .await?,
+    );
+    store.update_oneshot(digest1, VALUE1.into()).await?;
+    let writer = store.clone();
+    let task = tokio::spawn(async move { writer.update_oneshot(digest2, other.into()).await });
+    tokio::time::timeout(Duration::from_secs(5), ENTERED.acquire())
+        .await
+        .unwrap()
+        .unwrap()
+        .forget();
+    tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .expect("the writer waited for the unref of the entry it evicted")
+        .unwrap()?;
+    assert_eq!(store.has(digest2).await?, Some(digest2.size_bytes()));
+    assert_eq!(store.has(digest1).await?, None);
+    assert!(store.retirement_accounting().draining);
+    RELEASE.add_permits(1);
+    tokio::time::timeout(Duration::from_secs(5), store.retirement_settled_for_test())
+        .await
+        .expect("the drain did not finish");
+    Ok(())
+}
+
+#[nativelink_test]
+async fn eviction_whose_entry_path_is_held_is_detached_from_the_drain() -> Result<(), Error> {
+    static ENTERED: Semaphore = Semaphore::const_new(0);
+    struct Hooks;
+    impl FileEntryHooks for Hooks {
+        async fn on_unref_async<Fe: FileEntry>(_entry: &Fe) {
+            ENTERED.add_permits(1);
+        }
+    }
+    let digest1 = DigestInfo::try_new(HASH1, VALUE1.len())?;
+    let other = "z".repeat(64);
+    let digest2 = DigestInfo::try_new(HASH2, other.len())?;
+    let store = Arc::new(
+        FilesystemStore::<TestFileEntry<Hooks>>::new(&FilesystemSpec {
+            content_path: make_temp_path("diagnostic-lock-content"),
+            temp_path: make_temp_path("diagnostic-lock-temp"),
+            eviction_policy: Some(EvictionPolicy {
+                max_count: 1,
+                ..Default::default()
+            }),
+            block_size: 1,
+            ..Default::default()
+        })
+        .await?,
+    );
+    store.update_oneshot(digest1, VALUE1.into()).await?;
+    let entry = store.get_file_entry_for_digest(&digest1).await?;
+    let held = entry.get_encoded_file_path().read().await;
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        store.update_oneshot(digest2, other.into()),
+    )
+    .await
+    .expect("the writer waited for a reader of the entry it evicted")?;
+    // The drain handed the held entry to a detached unref, which entered the
+    // unref and now waits for the reader.
+    tokio::time::timeout(Duration::from_secs(5), ENTERED.acquire())
+        .await
+        .unwrap()
+        .unwrap()
+        .forget();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let accounting = store.retirement_accounting();
+            if !accounting.draining && accounting.queued_units == 0 {
+                return accounting;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .map(|accounting| assert_eq!(accounting.detached_in_flight, 1, "{accounting:?}"))
+    .expect("the drain waited behind a reader");
+    drop(held);
+    tokio::time::timeout(Duration::from_secs(5), store.retirement_settled_for_test())
+        .await
+        .expect("the detached unref did not finish");
+    assert_eq!(store.retirement_accounting().detached_total, 1);
+    assert_eq!(store.has(digest2).await?, Some(digest2.size_bytes()));
+    Ok(())
+}
+
+#[nativelink_test]
+async fn concurrent_evicting_writes_return_while_their_retirements_wait() -> Result<(), Error> {
+    static ENTERED: Semaphore = Semaphore::const_new(0);
+    static RELEASE: Semaphore = Semaphore::const_new(0);
+    struct Hooks;
+    impl FileEntryHooks for Hooks {
+        async fn on_unref_async<Fe: FileEntry>(entry: &Fe) {
+            ENTERED.add_permits(1);
+            if entry.len() == 20 {
+                RELEASE.acquire().await.unwrap().forget();
+            }
+        }
+    }
+    let first = DigestInfo::try_new(HASH1, 10)?;
+    let second = DigestInfo::try_new(HASH2, 20)?;
+    let third = DigestInfo::try_new("a".repeat(64).as_str(), 30)?;
+    let fourth = DigestInfo::try_new("b".repeat(64).as_str(), 40)?;
+    let store = Arc::new(
+        FilesystemStore::<TestFileEntry<Hooks>>::new(&FilesystemSpec {
+            content_path: make_temp_path("diagnostic-concurrent-content"),
+            temp_path: make_temp_path("diagnostic-concurrent-temp"),
+            eviction_policy: Some(EvictionPolicy {
+                max_count: 2,
+                ..Default::default()
+            }),
+            block_size: 1,
+            ..Default::default()
+        })
+        .await?,
+    );
+    store.update_oneshot(first, "1".repeat(10).into()).await?;
+    store.update_oneshot(second, "2".repeat(20).into()).await?;
+    let entry = store.get_file_entry_for_digest(&first).await?;
+    // Fetching first makes it MRU: touch second to ensure first is evicted first.
+    store.get_file_entry_for_digest(&second).await?;
+    let held = entry.get_encoded_file_path().read().await;
+    // The first write evicts `first`, whose reader holds its path; the second
+    // evicts `second`, whose unref blocks in the drain. Neither write waits.
+    let writes = futures::future::try_join(
+        {
+            let store = store.clone();
+            async move { store.update_oneshot(third, "3".repeat(30).into()).await }
+        },
+        {
+            let store = store.clone();
+            async move { store.update_oneshot(fourth, "4".repeat(40).into()).await }
+        },
+    );
+    tokio::time::timeout(Duration::from_secs(5), writes)
+        .await
+        .expect("an evicting write waited for its retirement")?;
+    for _ in 0..2 {
+        tokio::time::timeout(Duration::from_secs(5), ENTERED.acquire())
+            .await
+            .unwrap()
+            .unwrap()
+            .forget();
+    }
+    assert_eq!(store.has(third).await?, Some(30));
+    assert_eq!(store.has(fourth).await?, Some(40));
+    drop(held);
+    RELEASE.add_permits(1);
+    tokio::time::timeout(Duration::from_secs(5), store.retirement_settled_for_test())
+        .await
+        .expect("retirement did not finish");
+    drop(entry);
+    Ok(())
+}
+
+#[nativelink_test]
 async fn stale_unref_must_not_delete_reuploaded_file() -> Result<(), Error> {
     static UNREF_GATE: Semaphore = Semaphore::const_new(0);
 
@@ -3513,6 +4205,9 @@ async fn startup_keeps_newest_generation_and_advances_counter() -> Result<(), Er
     );
     assert_eq!(list_file_names(&dir).await?, vec!["key-100"]);
     store.update_oneshot("key", VALUE1.into()).await?;
+    // `key-100` is retired by the store's retirement drain, after the write
+    // has returned.
+    store.retirement_settled_for_test().await;
     assert_eq!(list_file_names(&dir).await?, vec!["key-101"]);
     drop(store);
     wait_for_no_open_files().await?;
@@ -4141,5 +4836,1299 @@ async fn cancelled_upload_still_retires_stale_entry() -> Result<(), Error> {
         .await?;
     assert!(!content_file_exists(&content_path, &digest.into()).await?);
     assert_eq!(store.get_evicting_map().len_for_test(), 0);
+    Ok(())
+}
+
+/// An eviction retires its entries one at a time. Each `unref()` renames the
+/// entry's file into the temp directory, and the kernel performs one rename
+/// between two directories at a time per filesystem: unrefs run together (as
+/// they did) retire nothing faster, but each held a blocking-pool thread, so
+/// one eviction could take every thread from the process's other file work.
+#[nativelink_test]
+async fn eviction_unrefs_entries_one_at_a_time() -> Result<(), Error> {
+    const EVICTED_ENTRIES: u64 = 32;
+    static UNREFS_IN_PROGRESS: AtomicU64 = AtomicU64::new(0);
+    static PEAK_UNREFS_IN_PROGRESS: AtomicU64 = AtomicU64::new(0);
+    static UNREFS_FINISHED: AtomicU64 = AtomicU64::new(0);
+
+    struct LocalHooks {}
+    impl FileEntryHooks for LocalHooks {
+        async fn on_unref_async<Fe: FileEntry>(_entry: &Fe) {
+            let in_progress = UNREFS_IN_PROGRESS.fetch_add(1, Ordering::SeqCst) + 1;
+            PEAK_UNREFS_IN_PROGRESS.fetch_max(in_progress, Ordering::SeqCst);
+            // Waiting, as a rename waits for its blocking-pool thread, lets
+            // any unref started together with this one start too.
+            for _ in 0..4 {
+                tokio::task::yield_now().await;
+            }
+            UNREFS_IN_PROGRESS.fetch_sub(1, Ordering::SeqCst);
+            UNREFS_FINISHED.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    let content_path = make_temp_path("content_path");
+    let temp_path = make_temp_path("temp_path");
+    let store = Box::pin(
+        FilesystemStore::<TestFileEntry<LocalHooks>>::new(&FilesystemSpec {
+            content_path: content_path.clone(),
+            temp_path: temp_path.clone(),
+            eviction_policy: Some(EvictionPolicy {
+                // The small entries (1 byte each) plus the big one (40 bytes)
+                // exceed 41 bytes until every small entry is evicted.
+                max_bytes: 41,
+                ..Default::default()
+            }),
+            block_size: 1,
+            ..Default::default()
+        })
+        .await?,
+    );
+    for i in 0..EVICTED_ENTRIES {
+        let digest = DigestInfo::try_new(&format!("{i:064x}"), 1)?;
+        store
+            .update_oneshot(digest, Bytes::from_static(b"x"))
+            .await?;
+    }
+    assert_eq!(UNREFS_FINISHED.load(Ordering::SeqCst), 0);
+
+    let big_digest = DigestInfo::try_new(HASH1, 40)?;
+    store
+        .update_oneshot(big_digest, Bytes::from(vec![b'y'; 40]))
+        .await?;
+    // The write queued the evictions; the drain runs them, one at a time.
+    store.retirement_settled_for_test().await;
+
+    assert_eq!(UNREFS_FINISHED.load(Ordering::SeqCst), EVICTED_ENTRIES);
+    assert_eq!(
+        PEAK_UNREFS_IN_PROGRESS.load(Ordering::SeqCst),
+        1,
+        "an eviction must unref its entries one at a time",
+    );
+    assert!(store.has(big_digest).await?.is_some());
+    // Every evicted file was renamed into the temp directory and deleted.
+    check_storage_dir_empty(&temp_path).await
+}
+
+/// Builds a current-thread runtime that counts the blocking-pool threads it
+/// starts (its only threads besides the caller's).
+fn runtime_counting_blocking_threads(
+    started: &'static AtomicU64,
+) -> Result<tokio::runtime::Runtime, Error> {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test needs to observe the blocking pool's threads"
+    )]
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .on_thread_start(move || {
+            started.fetch_add(1, Ordering::SeqCst);
+        })
+        .build()?;
+    Ok(runtime)
+}
+
+/// Makes `count` temp-file entries, as a write in progress has before its
+/// file is published. Dropping one retires it: its file is deleted.
+async fn make_retirable_entries(
+    store: &FilesystemStore<FileEntryImpl>,
+    count: u64,
+) -> Result<Vec<FileEntryImpl>, Error> {
+    let mut entries = Vec::new();
+    for i in 0..count {
+        let key = StoreKey::Digest(DigestInfo::try_new(&format!("{i:064x}"), 1)?);
+        let (entry, file, _path) = store.make_temp_file(make_temp_key(&key)).await?;
+        drop(file);
+        entries.push(entry);
+    }
+    Ok(entries)
+}
+
+async fn wait_until_retired_files_deleted(
+    shared_context: &nativelink_store::filesystem_store::SharedContext,
+) -> Result<(), Error> {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while shared_context.active_drop_spawns.load(Ordering::Acquire) > 0 {
+            sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .map_err(|_| make_err!(Code::DeadlineExceeded, "retired files were not deleted"))
+}
+
+/// The files of entries retired together (an eviction retires thousands)
+/// are deleted one at a time from one blocking-pool thread. Nearly all are in
+/// the temp directory, where the kernel performs one unlink at a time: a task
+/// per file (as before) deleted them no faster, but put one blocking thread
+/// per file to sleep on the directory's lock until none was left for any
+/// other file operation in the process. A file already gone is counted as
+/// deleted.
+#[test]
+fn retired_files_are_deleted_from_one_blocking_thread() -> Result<(), Error> {
+    const RETIRED_FILES: u64 = 256;
+    static BLOCKING_THREADS_STARTED: AtomicU64 = AtomicU64::new(0);
+    let runtime = runtime_counting_blocking_threads(&BLOCKING_THREADS_STARTED)?;
+    #[expect(clippy::disallowed_methods, reason = "test drives its own runtime")]
+    runtime.block_on(async {
+        let temp_path = make_temp_path("temp_path");
+        let store = FilesystemStore::<FileEntryImpl>::new(&FilesystemSpec {
+            content_path: make_temp_path("content_path"),
+            temp_path: temp_path.clone(),
+            ..Default::default()
+        })
+        .await?;
+        let mut entries = make_retirable_entries(&store, RETIRED_FILES).await?;
+        let shared_context = entries[0].get_shared_context_for_test();
+        let gone = entries[0]
+            .get_file_path_locked(|path| async move { Ok(path) })
+            .await?;
+        fs::remove_file(&gone).await?;
+
+        let started_before = BLOCKING_THREADS_STARTED.load(Ordering::SeqCst);
+        drop(entries);
+        wait_until_retired_files_deleted(&shared_context).await?;
+        let started = BLOCKING_THREADS_STARTED.load(Ordering::SeqCst) - started_before;
+        assert!(
+            started <= 1,
+            "deleting {RETIRED_FILES} retired files started {started} blocking threads",
+        );
+        check_storage_dir_empty(&temp_path).await
+    })
+}
+
+/// A drain that never ran (its runtime shut down before the blocking pool
+/// started it) must not stop later retirements from deleting files: the next
+/// one starts a new drain, which deletes the files the lost drain left too.
+#[test]
+fn retirement_after_a_lost_drain_deletes_the_files_it_left() -> Result<(), Error> {
+    static UNUSED_THREADS_STARTED: AtomicU64 = AtomicU64::new(0);
+    let first_runtime = runtime_counting_blocking_threads(&UNUSED_THREADS_STARTED)?;
+    let temp_path = make_temp_path("temp_path");
+    #[expect(clippy::disallowed_methods, reason = "test drives its own runtime")]
+    let (store, mut entries) = first_runtime.block_on(async {
+        let store = FilesystemStore::<FileEntryImpl>::new(&FilesystemSpec {
+            content_path: make_temp_path("content_path"),
+            temp_path: temp_path.clone(),
+            ..Default::default()
+        })
+        .await?;
+        let entries = make_retirable_entries(&store, 2).await?;
+        Ok::<_, Error>((store, entries))
+    })?;
+    let shared_context = entries[0].get_shared_context_for_test();
+    let first_handle = first_runtime.handle().clone();
+    drop(first_runtime);
+    {
+        // The drain this starts is dropped unrun: its runtime has shut down.
+        let _runtime = first_handle.enter();
+        drop(entries.remove(0));
+    }
+    assert_eq!(shared_context.active_drop_spawns.load(Ordering::Acquire), 1);
+
+    let second_runtime = runtime_counting_blocking_threads(&UNUSED_THREADS_STARTED)?;
+    #[expect(clippy::disallowed_methods, reason = "test drives its own runtime")]
+    second_runtime.block_on(async {
+        drop(entries);
+        wait_until_retired_files_deleted(&shared_context).await?;
+        drop(store);
+        check_storage_dir_empty(&temp_path).await
+    })
+}
+
+/// Cleanups overlap: each write retires the entries its insertion displaced
+/// after it releases its write permit, and explicit removals retire their
+/// entry themselves. However many overlap, the store runs one retirement
+/// operation (a rename into the temp directory or an executable-variant
+/// unlink) at a time, plus its one drain deleting retired files: the kernel
+/// performs those renames one at a time per filesystem, so more operations
+/// in flight only hold more blocking-pool threads.
+///
+/// The bound is measured as the store's closures on the blocking pool at
+/// once, from submission to the end of the closure, not as threads the
+/// runtime started: a closure that has just finished can still be on its
+/// way to the idle list when its successor is submitted, so the pool may
+/// start a thread without any more closures occupying threads at once.
+#[test]
+fn overlapping_retirements_hold_at_most_two_blocking_threads() -> Result<(), Error> {
+    static BLOCKING_THREADS_STARTED: AtomicU64 = AtomicU64::new(0);
+    check_overlapping_retirements(&BLOCKING_THREADS_STARTED, false)
+}
+
+/// The same bound holds when every removed digest also has an executable
+/// variant, whose cleanup waits for its digest's variant lease and then for
+/// retirement admission.
+#[test]
+fn overlapping_variant_retirements_hold_at_most_two_blocking_threads() -> Result<(), Error> {
+    static BLOCKING_THREADS_STARTED: AtomicU64 = AtomicU64::new(0);
+    check_overlapping_retirements(&BLOCKING_THREADS_STARTED, true)
+}
+
+fn check_overlapping_retirements(
+    blocking_threads_started: &'static AtomicU64,
+    with_executable_variants: bool,
+) -> Result<(), Error> {
+    const RETIRING_ENTRIES: u64 = 64;
+    let runtime = runtime_counting_blocking_threads(blocking_threads_started)?;
+    #[expect(clippy::disallowed_methods, reason = "test drives its own runtime")]
+    runtime.block_on(async {
+        let content_path = make_temp_path("content_path");
+        let temp_path = make_temp_path("temp_path");
+        let store = FilesystemStore::<FileEntryImpl>::new(&FilesystemSpec {
+            content_path: content_path.clone(),
+            temp_path: temp_path.clone(),
+            ..Default::default()
+        })
+        .await?;
+        let keys = (0..RETIRING_ENTRIES)
+            .map(|i| DigestInfo::try_new(&format!("{i:064x}"), 1).map(StoreKey::Digest))
+            .collect::<Result<Vec<_>, _>>()?;
+        for key in &keys {
+            store
+                .update_oneshot(key.borrow(), Bytes::from_static(b"x"))
+                .await?;
+        }
+        let mut variants = Vec::new();
+        if with_executable_variants {
+            for key in &keys {
+                let StoreKey::Digest(digest) = key else {
+                    unreachable!("keys are digests");
+                };
+                variants.push(store.get_executable_hardlink_source(digest).await?);
+            }
+        }
+        let evicting_map = store.get_evicting_map();
+
+        let removed =
+            futures::future::join_all(keys.iter().map(|key| evicting_map.remove(key))).await;
+        assert!(removed.iter().all(|removed| *removed));
+        // Read the temp directory without the blocking pool, so that waiting
+        // starts no thread of its own.
+        let retired_dir = format!("{temp_path}/{DIGEST_FOLDER_V2}");
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while std::fs::read_dir(&retired_dir)?.next().is_some() {
+                sleep(Duration::from_millis(1)).await;
+            }
+            Ok::<_, Error>(())
+        })
+        .await
+        .map_err(|_| make_err!(Code::DeadlineExceeded, "retired files were not deleted"))??;
+        let peak = store.peak_blocking_retirement_for_test();
+        assert_eq!(
+            peak,
+            BlockingRetirementPeak {
+                operations: 1,
+                file_deletions: 1,
+            },
+            "{RETIRING_ENTRIES} overlapping retirements occupied more than one \
+             blocking-pool closure of a kind at once (threads started: {})",
+            blocking_threads_started.load(Ordering::SeqCst),
+        );
+        for key in &keys {
+            assert!(!content_file_exists(&content_path, key).await?);
+        }
+        for variant in &variants {
+            assert!(
+                !Path::new(variant).exists(),
+                "retired variant {} remains",
+                variant.display()
+            );
+        }
+        Ok(())
+    })
+}
+
+/// How many of this test's log lines contain `part`.
+#[cfg(target_family = "unix")]
+fn count_log_lines(
+    logs_assert: impl Fn(&dyn Fn(&[&str]) -> Result<(), String>),
+    part: &str,
+) -> usize {
+    let count = core::cell::Cell::new(0);
+    logs_assert(&|lines: &[&str]| {
+        count.set(lines.iter().filter(|line| line.contains(part)).count());
+        Ok(())
+    });
+    count.get()
+}
+
+/// Waits until `count` of this test's log lines contain `part`.
+#[cfg(target_family = "unix")]
+async fn wait_for_log_lines(
+    logs_assert: impl Fn(&dyn Fn(&[&str]) -> Result<(), String>) + Copy + Send + Sync,
+    part: &str,
+    count: usize,
+) -> Result<(), Error> {
+    tokio::time::timeout(TASK_JOIN_LIMIT, async {
+        while count_log_lines(logs_assert, part) < count {
+            sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .map_err(|_| {
+        make_err!(
+            Code::DeadlineExceeded,
+            "never logged {count} lines with {part}"
+        )
+    })
+}
+
+/// A write whose caller is dropped while it waits for a
+/// `max_concurrent_writes` permit is in no detached stage: it is reported so,
+/// with nothing inserted, it never reports an end, and nothing is stored. A
+/// write whose caller got its result is never reported as dropped.
+#[cfg(target_family = "unix")]
+#[nativelink_test]
+async fn write_dropped_before_its_write_permit_reports_no_detached_stage() -> Result<(), Error> {
+    static GATE: RenameGate = RenameGate::new(GatedRenames::ContentPublishes, 0, 0, 1);
+    fn rename_fn(from: &OsStr, to: &OsStr) -> Result<(), std::io::Error> {
+        GATE.rename(from, to)
+    }
+    let _release = ReleaseAllOnDrop(&GATE);
+    let store = FilesystemStore::<FileEntryImpl>::new_with_timeout_and_rename_fn(
+        &FilesystemSpec {
+            content_path: make_temp_path("content_path"),
+            temp_path: make_temp_path("temp_path"),
+            max_concurrent_writes: 1,
+            ..Default::default()
+        },
+        rename_fn,
+    )
+    .await?;
+    let held = DigestInfo::try_new(HASH1, VALUE1.len())?;
+    let dropped = DigestInfo::try_new(HASH2, VALUE2.len())?;
+    let held_key = StoreKey::Digest(held).as_str().into_owned();
+    let dropped_key = StoreKey::Digest(dropped).as_str().into_owned();
+    let logs = |check: &dyn Fn(&[&str]) -> Result<(), String>| logs_assert(check);
+
+    // The held write keeps the only write permit inside its rename.
+    let holder = background_spawn!("held_write", {
+        let store = store.clone();
+        async move { store.update_oneshot(held, VALUE1.into()).await }
+    });
+    GATE.wait_entered(1).await?;
+    let waiter = background_spawn!("write_permit_waiter", {
+        let store = store.clone();
+        async move { store.update_oneshot(dropped, VALUE2.into()).await }
+    });
+    wait_for_log_lines(logs, &format!("key={dropped_key} phase=write_permit"), 1).await?;
+
+    waiter.abort();
+    assert!(waiter.await.is_err_and(|err| err.is_cancelled()));
+    assert_eq!(
+        count_log_lines(
+            logs,
+            &format!(
+                "Caller stopped waiting for a filesystem store write key={dropped_key} \
+                 phase=write_permit detached_stage=false inserted=false"
+            )
+        ),
+        1
+    );
+
+    GATE.release(1);
+    join_bounded(holder).await?;
+    assert_eq!(
+        store.has(dropped).await?,
+        None,
+        "the dropped write stored nothing"
+    );
+    assert_eq!(
+        count_log_lines(
+            logs,
+            &format!("ended after its caller stopped waiting key={dropped_key}")
+        ),
+        0,
+        "a write that started no detached work never ends on its own"
+    );
+    assert_eq!(
+        count_log_lines(
+            logs,
+            &format!("Caller stopped waiting for a filesystem store write key={held_key}")
+        ),
+        0,
+        "the held write's caller got its result"
+    );
+    Ok(())
+}
+
+/// A write whose caller is dropped while its detached finalizer is renaming
+/// the file goes on: it is reported as in a detached stage with nothing
+/// inserted yet, and once the rename ends it reports that it inserted its
+/// file, which is then stored.
+#[cfg(target_family = "unix")]
+#[nativelink_test]
+async fn write_dropped_during_publication_reports_its_detached_end() -> Result<(), Error> {
+    static GATE: RenameGate = RenameGate::new(GatedRenames::ContentPublishes, 0, 0, 1);
+    fn rename_fn(from: &OsStr, to: &OsStr) -> Result<(), std::io::Error> {
+        GATE.rename(from, to)
+    }
+    let _release = ReleaseAllOnDrop(&GATE);
+    let store = FilesystemStore::<FileEntryImpl>::new_with_timeout_and_rename_fn(
+        &FilesystemSpec {
+            content_path: make_temp_path("content_path"),
+            temp_path: make_temp_path("temp_path"),
+            ..Default::default()
+        },
+        rename_fn,
+    )
+    .await?;
+    let digest = DigestInfo::try_new(HASH1, VALUE1.len())?;
+    let key = StoreKey::Digest(digest).as_str().into_owned();
+    let logs = |check: &dyn Fn(&[&str]) -> Result<(), String>| logs_assert(check);
+
+    let writer = background_spawn!("publishing_write", {
+        let store = store.clone();
+        async move { store.update_oneshot(digest, VALUE1.into()).await }
+    });
+    GATE.wait_entered(1).await?;
+    writer.abort();
+    assert!(writer.await.is_err_and(|err| err.is_cancelled()));
+    assert_eq!(
+        count_log_lines(
+            logs,
+            &format!(
+                "Caller stopped waiting for a filesystem store write key={key} \
+                 phase=publish detached_stage=true inserted=false"
+            )
+        ),
+        1
+    );
+    let ended = format!("Filesystem store write ended after its caller stopped waiting key={key}");
+    assert_eq!(count_log_lines(logs, &ended), 0, "the rename is still held");
+
+    GATE.release(1);
+    wait_for_log_lines(logs, &ended, 1).await?;
+    logs_assert(|lines: &[&str]| {
+        let line = lines.iter().find(|line| line.contains(&ended)).unwrap();
+        if line.contains("inserted=true outcome=inserted") {
+            Ok(())
+        } else {
+            Err(format!("unexpected end: {line}"))
+        }
+    });
+    assert_eq!(
+        store.get_part_unchunked(digest, 0, None).await?,
+        VALUE1.as_bytes()
+    );
+    Ok(())
+}
+
+/// A write whose caller is dropped after its publication inserted its file,
+/// while it retires the generation it displaced, is reported as in a
+/// detached stage with its file inserted: its blob is already readable. It
+/// reports its end once retirement is admitted.
+#[cfg(target_family = "unix")]
+#[nativelink_test]
+async fn displacing_write_returns_while_retirement_is_held() -> Result<(), Error> {
+    let store = FilesystemStore::<FileEntryImpl>::new(&FilesystemSpec {
+        content_path: make_temp_path("content_path"),
+        temp_path: make_temp_path("temp_path"),
+        ..Default::default()
+    })
+    .await?;
+    let digest = DigestInfo::try_new(HASH1, VALUE1.len())?;
+    let key = StoreKey::Digest(digest).as_str().into_owned();
+    let logs = |check: &dyn Fn(&[&str]) -> Result<(), String>| logs_assert(check);
+    let retiring = format!("key={key} phase=retire");
+
+    // The first generation; publishing it displaces nothing.
+    store.update_oneshot(digest, VALUE1.into()).await?;
+    assert_eq!(count_log_lines(logs, &retiring), 1);
+
+    // Different content of the same size is no duplicate, so its publication
+    // displaces the first generation. Its retirement is only queued: the
+    // write returns although every retirement of the store is held.
+    let admission = store.hold_retirement_admission_for_test().await;
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        store.update_oneshot(digest, VALUE2.into()),
+    )
+    .await
+    .expect("the displacing write waited for the retirement admission")?;
+    assert_eq!(count_log_lines(logs, &retiring), 2);
+    assert_eq!(
+        store.get_part_unchunked(digest, 0, None).await?,
+        VALUE2.as_bytes(),
+    );
+    assert!(store.retirement_accounting().queued_bytes > 0);
+    drop(admission);
+    tokio::time::timeout(Duration::from_secs(5), store.retirement_settled_for_test())
+        .await
+        .expect("retirement did not finish");
+    assert_eq!(store.retirement_accounting().queued_bytes, 0);
+    Ok(())
+}
+
+/// Polls `write`, a write's caller, until its duplicate check has started,
+/// and returns at once, before yielding: on this test's single-threaded
+/// runtime the check's own task cannot have run yet. Only this test polls the
+/// caller; the duplicate check runs in its own task.
+#[cfg(target_family = "unix")]
+async fn poll_until_duplicate_check_starts(
+    logs_assert: impl Fn(&dyn Fn(&[&str]) -> Result<(), String>) + Copy + Send + Sync,
+    key: &str,
+    write: &mut core::pin::Pin<Box<impl Future<Output = Result<(), Error>> + Send>>,
+) -> Result<(), Error> {
+    let started = format!("key={key} phase=duplicate_check write_id");
+    tokio::time::timeout(TASK_JOIN_LIMIT, async {
+        loop {
+            assert!(
+                poll!(write.as_mut()).is_pending(),
+                "the write returned before its duplicate check started"
+            );
+            if count_log_lines(logs_assert, &started) != 0 {
+                return;
+            }
+            sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .map_err(|_| make_err!(Code::DeadlineExceeded, "the duplicate check never started"))
+}
+
+/// A caller dropped after its write's duplicate check has finished, but
+/// before the caller took up the answer, still gets the write an end: the
+/// caller-drop report carries it, and nothing was inserted.
+#[cfg(target_family = "unix")]
+#[nativelink_test]
+async fn write_dropped_with_an_untaken_duplicate_check_answer_reports_its_end() -> Result<(), Error>
+{
+    let store = FilesystemStore::<FileEntryImpl>::new(&FilesystemSpec {
+        content_path: make_temp_path("content_path"),
+        temp_path: make_temp_path("temp_path"),
+        ..Default::default()
+    })
+    .await?;
+    let digest = DigestInfo::try_new(HASH1, VALUE1.len())?;
+    let key = StoreKey::Digest(digest).as_str().into_owned();
+    let logs = |check: &dyn Fn(&[&str]) -> Result<(), String>| logs_assert(check);
+
+    let mut write = Box::pin(store.update_oneshot(digest, VALUE1.into()));
+    poll_until_duplicate_check_starts(logs, &key, &mut write).await?;
+    // The check finishes in its own task while the caller is not polled.
+    wait_for_log_lines(
+        logs,
+        &format!("key={key} phase=duplicate_checked write_id"),
+        1,
+    )
+    .await?;
+    drop(write);
+
+    assert_eq!(
+        count_log_lines(
+            logs,
+            &format!(
+                "Caller stopped waiting for a filesystem store write key={key} \
+                 phase=duplicate_checked detached_stage=false inserted=false"
+            )
+        ),
+        1
+    );
+    assert_eq!(
+        count_log_lines(
+            logs,
+            "outcome=Some(\"not inserted: its caller stopped waiting in duplicate_checked\")"
+        ),
+        1,
+        "the caller-drop report must carry the write's end"
+    );
+    assert_eq!(store.has(digest).await?, None, "nothing was inserted");
+    Ok(())
+}
+
+/// A caller dropped while its write's duplicate check is still running: the
+/// check goes on in its own task, and when it finishes it ends the write,
+/// as nobody will take up its answer.
+#[cfg(target_family = "unix")]
+#[nativelink_test]
+async fn write_dropped_during_its_duplicate_check_reports_the_checks_end() -> Result<(), Error> {
+    let store = FilesystemStore::<FileEntryImpl>::new(&FilesystemSpec {
+        content_path: make_temp_path("content_path"),
+        temp_path: make_temp_path("temp_path"),
+        ..Default::default()
+    })
+    .await?;
+    let digest = DigestInfo::try_new(HASH1, VALUE1.len())?;
+    let key = StoreKey::Digest(digest).as_str().into_owned();
+    let logs = |check: &dyn Fn(&[&str]) -> Result<(), String>| logs_assert(check);
+
+    let mut write = Box::pin(store.update_oneshot(digest, VALUE1.into()));
+    poll_until_duplicate_check_starts(logs, &key, &mut write).await?;
+    assert_eq!(
+        count_log_lines(logs, &format!("key={key} phase=duplicate_checked write_id")),
+        0,
+        "the check must still be running when the caller is dropped"
+    );
+    drop(write);
+    assert_eq!(
+        count_log_lines(
+            logs,
+            &format!(
+                "Caller stopped waiting for a filesystem store write key={key} \
+                 phase=duplicate_check detached_stage=true inserted=false"
+            )
+        ),
+        1
+    );
+
+    let ended = format!("Filesystem store write ended after its caller stopped waiting key={key}");
+    wait_for_log_lines(logs, &ended, 1).await?;
+    assert_eq!(
+        count_log_lines(
+            logs,
+            "outcome=not inserted: no caller took up the duplicate check"
+        ),
+        1
+    );
+    assert_eq!(store.has(digest).await?, None, "nothing was inserted");
+    Ok(())
+}
+
+// PANIC-COV-01 (review t_f5445900): an *unref* unit whose future panics. The
+// drain abandons it and goes on to the units behind it; its bytes are
+// released exactly once, so a write waiting for space under the cap gets it;
+// the rest of its batch and a second, later eviction batch still retire; and
+// its file stays where the panic left it, in the content directory (the panic
+// comes before its rename).
+#[nativelink_test]
+async fn a_panicking_unref_unit_is_released_once_and_the_drain_continues() -> Result<(), Error> {
+    const N: u64 = 40;
+    const SIZE: u64 = 1024;
+    const WAIT: Duration = Duration::from_secs(10);
+    static PANICKED: AtomicBool = AtomicBool::new(false);
+    static PANICKED_PATH: LazyLock<Mutex<Option<OsString>>> = LazyLock::new(|| Mutex::new(None));
+    static PANIC_NOW: tokio::sync::Notify = tokio::sync::Notify::const_new();
+    struct PanicsOnFirstUnref;
+    impl FileEntryHooks for PanicsOnFirstUnref {
+        async fn on_unref_async<Fe: FileEntry>(entry: &Fe) {
+            if PANICKED.swap(true, Ordering::SeqCst) {
+                return;
+            }
+            let path = entry
+                .get_file_path_locked(|path| async move { Ok(path) })
+                .await
+                .expect("the entry's path");
+            *PANICKED_PATH.lock() = Some(path);
+            // Suspended until the test lets it panic, in a resumed poll.
+            PANIC_NOW.notified().await;
+            panic!("test unref panics once");
+        }
+    }
+    fn blob(index: u64) -> (DigestInfo, Bytes) {
+        let mut data = format!("panicking-unref-blob-{index}-").into_bytes();
+        data.resize(usize::try_from(SIZE).unwrap(), b'x');
+        let hash: [u8; 32] = Sha256::digest(&data).into();
+        (DigestInfo::new(hash, SIZE), Bytes::from(data))
+    }
+    async fn eventually(what: &str, mut condition: impl FnMut() -> bool) {
+        let deadline = tokio::time::Instant::now() + WAIT;
+        while !condition() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for {what}"
+            );
+            sleep(Duration::from_millis(5)).await;
+        }
+    }
+    async fn content_files_of(content_path: &str, digest: DigestInfo) -> usize {
+        let prefix = format!("{digest}-");
+        let mut count = 0;
+        let mut entries = tokio::fs::read_dir(format!("{content_path}/{DIGEST_FOLDER_V2}"))
+            .await
+            .expect("content directory");
+        while let Some(entry) = entries.next_entry().await.expect("read content directory") {
+            if entry.file_name().to_string_lossy().starts_with(&prefix) {
+                count += 1;
+            }
+        }
+        count
+    }
+
+    let content_path = make_temp_path("content_path");
+    let store = FilesystemStore::<TestFileEntry<PanicsOnFirstUnref>>::new(&FilesystemSpec {
+        content_path: content_path.clone(),
+        temp_path: make_temp_path("temp_path"),
+        eviction_policy: Some(EvictionPolicy {
+            max_bytes: usize::try_from(N * SIZE).unwrap(),
+            evict_bytes: usize::try_from(N * SIZE / 2).unwrap(),
+            ..Default::default()
+        }),
+        block_size: 1,
+        ..Default::default()
+    })
+    .await?;
+    let mut digests = Vec::new();
+    for index in 0..N - 1 {
+        let (digest, data) = blob(index);
+        store.update_oneshot(digest, data).await?;
+        digests.push(digest);
+    }
+    tokio::time::timeout(WAIT, store.retirement_settled_for_test())
+        .await
+        .expect("filled store settles");
+    assert!(!PANICKED.load(Ordering::SeqCst), "nothing evicted yet");
+
+    // An eviction batch. The drain runs its units one at a time; its first
+    // unref is suspended in the hook, before it asks for the retirement
+    // admission, so the queue stands still with that unit's bytes still
+    // counted. The test then takes the admission, so every unit behind the
+    // panicking one waits for it, and lets the unit panic. The bytes still
+    // queued then are those less the panicked unit's: released once, not
+    // twice, not never.
+    let (digest, data) = blob(N);
+    store.update_oneshot(digest, data).await?;
+    eventually("the first unref to start", || {
+        PANICKED.load(Ordering::SeqCst)
+    })
+    .await;
+    let admission = store.hold_retirement_admission_for_test().await;
+    let queued = store.retirement_accounting();
+    assert!(queued.queued_bytes > 2 * SIZE, "{queued:?}");
+    assert_eq!(queued.panicked_units_total, 0, "{queued:?}");
+    let batch_bytes = queued.queued_bytes;
+    PANIC_NOW.notify_one();
+    eventually("the first unref to panic", || {
+        store.retirement_accounting().panicked_units_total == 1
+    })
+    .await;
+    sleep(Duration::from_millis(100)).await;
+    let after_panic = store.retirement_accounting();
+    assert_eq!(after_panic.panicked_units_total, 1, "{after_panic:?}");
+    assert_eq!(
+        after_panic.queued_bytes,
+        batch_bytes - SIZE,
+        "the panicked unit's bytes are released exactly once: {after_panic:?}"
+    );
+    assert!(after_panic.draining, "{after_panic:?}");
+
+    // A write waiting for space under the cap gets it once the rest runs.
+    store.set_retirement_reservation_cap(Some(SIZE));
+    let waiter = background_spawn!("waiting_write", {
+        let store = store.clone();
+        async move {
+            let (digest, data) = blob(N + 1);
+            store.update_oneshot(digest, data).await.map(|()| digest)
+        }
+    });
+    eventually("the write to wait", || {
+        store.retirement_accounting().waiting_reservations == 1
+    })
+    .await;
+    drop(admission);
+    let written = tokio::time::timeout(WAIT, waiter)
+        .await
+        .expect("the waiting write never got its space")
+        .expect("join")?;
+    store.set_retirement_reservation_cap(None);
+
+    assert_eq!(
+        store.get_part_unchunked(written, 0, None).await?,
+        blob(N + 1).1
+    );
+    tokio::time::timeout(WAIT, store.retirement_settled_for_test())
+        .await
+        .expect("the first batch settles after the panic");
+    let panicked_path = PANICKED_PATH.lock().clone().expect("the panicked path");
+    let panicked_name = Path::new(&panicked_path)
+        .file_name()
+        .expect("a file name")
+        .to_string_lossy()
+        .into_owned();
+    let is_panicked = |digest: &DigestInfo| panicked_name.starts_with(&format!("{digest}-"));
+
+    // The first batch left about half the store resident. Enough later writes
+    // fill it again past `max_bytes`, so a second batch evicts the oldest
+    // residents: every original blob the first batch spared.
+    let mut spared = Vec::new();
+    for digest in &digests {
+        if !is_panicked(digest) && content_files_of(&content_path, *digest).await == 1 {
+            spared.push(*digest);
+        }
+    }
+    assert!(!spared.is_empty(), "the first batch spared some blobs");
+    for index in N + 2..=N + 22 {
+        let (digest, data) = blob(index);
+        store.update_oneshot(digest, data).await?;
+    }
+    tokio::time::timeout(WAIT, store.retirement_settled_for_test())
+        .await
+        .expect("retirement settles after the second batch");
+    for digest in &spared {
+        assert_eq!(
+            content_files_of(&content_path, *digest).await,
+            0,
+            "the second batch retired spared blob {digest}"
+        );
+    }
+    let settled = store.retirement_accounting();
+    assert_eq!(
+        (
+            settled.queued_units,
+            settled.queued_bytes,
+            settled.waiting_reservations,
+            settled.panicked_units_total
+        ),
+        (0, 0, 0, 1),
+        "{settled:?}"
+    );
+
+    // The panicked unit's file is still in the content directory; every
+    // other original blob was retired by one batch or the other.
+    assert!(
+        Path::new(&panicked_path).exists(),
+        "the panicked unit's file stays at {panicked_path:?}"
+    );
+    for digest in &digests {
+        assert_eq!(
+            content_files_of(&content_path, *digest).await,
+            usize::from(is_panicked(digest)),
+            "content files left of original blob {digest}"
+        );
+    }
+    Ok(())
+}
+
+const RELOAD_HASH_A: &str = "a000000000000000000000000000000000000000000000000000000000000000";
+const RELOAD_HASH_B: &str = "b000000000000000000000000000000000000000000000000000000000000000";
+const RELOAD_HASH_C: &str = "c000000000000000000000000000000000000000000000000000000000000000";
+
+/// Puts a content file into the `d2` folder as a previous run would have left
+/// it, with the given last access and last write times.
+fn write_reload_file(
+    content_path: &str,
+    digest: DigestInfo,
+    generation: u64,
+    data: &[u8],
+    accessed: SystemTime,
+    modified: SystemTime,
+) -> Result<(), Error> {
+    let dir = format!("{content_path}/{DIGEST_FOLDER_V2}");
+    std::fs::create_dir_all(&dir).err_tip(|| format!("creating {dir}"))?;
+    let path = format!("{dir}/{digest}-{generation}");
+    std::fs::write(&path, data).err_tip(|| format!("writing {path}"))?;
+    fs_set_times::set_times(&path, Some(accessed.into()), Some(modified.into()))?;
+    Ok(())
+}
+
+const fn hours(count: u64) -> Duration {
+    Duration::from_secs(count * 3600)
+}
+
+// After a restart the evicting map is rebuilt from the files on disk. The
+// least recently ACCESSED file must be the first evicted, even when it was
+// written after a file that has been read since.
+#[nativelink_test]
+async fn reload_evicts_least_recently_accessed_first() -> Result<(), Error> {
+    let content_path = make_temp_path("content_path");
+    let temp_path = make_temp_path("temp_path");
+    let now = SystemTime::now();
+
+    // Written twenty days ago (the lower generation), read an hour ago.
+    let read_recently = DigestInfo::try_new(RELOAD_HASH_A, 4)?;
+    write_reload_file(
+        &content_path,
+        read_recently,
+        1,
+        b"aaaa",
+        now - hours(1),
+        now - hours(24 * 20),
+    )?;
+    // Written ten days ago (the higher generation), never read since.
+    let unread = DigestInfo::try_new(RELOAD_HASH_B, 4)?;
+    write_reload_file(
+        &content_path,
+        unread,
+        2,
+        b"bbbb",
+        now - hours(24 * 10),
+        now - hours(24 * 10),
+    )?;
+
+    // Room for exactly two of the 4-byte blobs.
+    let store = Store::new(
+        FilesystemStore::<FileEntryImpl>::new(&FilesystemSpec {
+            content_path,
+            temp_path,
+            block_size: 1,
+            eviction_policy: Some(EvictionPolicy {
+                max_bytes: 12,
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+        .await?,
+    );
+
+    // A third blob forces exactly one eviction.
+    let newcomer = DigestInfo::try_new(RELOAD_HASH_C, 4)?;
+    store
+        .update_oneshot(newcomer, Bytes::from_static(b"cccc"))
+        .await?;
+
+    assert_eq!(
+        store.has(unread).await?,
+        None,
+        "the file unread for ten days must be evicted first"
+    );
+    assert_eq!(
+        store.has(read_recently).await?,
+        Some(4),
+        "the file read an hour ago must survive, though it was written first"
+    );
+    assert_eq!(store.has(newcomer).await?, Some(4));
+    Ok(())
+}
+
+// A startup entry's age is on the same scale as a runtime access: seconds
+// after the anchor (the store's start), so an access before it is negative.
+#[nativelink_test]
+async fn startup_age_is_negative_before_the_anchor() -> Result<(), Error> {
+    let anchor = SystemTime::now();
+    assert_eq!(
+        seconds_since_anchor_for_atime("f", anchor - Duration::from_secs(90), anchor)?,
+        -90
+    );
+    assert_eq!(seconds_since_anchor_for_atime("f", anchor, anchor)?, 0);
+    // An access after the start is clamped to the anchor.
+    assert_eq!(
+        seconds_since_anchor_for_atime("f", anchor + Duration::from_secs(90), anchor)?,
+        0
+    );
+    Ok(())
+}
+
+// With `max_seconds` set, a file last read longer ago than that is expired at
+// startup, and one read recently is kept. With the inverted sign an old file
+// looked newer than every runtime access and never expired.
+#[nativelink_test]
+async fn reload_expires_files_older_than_max_seconds() -> Result<(), Error> {
+    let content_path = make_temp_path("content_path");
+    let temp_path = make_temp_path("temp_path");
+    let now = SystemTime::now();
+
+    let stale = DigestInfo::try_new(RELOAD_HASH_A, 4)?;
+    write_reload_file(&content_path, stale, 1, b"aaaa", now - hours(2), now - hours(2))?;
+    let fresh = DigestInfo::try_new(RELOAD_HASH_B, 4)?;
+    write_reload_file(
+        &content_path,
+        fresh,
+        2,
+        b"bbbb",
+        now - Duration::from_mins(1),
+        now - hours(2),
+    )?;
+
+    let store = Store::new(
+        FilesystemStore::<FileEntryImpl>::new(&FilesystemSpec {
+            content_path,
+            temp_path,
+            eviction_policy: Some(EvictionPolicy {
+                max_seconds: 3600,
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+        .await?,
+    );
+
+    assert_eq!(
+        store.has(stale).await?,
+        None,
+        "read two hours ago, past the one-hour max_seconds"
+    );
+    assert_eq!(store.has(fresh).await?, Some(4), "read a minute ago");
+    Ok(())
+}
+
+// Loading by access time must not let an older generation of a key replace
+// the newer one, even when the older file was read more recently. The older
+// file is retired at startup.
+#[nativelink_test]
+async fn reload_retires_older_generation_read_more_recently() -> Result<(), Error> {
+    let content_path = make_temp_path("content_path");
+    let temp_path = make_temp_path("temp_path");
+    let now = SystemTime::now();
+
+    let digest = DigestInfo::try_new(RELOAD_HASH_A, 4)?;
+    write_reload_file(&content_path, digest, 1, b"old!", now - hours(1), now - hours(48))?;
+    write_reload_file(&content_path, digest, 2, b"new!", now - hours(24), now - hours(24))?;
+
+    let store = Store::new(
+        FilesystemStore::<FileEntryImpl>::new(&FilesystemSpec {
+            content_path: content_path.clone(),
+            temp_path,
+            ..Default::default()
+        })
+        .await?,
+    );
+
+    assert_eq!(
+        store
+            .get_part_unchunked(StoreKey::Digest(digest), 0, None)
+            .await?,
+        Bytes::from_static(b"new!")
+    );
+    let mut names: Vec<String> = std::fs::read_dir(format!("{content_path}/{DIGEST_FOLDER_V2}"))?
+        .map(|entry| entry.map(|entry| entry.file_name().to_string_lossy().into_owned()))
+        .collect::<Result<_, _>>()?;
+    names.sort();
+    assert_eq!(names, vec![format!("{digest}-2")]);
+    Ok(())
+}
+
+const ATIME_TOUCH_HASH_D: &str = "d000000000000000000000000000000000000000000000000000000000000000";
+
+/// The content file of `digest` in the `d2` folder.
+fn content_file_of(content_path: &str, digest: DigestInfo) -> Result<std::path::PathBuf, Error> {
+    let dir = format!("{content_path}/{DIGEST_FOLDER_V2}");
+    let prefix = format!("{digest}-");
+    for dir_entry in std::fs::read_dir(&dir).err_tip(|| format!("listing {dir}"))? {
+        let dir_entry = dir_entry?;
+        if dir_entry.file_name().to_string_lossy().starts_with(&prefix) {
+            return Ok(dir_entry.path());
+        }
+    }
+    Err(make_err!(
+        Code::NotFound,
+        "no content file for {digest} in {dir}"
+    ))
+}
+
+fn file_atime(path: &Path) -> Result<SystemTime, Error> {
+    Ok(std::fs::metadata(path)?.accessed()?)
+}
+
+/// Waits for the background access-time write of `path` to move its access
+/// time past `after`, and returns whether it did within a few seconds.
+async fn wait_for_atime_after(path: &Path, after: SystemTime) -> Result<bool, Error> {
+    for _ in 0..500 {
+        if file_atime(path)? > after {
+            return Ok(true);
+        }
+        sleep(Duration::from_millis(10)).await;
+    }
+    Ok(false)
+}
+
+fn atime_touch_spec(content_path: &str, temp_path: &str, max_bytes: usize) -> FilesystemSpec {
+    FilesystemSpec {
+        content_path: content_path.to_string(),
+        temp_path: temp_path.to_string(),
+        block_size: 1,
+        eviction_policy: Some(EvictionPolicy {
+            max_bytes,
+            ..Default::default()
+        }),
+        ..Default::default()
+    }
+}
+
+// A blob a worker serves only from its fast tier is never read from the
+// server's CAS: the worker's slow-tier touch reaches the server's
+// `FilesystemStore` as a `has` (`FindMissingBlobs`). That `has` must write
+// the file's disk access time, or the blob keeps its old access time and is
+// the first evicted after the next restart, ahead of older untouched blobs.
+#[nativelink_test]
+async fn blob_touched_only_by_has_is_not_evicted_first_after_restart() -> Result<(), Error> {
+    let content_path = make_temp_path("content_path");
+    let temp_path = make_temp_path("temp_path");
+    let now = SystemTime::now();
+
+    // Write three blobs through the store.
+    let touched = DigestInfo::try_new(RELOAD_HASH_A, 4)?;
+    let untouched = DigestInfo::try_new(RELOAD_HASH_B, 4)?;
+    let recent = DigestInfo::try_new(RELOAD_HASH_C, 4)?;
+    {
+        let store = Store::new(
+            FilesystemStore::<FileEntryImpl>::new(&atime_touch_spec(&content_path, &temp_path, 0))
+                .await?,
+        );
+        store
+            .update_oneshot(touched, Bytes::from_static(b"aaaa"))
+            .await?;
+        store
+            .update_oneshot(untouched, Bytes::from_static(b"bbbb"))
+            .await?;
+        store
+            .update_oneshot(recent, Bytes::from_static(b"cccc"))
+            .await?;
+    }
+    // Age them as if written a month ago: `touched` last accessed twenty days
+    // ago, `untouched` ten days ago and `recent` an hour ago.
+    let written = now - hours(24 * 30);
+    let touched_path = content_file_of(&content_path, touched)?;
+    for (digest, accessed) in [
+        (touched, now - hours(24 * 20)),
+        (untouched, now - hours(24 * 10)),
+        (recent, now - hours(1)),
+    ] {
+        fs_set_times::set_times(
+            content_file_of(&content_path, digest)?,
+            Some(accessed.into()),
+            Some(written.into()),
+        )?;
+    }
+
+    // First restart. The blob's only use is the touch path: a `has`.
+    {
+        let store = Store::new(
+            FilesystemStore::<FileEntryImpl>::new(&atime_touch_spec(&content_path, &temp_path, 0))
+                .await?,
+        );
+        assert_eq!(store.has(touched).await?, Some(4));
+        let written_back = wait_for_atime_after(&touched_path, now - hours(2)).await?;
+        info!(
+            written_back,
+            "access time of the touched blob after its has"
+        );
+    }
+
+    // Second restart, with room for three of the 4-byte blobs: a fourth
+    // forces exactly one eviction.
+    let store = Store::new(
+        FilesystemStore::<FileEntryImpl>::new(&atime_touch_spec(&content_path, &temp_path, 16))
+            .await?,
+    );
+    let newcomer = DigestInfo::try_new(ATIME_TOUCH_HASH_D, 4)?;
+    store
+        .update_oneshot(newcomer, Bytes::from_static(b"dddd"))
+        .await?;
+
+    assert_eq!(
+        store.has(touched).await?,
+        Some(4),
+        "the blob touched by a has before the restart must not be evicted first"
+    );
+    assert_eq!(
+        store.has(untouched).await?,
+        None,
+        "the older untouched blob must be evicted first"
+    );
+    assert_eq!(store.has(recent).await?, Some(4));
+    assert_eq!(store.has(newcomer).await?, Some(4));
+    Ok(())
+}
+
+// A `has` writes a file's access time at most once per
+// `FILESYSTEM_ATIME_TOUCH_INTERVAL`, so repeated `has` calls cost no syscalls.
+#[nativelink_test]
+async fn has_writes_access_time_at_most_once_per_interval() -> Result<(), Error> {
+    let content_path = make_temp_path("content_path");
+    let temp_path = make_temp_path("temp_path");
+    let now = SystemTime::now();
+    let old = now - hours(24 * 20);
+    let digest = DigestInfo::try_new(RELOAD_HASH_A, 4)?;
+    write_reload_file(&content_path, digest, 1, b"aaaa", old, old)?;
+    let path = content_file_of(&content_path, digest)?;
+
+    let store = Store::new(
+        FilesystemStore::<FileEntryImpl>::new(&atime_touch_spec(&content_path, &temp_path, 0))
+            .await?,
+    );
+    assert_eq!(store.has(digest).await?, Some(4));
+    assert!(
+        wait_for_atime_after(&path, now - hours(1)).await?,
+        "the first has must write the access time"
+    );
+
+    // Put the access time back; a second `has` within the interval must
+    // leave it there.
+    fs_set_times::set_atime(&path, old.into())?;
+    assert_eq!(store.has(digest).await?, Some(4));
+    sleep(Duration::from_millis(200)).await;
+    assert_eq!(
+        file_atime(&path)?,
+        old,
+        "a second has within the interval must not write the access time"
+    );
+    Ok(())
+}
+
+// Right after a restart every loaded entry is due an access-time write, so
+// every `has` batch offers one. However many batches arrive, one task writes
+// them, one blocking round at a time, and the batches past the queue's
+// capacity are dropped and counted.
+#[nativelink_test]
+async fn has_batches_after_a_restart_share_one_bounded_atime_writer() -> Result<(), Error> {
+    const EXTRA: usize = 3;
+    let content_path = make_temp_path("content_path");
+    let temp_path = make_temp_path("temp_path");
+    let old = SystemTime::now() - hours(24 * 20);
+    // One file the writer's first round takes, a queue's worth, and EXTRA.
+    let count = 1 + ATIME_TOUCH_QUEUE_CAPACITY + EXTRA;
+    let digests = (0..count)
+        .map(|i| DigestInfo::try_new(&format!("{:064x}", i + 1), 4))
+        .collect::<Result<Vec<_>, _>>()?;
+    for (generation, digest) in (1..).zip(&digests) {
+        write_reload_file(&content_path, *digest, generation, b"abcd", old, old)?;
+    }
+    let fs_store =
+        FilesystemStore::<FileEntryImpl>::new(&atime_touch_spec(&content_path, &temp_path, 0))
+            .await?;
+    let store = Store::new(fs_store.clone());
+
+    // Hold the writer in its first blocking round, and record how many
+    // rounds ever run at once.
+    let rounds = Arc::new(AtomicU32::new(0));
+    let running = Arc::new(AtomicU32::new(0));
+    let peak = Arc::new(AtomicU32::new(0));
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let released = Mutex::new(released);
+    fs_store.set_before_atime_write_hook_for_test(Some(Arc::new({
+        let (rounds, running, peak) = (rounds.clone(), running.clone(), peak.clone());
+        move || {
+            let now_running = running.fetch_add(1, Ordering::SeqCst) + 1;
+            peak.fetch_max(now_running, Ordering::SeqCst);
+            if rounds.fetch_add(1, Ordering::SeqCst) == 0 {
+                released.lock().recv().ok();
+            }
+            running.fetch_sub(1, Ordering::SeqCst);
+        }
+    })));
+
+    // One `has` batch per file.
+    assert_eq!(store.has(digests[0]).await?, Some(4));
+    for _ in 0..500 {
+        if rounds.load(Ordering::SeqCst) > 0 {
+            break;
+        }
+        sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        rounds.load(Ordering::SeqCst),
+        1,
+        "the writer took the first batch"
+    );
+    for digest in &digests[1..] {
+        assert_eq!(store.has(*digest).await?, Some(4));
+    }
+    let stats = fs_store.atime_touch_stats();
+    assert_eq!(
+        stats.dropped.load(Ordering::Relaxed),
+        EXTRA as u64,
+        "the batches past the queue's capacity must be dropped and counted"
+    );
+    assert_eq!(
+        stats.blocking_runs.load(Ordering::Relaxed),
+        1,
+        "{count} has batches must not start more than the one blocking round"
+    );
+
+    release
+        .send(())
+        .map_err(|_| make_err!(Code::Internal, "the writer stopped waiting"))?;
+    let expected_written = (count - EXTRA) as u64;
+    for _ in 0..500 {
+        if stats.written.load(Ordering::Relaxed) >= expected_written {
+            break;
+        }
+        sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(stats.written.load(Ordering::Relaxed), expected_written);
+    assert_eq!(
+        stats.blocking_runs.load(Ordering::Relaxed),
+        2,
+        "the queued batches must be written in one more round"
+    );
+    assert_eq!(peak.load(Ordering::SeqCst), 1, "one round at a time");
     Ok(())
 }

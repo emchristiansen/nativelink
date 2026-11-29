@@ -14,10 +14,10 @@
 
 use nativelink_config::serde_utils::{
     convert_boolean_with_shellexpand, convert_data_size_with_shellexpand,
-    convert_duration_with_shellexpand, convert_numeric_with_shellexpand,
-    convert_optional_data_size_with_shellexpand, convert_optional_numeric_with_shellexpand,
-    convert_optional_string_with_shellexpand, convert_string_with_shellexpand,
-    convert_vec_string_with_shellexpand,
+    convert_duration_with_shellexpand, convert_duration_with_shellexpand_and_negative,
+    convert_numeric_with_shellexpand, convert_optional_data_size_with_shellexpand,
+    convert_optional_numeric_with_shellexpand, convert_optional_string_with_shellexpand,
+    convert_string_with_shellexpand, convert_vec_string_with_shellexpand,
 };
 use serde::Deserialize;
 
@@ -25,6 +25,12 @@ use serde::Deserialize;
 struct DurationEntity {
     #[serde(default, deserialize_with = "convert_duration_with_shellexpand")]
     duration: usize,
+}
+
+#[derive(Deserialize, Debug)]
+struct SignedDurationEntity {
+    #[serde(deserialize_with = "convert_duration_with_shellexpand_and_negative")]
+    duration: i64,
 }
 
 #[derive(Deserialize, Debug)]
@@ -92,7 +98,7 @@ mod duration_tests {
             (r#"{"duration": 10}"#, 10),
             (r#"{"duration": "  1m 10s  "}"#, 70),
             // Complex duration formats
-            (r#"{"duration": "1y3w4d5h6m7s"}"#, 33_735_967),
+            (r#"{"duration": "1y3w4d5h6m7s"}"#, 33_714_367),
             (r#"{"duration": "0s"}"#, 0),
             (r#"{"duration": "1ns"}"#, 0), // Sub-second rounds to 0
             (r#"{"duration": "999h"}"#, 3_596_400),
@@ -128,10 +134,13 @@ mod duration_tests {
                 r#"{"duration": true}"#,
                 "expected either a number of seconds as an integer, or a string with a duration format (e.g., \"1h2m3s\", \"30m\", \"1d\")",
             ),
-            (r#"{"duration": "invalid"}"#, "expected number at 0"),
+            (
+                r#"{"duration": "invalid"}"#,
+                "expected duration to start with a unit value (a decimal integer) after an optional sign, but no integer was found",
+            ),
             (
                 r#"{"duration": "999999999999999999999s"}"#,
-                "number is too large",
+                "number too big to parse into 64-bit integer",
             ),
         ];
 
@@ -139,7 +148,10 @@ mod duration_tests {
             let error = serde_json5::from_str::<DurationEntity>(input)
                 .unwrap_err()
                 .to_string();
-            assert!(error.contains(expected_error));
+            assert!(
+                error.contains(expected_error),
+                "{error} != {expected_error}"
+            );
         }
     }
 
@@ -162,6 +174,116 @@ mod duration_tests {
             let deserialized: DurationEntity = serde_json5::from_str(input).unwrap();
             assert_eq!(deserialized.duration, expected);
         }
+    }
+}
+
+mod negative_duration_string_tests {
+    use nativelink_config::schedulers::SimpleSpec;
+    use pretty_assertions::assert_eq;
+
+    use super::*;
+
+    const NEGATIVE: &str = "Negative duration is not allowed";
+
+    fn unsigned_error(input: &str) -> String {
+        serde_json5::from_str::<DurationEntity>(input)
+            .expect_err(input)
+            .to_string()
+    }
+
+    // A negative duration string is rejected like a negative number, in every
+    // spelling, however small, and never read as zero.
+    #[test]
+    fn unsigned_duration_rejects_negative_strings() {
+        for input in [
+            r#"{"duration": "-1s"}"#,
+            r#"{"duration": "-1h"}"#,
+            r#"{"duration": "-1d"}"#,
+            r#"{"duration": "1s ago"}"#,
+            r#"{"duration": "-PT1S"}"#,
+            r#"{"duration": "-P1D"}"#,
+            r#"{"duration": "-500ms"}"#,
+            r#"{"duration": "-1ns"}"#,
+            r#"{"duration": "  -1m 10s  "}"#,
+        ] {
+            let message = unsigned_error(input);
+            assert!(message.contains(NEGATIVE), "{input}: {message}");
+        }
+    }
+
+    #[test]
+    fn unsigned_duration_rejects_an_environment_expanded_negative_string() {
+        // SAFETY: this variable is used by this test only.
+        unsafe { std::env::set_var("NEGATIVE_DURATION_STRING_TEST", "-30s") };
+        let message = unsigned_error(r#"{"duration": "${NEGATIVE_DURATION_STRING_TEST}"}"#);
+        assert!(message.contains(NEGATIVE), "{message}");
+    }
+
+    #[test]
+    fn unsigned_duration_keeps_zero_and_positive_strings() {
+        for (input, expected) in [
+            (r#"{"duration": "0s"}"#, 0),
+            (r#"{"duration": "-0s"}"#, 0),
+            (r#"{"duration": "PT0S"}"#, 0),
+            (r#"{"duration": "1s"}"#, 1),
+            (r#"{"duration": "PT1S"}"#, 1),
+            (r#"{"duration": "+5m"}"#, 300),
+            (r#"{"duration": "P1D"}"#, 86_400),
+        ] {
+            let deserialized: DurationEntity = serde_json5::from_str(input).expect(input);
+            assert_eq!(deserialized.duration, expected, "{input}");
+        }
+    }
+
+    // The signed helper keeps a negative string's sign, as it does a negative
+    // number's.
+    #[test]
+    fn signed_duration_keeps_the_sign_of_strings() {
+        // SAFETY: this variable is used by this test only.
+        unsafe { std::env::set_var("SIGNED_DURATION_STRING_TEST", "-3s") };
+        for (input, expected) in [
+            (r#"{"duration": -7}"#, -7),
+            (r#"{"duration": "-1s"}"#, -1),
+            (r#"{"duration": "-PT2M"}"#, -120),
+            (r#"{"duration": "2m ago"}"#, -120),
+            (r#"{"duration": "${SIGNED_DURATION_STRING_TEST}"}"#, -3),
+            (r#"{"duration": "0s"}"#, 0),
+            (r#"{"duration": 30}"#, 30),
+            (r#"{"duration": "30s"}"#, 30),
+            (r#"{"duration": "PT30S"}"#, 30),
+        ] {
+            let deserialized: SignedDurationEntity = serde_json5::from_str(input).expect(input);
+            assert_eq!(deserialized.duration, expected, "{input}");
+        }
+    }
+
+    // The consuming setting: zero disables the executing-action timeout, so a
+    // negative string must be rejected, not read as zero.
+    #[test]
+    fn scheduler_timeout_rejects_a_negative_string() {
+        let message =
+            serde_json5::from_str::<SimpleSpec>(r#"{"max_action_executing_timeout_s": "-1s"}"#)
+                .expect_err("negative timeout")
+                .to_string();
+        assert!(message.contains(NEGATIVE), "{message}");
+
+        let spec: SimpleSpec =
+            serde_json5::from_str(r#"{"max_action_executing_timeout_s": "45s"}"#).unwrap();
+        assert_eq!(spec.max_action_executing_timeout_s, 45);
+        let spec: SimpleSpec =
+            serde_json5::from_str(r#"{"max_action_executing_timeout_s": "0s"}"#).unwrap();
+        assert_eq!(spec.max_action_executing_timeout_s, 0);
+    }
+
+    // A signed scheduler setting, where a negative value means disabled.
+    #[test]
+    fn scheduler_signed_interval_keeps_a_negative_string() {
+        let spec: SimpleSpec =
+            serde_json5::from_str(r#"{"executing_sweep_interval_s": "-1s"}"#).unwrap();
+        assert_eq!(spec.executing_sweep_interval_s, -1);
+        let spec: SimpleSpec =
+            serde_json5::from_str(r#"{"executing_sweep_interval_s": "10s"}"#).unwrap();
+        assert_eq!(spec.executing_sweep_interval_s, 10);
     }
 }
 
@@ -794,5 +916,70 @@ fn http_listener_tcp_nodelay_defaults_and_overrides() {
     for invalid in ["null", "0", "'false'"] {
         let input = format!("{{socket_address: '127.0.0.1:0', tcp_nodelay: {invalid}}}");
         assert!(serde_json5::from_str::<HttpListener>(&input).is_err());
+    }
+}
+
+#[test]
+fn oss_provider_accepts_minimal_config_and_rejects_unrelated_options() {
+    use nativelink_config::stores::{ExperimentalCloudObjectSpec, StoreSpec};
+    let config = r#"{"experimental_cloud_object_store":{"provider":"oss","region":"cn-hangzhou","bucket":"test-bucket","access_key_id":"OSS_TEST_KEY","secret_access_key":"OSS_TEST_SECRET"}}"#;
+    let parsed: StoreSpec = serde_json5::from_str(config).unwrap();
+    assert!(matches!(
+        parsed,
+        StoreSpec::ExperimentalCloudObjectStore(ExperimentalCloudObjectSpec::Oss(_))
+    ));
+    for field in [
+        "consider_expired_after_s",
+        "max_retry_buffer_per_request",
+        "max_concurrent_uploads",
+        "upload_queue_timeout_s",
+    ] {
+        let config = format!(
+            r#"{{"provider":"oss","region":"cn-hangzhou","bucket":"test-bucket","access_key_id":"OSS_TEST_KEY","secret_access_key":"OSS_TEST_SECRET","{field}":1}}"#
+        );
+        assert!(
+            serde_json5::from_str::<ExperimentalCloudObjectSpec>(&config).is_err(),
+            "unexpected OSS field accepted: {field}"
+        );
+    }
+}
+
+#[test]
+fn oss_credentials_are_required_and_redacted_from_debug() {
+    use nativelink_config::stores::ExperimentalOssSpec;
+    let missing = r#"{"region":"cn-hangzhou","bucket":"test-bucket"}"#;
+    assert!(serde_json5::from_str::<ExperimentalOssSpec>(missing).is_err());
+    let spec = ExperimentalOssSpec {
+        access_key_id: "PRIVATE_OSS_KEY_ID".into(),
+        secret_access_key: "PRIVATE_OSS_SECRET".into(),
+        session_token: Some("PRIVATE_OSS_TOKEN".into()),
+        ..Default::default()
+    };
+    let debug = format!("{spec:?}");
+    for credential in [
+        "PRIVATE_OSS_KEY_ID",
+        "PRIVATE_OSS_SECRET",
+        "PRIVATE_OSS_TOKEN",
+    ] {
+        assert!(!debug.contains(credential));
+    }
+}
+
+#[test]
+fn oss_cname_defaults_to_false_and_round_trips() {
+    use nativelink_config::stores::ExperimentalOssSpec;
+
+    let config = r#"{"region":"cn-hangzhou","bucket":"test-bucket","access_key_id":"TESTKEY","secret_access_key":"TESTSECRET"}"#;
+    let mut spec: ExperimentalOssSpec = serde_json5::from_str(config).unwrap();
+    assert!(!spec.cname);
+    spec.cname = true;
+    spec.endpoint = Some("https://cache.example.com".into());
+    let round_trip: ExperimentalOssSpec =
+        serde_json::from_value(serde_json::to_value(&spec).unwrap()).unwrap();
+    assert!(round_trip.cname);
+    assert_eq!(round_trip.endpoint, spec.endpoint);
+    for invalid in ["null", "1", "\"true\""] {
+        let input = format!("{},\"cname\":{invalid}}}", &config[..config.len() - 1]);
+        assert!(serde_json5::from_str::<ExperimentalOssSpec>(&input).is_err());
     }
 }

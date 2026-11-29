@@ -1,0 +1,55 @@
+// Copyright 2026 Trace Machina, Inc. All rights reserved.
+//
+// Licensed under the Functional Source License, Version 1.1, Apache 2.0 Future License (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//    See LICENSE file for details
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+use core::time::Duration;
+
+/// The shortest interval between two slow-tier touches of one key. See
+/// [`crate::fast_slow_store::FastSlowStore::touch_slow_store`].
+pub const SLOW_TOUCH_INTERVAL: Duration = Duration::from_mins(1);
+
+/// The largest message a tonic gRPC endpoint decodes unless configured
+/// otherwise. A slow-tier touch sent to a `GrpcStore` is a `REv2`
+/// `FindMissingBlobsRequest`, which the remote CAS rejects past this size.
+pub const GRPC_DEFAULT_MAX_DECODING_MESSAGE_SIZE: usize = 4 * 1024 * 1024;
+
+/// The most keys one slow-tier touch request carries; a touch of more keys
+/// (a big input tree) is split into batches of at most this many.
+///
+/// An encoded digest in a `FindMissingBlobsRequest` takes at most 79 bytes:
+/// a 64-character hex hash (66 with its tag and length), a size of up to 10
+/// varint bytes (11 with its tag), and 2 bytes for the repeated field's tag
+/// and length. 16384 digests are then at most about 1.3 MB, under a third of
+/// [`GRPC_DEFAULT_MAX_DECODING_MESSAGE_SIZE`], which leaves room for a long
+/// instance name and a server configured below the default.
+pub const SLOW_TOUCH_MAX_KEYS_PER_BATCH: usize = 16 * 1024;
+
+/// The shortest interval between two writes of one file's disk access time by
+/// a `FilesystemStore` `has` that found it. See
+/// [`crate::filesystem_store::AtimeTouchRecord`].
+///
+/// The startup scan orders the files by access time, so the order only needs
+/// this granularity, which is finer than the kernel's own `relatime` (a read
+/// updates the access time at most once a day). It keeps a busy key to one
+/// access-time write an hour instead of one per `has`.
+pub const FILESYSTEM_ATIME_TOUCH_INTERVAL: Duration = Duration::from_hours(1);
+
+/// The most `has` batches of access-time writes a `FilesystemStore` queues for
+/// its one access-time writer; a batch that finds the queue full is dropped
+/// and counted. See [`crate::filesystem_store::AtimeTouchStats`].
+///
+/// Right after a restart every loaded entry is due a write, so each
+/// `FindMissingBlobs` batch (up to `SLOW_TOUCH_MAX_KEYS_PER_BATCH` keys from a
+/// worker's touch) offers one. The queue holds weak references, 8 bytes each,
+/// so a full queue of the largest batches is about 8 MiB.
+pub const ATIME_TOUCH_QUEUE_CAPACITY: usize = 64;

@@ -18,7 +18,7 @@ use core::ops::Range;
 use core::pin::Pin;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use core::time::Duration;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::sync::{Arc, Weak};
 
@@ -31,17 +31,18 @@ use nativelink_metric::MetricsComponent;
 use nativelink_util::buf_channel::{
     DropCloserReadHalf, DropCloserWriteHalf, make_buf_channel_pair,
 };
-use nativelink_util::fs;
 use nativelink_util::health_utils::{HealthStatusIndicator, default_health_status_indicator};
 use nativelink_util::metrics::{record_store_tier_io, record_store_tier_read};
 use nativelink_util::store_trait::{
     RemoveCallback, Store, StoreDriver, StoreKey, StoreLike, StoreOptimizations, UploadSizeInfo,
     slow_update_store_with_file,
 };
+use nativelink_util::{background_spawn, fs};
 use parking_lot::Mutex;
 use tokio::sync::OnceCell;
 use tracing::{debug, info, trace, warn};
 
+use crate::constants::{SLOW_TOUCH_INTERVAL, SLOW_TOUCH_MAX_KEYS_PER_BATCH};
 use crate::filesystem_store::FilesystemStore;
 
 // TODO(palfrey) This store needs to be evaluated for more efficient memory usage,
@@ -87,6 +88,9 @@ pub struct FastSlowStore {
     /// See [`FastSlowSpec::leader_inactivity_timeout_s`]. `None` never
     /// times a fill out.
     leader_inactivity_timeout: Option<Duration>,
+    /// Keys whose slow-tier entry a fast-tier hit marked as used recently;
+    /// see [`Self::touch_slow_store`].
+    slow_touches: Mutex<SlowTouchWindows>,
 }
 
 /// One slow-store write in flight. `has()` waiters wait on `size` for as
@@ -252,6 +256,49 @@ impl Drop for LoaderGuard<'_> {
     }
 }
 
+/// Rate limiter for [`FastSlowStore::touch_slow_store`]: the keys touched in
+/// the current interval and in the one before it. A key in either is not
+/// touched again, so a busy key is touched once every one to two intervals.
+/// Rotating whole sets keeps the memory bounded by the distinct keys hit in
+/// two intervals, with no per-key timestamps to sweep.
+#[derive(Debug)]
+struct SlowTouchWindows {
+    started: tokio::time::Instant,
+    current: HashSet<StoreKey<'static>>,
+    previous: HashSet<StoreKey<'static>>,
+}
+
+impl SlowTouchWindows {
+    fn new() -> Self {
+        Self {
+            started: tokio::time::Instant::now(),
+            current: HashSet::new(),
+            previous: HashSet::new(),
+        }
+    }
+
+    /// Returns the keys that are due a touch, owned so a background task can
+    /// send them, and records them as touched.
+    fn take_due<'a>(
+        &mut self,
+        keys: impl IntoIterator<Item = StoreKey<'a>>,
+    ) -> Vec<StoreKey<'static>> {
+        let elapsed = self.started.elapsed();
+        if elapsed >= SLOW_TOUCH_INTERVAL * 2 {
+            self.current.clear();
+            self.previous.clear();
+            self.started = tokio::time::Instant::now();
+        } else if elapsed >= SLOW_TOUCH_INTERVAL {
+            self.previous = core::mem::take(&mut self.current);
+            self.started = tokio::time::Instant::now();
+        }
+        keys.into_iter()
+            .map(StoreKey::into_owned)
+            .filter(|owned| !self.previous.contains(owned) && self.current.insert(owned.clone()))
+            .collect()
+    }
+}
+
 impl FastSlowStore {
     pub fn new(spec: &FastSlowSpec, fast_store: Store, slow_store: Store) -> Arc<Self> {
         Arc::new_cyclic(|weak_self| Self {
@@ -269,6 +316,7 @@ impl FastSlowStore {
                 .then(|| Duration::from_secs(spec.has_slow_write_wait_timeout_s as u64)),
             leader_inactivity_timeout: (spec.leader_inactivity_timeout_s > 0)
                 .then(|| Duration::from_secs(spec.leader_inactivity_timeout_s as u64)),
+            slow_touches: Mutex::new(SlowTouchWindows::new()),
         })
     }
 
@@ -317,6 +365,65 @@ impl FastSlowStore {
 
     pub const fn slow_store(&self) -> &Store {
         &self.slow_store
+    }
+
+    /// Marks keys the fast tier just served as used in the slow tier too.
+    ///
+    /// A read answered by the fast tier never reaches the slow store, so a
+    /// slow store that evicts (a filesystem CAS at its ceiling) sees a busy
+    /// input as idle and evicts it first, and a later fast-tier miss or a
+    /// client that reads the CAS directly then finds it gone. This sends the
+    /// slow store a `has` for the keys, which a store with an evicting map
+    /// answers from the map alone, promoting the entries without reading or
+    /// moving any data. No new store method is needed for that.
+    ///
+    /// A touch is at most one `has` per key per [`SLOW_TOUCH_INTERVAL`]: the
+    /// recency it buys is only needed at eviction granularity, and a remote
+    /// slow store must not get a round trip for every fast-tier hit. Callers
+    /// with many keys (an input tree) pass them in one call, which sends them
+    /// in batches of at most [`SLOW_TOUCH_MAX_KEYS_PER_BATCH`], so no request
+    /// passes a gRPC slow store's decode limit. The touch runs in the
+    /// background: the read that caused it never waits on the slow store, and
+    /// a failed touch is logged at warn and never fails the read.
+    pub fn touch_slow_store<'a>(&self, keys: impl IntoIterator<Item = StoreKey<'a>>) {
+        if self
+            .slow_store
+            .inner_store::<StoreKey<'_>>(None)
+            .optimized_for(StoreOptimizations::NoopDownloads)
+        {
+            return;
+        }
+        let due = self.slow_touches.lock().take_due(keys);
+        if due.is_empty() {
+            return;
+        }
+        let Some(this) = self.weak_self.upgrade() else {
+            return;
+        };
+        background_spawn!("fast_slow_store_touch_slow_store", async move {
+            this.send_slow_touches(&due).await;
+        });
+    }
+
+    /// Sends the slow store a `has` for `keys`, in batches of at most
+    /// [`SLOW_TOUCH_MAX_KEYS_PER_BATCH`]. A failed batch is logged and the
+    /// rest are still sent.
+    async fn send_slow_touches(&self, keys: &[StoreKey<'static>]) {
+        for batch in keys.chunks(SLOW_TOUCH_MAX_KEYS_PER_BATCH) {
+            let mut results = vec![None; batch.len()];
+            match self.slow_store.has_with_results(batch, &mut results).await {
+                Ok(()) => {
+                    self.metrics
+                        .slow_store_touches
+                        .fetch_add(batch.len() as u64, Ordering::Relaxed);
+                }
+                Err(err) => warn!(
+                    ?err,
+                    keys = batch.len(),
+                    "Touching the slow store after a fast-tier hit failed"
+                ),
+            }
+        }
     }
 
     /// Returns the filesystem-backed tiers that can evict a digest.
@@ -641,6 +748,7 @@ impl FastSlowStore {
             .await
             .err_tip(|| "While querying in populate_fast_store")?;
         if maybe_size_info.is_some() {
+            self.touch_slow_store([key]);
             return Ok(());
         }
 
@@ -1181,6 +1289,7 @@ impl StoreDriver for FastSlowStore {
                         .fetch_add(writer.get_bytes_written(), Ordering::Acquire);
                     record_store_tier_read("fast", "hit");
                     record_store_tier_io("fast", "read", writer.get_bytes_written());
+                    self.touch_slow_store([key.borrow()]);
                     return Ok(());
                 }
                 Err(e)
@@ -1394,6 +1503,10 @@ struct FastSlowStoreMetrics {
         help = "Reads of a digest the fast store ended short, resumed from the slow store at the byte it stopped"
     )]
     fast_store_short_reads_resumed: AtomicU64,
+    #[metric(
+        help = "Keys a fast-tier hit marked as used in the slow store, at most once per key per SLOW_TOUCH_INTERVAL"
+    )]
+    slow_store_touches: AtomicU64,
 }
 
 /// Maximum time a follower will wait on the leader-populator before

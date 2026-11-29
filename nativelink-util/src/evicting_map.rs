@@ -23,8 +23,6 @@ use core::pin::Pin;
 use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, OnceLock};
 
-use futures::StreamExt;
-use futures::stream::FuturesUnordered;
 use lru::LruCache;
 use nativelink_config::stores::EvictionPolicy;
 use nativelink_metric::MetricsComponent;
@@ -158,7 +156,32 @@ struct State<
     pending_entries_delta: i64,
 }
 
-type RemoveFuture = Pin<Box<dyn Future<Output = ()> + Send>>;
+/// A remove callback's pending work, as returned inside [`InsertCleanup`].
+pub type RemoveFuture = Pin<Box<dyn Future<Output = ()> + Send>>;
+
+// The remove callbacks and `unref()`s of entries that left the map run one at
+// a time: `run_removal_callbacks`, then `unref_all`. They are where a store
+// retires an entry's resources, and for a filesystem store that is blocking
+// file work the kernel serializes anyway: `unref()` renames the entry's file
+// into the temp directory, and the kernel performs one rename between two
+// directories at a time per filesystem; its executable-variant callback
+// unlinks a file, and the kernel performs one unlink at a time per directory.
+// An eviction retires thousands of entries at once. Running their cleanup
+// concurrently, as before, retired them no faster, but each waiting rename or
+// unlink held a blocking-pool thread until the eviction had taken every one,
+// stalling every other file operation in the process (reads, writes, fsyncs)
+// behind it.
+async fn run_removal_callbacks(removal_futures: Vec<RemoveFuture>) {
+    for removal_future in removal_futures {
+        removal_future.await;
+    }
+}
+
+async fn unref_all<T: LenEntry + Sync>(items: &[T]) {
+    for item in items {
+        item.unref().await;
+    }
+}
 
 /// The cleanup an insertion owes the entries it replaced or evicted: their
 /// remove callbacks, then their `unref()`. See
@@ -187,23 +210,44 @@ impl<T> Debug for InsertCleanup<T> {
     }
 }
 
+impl<T> InsertCleanup<T> {
+    /// Whether the insertion or release displaced nothing.
+    pub fn is_empty(&self) -> bool {
+        self.items_to_unref.is_empty() && self.removal_futures.is_empty()
+    }
+
+    /// Splits the cleanup into its remove callbacks and the entries to
+    /// unref, for a caller that runs them itself. The contract is unchanged:
+    /// run every callback before any of the entries' `unref()`.
+    pub fn into_parts(self) -> (Vec<RemoveFuture>, Vec<T>) {
+        (self.removal_futures, self.items_to_unref)
+    }
+}
+
 impl<T: LenEntry + Send + Sync> InsertCleanup<T> {
     /// Runs the remove callbacks, then unrefs the displaced entries outside
-    /// the map lock. Returns one of the displaced entries (the first whose
-    /// `unref()` completes), or `None` if the insertion displaced nothing.
+    /// the map lock, one at a time. Returns the first displaced entry (the one
+    /// the insertion replaced, if any), or `None` if the insertion displaced
+    /// nothing.
     pub async fn run(self) -> Option<T> {
-        let mut futures: FuturesUnordered<_> = self.removal_futures.into_iter().collect();
-        while futures.next().await.is_some() {}
+        self.run_observed(|_, _| {}).await
+    }
 
-        let futures: FuturesUnordered<_> = self
-            .items_to_unref
-            .into_iter()
-            .map(|item| async move {
-                item.unref().await;
-                item
-            })
-            .collect();
-        futures.collect::<Vec<_>>().await.into_iter().next()
+    /// Report each sequential cleanup item before entering it. The count is
+    /// the number remaining, including the current item. The observer must be
+    /// cheap and must not block; it does not change cleanup ordering.
+    pub async fn run_observed(self, mut observe: impl FnMut(&'static str, usize)) -> Option<T> {
+        let callbacks = self.removal_futures.len();
+        for (index, future) in self.removal_futures.into_iter().enumerate() {
+            observe("callbacks", callbacks - index);
+            future.await;
+        }
+        let items = self.items_to_unref.len();
+        for (index, item) in self.items_to_unref.iter().enumerate() {
+            observe("unrefs", items - index);
+            item.unref().await;
+        }
+        self.items_to_unref.into_iter().next()
     }
 }
 
@@ -681,6 +725,25 @@ where
     pub async fn sizes_for_keys<It, R>(&self, keys: It, results: &mut [Option<u64>], peek: bool)
     where
         It: IntoIterator<Item = R> + Send,
+        <It as IntoIterator>::IntoIter: Send,
+        R: Borrow<Q> + Send,
+    {
+        self.sizes_for_keys_visiting(keys, results, peek, |_| {})
+            .await;
+    }
+
+    /// [`Self::sizes_for_keys`], also calling `visit` with the value of each
+    /// key it finds, in the same pass and under the map's lock, so `visit`
+    /// must be quick and must not call back into the map. A store uses it to
+    /// act on the entries a `has` found without a second lookup of each key.
+    pub async fn sizes_for_keys_visiting<It, R>(
+        &self,
+        keys: It,
+        results: &mut [Option<u64>],
+        peek: bool,
+        mut visit: impl FnMut(&T) + Send,
+    ) where
+        It: IntoIterator<Item = R> + Send,
         // Note: It's not enough to have the inserts themselves be Send. The
         // returned iterator should be Send as well.
         <It as IntoIterator>::IntoIter: Send,
@@ -734,6 +797,7 @@ where
                             if !peek {
                                 entry.seconds_since_anchor = self.elapsed_seconds();
                             }
+                            visit(&entry.data);
                             *result = Some(entry.data.content_len());
                         }
                     }
@@ -745,11 +809,8 @@ where
 
         // Perform the async callbacks outside of the lock
         self.flush_cache_size_metrics();
-        let mut callbacks: FuturesUnordered<_> = removal_futures.into_iter().collect();
-        while callbacks.next().await.is_some() {}
-        let mut callbacks: FuturesUnordered<_> =
-            data_to_unref.iter().map(LenEntry::unref).collect();
-        while callbacks.next().await.is_some() {}
+        run_removal_callbacks(removal_futures).await;
+        unref_all(&data_to_unref).await;
     }
 
     /// Fires the registered remove callbacks for `key` without touching the map.
@@ -760,7 +821,7 @@ where
     /// the map (there is nothing to remove). A no-op when no callbacks are
     /// registered.
     pub async fn fire_remove_callbacks(&self, key: &Q) {
-        let mut callbacks: FuturesUnordered<_> = {
+        let callbacks: Vec<_> = {
             let state = self.state.lock();
             state
                 .remove_callbacks
@@ -768,7 +829,15 @@ where
                 .map(|callback| callback.callback(key))
                 .collect()
         };
-        while callbacks.next().await.is_some() {}
+        run_removal_callbacks(callbacks).await;
+    }
+
+    /// Reports whether `key` has an entry, expired or not, without promoting
+    /// it, refreshing its age or reaping it. Unlike [`Self::get`], it never
+    /// runs remove callbacks or unrefs anything, so a remove callback may call
+    /// it while holding a lock that its own callback would take.
+    pub fn is_resident(&self, key: &Q) -> bool {
+        self.state.lock().lru.peek(key).is_some()
     }
 
     /// Returns the value for `key` if present and not expired, refreshing
@@ -807,8 +876,7 @@ where
 
         // Drain remove_callbacks and unref the reaped entry outside the lock.
         self.flush_cache_size_metrics();
-        let mut callbacks: FuturesUnordered<_> = removal_futures.into_iter().collect();
-        while callbacks.next().await.is_some() {}
+        run_removal_callbacks(removal_futures).await;
         if let Some(d) = expired_data {
             d.unref().await;
         }
@@ -935,19 +1003,11 @@ where
         };
 
         self.flush_cache_size_metrics();
-        let mut futures: FuturesUnordered<_> = removal_futures.into_iter().collect();
-        while futures.next().await.is_some() {}
+        run_removal_callbacks(removal_futures).await;
 
         // Unref items outside of lock
+        unref_all(&items_to_unref).await;
         items_to_unref
-            .into_iter()
-            .map(|item| async move {
-                item.unref().await;
-                item
-            })
-            .collect::<FuturesUnordered<_>>()
-            .collect::<Vec<_>>()
-            .await
     }
 
     /// Lease a key so automatic size, count, and expiry eviction cannot remove it.
@@ -978,6 +1038,20 @@ where
         <It as IntoIterator>::IntoIter: Send,
         R: Borrow<Q> + Send,
     {
+        let cleanup = self.release_keys_deferring_cleanup(keys);
+        run_removal_callbacks(cleanup.removal_futures).await;
+        unref_all(&cleanup.items_to_unref).await;
+    }
+
+    /// Like [`Self::release_keys`], but returns the cleanup of the entries the
+    /// release evicted instead of running it, so a caller that retires
+    /// entries elsewhere (a filesystem store's retirement drain) need not wait
+    /// for it. The entries are already out of the map when this returns.
+    pub fn release_keys_deferring_cleanup<It, R>(&self, keys: It) -> InsertCleanup<T>
+    where
+        It: IntoIterator<Item = R>,
+        R: Borrow<Q>,
+    {
         let (items_to_unref, removal_futures) = {
             let mut state = self.state.lock();
             let mut released_any = false;
@@ -997,11 +1071,10 @@ where
         };
 
         self.flush_cache_size_metrics();
-        let mut futures: FuturesUnordered<_> = removal_futures.into_iter().collect();
-        while futures.next().await.is_some() {}
-
-        let mut futures: FuturesUnordered<_> = items_to_unref.iter().map(LenEntry::unref).collect();
-        while futures.next().await.is_some() {}
+        InsertCleanup {
+            items_to_unref,
+            removal_futures,
+        }
     }
 
     fn inner_insert_many<It>(
@@ -1067,13 +1140,10 @@ where
         };
 
         self.flush_cache_size_metrics();
-        let mut callbacks: FuturesUnordered<_> = removal_futures.into_iter().collect();
-        while callbacks.next().await.is_some() {}
+        run_removal_callbacks(removal_futures).await;
 
         // Unref evicted items outside of lock
-        let mut callbacks: FuturesUnordered<_> =
-            items_to_unref.iter().map(LenEntry::unref).collect();
-        while callbacks.next().await.is_some() {}
+        unref_all(&items_to_unref).await;
 
         // Unref removed item if any
         if let Some(item) = removed_item {
@@ -1118,13 +1188,10 @@ where
 
         // Perform the async callbacks outside of the lock
         self.flush_cache_size_metrics();
-        let mut removal_futures: FuturesUnordered<_> = removal_futures.into_iter().collect();
-        while removal_futures.next().await.is_some() {}
+        run_removal_callbacks(removal_futures).await;
 
         // Unref evicted items
-        let mut callbacks: FuturesUnordered<_> =
-            evicted_items.iter().map(LenEntry::unref).collect();
-        while callbacks.next().await.is_some() {}
+        unref_all(&evicted_items).await;
 
         // Unref removed item if any
         if let Some(item) = removed_item {
@@ -1160,6 +1227,53 @@ mod tests {
         fn is_empty(&self) -> bool {
             self.0 == 0
         }
+    }
+
+    #[nativelink_test("crate")]
+    async fn observed_cleanup_reports_callback_before_wait_and_unref_after_release() {
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+        let (stage_tx, mut stage_rx) = tokio::sync::mpsc::unbounded_channel();
+        let cleanup = super::InsertCleanup {
+            items_to_unref: vec![TestEntry(3), TestEntry(4)],
+            removal_futures: vec![Box::pin(async move {
+                release_rx.await.unwrap();
+            })],
+        };
+        let task = tokio::spawn(async move {
+            cleanup
+                .run_observed(|stage, count| stage_tx.send((stage, count)).unwrap())
+                .await
+        });
+        assert_eq!(
+            tokio::time::timeout(std::time::Duration::from_secs(5), stage_rx.recv())
+                .await
+                .unwrap(),
+            Some(("callbacks", 1))
+        );
+        assert!(
+            stage_rx.try_recv().is_err(),
+            "unrefs cannot start before callback release"
+        );
+        release_tx.send(()).unwrap();
+        assert_eq!(
+            tokio::time::timeout(std::time::Duration::from_secs(5), stage_rx.recv())
+                .await
+                .unwrap(),
+            Some(("unrefs", 2))
+        );
+        assert_eq!(
+            tokio::time::timeout(std::time::Duration::from_secs(5), stage_rx.recv())
+                .await
+                .unwrap(),
+            Some(("unrefs", 1))
+        );
+        assert_eq!(
+            tokio::time::timeout(std::time::Duration::from_secs(5), task)
+                .await
+                .unwrap()
+                .unwrap(),
+            Some(TestEntry(3))
+        );
     }
 
     /// A batch existence check (`has()` → `sizes_for_keys`) over resident
