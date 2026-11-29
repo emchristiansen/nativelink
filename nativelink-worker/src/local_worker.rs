@@ -177,7 +177,7 @@ const DEFAULT_KILL_GRACE: Duration = Duration::from_secs(5);
 struct FinishedActionResult {
     action_result: ActionResult,
     resource_usage: Option<ActionResourceUsage>,
-    /// REv2 `Action.do_not_cache`: the result is not written to the action cache.
+    /// `REv2` `Action.do_not_cache`: the result is not written to the action cache.
     do_not_cache: bool,
 }
 

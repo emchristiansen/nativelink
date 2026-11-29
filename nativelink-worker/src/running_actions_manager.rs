@@ -2769,7 +2769,7 @@ pub trait RunningAction: Sync + Send + Sized + Unpin + 'static {
     /// Returns the work directory of the action.
     fn get_work_directory(&self) -> &String;
 
-    /// Whether the action is REv2 `Action.do_not_cache`: "the Action's result
+    /// Whether the action is `REv2` `Action.do_not_cache`: "the Action's result
     /// cannot be cached". The worker then writes its result to neither the
     /// action cache nor the historical results. (`ExecuteRequest.skip_cache_lookup`
     /// alone does not count: such a result may still be cached.)
@@ -2996,7 +2996,7 @@ pub struct RunningActionImpl {
     /// The sampler's latest memory figure and the pressure monitor's kill
     /// request; see [`ActionMemoryWatch`].
     memory_watch: Arc<ActionMemoryWatch>,
-    /// The action's REv2 `Action.do_not_cache`. Its result is never written
+    /// The action's `REv2` `Action.do_not_cache`. Its result is never written
     /// to the action cache or the historical results.
     do_not_cache: bool,
     /// The Command's platform carries the `nativelink-uncacheable` property; set when
@@ -3070,7 +3070,7 @@ impl RunningActionImpl {
         }
     }
 
-    /// Marks the action as REv2 `do_not_cache` (see [`RunningAction::do_not_cache`]).
+    /// Marks the action as `REv2` `do_not_cache` (see [`RunningAction::do_not_cache`]).
     #[must_use]
     pub const fn with_do_not_cache(mut self, do_not_cache: bool) -> Self {
         self.do_not_cache = do_not_cache;
