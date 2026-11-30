@@ -25,7 +25,7 @@ use nativelink_config::stores::{EvictionPolicy, FilesystemSpec};
 use nativelink_error::Error;
 use nativelink_macro::nativelink_test;
 use nativelink_store::filesystem_store::{
-    DIGEST_FOLDER_V2, FileEntry, FileEntryImpl, FilesystemStore,
+    DIGEST_FOLDER_V2, FileEntry, FileEntryImpl, FilesystemStore, digest_shard,
 };
 use nativelink_util::buf_channel::make_buf_channel_pair;
 use nativelink_util::common::{DigestInfo, fs, make_temp_path};
@@ -102,11 +102,20 @@ async fn settle(store: &Arc<FilesystemStore>) {
         .expect("retirement did not settle");
 }
 
-/// Files named `{digest}-{generation}` in the content directory.
+/// The content shard folder `digest` is published into.
+fn shard_dir(dirs: &Dirs, digest: DigestInfo) -> String {
+    format!(
+        "{}/{DIGEST_FOLDER_V2}/{}",
+        dirs.content,
+        digest_shard(&digest)
+    )
+}
+
+/// Files named `{digest}-{generation}` in its content shard.
 async fn content_files_of(dirs: &Dirs, digest: DigestInfo) -> Vec<String> {
     let prefix = format!("{digest}-");
     let mut names = Vec::new();
-    let mut entries = tokio::fs::read_dir(format!("{}/{DIGEST_FOLDER_V2}", dirs.content))
+    let mut entries = tokio::fs::read_dir(shard_dir(dirs, digest))
         .await
         .expect("content directory");
     while let Some(entry) = entries.next_entry().await.expect("read content directory") {
@@ -576,8 +585,8 @@ fn restart_after_unretired_queue_recovers() -> Result<(), Error> {
         let names = content_files_of(&dirs, resident).await;
         assert_eq!(names.len(), 1);
         tokio::fs::copy(
-            format!("{}/{DIGEST_FOLDER_V2}/{}", dirs.content, names[0]),
-            format!("{}/{DIGEST_FOLDER_V2}/{resident}-0", dirs.content),
+            format!("{}/{}", shard_dir(&dirs, resident), names[0]),
+            format!("{}/{resident}-0", shard_dir(&dirs, resident)),
         )
         .await
         .expect("plant stale generation");
@@ -1174,6 +1183,7 @@ fn count_poisoned_repolls() {
 #[nativelink_test]
 async fn a_panicking_retirement_unit_does_not_strand_the_queue() -> Result<(), Error> {
     use core::sync::atomic::Ordering;
+
     use nativelink_util::store_trait::StoreDriver;
     const N: usize = 40;
     let _serial = SERIAL.lock().await;
@@ -1227,6 +1237,7 @@ async fn a_panicking_retirement_unit_does_not_strand_the_queue() -> Result<(), E
 #[nativelink_test]
 async fn a_reservation_waiting_behind_a_panicking_unit_gets_its_space() -> Result<(), Error> {
     use core::sync::atomic::Ordering;
+
     use nativelink_util::store_trait::StoreDriver;
     const N: usize = 40;
     let _serial = SERIAL.lock().await;
@@ -1976,13 +1987,14 @@ async fn waiting_retirements_are_reported_after_the_watch_runtime_shuts_down_und
 /// suffix removed, that is the digests the store holds files for.
 async fn content_digests(dirs: &Dirs) -> std::collections::HashSet<String> {
     let mut digests = std::collections::HashSet::new();
-    let mut entries = tokio::fs::read_dir(format!("{}/{DIGEST_FOLDER_V2}", dirs.content))
-        .await
-        .expect("content directory");
-    while let Some(entry) = entries.next_entry().await.expect("read content directory") {
-        let name = entry.file_name().into_string().expect("utf-8 file name");
-        let (digest, _generation) = name.rsplit_once('-').expect("a generation suffix");
-        digests.insert(digest.to_string());
+    for byte in 0..=u8::MAX {
+        let dir = format!("{}/{DIGEST_FOLDER_V2}/{byte:02x}", dirs.content);
+        let mut entries = tokio::fs::read_dir(dir).await.expect("content shard");
+        while let Some(entry) = entries.next_entry().await.expect("read content shard") {
+            let name = entry.file_name().into_string().expect("utf-8 file name");
+            let (digest, _generation) = name.rsplit_once('-').expect("a generation suffix");
+            digests.insert(digest.to_string());
+        }
     }
     digests
 }

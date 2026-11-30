@@ -34,7 +34,7 @@ use nativelink_store::constants::ATIME_TOUCH_QUEUE_CAPACITY;
 use nativelink_store::filesystem_store::{
     AtimeTouchRecord, BlockingRetirementPeak, DIGEST_FOLDER_V1, DIGEST_FOLDER_V2, EncodedFilePath,
     FileEntry, FileEntryImpl, FileType, FilesystemStore, Generation, STR_FOLDER_V1, STR_FOLDER_V2,
-    check_duplicate_files, key_and_generation_from_file_v2, make_temp_key,
+    check_duplicate_files, digest_shard, key_and_generation_from_file_v2, make_temp_key,
     seconds_since_anchor_for_atime,
 };
 use nativelink_util::buf_channel::make_buf_channel_pair;
@@ -285,22 +285,37 @@ async fn find_content_file(
     content_path: &str,
     key: &StoreKey<'_>,
 ) -> Result<Option<OsString>, Error> {
-    let (folder, prefix) = match key {
-        StoreKey::Digest(digest) => (DIGEST_FOLDER_V2, format!("{digest}-")),
-        StoreKey::Str(name) => (STR_FOLDER_V2, format!("{name}-")),
+    // A digest is looked for in its shard, then in the flat folder it was
+    // written to before the content directory was sharded.
+    let (folders, prefix) = match key {
+        StoreKey::Digest(digest) => (
+            vec![
+                format!("{DIGEST_FOLDER_V2}/{}", digest_shard(digest)),
+                DIGEST_FOLDER_V2.to_string(),
+            ],
+            format!("{digest}-"),
+        ),
+        StoreKey::Str(name) => (vec![STR_FOLDER_V2.to_string()], format!("{name}-")),
     };
-    let (_permit, dir_handle) = fs::read_dir(format!("{content_path}/{folder}"))
-        .await
-        .err_tip(|| "Failed opening content directory")?
-        .into_inner();
-    let mut read_dir_stream = ReadDirStream::new(dir_handle);
-    while let Some(dir_entry) = read_dir_stream.next().await {
-        let dir_entry = dir_entry?;
-        if dir_entry.file_name().to_string_lossy().starts_with(&prefix) {
-            return Ok(Some(dir_entry.path().into_os_string()));
+    for folder in folders {
+        let (_permit, dir_handle) = fs::read_dir(format!("{content_path}/{folder}"))
+            .await
+            .err_tip(|| "Failed opening content directory")?
+            .into_inner();
+        let mut read_dir_stream = ReadDirStream::new(dir_handle);
+        while let Some(dir_entry) = read_dir_stream.next().await {
+            let dir_entry = dir_entry?;
+            if dir_entry.file_name().to_string_lossy().starts_with(&prefix) {
+                return Ok(Some(dir_entry.path().into_os_string()));
+            }
         }
     }
     Ok(None)
+}
+
+/// The content folder a digest is published into: its shard under `d2`.
+fn digest_content_dir(content_path: &str, digest: &DigestInfo) -> String {
+    format!("{content_path}/{DIGEST_FOLDER_V2}/{}", digest_shard(digest))
 }
 
 /// As [`find_content_file`], erroring when nothing backs `key`.
@@ -316,39 +331,29 @@ async fn content_file_exists(content_path: &str, key: &StoreKey<'_>) -> Result<b
 }
 
 /// Helper function to ensure there are no temporary or content files left.
+/// The content directory's empty shard folders under `d2` do not count.
 async fn check_storage_dir_empty(storage_path: &str) -> Result<(), Error> {
-    let (_permit, temp_dir_handle) = fs::read_dir(format!("{storage_path}/{DIGEST_FOLDER_V2}"))
-        .await
-        .err_tip(|| "Failed opening temp directory")?
-        .into_inner();
-
-    let mut read_dir_stream = ReadDirStream::new(temp_dir_handle);
-
-    if let Some(temp_dir_entry) = read_dir_stream.next().await {
-        let path = temp_dir_entry?.path();
-        panic!(
-            "No files should exist in temp directory, found: {}",
-            path.display()
-        );
-    }
-
-    let (_permit, temp_dir_handle) = fs::read_dir(format!("{storage_path}/{STR_FOLDER_V2}"))
-        .await
-        .err_tip(|| "Failed opening temp directory")?
-        .into_inner();
-
-    let mut read_dir_stream = ReadDirStream::new(temp_dir_handle);
-
-    if let Some(temp_dir_entry) = read_dir_stream.next().await {
-        let path = temp_dir_entry?.path();
-        panic!(
-            "No files should exist in temp directory, found: {}",
-            path.display()
-        );
+    for folder in [DIGEST_FOLDER_V2, STR_FOLDER_V2] {
+        let dir = format!("{storage_path}/{folder}");
+        for entry in std::fs::read_dir(&dir).err_tip(|| format!("Failed opening {dir}"))? {
+            let path = entry?.path();
+            let is_empty_shard = path.is_dir()
+                && std::fs::read_dir(&path)
+                    .err_tip(|| format!("Failed opening {}", path.display()))?
+                    .next()
+                    .is_none();
+            assert!(
+                is_empty_shard,
+                "No files should exist in storage directory, found: {}",
+                path.display()
+            );
+        }
     }
     Ok(())
 }
 
+/// The names of the files in `dir`, sorted. Folders (the shard folders under
+/// `d2`) are left out.
 async fn list_file_names(dir: &str) -> Result<Vec<String>, Error> {
     let (_permit, dir_handle) = fs::read_dir(dir)
         .await
@@ -357,7 +362,11 @@ async fn list_file_names(dir: &str) -> Result<Vec<String>, Error> {
     let mut names = Vec::new();
     let mut read_dir_stream = ReadDirStream::new(dir_handle);
     while let Some(dir_entry) = read_dir_stream.next().await {
-        names.push(dir_entry?.file_name().to_string_lossy().into_owned());
+        let dir_entry = dir_entry?;
+        if dir_entry.file_type().await?.is_dir() {
+            continue;
+        }
+        names.push(dir_entry.file_name().to_string_lossy().into_owned());
     }
     names.sort();
     Ok(names)
@@ -1290,7 +1299,8 @@ async fn update_file_future_drops_before_rename() -> Result<(), Error> {
     // Ensure the entry we inserted was properly flagged as moved (from temp -> content dir).
     new_file_entry
         .get_file_path_locked(move |file_path| async move {
-            let expected_prefix = format!("{content_path}/{DIGEST_FOLDER_V2}/{digest}-");
+            let expected_prefix =
+                format!("{}/{digest}-", digest_content_dir(&content_path, &digest));
             assert!(
                 file_path.to_string_lossy().starts_with(&expected_prefix),
                 "expected {file_path:?} to be a content file for {digest}"
@@ -3036,14 +3046,8 @@ async fn deferred_write_error_does_not_emplace_truncated_file() -> Result<(), Er
 
     assert!(result.is_err(), "deferred write error must surface");
 
-    let ghosts = std::fs::read_dir(format!("{content_path}/{DIGEST_FOLDER_V2}"))?
-        .filter_map(Result::ok)
-        .map(|entry| entry.file_name().to_string_lossy().into_owned())
-        .collect::<Vec<String>>();
-    assert!(
-        ghosts.is_empty(),
-        "no file may reach the content path, found {ghosts:?}"
-    );
+    // No file may reach the content path.
+    check_storage_dir_empty(&content_path).await?;
     Ok(())
 }
 
@@ -5532,7 +5536,7 @@ async fn a_panicking_unref_unit_is_released_once_and_the_drain_continues() -> Re
     async fn content_files_of(content_path: &str, digest: DigestInfo) -> usize {
         let prefix = format!("{digest}-");
         let mut count = 0;
-        let mut entries = tokio::fs::read_dir(format!("{content_path}/{DIGEST_FOLDER_V2}"))
+        let mut entries = tokio::fs::read_dir(digest_content_dir(content_path, &digest))
             .await
             .expect("content directory");
         while let Some(entry) = entries.next_entry().await.expect("read content directory") {
@@ -5806,7 +5810,14 @@ async fn reload_expires_files_older_than_max_seconds() -> Result<(), Error> {
     let now = SystemTime::now();
 
     let stale = DigestInfo::try_new(RELOAD_HASH_A, 4)?;
-    write_reload_file(&content_path, stale, 1, b"aaaa", now - hours(2), now - hours(2))?;
+    write_reload_file(
+        &content_path,
+        stale,
+        1,
+        b"aaaa",
+        now - hours(2),
+        now - hours(2),
+    )?;
     let fresh = DigestInfo::try_new(RELOAD_HASH_B, 4)?;
     write_reload_file(
         &content_path,
@@ -5849,8 +5860,22 @@ async fn reload_retires_older_generation_read_more_recently() -> Result<(), Erro
     let now = SystemTime::now();
 
     let digest = DigestInfo::try_new(RELOAD_HASH_A, 4)?;
-    write_reload_file(&content_path, digest, 1, b"old!", now - hours(1), now - hours(48))?;
-    write_reload_file(&content_path, digest, 2, b"new!", now - hours(24), now - hours(24))?;
+    write_reload_file(
+        &content_path,
+        digest,
+        1,
+        b"old!",
+        now - hours(1),
+        now - hours(48),
+    )?;
+    write_reload_file(
+        &content_path,
+        digest,
+        2,
+        b"new!",
+        now - hours(24),
+        now - hours(24),
+    )?;
 
     let store = Store::new(
         FilesystemStore::<FileEntryImpl>::new(&FilesystemSpec {
@@ -5867,29 +5892,30 @@ async fn reload_retires_older_generation_read_more_recently() -> Result<(), Erro
             .await?,
         Bytes::from_static(b"new!")
     );
-    let mut names: Vec<String> = std::fs::read_dir(format!("{content_path}/{DIGEST_FOLDER_V2}"))?
-        .map(|entry| entry.map(|entry| entry.file_name().to_string_lossy().into_owned()))
-        .collect::<Result<_, _>>()?;
-    names.sort();
+    let names = list_file_names(&format!("{content_path}/{DIGEST_FOLDER_V2}")).await?;
     assert_eq!(names, vec![format!("{digest}-2")]);
     Ok(())
 }
 
 const ATIME_TOUCH_HASH_D: &str = "d000000000000000000000000000000000000000000000000000000000000000";
 
-/// The content file of `digest` in the `d2` folder.
+/// The content file of `digest`: in its shard, or in the flat `d2` folder.
 fn content_file_of(content_path: &str, digest: DigestInfo) -> Result<std::path::PathBuf, Error> {
-    let dir = format!("{content_path}/{DIGEST_FOLDER_V2}");
     let prefix = format!("{digest}-");
-    for dir_entry in std::fs::read_dir(&dir).err_tip(|| format!("listing {dir}"))? {
-        let dir_entry = dir_entry?;
-        if dir_entry.file_name().to_string_lossy().starts_with(&prefix) {
-            return Ok(dir_entry.path());
+    for dir in [
+        digest_content_dir(content_path, &digest),
+        format!("{content_path}/{DIGEST_FOLDER_V2}"),
+    ] {
+        for dir_entry in std::fs::read_dir(&dir).err_tip(|| format!("listing {dir}"))? {
+            let dir_entry = dir_entry?;
+            if dir_entry.file_name().to_string_lossy().starts_with(&prefix) {
+                return Ok(dir_entry.path());
+            }
         }
     }
     Err(make_err!(
         Code::NotFound,
-        "no content file for {digest} in {dir}"
+        "no content file for {digest} under {content_path}"
     ))
 }
 
@@ -6130,5 +6156,250 @@ async fn has_batches_after_a_restart_share_one_bounded_atime_writer() -> Result<
         "the queued batches must be written in one more round"
     );
     assert_eq!(peak.load(Ordering::SeqCst), 1, "one round at a time");
+    Ok(())
+}
+
+/// A digest whose hash is `byte` repeated, so its shard is `byte` in hex.
+fn digest_in_shard(byte: u8, value: &str) -> DigestInfo {
+    DigestInfo::new([byte; 32], value.len() as u64)
+}
+
+/// A cold start makes all 256 shard folders under the content `d2`, and none
+/// under the temp `d2`, which stays flat.
+#[nativelink_test]
+async fn cold_start_makes_every_content_shard() -> Result<(), Error> {
+    let content_path = make_temp_path("content_path");
+    let temp_path = make_temp_path("temp_path");
+    let _store = FilesystemStore::<FileEntryImpl>::new(&FilesystemSpec {
+        content_path: content_path.clone(),
+        temp_path: temp_path.clone(),
+        ..Default::default()
+    })
+    .await?;
+    for byte in 0..=u8::MAX {
+        let shard = format!("{content_path}/{DIGEST_FOLDER_V2}/{byte:02x}");
+        assert!(
+            std::path::Path::new(&shard).is_dir(),
+            "{shard} should exist"
+        );
+    }
+    let temp_entries = std::fs::read_dir(format!("{temp_path}/{DIGEST_FOLDER_V2}"))?.count();
+    assert_eq!(temp_entries, 0, "the temp d2 folder stays flat");
+    Ok(())
+}
+
+/// A new digest is published into its shard, not the flat `d2` folder, and is
+/// read back from there.
+#[nativelink_test]
+async fn write_lands_in_its_shard() -> Result<(), Error> {
+    let content_path = make_temp_path("content_path");
+    let store = FilesystemStore::<FileEntryImpl>::new(&FilesystemSpec {
+        content_path: content_path.clone(),
+        temp_path: make_temp_path("temp_path"),
+        ..Default::default()
+    })
+    .await?;
+    let digest = digest_in_shard(0xab, VALUE1);
+    store.update_oneshot(digest, VALUE1.into()).await?;
+
+    let shard_dir = digest_content_dir(&content_path, &digest);
+    assert!(shard_dir.ends_with("/d2/ab"), "{shard_dir}");
+    let names = list_file_names(&shard_dir).await?;
+    assert_eq!(names.len(), 1, "{names:?}");
+    assert!(names[0].starts_with(&format!("{digest}-")), "{names:?}");
+    assert_eq!(
+        list_file_names(&format!("{content_path}/{DIGEST_FOLDER_V2}")).await?,
+        Vec::<String>::new(),
+        "nothing is written to the flat d2 folder"
+    );
+    assert_eq!(
+        store.get_part_unchunked(digest, 0, None).await?,
+        VALUE1.as_bytes()
+    );
+    Ok(())
+}
+
+/// A blob left in the flat `d2` folder by an older build is found, read and,
+/// once evicted, deleted from the flat folder. It is not moved into a shard.
+#[nativelink_test]
+async fn flat_layout_blob_is_found_read_and_evicted() -> Result<(), Error> {
+    let content_path = make_temp_path("content_path");
+    let flat_dir = format!("{content_path}/{DIGEST_FOLDER_V2}");
+    fs::create_dir_all(&flat_dir).await?;
+    let flat_digest = digest_in_shard(0x11, VALUE1);
+    let flat_file = format!("{flat_dir}/{flat_digest}-5");
+    std::fs::write(&flat_file, VALUE1)?;
+
+    let store = FilesystemStore::<FileEntryImpl>::new(&FilesystemSpec {
+        content_path: content_path.clone(),
+        temp_path: make_temp_path("temp_path"),
+        eviction_policy: Some(EvictionPolicy {
+            max_count: 1,
+            ..Default::default()
+        }),
+        block_size: 1,
+        ..Default::default()
+    })
+    .await?;
+    assert_eq!(
+        store.has(flat_digest).await?,
+        Some(VALUE1.len() as u64),
+        "the flat blob is resident"
+    );
+    assert_eq!(
+        store.get_part_unchunked(flat_digest, 0, None).await?,
+        VALUE1.as_bytes()
+    );
+    assert!(
+        std::path::Path::new(&flat_file).is_file(),
+        "a read leaves the flat blob where it is"
+    );
+
+    // A second blob evicts the first (max_count 1).
+    let new_digest = digest_in_shard(0x22, VALUE2);
+    store.update_oneshot(new_digest, VALUE2.into()).await?;
+    store.retirement_settled_for_test().await;
+    assert_eq!(
+        store.has(flat_digest).await?,
+        None,
+        "the flat blob is evicted"
+    );
+    assert!(
+        !std::path::Path::new(&flat_file).exists(),
+        "eviction deletes the flat file"
+    );
+    assert_eq!(
+        list_file_names(&digest_content_dir(&content_path, &new_digest))
+            .await?
+            .len(),
+        1
+    );
+    Ok(())
+}
+
+/// A start over a mixed layout loads the flat and the sharded blobs, keeps
+/// only the newest generation of a key found in both, and orders eviction by
+/// access time across the two layouts.
+#[nativelink_test]
+async fn startup_over_mixed_layout_loads_both() -> Result<(), Error> {
+    let content_path = make_temp_path("content_path");
+    let temp_path = make_temp_path("temp_path");
+    let flat_dir = format!("{content_path}/{DIGEST_FOLDER_V2}");
+
+    // `old_sharded`: sharded, least recently read. `recent_flat`: flat, read
+    // more recently. `both`: generation 3 flat, generation 7 sharded.
+    let old_sharded = digest_in_shard(0x33, VALUE1);
+    let recent_flat = digest_in_shard(0x44, VALUE2);
+    let both = digest_in_shard(0x55, VALUE1);
+    let old_sharded_dir = digest_content_dir(&content_path, &old_sharded);
+    let both_dir = digest_content_dir(&content_path, &both);
+    std::fs::create_dir_all(&old_sharded_dir)?;
+    std::fs::create_dir_all(&both_dir)?;
+    let old_sharded_file = format!("{old_sharded_dir}/{old_sharded}-1");
+    let recent_flat_file = format!("{flat_dir}/{recent_flat}-2");
+    let both_flat_file = format!("{flat_dir}/{both}-3");
+    let both_sharded_file = format!("{both_dir}/{both}-7");
+    std::fs::write(&old_sharded_file, VALUE1)?;
+    std::fs::write(&recent_flat_file, VALUE2)?;
+    std::fs::write(&both_flat_file, VALUE2)?;
+    std::fs::write(&both_sharded_file, VALUE1)?;
+    let now = SystemTime::now();
+    for (file, seconds_ago) in [
+        (&old_sharded_file, 3000),
+        (&recent_flat_file, 2000),
+        (&both_flat_file, 1000),
+        (&both_sharded_file, 1000),
+    ] {
+        std::fs::File::open(file)?.set_times(
+            std::fs::FileTimes::new().set_accessed(now - Duration::from_secs(seconds_ago)),
+        )?;
+    }
+
+    let store = FilesystemStore::<FileEntryImpl>::new(&FilesystemSpec {
+        content_path: content_path.clone(),
+        temp_path,
+        eviction_policy: Some(EvictionPolicy {
+            max_count: 3,
+            ..Default::default()
+        }),
+        block_size: 1,
+        ..Default::default()
+    })
+    .await?;
+    store.retirement_settled_for_test().await;
+
+    assert_eq!(
+        store.get_part_unchunked(old_sharded, 0, None).await?,
+        VALUE1.as_bytes()
+    );
+    assert_eq!(
+        store.get_part_unchunked(recent_flat, 0, None).await?,
+        VALUE2.as_bytes()
+    );
+    assert_eq!(
+        store.get_part_unchunked(both, 0, None).await?,
+        VALUE1.as_bytes(),
+        "the sharded generation 7 wins over the flat generation 3"
+    );
+    assert!(
+        !std::path::Path::new(&both_flat_file).exists(),
+        "the superseded flat generation is retired"
+    );
+
+    // The counter continues after the newest generation found in either
+    // layout: the next write is generation 8.
+    let fresh = digest_in_shard(0x66, VALUE2);
+    store.update_oneshot(fresh, VALUE2.into()).await?;
+    assert_eq!(
+        list_file_names(&digest_content_dir(&content_path, &fresh)).await?,
+        vec![format!("{fresh}-8")]
+    );
+    Ok(())
+}
+
+/// Eviction order after a start follows access time, not layout: the least
+/// recently read blob goes first whether it is flat or sharded.
+#[nativelink_test]
+async fn startup_eviction_order_follows_atime_across_layouts() -> Result<(), Error> {
+    let content_path = make_temp_path("content_path");
+    let flat_dir = format!("{content_path}/{DIGEST_FOLDER_V2}");
+    let old_sharded = digest_in_shard(0x77, VALUE1);
+    let recent_flat = digest_in_shard(0x88, VALUE2);
+    let old_sharded_dir = digest_content_dir(&content_path, &old_sharded);
+    std::fs::create_dir_all(&old_sharded_dir)?;
+    let old_sharded_file = format!("{old_sharded_dir}/{old_sharded}-1");
+    let recent_flat_file = format!("{flat_dir}/{recent_flat}-2");
+    std::fs::write(&old_sharded_file, VALUE1)?;
+    std::fs::write(&recent_flat_file, VALUE2)?;
+    let now = SystemTime::now();
+    for (file, seconds_ago) in [(&old_sharded_file, 2000), (&recent_flat_file, 1000)] {
+        std::fs::File::open(file)?.set_times(
+            std::fs::FileTimes::new().set_accessed(now - Duration::from_secs(seconds_ago)),
+        )?;
+    }
+
+    let store = FilesystemStore::<FileEntryImpl>::new(&FilesystemSpec {
+        content_path: content_path.clone(),
+        temp_path: make_temp_path("temp_path"),
+        eviction_policy: Some(EvictionPolicy {
+            max_count: 2,
+            ..Default::default()
+        }),
+        block_size: 1,
+        ..Default::default()
+    })
+    .await?;
+    let fresh = digest_in_shard(0x99, VALUE1);
+    store.update_oneshot(fresh, VALUE1.into()).await?;
+    store.retirement_settled_for_test().await;
+
+    assert_eq!(
+        store.has(old_sharded).await?,
+        None,
+        "least recently read goes first"
+    );
+    assert!(!std::path::Path::new(&old_sharded_file).exists());
+    assert_eq!(store.has(recent_flat).await?, Some(VALUE2.len() as u64));
+    assert!(std::path::Path::new(&recent_flat_file).is_file());
     Ok(())
 }

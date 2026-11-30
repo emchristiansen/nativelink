@@ -78,7 +78,50 @@ pub const DIGEST_FOLDER_V2: &str = "d2";
 enum Version {
     Flat,
     V1,
+    /// `{folder}/d2/<hash>-<size>-<generation>`: every digest file in one
+    /// directory. The temp directory always uses it; content files written
+    /// before the content directory was sharded stay here until evicted.
     V2,
+    /// `{folder}/d2/<first two hex chars of the hash>/<hash>-<size>-<generation>`:
+    /// the content layout for new digest files. Linux serializes creates and
+    /// renames in one directory on that directory's inode lock, so a single
+    /// directory taking every published blob made every insert queue behind
+    /// one lock; 256 directories split that queue 256 ways. Only digest keys
+    /// are sharded: a string key has no hash, and string keys are rare in a
+    /// CAS, so it keeps the [`Version::V2`] path.
+    V2Sharded,
+}
+
+/// The number of hex characters of a digest's hash that name its shard
+/// directory under `d2`: two characters, 256 directories.
+const DIGEST_SHARD_HEX_CHARS: usize = 2;
+
+/// The shard directory name of a digest under the [`Version::V2Sharded`]
+/// layout: the first byte of its hash, in lowercase hex, as the hash is
+/// written in the file name.
+pub fn digest_shard(digest_info: &DigestInfo) -> String {
+    format!("{:02x}", digest_info.packed_hash()[0])
+}
+
+/// Every shard directory name, `00` to `ff`.
+fn all_digest_shards() -> impl Iterator<Item = String> {
+    (0..=u8::MAX).map(|byte| format!("{byte:02x}"))
+}
+
+/// Whether a directory entry named `name` is a shard directory.
+fn is_digest_shard_name(name: &str) -> bool {
+    name.len() == DIGEST_SHARD_HEX_CHARS
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+/// The layout a newly published content file of `key` is written in.
+const fn content_version_for(key: &StoreKey<'_>) -> Version {
+    match key {
+        StoreKey::Digest(_) => Version::V2Sharded,
+        StoreKey::Str(_) => Version::V2,
+    }
 }
 
 /// Suffix for the sibling directory that holds per-digest read-only
@@ -1578,8 +1621,13 @@ fn to_full_path_from_key(
     match (key, version) {
         (StoreKey::Digest(digest_info), Version::Flat) => format!("{folder}/{digest_info}"),
         (StoreKey::Str(str), Version::Flat) => format!("{folder}/{str}"),
-        (StoreKey::Str(str), Version::V2) => {
+        // A string key has no hash to shard by; see [`Version::V2Sharded`].
+        (StoreKey::Str(str), Version::V2 | Version::V2Sharded) => {
             format!("{folder}/{STR_FOLDER_V2}/{str}-{generation}")
+        }
+        (StoreKey::Digest(digest_info), Version::V2Sharded) => {
+            let shard = digest_shard(digest_info);
+            format!("{folder}/{DIGEST_FOLDER_V2}/{shard}/{digest_info}-{generation}")
         }
         (StoreKey::Str(str), Version::V1) => format!("{folder}/{STR_FOLDER_V1}/{str}"),
         (StoreKey::Digest(digest_info), Version::V2) => {
@@ -2604,10 +2652,11 @@ fn v2_key_and_generation(file_name: &str) -> (&str, u64) {
         .unwrap_or((file_name, 0))
 }
 
-/// The write order of a file: its generation for [`Version::V2`], and 0 for
+/// The write order of a file: its generation for [`Version::V2`] and
+/// [`Version::V2Sharded`], and 0 for
 /// the older layouts, which carry none.
 fn generation_for_sort(file_name: &str, version: Version) -> u64 {
-    if version == Version::V2 {
+    if matches!(version, Version::V2 | Version::V2Sharded) {
         v2_key_and_generation(file_name).1
     } else {
         0
@@ -2621,20 +2670,25 @@ fn generation_for_sort(file_name: &str, version: Version) -> u64 {
 /// been read more recently than its replacement. Settling the generations up
 /// front keeps cache pressure during the load from evicting the newest file
 /// of a key and then letting an older one back in.
+///
+/// Each file is tagged with the index of the folder it was found in. The
+/// files of one key type are split together across the flat `d2` folder and
+/// its shards, since an older generation of a key may sit in the flat folder
+/// and its replacement in a shard.
 fn split_superseded_generations(
-    mut file_infos: Vec<ScannedFile>,
-) -> (Vec<ScannedFile>, Vec<ScannedFile>) {
-    file_infos.sort_unstable_by(|(a, ..), (b, ..)| {
+    mut file_infos: Vec<(usize, ScannedFile)>,
+) -> (Vec<(usize, ScannedFile)>, Vec<(usize, ScannedFile)>) {
+    file_infos.sort_unstable_by(|(_, (a, ..)), (_, (b, ..))| {
         v2_key_and_generation(a).cmp(&v2_key_and_generation(b))
     });
     let mut newest = Vec::with_capacity(file_infos.len());
     let mut older = Vec::new();
     let mut file_infos = file_infos.into_iter().peekable();
     while let Some(info) = file_infos.next() {
-        let key = v2_key_and_generation(&info.0).0;
+        let key = v2_key_and_generation(&info.1.0).0;
         let has_newer = file_infos
             .peek()
-            .is_some_and(|next| v2_key_and_generation(&next.0).0 == key);
+            .is_some_and(|next| v2_key_and_generation(&next.1.0).0 == key);
         if has_newer {
             older.push(info);
         } else {
@@ -2698,7 +2752,9 @@ async fn add_files_to_cache<Fe: FileEntry>(
             Version::Flat | Version::V1 => {
                 (key_from_file_v1(file_name, file_type)?, Generation::new(0))
             }
-            Version::V2 => key_and_generation_from_file_v2(file_name, file_type)?,
+            Version::V2 | Version::V2Sharded => {
+                key_and_generation_from_file_v2(file_name, file_type)?
+            }
         };
 
         let file_entry = Arc::new(Fe::create(
@@ -2771,15 +2827,17 @@ async fn add_files_to_cache<Fe: FileEntry>(
                     .await
                     .err_tip(|| "Failed to get metadata in filesystem store")?;
                 // We need to filter out folders - we do not want to try to cache
-                // the per-version key folders.
+                // the per-version key folders, nor the shard folders under
+                // `d2`, which the loader reads as folders of their own.
                 let is_file = metadata.is_file()
-                    || ![
+                    || !([
                         STR_FOLDER_V2,
                         DIGEST_FOLDER_V2,
                         STR_FOLDER_V1,
                         DIGEST_FOLDER_V1,
                     ]
-                    .contains(&file_name.as_str());
+                    .contains(&file_name.as_str())
+                        || (metadata.is_dir() && is_digest_shard_name(&file_name)));
                 // Using access time is not perfect, but better than random. We do not update the
                 // atime when a file is actually "touched", we rely on whatever the filesystem does
                 // when we read the file (usually update on read).
@@ -2863,30 +2921,52 @@ async fn add_files_to_cache<Fe: FileEntry>(
         migrate_old_cache_2(shared_context, rename_fn).await?;
     }
 
-    let folders = [
+    // The flat `d2` folder, then its 256 shards: files written before the
+    // content directory was sharded stay in the flat folder until evicted.
+    let folders: Vec<(String, FileType, Version)> = [
         ("", FileType::Digest, Version::Flat),
         (DIGEST_FOLDER_V1, FileType::Digest, Version::V1),
         (STR_FOLDER_V1, FileType::String, Version::V1),
         (DIGEST_FOLDER_V2, FileType::Digest, Version::V2),
         (STR_FOLDER_V2, FileType::String, Version::V2),
-    ];
+    ]
+    .into_iter()
+    .map(|(folder, file_type, version)| (folder.to_string(), file_type, version))
+    .chain(all_digest_shards().map(|shard| {
+        (
+            format!("{DIGEST_FOLDER_V2}/{shard}"),
+            FileType::Digest,
+            Version::V2Sharded,
+        )
+    }))
+    .collect();
 
-    // Every file of every folder, tagged with the index of its folder.
+    // Every file of every folder, tagged with the index of its folder. The
+    // generation-carrying folders of one key type are split together.
     let mut live = Vec::new();
     let mut superseded = Vec::new();
-    for (folder_index, (folder, _, version)) in folders.iter().enumerate() {
-        let file_infos: Vec<_> = read_files(Some(folder), shared_context)
+    let mut generational_digests = Vec::new();
+    let mut generational_strings = Vec::new();
+    for (folder_index, (folder, file_type, version)) in folders.iter().enumerate() {
+        let file_infos = read_files(Some(folder), shared_context)
             .await?
             .into_iter()
             .filter(|x| x.3)
-            .collect();
-        if *version == Version::V2 {
-            let (newest, older) = split_superseded_generations(file_infos);
-            live.extend(newest.into_iter().map(|info| (folder_index, info)));
-            superseded.extend(older.into_iter().map(|info| (folder_index, info)));
-        } else {
-            live.extend(file_infos.into_iter().map(|info| (folder_index, info)));
+            .map(|info| (folder_index, info));
+        match (version, file_type) {
+            (Version::V2 | Version::V2Sharded, FileType::Digest) => {
+                generational_digests.extend(file_infos);
+            }
+            (Version::V2 | Version::V2Sharded, FileType::String) => {
+                generational_strings.extend(file_infos);
+            }
+            (Version::Flat | Version::V1, _) => live.extend(file_infos),
         }
+    }
+    for file_infos in [generational_digests, generational_strings] {
+        let (newest, older) = split_superseded_generations(file_infos);
+        live.extend(newest);
+        superseded.extend(older);
     }
 
     // Each insert becomes the newest entry of the evicting map, so the load
@@ -2907,12 +2987,12 @@ async fn add_files_to_cache<Fe: FileEntry>(
         .map(|entry| (true, entry))
         .chain(live.into_iter().map(|entry| (false, entry)))
     {
-        let (folder, file_type, version) = folders[folder_index];
+        let (folder, file_type, version) = &folders[folder_index];
         let result = process_entry(
             evicting_map,
             &file_name,
-            file_type,
-            version,
+            *file_type,
+            *version,
             atime,
             data_size,
             block_size,
@@ -3507,12 +3587,15 @@ async fn publish_file<Fe: FileEntry>(
     // A delayed unref of another generation cannot touch this file.
     let mut encoded_file_path = entry.get_encoded_file_path().write().await;
 
+    // The temp file is in the flat temp layout; its content file goes to the
+    // key's shard (see [`Version::V2Sharded`]).
+    let content_version = content_version_for(&key);
     let final_path = get_file_path_raw(
         &PathType::Content,
         encoded_file_path.shared_context.as_ref(),
         &key,
         encoded_file_path.generation,
-        encoded_file_path.version,
+        content_version,
     );
 
     let from_path = encoded_file_path.get_file_path();
@@ -3526,7 +3609,21 @@ async fn publish_file<Fe: FileEntry>(
             from_path.clone().into_owned(),
             final_path.clone().into_owned(),
         );
-        move || (rename_fn)(&from_path, &final_path)
+        move || match (rename_fn)(&from_path, &final_path) {
+            // The shard directories are made at startup. If one has gone
+            // since, make it again and retry once; a missing source still
+            // fails the retry.
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                match std::path::Path::new(&final_path).parent() {
+                    Some(shard_dir) if !shard_dir.exists() => {
+                        std::fs::create_dir_all(shard_dir)?;
+                        (rename_fn)(&from_path, &final_path)
+                    }
+                    _ => Err(err),
+                }
+            }
+            result => result,
+        }
     })
     .await
     .map_err(Error::from)
@@ -3546,6 +3643,7 @@ async fn publish_file<Fe: FileEntry>(
     }
     trace!(?key, "Finished emplace file");
     encoded_file_path.path_type = PathType::Content;
+    encoded_file_path.version = content_version;
     encoded_file_path.key = key.clone();
     // Insertion can unref this entry immediately under cache pressure.
     drop(encoded_file_path);
@@ -3917,9 +4015,12 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
         spec: &FilesystemSpec,
         rename_fn: fn(&OsStr, &OsStr) -> Result<(), std::io::Error>,
     ) -> Result<Arc<Self>, Error> {
-        async fn create_subdirs(path: &str) -> Result<bool, Error> {
+        async fn create_subdirs(
+            path: &str,
+            folders: impl IntoIterator<Item = String>,
+        ) -> Result<bool, Error> {
             let mut writable = true;
-            for folder in [STR_FOLDER_V2, DIGEST_FOLDER_V2] {
+            for folder in folders {
                 let dir = format!("{path}/{folder}");
                 writable &= fs::call_with_permit(move |_| match std::fs::create_dir_all(&dir) {
                     Ok(()) => Ok(true),
@@ -3941,8 +4042,18 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
 
         // Create the generation-aware temp and content directories.
 
-        let temp_dirs_writable = create_subdirs(&spec.temp_path).await?;
-        let content_dirs_writable = create_subdirs(&spec.content_path).await?;
+        // The temp directory stays flat; the content directory also gets the
+        // 256 shard directories new digest files are published into (see
+        // [`Version::V2Sharded`]), so no publish has to make one.
+        let flat_folders = || [STR_FOLDER_V2, DIGEST_FOLDER_V2].map(str::to_string);
+        let temp_dirs_writable = create_subdirs(&spec.temp_path, flat_folders()).await?;
+        let content_dirs_writable = create_subdirs(
+            &spec.content_path,
+            flat_folders()
+                .into_iter()
+                .chain(all_digest_shards().map(|shard| format!("{DIGEST_FOLDER_V2}/{shard}"))),
+        )
+        .await?;
         // Nothing to migrate into; skip the scan rather than warn per file.
         let migrate = temp_dirs_writable && content_dirs_writable;
 
