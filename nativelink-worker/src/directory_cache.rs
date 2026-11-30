@@ -16,7 +16,7 @@ use core::future::Future;
 use core::pin::Pin;
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -77,6 +77,77 @@ fn unix_nanos_now() -> u64 {
         .map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX))
 }
 
+/// Makes every directory under `root`, `root` included, read-only (0o555) and
+/// returns whether every relative symlink in the tree resolves inside it,
+/// judged lexically: its `..` components never climb above `root`. Files and
+/// symlinks are left as they are; a file may be a hardlink shared with the
+/// CAS, so chmoding it would change every other link to it.
+fn seal_tree(root: &Path) -> BoxFuture<'static, Result<bool, Error>> {
+    seal_directory(root.to_path_buf(), 0)
+}
+
+/// [`seal_tree`] for `dir`, `depth` directories below the tree's root.
+fn seal_directory(dir: PathBuf, depth: usize) -> BoxFuture<'static, Result<bool, Error>> {
+    Box::pin(async move {
+        // Read the whole listing before descending, so no directory handle
+        // is held open across the recursion.
+        let mut children = Vec::new();
+        {
+            let mut entries = fs::read_dir(&dir)
+                .await
+                .err_tip(|| format!("Failed to read directory: {}", dir.display()))?;
+            while let Some(entry) = entries
+                .next_entry()
+                .await
+                .err_tip(|| format!("Failed to read directory: {}", dir.display()))?
+            {
+                children.push(entry.path());
+            }
+        }
+        let mut self_contained = true;
+        for child in children {
+            let metadata = fs::symlink_metadata(&child)
+                .await
+                .err_tip(|| format!("Failed to get metadata for: {}", child.display()))?;
+            if metadata.is_symlink() {
+                let target = fs::read_link(&child)
+                    .await
+                    .err_tip(|| format!("Failed to read symlink: {}", child.display()))?;
+                self_contained &= symlink_stays_inside(&target, depth);
+            } else if metadata.is_dir() {
+                self_contained &= seal_directory(child, depth + 1).await?;
+            }
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555))
+                .await
+                .err_tip(|| format!("Failed to seal directory: {}", dir.display()))?;
+        }
+        Ok(self_contained)
+    })
+}
+
+/// Whether a symlink in a directory `depth` levels below a tree's root,
+/// pointing at `target`, resolves inside the tree. An absolute target resolves
+/// the same wherever the tree is, so it counts as inside.
+fn symlink_stays_inside(target: &Path, depth: usize) -> bool {
+    let mut level = depth;
+    for component in target.components() {
+        match component {
+            Component::Normal(_) => level += 1,
+            Component::CurDir => {}
+            Component::ParentDir => match level.checked_sub(1) {
+                Some(up) => level = up,
+                None => return false,
+            },
+            Component::RootDir | Component::Prefix(_) => return true,
+        }
+    }
+    true
+}
+
 /// Configuration for the directory cache
 #[derive(Debug, Clone)]
 pub struct DirectoryCacheConfig {
@@ -106,6 +177,14 @@ pub struct DirectoryCacheConfig {
     pub max_concurrent_fetches: usize,
     /// See `nativelink-config`'s `DirectoryCacheConfig::experimental_get_tree_prefetch`.
     pub experimental_get_tree_prefetch: bool,
+    /// Make every directory of an entry read-only (0o555) once it is built,
+    /// for entries that actions reach through a symlink instead of a private
+    /// copy (`experimental_readonly_input_symlinks`), and record whether the
+    /// entry is self-contained. A sealing cache also holds `max_size_bytes`
+    /// with pinned entries counted: an entry that does not fit is not
+    /// published, and `prepare_for_mount` fails with `ResourceExhausted`.
+    /// Default: false.
+    pub seal_entries: bool,
 }
 
 /// Receives every CAS digest before the directory cache starts materializing
@@ -130,6 +209,7 @@ impl Default for DirectoryCacheConfig {
             experimental_subtree_caching: false,
             max_concurrent_fetches: DEFAULT_MAX_CONCURRENT_FETCHES,
             experimental_get_tree_prefetch: false,
+            seal_entries: false,
         }
     }
 }
@@ -152,6 +232,8 @@ struct CachedDirectoryMetadata {
     /// the future holding the pin is cancelled mid-await. Eviction skips
     /// entries with a non-zero count.
     ref_count: Arc<AtomicUsize>,
+    /// See [`PreparedDirectory::is_self_contained`].
+    self_contained: bool,
 }
 
 /// RAII pin on a cache entry: while alive, eviction will not select the
@@ -179,11 +261,19 @@ pub struct PreparedDirectory {
     path: PathBuf,
     size: u64,
     pin: EntryPin,
+    self_contained: bool,
 }
 
 impl PreparedDirectory {
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// Whether every relative symlink in a sealed tree resolves inside it, so
+    /// the tree behaves the same reached through a symlink as copied into
+    /// place. Always true for an entry of a cache that does not seal.
+    pub const fn is_self_contained(&self) -> bool {
+        self.self_contained
     }
 }
 
@@ -485,6 +575,17 @@ impl DirectoryCache {
                 .cache_hits
                 .add(1, &[]);
             Ok(prepared)
+        } else if self.config.seal_entries
+            && self.config.max_size_bytes > 0
+            && self.pinned_bytes().await >= self.config.max_size_bytes
+        {
+            // Nothing could be evicted to make room: do not build a tree
+            // only to throw it away (see `construct_entry`).
+            Err(make_err!(
+                Code::ResourceExhausted,
+                "Sealed directory cache is full of pinned entries (max_size_bytes {})",
+                self.config.max_size_bytes
+            ))
         } else {
             nativelink_util::metrics::INPUT_MOUNT_METRICS
                 .cache_misses
@@ -579,6 +680,7 @@ impl DirectoryCache {
             path: cache_path,
             size,
             pin,
+            ..
         }) = self.acquire_entry(digest).await
         else {
             return Ok(None);
@@ -692,6 +794,16 @@ impl DirectoryCache {
                 return Err(e);
             }
         };
+        // Seal before publishing, so no action ever reaches a writable tree.
+        // On failure the armed guard removes the tree in the background,
+        // making its directories writable first.
+        let self_contained = if self.config.seal_entries {
+            seal_tree(&temp_path)
+                .await
+                .err_tip(|| format!("Failed to seal cache entry for {digest:?}"))?
+        } else {
+            true
+        };
 
         // Publish. A pre-existing canonical dir can only be crash leftovers
         // from a previous process that the startup sweep has not yet
@@ -723,6 +835,26 @@ impl DirectoryCache {
         let tombstones = {
             let mut cache = self.cache.write().await;
             let victims = self.evict_if_needed(size, &mut cache);
+            // A sealed cache holds its budget, pinned entries included: its
+            // entries keep their blobs on disk after the fast store lets them
+            // go, so going over would grow the disk (often RAM) without bound.
+            // What is left after eviction is pinned; if the new entry does not
+            // fit beside it, it is not published and the caller stages the
+            // subtree the ordinary way.
+            if self.config.seal_entries
+                && self.config.max_size_bytes > 0
+                && cache.values().map(|m| m.size).sum::<u64>() + size > self.config.max_size_bytes
+            {
+                let mut tombstones = self.tombstone_victims(victims).await;
+                tombstones.extend(self.tombstone_victims(vec![cache_path.clone()]).await);
+                drop(cache);
+                Self::dispatch_evictions(tombstones);
+                return Err(make_err!(
+                    Code::ResourceExhausted,
+                    "Sealed directory cache is full of pinned entries: {size} more bytes would exceed max_size_bytes {}",
+                    self.config.max_size_bytes
+                ));
+            }
             let replaced = cache.insert(
                 digest,
                 CachedDirectoryMetadata {
@@ -730,6 +862,7 @@ impl DirectoryCache {
                     size,
                     last_access: AtomicU64::new(unix_nanos_now()),
                     ref_count,
+                    self_contained,
                 },
             );
             // Maintain the lock-free metric mirrors. A replaced entry cannot
@@ -749,6 +882,7 @@ impl DirectoryCache {
             path: cache_path,
             size,
             pin,
+            self_contained,
         })
     }
 
@@ -865,6 +999,7 @@ impl DirectoryCache {
             pin: EntryPin {
                 ref_count: Arc::clone(&metadata.ref_count),
             },
+            self_contained: metadata.self_contained,
         })
     }
 
@@ -1445,6 +1580,23 @@ impl DirectoryCache {
         });
     }
 
+    /// Bytes recorded for entries that a caller holds pinned right now.
+    async fn pinned_bytes(&self) -> u64 {
+        self.cache
+            .read()
+            .await
+            .values()
+            .filter(|m| m.ref_count.load(Ordering::SeqCst) > 0)
+            .map(|m| m.size)
+            .sum()
+    }
+
+    /// Whether entries are sealed for symlinked use; see
+    /// [`DirectoryCacheConfig::seal_entries`].
+    pub const fn seals_entries(&self) -> bool {
+        self.config.seal_entries
+    }
+
     /// Gets the cache path for a digest
     fn get_cache_path(&self, digest: &DigestInfo) -> PathBuf {
         self.config.cache_root.join(format!("{digest}"))
@@ -1790,7 +1942,7 @@ mod tests {
         fs::write(&cached_file, b"#!/bin/sh\necho hi\n")
             .await
             .unwrap();
-        fs::set_permissions(&cached_file, std::fs::Permissions::from_mode(0o555))
+        fs::set_permissions(&cached_file, std::fs::Permissions::from_mode(0o755))
             .await
             .unwrap();
 

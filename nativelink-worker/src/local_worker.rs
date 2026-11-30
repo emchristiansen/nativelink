@@ -1185,6 +1185,7 @@ pub async fn new_local_worker(
             experimental_subtree_caching: cache_config.experimental_subtree_caching,
             max_concurrent_fetches: cache_config.max_concurrent_fetches,
             experimental_get_tree_prefetch: cache_config.experimental_get_tree_prefetch,
+            seal_entries: !config.experimental_readonly_input_symlinks.is_empty(),
         };
 
         match DirectoryCache::new(worker_cache_config, fast_slow_store.clone()).await {
@@ -1288,10 +1289,26 @@ pub async fn new_local_worker(
     let persistent_workers_namespaced = false;
 
     #[cfg(not(target_os = "linux"))]
-    if !config.experimental_readonly_input_mounts.is_empty() {
+    if !config.experimental_readonly_input_mounts.is_empty()
+        || !config.experimental_readonly_input_symlinks.is_empty()
+    {
         return Err(make_err!(
             Code::Unavailable,
-            "Read-only input mounts not supported on non-Linux OSes"
+            "Read-only input mounts and symlinks not supported on non-Linux OSes"
+        ));
+    }
+    if !config.experimental_readonly_input_mounts.is_empty()
+        && !config.experimental_readonly_input_symlinks.is_empty()
+    {
+        return Err(make_err!(
+            Code::InvalidArgument,
+            "experimental_readonly_input_mounts and experimental_readonly_input_symlinks cannot be combined"
+        ));
+    }
+    if !config.experimental_readonly_input_symlinks.is_empty() && directory_cache.is_none() {
+        return Err(make_err!(
+            Code::InvalidArgument,
+            "experimental_readonly_input_symlinks requires a working directory_cache"
         ));
     }
 
@@ -1350,7 +1367,12 @@ pub async fn new_local_worker(
             directory_cache,
             active_input_leases: config.experimental_active_input_leases,
             #[cfg(target_os = "linux")]
-            readonly_input_mounts: config.experimental_readonly_input_mounts.clone(),
+            // A sealing directory cache makes these paths symlinks, not mounts.
+            readonly_input_mounts: if config.experimental_readonly_input_symlinks.is_empty() {
+                config.experimental_readonly_input_mounts.clone()
+            } else {
+                config.experimental_readonly_input_symlinks.clone()
+            },
             #[cfg(target_os = "linux")]
             use_namespaces,
         })?);

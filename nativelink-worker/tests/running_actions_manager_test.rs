@@ -481,6 +481,269 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(target_os = "linux")]
+    #[nativelink_test]
+    async fn readonly_input_symlinks_share_sealed_subtrees_without_namespaces() -> Result<(), Error>
+    {
+        let (_fast, _slow, cas, _ac) = setup_stores().await?;
+        let root = make_temp_path("readonly_symlink_actions");
+        fs::create_dir_all(&root).await?;
+        let cache = Arc::new(
+            DirectoryCache::new(
+                DirectoryCacheConfig {
+                    cache_root: PathBuf::from(&root).join("cache"),
+                    seal_entries: true,
+                    ..Default::default()
+                },
+                cas.clone(),
+            )
+            .await?,
+        );
+        let manager = Arc::new(RunningActionsManagerImpl::new(RunningActionsManagerArgs {
+            root_action_directory: root.clone(),
+            execution_configuration: ExecutionConfiguration::default(),
+            cas_store: cas.clone(),
+            ac_store: None,
+            historical_store: Store::new(cas.clone()),
+            upload_action_result_config: &UploadActionResultConfig {
+                upload_ac_results_strategy: UploadCacheResultsStrategy::Never,
+                ..Default::default()
+            },
+            max_action_timeout: Duration::from_secs(30),
+            max_upload_timeout: Duration::from_secs(30),
+            max_download_timeout: Duration::from_secs(30),
+            max_cleanup_wait: Duration::from_secs(30),
+            max_cleanup_backoff: Duration::from_millis(10),
+            timeout_handled_externally: false,
+            active_input_leases: false,
+            readonly_input_mounts: vec!["crates/*".into()],
+            directory_cache: Some(cache.clone()),
+            use_namespaces: nativelink_worker::running_actions_manager::UseNamespaces::No,
+        })?);
+        let hasher = || DigestHasherFunc::Sha256.hasher();
+        let source = Bytes::from_static(b"crate-source");
+        let source_digest = compute_buf_digest(&source, &mut hasher());
+        cas.as_ref().update_oneshot(source_digest, source).await?;
+        let tool = Bytes::from_static(b"#!/bin/sh\nprintf tool-ran\n");
+        let tool_digest = compute_buf_digest(&tool, &mut hasher());
+        cas.as_ref().update_oneshot(tool_digest, tool).await?;
+        let src_digest = serialize_and_upload_message(
+            &Directory {
+                files: vec![FileNode {
+                    name: "lib.rs".into(),
+                    digest: Some(source_digest.into()),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            cas.as_pin(),
+            &mut hasher(),
+        )
+        .await?;
+        // A crate whose symlinks stay inside it, and its executable tool.
+        let foo_digest = serialize_and_upload_message(
+            &Directory {
+                files: vec![FileNode {
+                    name: "tool".into(),
+                    digest: Some(tool_digest.into()),
+                    is_executable: true,
+                    ..Default::default()
+                }],
+                directories: vec![DirectoryNode {
+                    name: "src".into(),
+                    digest: Some(src_digest.into()),
+                }],
+                symlinks: vec![SymlinkNode {
+                    name: "alias".into(),
+                    target: "src/lib.rs".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            cas.as_pin(),
+            &mut hasher(),
+        )
+        .await?;
+        // A crate with a symlink leading out of it: through a symlinked tree
+        // it would resolve against the cache, so it is materialized instead.
+        let up_digest = serialize_and_upload_message(
+            &Directory {
+                symlinks: vec![SymlinkNode {
+                    name: "up".into(),
+                    target: "../foo/src/lib.rs".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            cas.as_pin(),
+            &mut hasher(),
+        )
+        .await?;
+        let crates_digest = serialize_and_upload_message(
+            &Directory {
+                directories: vec![
+                    DirectoryNode {
+                        name: "foo".into(),
+                        digest: Some(foo_digest.into()),
+                    },
+                    DirectoryNode {
+                        name: "up".into(),
+                        digest: Some(up_digest.into()),
+                    },
+                ],
+                ..Default::default()
+            },
+            cas.as_pin(),
+            &mut hasher(),
+        )
+        .await?;
+        let empty_digest =
+            serialize_and_upload_message(&Directory::default(), cas.as_pin(), &mut hasher())
+                .await?;
+        // Every write into the shared tree must fail; a root shell would pass
+        // them, so it only checks the reads.
+        let writes_fail = "{ [ \"$(id -u)\" = 0 ] || { \
+            ! touch crates/foo/new && ! rm -f crates/foo/src/lib.rs \
+            && ! sh -c 'printf x > crates/foo/src/lib.rs' 2>/dev/null \
+            && ! mkdir crates/foo/src/new && ! mv crates/foo/alias crates/foo/moved; }; }";
+        for i in 0..3 {
+            let input_digest = serialize_and_upload_message(
+                &Directory {
+                    directories: vec![
+                        DirectoryNode {
+                            name: "crates".into(),
+                            digest: Some(crates_digest.into()),
+                        },
+                        // Change an unrelated input, keeping the crates stable.
+                        DirectoryNode {
+                            name: format!("other{i}"),
+                            digest: Some(empty_digest.into()),
+                        },
+                    ],
+                    ..Default::default()
+                },
+                cas.as_pin(),
+                &mut hasher(),
+            )
+            .await?;
+            // Action 2 writes an output inside a selected path, so it uses
+            // ordinary materialization for the whole tree.
+            let (script, output_path) = if i == 2 {
+                (
+                    "cat crates/foo/alias > crates/foo/result".to_owned(),
+                    "crates/foo/result",
+                )
+            } else {
+                (
+                    format!(
+                        "{{ cat crates/foo/alias crates/up/up && ./crates/foo/tool; }} > result && {writes_fail}"
+                    ),
+                    "result",
+                )
+            };
+            let command_digest = serialize_and_upload_message(
+                &Command {
+                    arguments: vec!["/bin/sh".into(), "-c".into(), script],
+                    environment_variables: vec![EnvironmentVariable {
+                        name: "PATH".into(),
+                        value: env::var("PATH").unwrap(),
+                    }],
+                    output_paths: vec![output_path.into()],
+                    ..Default::default()
+                },
+                cas.as_pin(),
+                &mut hasher(),
+            )
+            .await?;
+            let action_digest = serialize_and_upload_message(
+                &Action {
+                    command_digest: Some(command_digest.into()),
+                    input_root_digest: Some(input_digest.into()),
+                    ..Default::default()
+                },
+                cas.as_pin(),
+                &mut hasher(),
+            )
+            .await?;
+            let action = manager
+                .create_and_add_action(
+                    "test-worker".into(),
+                    StartExecute {
+                        execute_request: Some(ExecuteRequest {
+                            action_digest: Some(action_digest.into()),
+                            digest_function: ProtoDigestFunction::Sha256.into(),
+                            ..Default::default()
+                        }),
+                        operation_id: OperationId::default().to_string(),
+                        ..Default::default()
+                    },
+                )
+                .await?
+                .prepare_action()
+                .await?;
+            let work = PathBuf::from(action.get_work_directory());
+            let foo = std::fs::symlink_metadata(work.join("crates/foo"))?;
+            let up = std::fs::symlink_metadata(work.join("crates/up"))?;
+            assert!(up.is_dir(), "an escaping tree must be materialized");
+            assert!(
+                work.join("crates").is_dir()
+                    && !std::fs::symlink_metadata(work.join("crates"))?.is_symlink()
+            );
+            if i == 2 {
+                assert!(
+                    foo.is_dir(),
+                    "an output inside a selected tree needs a private copy"
+                );
+            } else {
+                assert!(foo.is_symlink(), "a selected tree must be one symlink");
+                let target = std::fs::read_link(work.join("crates/foo"))?;
+                assert!(target.starts_with(PathBuf::from(&root).join("cache")));
+                assert_eq!(cache.stats().await.in_use_entries, 1);
+            }
+            let result = action
+                .clone()
+                .execute()
+                .await?
+                .upload_results()
+                .await?
+                .get_finished_result()
+                .await?;
+            assert_eq!(result.exit_code, 0, "action {i}");
+            assert_eq!(result.output_files.len(), 1);
+            let output = cas
+                .as_ref()
+                .get_part_unchunked(result.output_files[0].digest, 0, None)
+                .await?;
+            let expected: &[u8] = if i == 2 {
+                b"crate-source"
+            } else {
+                b"crate-sourcecrate-sourcetool-ran"
+            };
+            assert_eq!(output.as_ref(), expected);
+            action.cleanup().await?;
+            assert!(!work.exists());
+            assert_eq!(
+                cache.stats().await.in_use_entries,
+                0,
+                "cleanup must release the tree pin"
+            );
+            // Cleanup removed the symlink, never the shared tree behind it.
+            let entry = PathBuf::from(&root)
+                .join("cache")
+                .join(foo_digest.to_string());
+            if i < 2 {
+                assert_eq!(std::fs::read(entry.join("src/lib.rs"))?, b"crate-source");
+                assert!(!entry.join("new").exists());
+            }
+        }
+        assert_eq!(
+            cache.stats().await.entries,
+            2,
+            "both actions must share one entry for each selected crate"
+        );
+        Ok(())
+    }
+
     const NOW_TIME: u64 = 10000;
 
     fn make_system_time(add_time: u64) -> SystemTime {
