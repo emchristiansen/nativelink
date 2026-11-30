@@ -1728,6 +1728,8 @@ pub struct LocalWorkerConfig {
     /// Paths are relative to the action input root, for example `["out/x/sdk"]`.
     /// They must be nonempty, canonical, and non-overlapping. Absolute paths,
     /// empty path components, and `.`/`..` components are rejected.
+    /// A component that is exactly `*` matches any one name, so
+    /// `["third-party/crates/*"]` selects every directory under `third-party/crates`.
     /// Requires `directory_cache`, `use_namespaces: true`, and
     /// `use_mount_namespace: true`.
     ///
@@ -1755,6 +1757,42 @@ pub struct LocalWorkerConfig {
     /// Default: [] (disabled)
     #[serde(default)]
     pub experimental_readonly_input_mounts: Vec<String>,
+
+    /// Reuse immutable input directories through symlinks, without namespaces.
+    /// The worker builds each selected subtree once per REAPI `Directory`
+    /// digest in the directory cache, then gives each action one symlink to
+    /// it instead of recreating the subtree's files and directories, so an
+    /// action's directory and file count no longer grows with the subtree.
+    ///
+    /// Paths follow the rules of `experimental_readonly_input_mounts`,
+    /// including the `*` component. Requires `directory_cache` and Linux, and
+    /// cannot be combined with `experimental_readonly_input_mounts`. While it
+    /// is set the directory cache serves only these subtrees: input roots are
+    /// downloaded as they are without a directory cache.
+    ///
+    /// Directories of a cache entry are made read-only (0o555) once it is
+    /// built, and its files are read-only CAS hardlinks or private read-only
+    /// executables, so an action cannot add, remove, rename or overwrite an
+    /// entry in a shared tree. An action running as the worker's user can
+    /// still change modes back; this is not a security boundary. Enable only
+    /// for trusted commands.
+    ///
+    /// The action sees a symlink. A subtree holding a relative symlink that
+    /// leads out of the subtree, which would resolve against the cache
+    /// instead of the action's input root, is not linked: it is materialized
+    /// the ordinary way. A command that walks `..` out of a selected directory
+    /// or compares real paths reaches the cache path. Actions declaring
+    /// overlapping outputs, working inside a selected subtree, or using a
+    /// persistent worker fall back to ordinary materialization.
+    ///
+    /// Cache entries remain pinned until action cleanup and may temporarily
+    /// exceed the cache's eviction budget. Their files share inodes with the
+    /// worker's fast store, so an entry keeps its blobs on disk after the
+    /// fast store evicts them, up to the cache's `max_size_bytes`.
+    ///
+    /// Default: [] (disabled)
+    #[serde(default)]
+    pub experimental_readonly_input_symlinks: Vec<String>,
 
     /// Whether to use namespaces to isolate the execution. This is only available
     /// on Linux. It is highly recommended as it avoids a number of issues with

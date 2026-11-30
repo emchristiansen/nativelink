@@ -12,39 +12,57 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::collections::HashSet;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
+use futures::future::BoxFuture;
 use nativelink_error::{Code, Error, ResultExt, make_err};
 use nativelink_proto::build::bazel::remote::execution::v2::{Command, Directory};
 use nativelink_store::ac_utils::get_and_decode_digest;
 use nativelink_store::fast_slow_store::FastSlowStore;
 use nativelink_util::common::DigestInfo;
 use parking_lot::Mutex;
+use tracing::debug;
 
 use crate::directory_cache::{DigestLease, DirectoryCache, PreparedDirectory};
+
+/// A selection path component that matches any one name.
+const WILDCARD: &str = "*";
 
 /// Selected immutable input subtrees and their cache pins for one action.
 /// Pins remain held through cleanup, including after cancelled preparation.
 #[derive(Debug)]
 pub struct InputMounts {
     cache: Arc<DirectoryCache>,
-    targets: HashSet<PathBuf>,
-    #[cfg(target_os = "linux")]
+    /// The selection paths, split into components.
+    patterns: Vec<Vec<String>>,
     root: PathBuf,
+    /// Whether a selected subtree is exposed as a symlink to its cache entry
+    /// (the directory cache seals its entries) rather than as a bind mount.
+    symlinks: bool,
     prepared: Mutex<Vec<(PathBuf, PreparedDirectory)>>,
+}
+
+/// How the input walk materializes one directory.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Selection {
+    /// Not selected: materialize it the ordinary way.
+    Ordinary,
+    /// Selected for a bind mount: leave an empty mount point.
+    MountPoint,
+    /// Selected for a symlink: create a symlink to this prepared tree.
+    Symlink(PathBuf),
 }
 
 /// Validates that mount paths are canonical, nonempty, and non-overlapping.
 /// Paths are relative to the action input root. Mounting the whole root would
-/// prevent the action from creating outputs.
+/// prevent the action from creating outputs. A `*` component matches any one
+/// name, so two paths overlap when one's components match a prefix of the
+/// other's.
 pub fn validate_paths(paths: &[String]) -> Result<(), Error> {
     for (i, path) in paths.iter().enumerate() {
         if !is_canonical_relative(path)
-            || paths[..i]
-                .iter()
-                .any(|other| paths_overlap(Path::new(path), Path::new(other)))
+            || paths[..i].iter().any(|other| patterns_overlap(path, other))
         {
             return Err(make_err!(
                 Code::InvalidArgument,
@@ -64,35 +82,89 @@ pub async fn has_mountable_inputs(
     paths: &[String],
     lease: Option<&dyn DigestLease>,
 ) -> Result<bool, Error> {
-    'target: for path in paths {
-        let mut digest = root_digest;
-        for component in path.split('/') {
-            if let Some(lease) = lease {
-                lease.acquire(&digest);
-            }
-            let directory = get_and_decode_digest::<Directory>(cas_store, digest.into()).await?;
-            let Some(child) = directory
-                .directories
-                .iter()
-                .find(|child| child.name == component)
-            else {
-                continue 'target;
-            };
-            digest = child
+    for path in paths {
+        let components: Vec<&str> = path.split('/').collect();
+        if has_match(cas_store, root_digest, &components, lease).await? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Whether the tree at `digest` has a directory at `components`, where a `*`
+/// component matches any child directory.
+fn has_match<'a>(
+    cas_store: &'a FastSlowStore,
+    digest: DigestInfo,
+    components: &'a [&'a str],
+    lease: Option<&'a dyn DigestLease>,
+) -> BoxFuture<'a, Result<bool, Error>> {
+    Box::pin(async move {
+        let Some((first, rest)) = components.split_first() else {
+            return Ok(true);
+        };
+        if let Some(lease) = lease {
+            lease.acquire(&digest);
+        }
+        let directory = get_and_decode_digest::<Directory>(cas_store, digest.into()).await?;
+        for child in directory
+            .directories
+            .iter()
+            .filter(|child| component_matches(first, &child.name))
+        {
+            let digest = child
                 .digest
                 .as_ref()
                 .err_tip(|| "Missing input directory digest")?
                 .try_into()?;
+            if has_match(cas_store, digest, rest, lease).await? {
+                return Ok(true);
+            }
         }
-        return Ok(true);
-    }
-    Ok(false)
+        Ok(false)
+    })
 }
 
 fn is_canonical_relative(path: &str) -> bool {
     !path.is_empty()
         && !path.contains(['\\', '\0'])
         && path.split('/').all(|part| !matches!(part, "" | "." | ".."))
+}
+
+fn component_matches(pattern: &str, name: &str) -> bool {
+    pattern == WILDCARD || pattern == name
+}
+
+/// Whether two selection paths can name a common directory or one can name
+/// an ancestor of the other's.
+fn patterns_overlap(a: &str, b: &str) -> bool {
+    a.split('/')
+        .zip(b.split('/'))
+        .all(|(a, b)| a == WILDCARD || b == WILDCARD || a == b)
+}
+
+/// Whether `path` and `pattern` agree on every component they both have, so
+/// that one is, or may be, inside the other.
+fn prefix_matches(pattern: &[String], path: &Path) -> bool {
+    pattern
+        .iter()
+        .zip(path.components())
+        .all(|(pattern, component)| match component {
+            Component::Normal(name) => name
+                .to_str()
+                .is_some_and(|name| component_matches(pattern, name)),
+            _ => false,
+        })
+}
+
+/// Whether `pattern` selects exactly `path`.
+fn selects(pattern: &[String], path: &Path) -> bool {
+    path.components().count() == pattern.len() && prefix_matches(pattern, path)
+}
+
+/// Whether `path` is a selected directory or lies inside one.
+fn inside(pattern: &[String], path: &Path) -> bool {
+    path.components().count() >= pattern.len() && prefix_matches(pattern, path)
 }
 
 // Outputs are relative to the command's working directory and may use `..`
@@ -119,25 +191,29 @@ fn resolve_output(cwd: &str, output: &str) -> Option<PathBuf> {
     Some(path)
 }
 
-fn paths_overlap(a: &Path, b: &Path) -> bool {
-    a.starts_with(b) || b.starts_with(a)
-}
-
 impl InputMounts {
     /// Creates mount state for a compatible command, or returns `None` to use
     /// ordinary materialization. Declared outputs must not overlap a selected
-    /// subtree: the output collector cannot see the child's private mounts.
+    /// subtree: the output collector cannot see the child's private mounts,
+    /// and a shared symlinked tree must never receive outputs.
     pub fn for_command(
         cache: Arc<DirectoryCache>,
         paths: &[String],
         root: &Path,
         command: &Command,
     ) -> Option<Arc<Self>> {
+        let patterns: Vec<Vec<String>> = paths
+            .iter()
+            .map(|path| path.split('/').map(str::to_owned).collect())
+            .collect();
         let cwd = &command.working_directory;
         if !cwd.is_empty() && !is_canonical_relative(cwd) {
             return None;
         }
-        if paths.iter().any(|path| Path::new(cwd).starts_with(path)) {
+        if patterns
+            .iter()
+            .any(|pattern| inside(pattern, Path::new(cwd)))
+        {
             return None;
         }
         for output in command
@@ -148,48 +224,78 @@ impl InputMounts {
         {
             // Empty output paths designate the whole working directory.
             let output = resolve_output(cwd, output)?;
-            if paths
+            if patterns
                 .iter()
-                .any(|path| paths_overlap(&output, Path::new(path)))
+                .any(|pattern| prefix_matches(pattern, &output))
             {
                 return None;
             }
         }
+        let symlinks = cache.seals_entries();
         Some(Arc::new(Self {
             cache,
-            targets: paths.iter().map(|path| root.join(path)).collect(),
-            #[cfg(target_os = "linux")]
+            patterns,
             root: root.to_owned(),
+            symlinks,
             prepared: Mutex::new(Vec::new()),
         }))
     }
 
     /// Prepares and pins a selected subtree before the input walk descends into it.
-    /// Returns `true` when the caller should leave an empty mount point instead
-    /// of materializing the subtree, or `false` when the path is not selected.
+    /// Returns how the caller materializes the directory at `path`: an empty
+    /// mount point, a symlink to the prepared tree, or, when the path is not
+    /// selected, the ordinary way. A symlinked tree must be self-contained: a
+    /// relative symlink in it that leads out of it would resolve against the
+    /// cache, not the action's input root, so such a tree is materialized the
+    /// ordinary way instead.
     pub async fn prepare(
         &self,
         path: &Path,
         digest: DigestInfo,
         lease: Option<&dyn DigestLease>,
-    ) -> Result<bool, Error> {
-        if !self.targets.contains(path) {
-            return Ok(false);
+    ) -> Result<Selection, Error> {
+        let Ok(relative) = path.strip_prefix(&self.root) else {
+            return Ok(Selection::Ordinary);
+        };
+        if !self
+            .patterns
+            .iter()
+            .any(|pattern| selects(pattern, relative))
+        {
+            return Ok(Selection::Ordinary);
         }
         let directory = self.cache.prepare_for_mount(digest, lease).await?;
+        if !self.symlinks {
+            self.prepared.lock().push((path.to_owned(), directory));
+            return Ok(Selection::MountPoint);
+        }
+        if !directory.is_self_contained() {
+            debug!(
+                ?path,
+                ?digest,
+                "Selected input directory has a symlink leading out of it; materializing it"
+            );
+            return Ok(Selection::Ordinary);
+        }
+        let target = directory.path().to_owned();
         self.prepared.lock().push((path.to_owned(), directory));
-        Ok(true)
+        Ok(Selection::Symlink(target))
     }
 
     /// Resolve a program in a prepared mount before the child namespace exists.
     /// Validate symlinks against the pinned source, then return its path in the
     /// child workspace, not the cache path hidden by namespace setup.
+    /// A symlinked tree needs no translation: the program runs through the
+    /// symlink, as it would from an ordinary tree.
     #[cfg(target_os = "linux")]
     pub fn executable_path(
         &self,
         cwd: &str,
         program: &std::ffi::OsStr,
     ) -> Result<Option<PathBuf>, Error> {
+        if self.symlinks {
+            return Ok(None);
+        }
         let Some(program) = program.to_str() else {
             return Ok(None);
         };
@@ -221,8 +327,12 @@ impl InputMounts {
     }
 
     /// Allocates mount paths and reads mount flags before entering pre-exec.
+    /// Symlinked trees need no mounts.
     #[cfg(target_os = "linux")]
     pub fn bind_mounts(&self) -> Result<Vec<crate::namespace_utils::ReadOnlyBindMount>, Error> {
+        if self.symlinks {
+            return Ok(Vec::new());
+        }
         self.prepared
             .lock()
             .iter()

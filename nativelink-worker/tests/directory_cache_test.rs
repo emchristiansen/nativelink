@@ -1828,3 +1828,201 @@ async fn mount_selection_requires_an_input_directory() -> Result<(), Error> {
     assert!(!has_mountable_inputs(&cas, digest, &["alias".into()], None).await?);
     Ok(())
 }
+
+#[nativelink_test]
+async fn wildcard_selection_paths_overlap_and_fall_back() -> Result<(), Error> {
+    use nativelink_proto::build::bazel::remote::execution::v2::Command;
+    use nativelink_worker::input_mounts::{InputMounts, has_mountable_inputs, validate_paths};
+
+    let paths = vec!["third-party/crates/*".to_owned()];
+    validate_paths(&paths)?;
+    validate_paths(&["third-party/crates/*".into(), "first-party/*".into()])?;
+    // A wildcard overlaps every name it can stand for, and their ancestors.
+    for other in [
+        "third-party/crates/foo",
+        "third-party/*",
+        "*",
+        "third-party/crates/foo/src",
+    ] {
+        assert!(
+            validate_paths(&["third-party/crates/*".into(), other.into()]).is_err(),
+            "{other}"
+        );
+    }
+
+    let slow = MemoryStore::new(&MemorySpec::default());
+    let cache = Arc::new(
+        DirectoryCache::new(
+            DirectoryCacheConfig {
+                cache_root: make_temp_path("wildcard_fallback").into(),
+                ..Default::default()
+            },
+            make_cas_store(slow.clone()).await,
+        )
+        .await?,
+    );
+    let eligible = |command: Command| {
+        InputMounts::for_command(cache.clone(), &paths, Path::new("/action"), &command).is_some()
+    };
+    assert!(eligible(Command {
+        output_paths: vec!["out/lib.rlib".into(), "third-party/crates.txt".into()],
+        ..Default::default()
+    }));
+    for output in [
+        "third-party/crates/foo/out",
+        "third-party/crates/foo",
+        "third-party",
+    ] {
+        assert!(
+            !eligible(Command {
+                output_paths: vec![output.into()],
+                ..Default::default()
+            }),
+            "{output}"
+        );
+    }
+    assert!(!eligible(Command {
+        working_directory: "third-party/crates/foo/src".into(),
+        ..Default::default()
+    }));
+
+    // `*` matches any child directory, and only directories.
+    let empty = ProtoDirectory::default();
+    let foo = ProtoDirectory {
+        directories: vec![DirectoryNode {
+            name: "src".into(),
+            digest: Some(proto_digest(&empty).into()),
+        }],
+        ..Default::default()
+    };
+    let crates = ProtoDirectory {
+        directories: vec![DirectoryNode {
+            name: "foo".into(),
+            digest: Some(proto_digest(&foo).into()),
+        }],
+        ..Default::default()
+    };
+    let root = ProtoDirectory {
+        directories: vec![DirectoryNode {
+            name: "crates".into(),
+            digest: Some(proto_digest(&crates).into()),
+        }],
+        ..Default::default()
+    };
+    for directory in [&empty, &foo, &crates, &root] {
+        slow.update_oneshot(proto_digest(directory), directory.encode_to_vec().into())
+            .await?;
+    }
+    let cas = make_cas_store(slow).await;
+    let digest = proto_digest(&root);
+    assert!(has_mountable_inputs(&cas, digest, &["crates/*".into()], None).await?);
+    assert!(has_mountable_inputs(&cas, digest, &["*/foo/src".into()], None).await?);
+    assert!(has_mountable_inputs(&cas, digest, &["crates/*/src".into()], None).await?);
+    assert!(!has_mountable_inputs(&cas, digest, &["crates/*/absent".into()], None).await?);
+    assert!(!has_mountable_inputs(&cas, digest, &["crates/foo/src/*".into()], None).await?);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[nativelink_test]
+async fn sealed_entries_are_read_only_and_know_escaping_symlinks() -> Result<(), Error> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let slow = MemoryStore::new(&MemorySpec::default());
+    let content = Bytes::from_static(b"pub fn f() {}\n");
+    let content_digest = {
+        let mut hasher = default_digest_hasher_func().hasher();
+        hasher.update(&content);
+        hasher.finalize_digest()
+    };
+    slow.update_oneshot(content_digest, content.clone()).await?;
+    let src = ProtoDirectory {
+        files: vec![FileNode {
+            name: "lib.rs".into(),
+            digest: Some(content_digest.into()),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    slow.update_oneshot(proto_digest(&src), src.encode_to_vec().into())
+        .await?;
+    // `name` holds a source directory and a symlink pointing at `target`.
+    let with_symlink = |name: &str, target: &str| ProtoDirectory {
+        directories: vec![DirectoryNode {
+            name: "src".into(),
+            digest: Some(proto_digest(&src).into()),
+        }],
+        symlinks: vec![SymlinkNode {
+            name: name.into(),
+            target: target.into(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let inside = with_symlink("alias", "src/../src/lib.rs");
+    let absolute = with_symlink("sh", "/bin/sh");
+    let escaping = with_symlink("up", "../sibling/lib.rs");
+    for directory in [&inside, &absolute, &escaping] {
+        slow.update_oneshot(proto_digest(directory), directory.encode_to_vec().into())
+            .await?;
+    }
+    let cache_root = PathBuf::from(make_temp_path("sealed_cache"));
+    let cache = DirectoryCache::new(
+        DirectoryCacheConfig {
+            max_entries: 1,
+            cache_root: cache_root.clone(),
+            seal_entries: true,
+            ..Default::default()
+        },
+        make_cas_store(slow).await,
+    )
+    .await?;
+    assert!(cache.seals_entries());
+
+    let prepared = cache.prepare_for_mount(proto_digest(&inside), None).await?;
+    assert!(prepared.is_self_contained());
+    let root = prepared.path().to_owned();
+    for directory in [root.clone(), root.join("src")] {
+        let mode = std::fs::symlink_metadata(&directory)?.permissions().mode() & 0o777;
+        assert_eq!(mode, 0o555, "{}", directory.display());
+    }
+    // Files keep the CAS blob's own mode: chmoding them would change every
+    // other link to the blob.
+    let file_mode = std::fs::metadata(root.join("src/lib.rs"))?
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(file_mode & 0o222, 0, "file is writable: {file_mode:o}");
+    assert_eq!(std::fs::read(root.join("alias"))?, content.as_ref());
+    drop(prepared);
+
+    let prepared = cache
+        .prepare_for_mount(proto_digest(&absolute), None)
+        .await?;
+    assert!(prepared.is_self_contained());
+    drop(prepared);
+    let prepared = cache
+        .prepare_for_mount(proto_digest(&escaping), None)
+        .await?;
+    assert!(!prepared.is_self_contained());
+    // Each new entry evicted the one before it (max_entries 1): a sealed tree
+    // is renamed away at once and then removed despite its read-only
+    // directories.
+    assert!(!root.exists());
+    drop(prepared);
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let leftovers: Vec<_> = std::fs::read_dir(&cache_root)?
+            .map(|entry| entry.map(|entry| entry.file_name()))
+            .collect::<Result<_, _>>()?;
+        if leftovers.len() == 1 {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "evicted sealed trees not removed: {leftovers:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    Ok(())
+}

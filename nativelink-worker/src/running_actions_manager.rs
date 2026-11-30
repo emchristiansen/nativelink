@@ -88,7 +88,7 @@ use tracing::{debug, error, info, trace, warn};
 use uuid::Uuid;
 
 use crate::buck2_file_capture::Buck2FileCapture;
-use crate::input_mounts::InputMounts;
+use crate::input_mounts::{InputMounts, Selection};
 use crate::persistent_worker::{
     Input as PersistentWorkerInput, PersistentWorkerPool, PoolConfig, WireFormat, WorkRequest,
     WorkerKey,
@@ -1905,17 +1905,6 @@ fn collect_download_links<'a>(
         if let Some(input_lease) = &input_lease {
             input_lease.lease_digest(digest);
         }
-        if let Some(mounts) = &input_mounts {
-            let lease = input_lease
-                .as_deref()
-                .map(|lease| -> &dyn crate::directory_cache::DigestLease { lease });
-            if mounts
-                .prepare(Path::new(current_directory), *digest, lease)
-                .await?
-            {
-                return Ok((Vec::new(), Vec::new(), Vec::new()));
-            }
-        }
         // The permit covers the fetch alone, never the walk below it: a
         // parent holding one while its children wait for theirs would
         // deadlock a tree deeper than the pool.
@@ -1983,6 +1972,55 @@ fn collect_download_links<'a>(
             let input_mounts = input_mounts.clone();
             futures.push(
                 async move {
+                    // A selected subtree (never the root, which no selection
+                    // path names) becomes an empty mount point or one
+                    // symlink to its prepared tree, and is not walked here.
+                    if let Some(mounts) = &input_mounts {
+                        let lease = input_lease
+                            .as_deref()
+                            .map(|lease| -> &dyn crate::directory_cache::DigestLease { lease });
+                        match mounts
+                            .prepare(Path::new(&new_directory_path), digest, lease)
+                            .await
+                            .err_tip(|| {
+                                format!("in download_to_directory : {new_directory_path}")
+                            })? {
+                            Selection::Ordinary => {}
+                            Selection::MountPoint => {
+                                return Ok::<_, Error>((
+                                    vec![PathBuf::from(new_directory_path)],
+                                    Vec::new(),
+                                    Vec::new(),
+                                ));
+                            }
+                            #[cfg(not(target_family = "unix"))]
+                            Selection::Symlink(target) => {
+                                return Err(make_err!(
+                                    Code::Unimplemented,
+                                    "Read-only input symlinks need a unix worker: {}",
+                                    target.display()
+                                ));
+                            }
+                            #[cfg(target_family = "unix")]
+                            Selection::Symlink(target) => {
+                                let target =
+                                    target.into_os_string().into_string().map_err(|target| {
+                                        make_err!(
+                                            Code::Internal,
+                                            "Directory cache path is not UTF-8: {target:?}"
+                                        )
+                                    })?;
+                                return Ok((
+                                    Vec::new(),
+                                    Vec::new(),
+                                    vec![InlineNode::Symlink {
+                                        target,
+                                        dst: new_directory_path,
+                                    }],
+                                ));
+                            }
+                        }
+                    }
                     let (mut sub_dirs, files, inline) = collect_download_links(
                         cas_store,
                         &digest,
@@ -3298,8 +3336,20 @@ impl RunningActionImpl {
         let downloads = &manager.input_downloads;
         let input_mounts = self.state.lock().input_mounts.clone();
         if input_mounts.is_none() {
+            // A sealing cache serves only the selected subtrees, as symlinks;
+            // whole input roots are downloaded as without a cache.
+            let no_cache = None;
+            let directory_cache = if manager
+                .directory_cache
+                .as_ref()
+                .is_some_and(|cache| cache.seals_entries())
+            {
+                &no_cache
+            } else {
+                &manager.directory_cache
+            };
             return prepare_action_inputs_with_lease(
-                &manager.directory_cache,
+                directory_cache,
                 &manager.cas_store,
                 filesystem_store,
                 &self.action_info.input_root_digest,
@@ -5755,13 +5805,20 @@ impl RunningActionsManagerImpl {
         #[cfg(target_os = "linux")]
         {
             crate::input_mounts::validate_paths(&args.readonly_input_mounts)?;
+            // A sealing directory cache exposes the selected subtrees as
+            // symlinks, which need no namespaces.
+            let symlinks = args
+                .directory_cache
+                .as_ref()
+                .is_some_and(|cache| cache.seals_entries());
             if !args.readonly_input_mounts.is_empty()
-                && (!matches!(args.use_namespaces, UseNamespaces::YesAndMount { .. })
-                    || args.directory_cache.is_none())
+                && (args.directory_cache.is_none()
+                    || (!symlinks
+                        && !matches!(args.use_namespaces, UseNamespaces::YesAndMount { .. })))
             {
                 return Err(make_err!(
                     Code::InvalidArgument,
-                    "Read-only input mounts require Linux mount namespaces and a directory cache"
+                    "Read-only input mounts require Linux mount namespaces and a directory cache; read-only input symlinks require a sealing directory cache"
                 ));
             }
         }
