@@ -2026,3 +2026,80 @@ async fn sealed_entries_are_read_only_and_know_escaping_symlinks() -> Result<(),
     }
     Ok(())
 }
+
+#[nativelink_test]
+async fn sealed_cache_holds_its_budget_with_pinned_entries() -> Result<(), Error> {
+    let slow = MemoryStore::new(&MemorySpec::default());
+    let mut digests = Vec::new();
+    for content in [&b"crate-a-10"[..], &b"crate-b-10"[..]] {
+        let content = Bytes::copy_from_slice(content);
+        let content_digest = {
+            let mut hasher = default_digest_hasher_func().hasher();
+            hasher.update(&content);
+            hasher.finalize_digest()
+        };
+        slow.update_oneshot(content_digest, content).await?;
+        let directory = ProtoDirectory {
+            files: vec![FileNode {
+                name: "lib.rs".into(),
+                digest: Some(content_digest.into()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        slow.update_oneshot(proto_digest(&directory), directory.encode_to_vec().into())
+            .await?;
+        digests.push(proto_digest(&directory));
+    }
+    let cache_root = PathBuf::from(make_temp_path("sealed_budget"));
+    let cache = DirectoryCache::new(
+        DirectoryCacheConfig {
+            // Room for one 10-byte entry, not two.
+            max_size_bytes: 15,
+            cache_root: cache_root.clone(),
+            seal_entries: true,
+            ..Default::default()
+        },
+        make_cas_store(slow).await,
+    )
+    .await?;
+
+    let first = cache.prepare_for_mount(digests[0], None).await?;
+    // The first entry is pinned, so the second cannot be published beside it.
+    let error = cache
+        .prepare_for_mount(digests[1], None)
+        .await
+        .expect_err("a sealed cache must not exceed max_size_bytes with pinned entries");
+    assert_eq!(error.code, Code::ResourceExhausted);
+    assert_eq!(cache.stats().await.entries, 1);
+    // A second request while the first is still pinned is refused before
+    // building anything.
+    assert_eq!(
+        cache
+            .prepare_for_mount(digests[1], None)
+            .await
+            .expect_err("still full")
+            .code,
+        Code::ResourceExhausted
+    );
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let names: Vec<_> = std::fs::read_dir(&cache_root)?
+            .map(|entry| entry.map(|entry| entry.file_name()))
+            .collect::<Result<_, _>>()?;
+        if names.len() == 1 {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "refused tree not removed: {names:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    // Once released, the first entry is evicted to make room.
+    drop(first);
+    let second = cache.prepare_for_mount(digests[1], None).await?;
+    assert!(second.path().join("lib.rs").is_file());
+    assert_eq!(cache.stats().await.entries, 1);
+    Ok(())
+}

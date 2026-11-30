@@ -264,7 +264,20 @@ impl InputMounts {
         {
             return Ok(Selection::Ordinary);
         }
-        let directory = self.cache.prepare_for_mount(digest, lease).await?;
+        let directory = match self.cache.prepare_for_mount(digest, lease).await {
+            Ok(directory) => directory,
+            // A full sealed cache: stage this subtree the ordinary way.
+            Err(error) if self.symlinks && error.code == Code::ResourceExhausted => {
+                debug!(
+                    ?path,
+                    ?digest,
+                    ?error,
+                    "Directory cache full; materializing it"
+                );
+                return Ok(Selection::Ordinary);
+            }
+            Err(error) => return Err(error),
+        };
         if !self.symlinks {
             self.prepared.lock().push((path.to_owned(), directory));
             return Ok(Selection::MountPoint);

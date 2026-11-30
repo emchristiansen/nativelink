@@ -180,7 +180,10 @@ pub struct DirectoryCacheConfig {
     /// Make every directory of an entry read-only (0o555) once it is built,
     /// for entries that actions reach through a symlink instead of a private
     /// copy (`experimental_readonly_input_symlinks`), and record whether the
-    /// entry is self-contained. Default: false.
+    /// entry is self-contained. A sealing cache also holds `max_size_bytes`
+    /// with pinned entries counted: an entry that does not fit is not
+    /// published, and `prepare_for_mount` fails with `ResourceExhausted`.
+    /// Default: false.
     pub seal_entries: bool,
 }
 
@@ -572,6 +575,17 @@ impl DirectoryCache {
                 .cache_hits
                 .add(1, &[]);
             Ok(prepared)
+        } else if self.config.seal_entries
+            && self.config.max_size_bytes > 0
+            && self.pinned_bytes().await >= self.config.max_size_bytes
+        {
+            // Nothing could be evicted to make room: do not build a tree
+            // only to throw it away (see `construct_entry`).
+            Err(make_err!(
+                Code::ResourceExhausted,
+                "Sealed directory cache is full of pinned entries (max_size_bytes {})",
+                self.config.max_size_bytes
+            ))
         } else {
             nativelink_util::metrics::INPUT_MOUNT_METRICS
                 .cache_misses
@@ -821,6 +835,26 @@ impl DirectoryCache {
         let tombstones = {
             let mut cache = self.cache.write().await;
             let victims = self.evict_if_needed(size, &mut cache);
+            // A sealed cache holds its budget, pinned entries included: its
+            // entries keep their blobs on disk after the fast store lets them
+            // go, so going over would grow the disk (often RAM) without bound.
+            // What is left after eviction is pinned; if the new entry does not
+            // fit beside it, it is not published and the caller stages the
+            // subtree the ordinary way.
+            if self.config.seal_entries
+                && self.config.max_size_bytes > 0
+                && cache.values().map(|m| m.size).sum::<u64>() + size > self.config.max_size_bytes
+            {
+                let mut tombstones = self.tombstone_victims(victims).await;
+                tombstones.extend(self.tombstone_victims(vec![cache_path.clone()]).await);
+                drop(cache);
+                Self::dispatch_evictions(tombstones);
+                return Err(make_err!(
+                    Code::ResourceExhausted,
+                    "Sealed directory cache is full of pinned entries: {size} more bytes would exceed max_size_bytes {}",
+                    self.config.max_size_bytes
+                ));
+            }
             let replaced = cache.insert(
                 digest,
                 CachedDirectoryMetadata {
@@ -1544,6 +1578,17 @@ impl DirectoryCache {
                 }
             }
         });
+    }
+
+    /// Bytes recorded for entries that a caller holds pinned right now.
+    async fn pinned_bytes(&self) -> u64 {
+        self.cache
+            .read()
+            .await
+            .values()
+            .filter(|m| m.ref_count.load(Ordering::SeqCst) > 0)
+            .map(|m| m.size)
+            .sum()
     }
 
     /// Whether entries are sealed for symlinked use; see
