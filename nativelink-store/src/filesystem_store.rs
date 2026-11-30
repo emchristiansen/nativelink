@@ -2642,6 +2642,9 @@ pub fn key_and_generation_from_file_v2(
 /// and whether it is a file (rather than a per-version folder).
 type ScannedFile = (String, SystemTime, u64, bool);
 
+/// A [`ScannedFile`] tagged with the index of the folder it was found in.
+type FolderScannedFile = (usize, ScannedFile);
+
 /// Splits a [`Version::V2`] name into the key part and its generation. A name
 /// that does not parse sorts as its own key at generation 0, and is rejected
 /// later by the regular parse.
@@ -2676,8 +2679,8 @@ fn generation_for_sort(file_name: &str, version: Version) -> u64 {
 /// its shards, since an older generation of a key may sit in the flat folder
 /// and its replacement in a shard.
 fn split_superseded_generations(
-    mut file_infos: Vec<(usize, ScannedFile)>,
-) -> (Vec<(usize, ScannedFile)>, Vec<(usize, ScannedFile)>) {
+    mut file_infos: Vec<FolderScannedFile>,
+) -> (Vec<FolderScannedFile>, Vec<FolderScannedFile>) {
     file_infos.sort_unstable_by(|(_, (a, ..)), (_, (b, ..))| {
         v2_key_and_generation(a).cmp(&v2_key_and_generation(b))
     });
@@ -2718,6 +2721,55 @@ pub fn seconds_since_anchor_for_atime(
         "File access time newer than FilesystemStore start time",
     );
     Ok(0)
+}
+
+/// The number of shard folders one blocking task of the startup scan reads.
+/// 16 shards a task makes 16 tasks for the 256 shards: few enough that a
+/// start over empty shards costs about what a start over one folder did,
+/// and enough that a large cache is read on several threads at once.
+const SHARD_SCAN_BATCH: usize = 16;
+
+/// The number of shard batches the startup scan reads at the same time.
+const SHARD_SCAN_PARALLELISM: usize = 8;
+
+/// Reads every regular file of each shard folder in `batch` (folder index,
+/// full path) on one blocking task: its name, access time and length. A
+/// missing shard folder holds nothing. Anything in a shard that is not a
+/// regular file is left alone.
+async fn scan_shard_batch(batch: Vec<(usize, String)>) -> Result<Vec<FolderScannedFile>, Error> {
+    fs::call_with_permit(move |_permit| {
+        let mut found = Vec::new();
+        for (folder_index, path) in batch {
+            let entries = match std::fs::read_dir(&path) {
+                Ok(entries) => entries,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(err) => {
+                    return Err(Error::from(err)
+                        .append(format!("Failed reading shard folder {path} in filesystem store")));
+                }
+            };
+            for entry in entries {
+                let entry = entry.map_err(Error::from)?;
+                let metadata = entry
+                    .metadata()
+                    .err_tip(|| "Failed to get metadata in filesystem store")?;
+                if !metadata.is_file() {
+                    continue;
+                }
+                let Ok(file_name) = entry.file_name().into_string() else {
+                    warn!(?path, file_name = ?entry.file_name(), "Skipping non-UTF-8 file name in shard folder");
+                    continue;
+                };
+                let atime = metadata
+                    .accessed()
+                    .or_else(|_| metadata.modified())
+                    .unwrap_or(SystemTime::UNIX_EPOCH);
+                found.push((folder_index, (file_name, atime, metadata.len(), true)));
+            }
+        }
+        Ok(found)
+    })
+    .await
 }
 
 /// The number of files to read the metadata for at the same time when running
@@ -2947,7 +2999,15 @@ async fn add_files_to_cache<Fe: FileEntry>(
     let mut superseded = Vec::new();
     let mut generational_digests = Vec::new();
     let mut generational_strings = Vec::new();
+    let mut shard_folders = Vec::new();
     for (folder_index, (folder, file_type, version)) in folders.iter().enumerate() {
+        if *version == Version::V2Sharded {
+            shard_folders.push((
+                folder_index,
+                format!("{}/{folder}", shared_context.content_path),
+            ));
+            continue;
+        }
         let file_infos = read_files(Some(folder), shared_context)
             .await?
             .into_iter()
@@ -2963,6 +3023,19 @@ async fn add_files_to_cache<Fe: FileEntry>(
             (Version::Flat | Version::V1, _) => live.extend(file_infos),
         }
     }
+    // The shards are scanned in batches, each batch on one blocking task, so
+    // that a start over mostly empty shards costs a few tasks rather than one
+    // per shard.
+    let shard_batches: Vec<Vec<(usize, String)>> = shard_folders
+        .chunks(SHARD_SCAN_BATCH)
+        .map(<[_]>::to_vec)
+        .collect();
+    let scanned: Vec<Vec<FolderScannedFile>> = futures::stream::iter(shard_batches)
+        .map(scan_shard_batch)
+        .buffer_unordered(SHARD_SCAN_PARALLELISM)
+        .try_collect()
+        .await?;
+    generational_digests.extend(scanned.into_iter().flatten());
     for file_infos in [generational_digests, generational_strings] {
         let (newest, older) = split_superseded_generations(file_infos);
         live.extend(newest);
@@ -3611,12 +3684,18 @@ async fn publish_file<Fe: FileEntry>(
         );
         move || match (rename_fn)(&from_path, &final_path) {
             // The shard directories are made at startup. If one has gone
-            // since, make it again and retry once; a missing source still
-            // fails the retry.
+            // since, make it again and retry once. Only the shard itself is
+            // made: a missing `d2` or content directory still fails the
+            // publish, as does a missing source.
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
                 match std::path::Path::new(&final_path).parent() {
                     Some(shard_dir) if !shard_dir.exists() => {
-                        std::fs::create_dir_all(shard_dir)?;
+                        match std::fs::create_dir(shard_dir) {
+                            Err(err) if err.kind() != std::io::ErrorKind::AlreadyExists => {
+                                return Err(err);
+                            }
+                            _ => {}
+                        }
                         (rename_fn)(&from_path, &final_path)
                     }
                     _ => Err(err),
@@ -4015,23 +4094,30 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
         spec: &FilesystemSpec,
         rename_fn: fn(&OsStr, &OsStr) -> Result<(), std::io::Error>,
     ) -> Result<Arc<Self>, Error> {
+        /// Makes every folder of `folders` under `path` on one blocking task.
         async fn create_subdirs(
             path: &str,
             folders: impl IntoIterator<Item = String>,
         ) -> Result<bool, Error> {
-            let mut writable = true;
-            for folder in folders {
-                let dir = format!("{path}/{folder}");
-                writable &= fs::call_with_permit(move |_| match std::fs::create_dir_all(&dir) {
-                    Ok(()) => Ok(true),
-                    Err(err) if matches!(err.kind(), std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem) => {
-                        warn!(%dir, ?err, "Cannot create directory on read-only volume; retaining legacy files");
-                        Ok(false)
+            let dirs: Vec<String> = folders
+                .into_iter()
+                .map(|folder| format!("{path}/{folder}"))
+                .collect();
+            fs::call_with_permit(move |_| {
+                let mut writable = true;
+                for dir in dirs {
+                    match std::fs::create_dir_all(&dir) {
+                        Ok(()) => {}
+                        Err(err) if matches!(err.kind(), std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem) => {
+                            warn!(%dir, ?err, "Cannot create directory on read-only volume; retaining legacy files");
+                            writable = false;
+                        }
+                        Err(err) => return Err(Error::from(err).append(format!("Failed to create directory {dir}"))),
                     }
-                    Err(err) => Err(Error::from(err).append(format!("Failed to create directory {dir}"))),
-                }).await?;
-            }
-            Ok(writable)
+                }
+                Ok(writable)
+            })
+            .await
         }
 
         let now = SystemTime::now();

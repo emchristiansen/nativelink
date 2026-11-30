@@ -5906,7 +5906,12 @@ fn content_file_of(content_path: &str, digest: DigestInfo) -> Result<std::path::
         digest_content_dir(content_path, &digest),
         format!("{content_path}/{DIGEST_FOLDER_V2}"),
     ] {
-        for dir_entry in std::fs::read_dir(&dir).err_tip(|| format!("listing {dir}"))? {
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(Error::from(err).append(format!("listing {dir}"))),
+        };
+        for dir_entry in entries {
             let dir_entry = dir_entry?;
             if dir_entry.file_name().to_string_lossy().starts_with(&prefix) {
                 return Ok(dir_entry.path());
@@ -6160,7 +6165,7 @@ async fn has_batches_after_a_restart_share_one_bounded_atime_writer() -> Result<
 }
 
 /// A digest whose hash is `byte` repeated, so its shard is `byte` in hex.
-fn digest_in_shard(byte: u8, value: &str) -> DigestInfo {
+const fn digest_in_shard(byte: u8, value: &str) -> DigestInfo {
     DigestInfo::new([byte; 32], value.len() as u64)
 }
 
@@ -6178,10 +6183,7 @@ async fn cold_start_makes_every_content_shard() -> Result<(), Error> {
     .await?;
     for byte in 0..=u8::MAX {
         let shard = format!("{content_path}/{DIGEST_FOLDER_V2}/{byte:02x}");
-        assert!(
-            std::path::Path::new(&shard).is_dir(),
-            "{shard} should exist"
-        );
+        assert!(Path::new(&shard).is_dir(), "{shard} should exist");
     }
     let temp_entries = std::fs::read_dir(format!("{temp_path}/{DIGEST_FOLDER_V2}"))?.count();
     assert_eq!(temp_entries, 0, "the temp d2 folder stays flat");
@@ -6251,7 +6253,7 @@ async fn flat_layout_blob_is_found_read_and_evicted() -> Result<(), Error> {
         VALUE1.as_bytes()
     );
     assert!(
-        std::path::Path::new(&flat_file).is_file(),
+        Path::new(&flat_file).is_file(),
         "a read leaves the flat blob where it is"
     );
 
@@ -6265,7 +6267,7 @@ async fn flat_layout_blob_is_found_read_and_evicted() -> Result<(), Error> {
         "the flat blob is evicted"
     );
     assert!(
-        !std::path::Path::new(&flat_file).exists(),
+        !Path::new(&flat_file).exists(),
         "eviction deletes the flat file"
     );
     assert_eq!(
@@ -6342,7 +6344,7 @@ async fn startup_over_mixed_layout_loads_both() -> Result<(), Error> {
         "the sharded generation 7 wins over the flat generation 3"
     );
     assert!(
-        !std::path::Path::new(&both_flat_file).exists(),
+        !Path::new(&both_flat_file).exists(),
         "the superseded flat generation is retired"
     );
 
@@ -6398,8 +6400,8 @@ async fn startup_eviction_order_follows_atime_across_layouts() -> Result<(), Err
         None,
         "least recently read goes first"
     );
-    assert!(!std::path::Path::new(&old_sharded_file).exists());
+    assert!(!Path::new(&old_sharded_file).exists());
     assert_eq!(store.has(recent_flat).await?, Some(VALUE2.len() as u64));
-    assert!(std::path::Path::new(&recent_flat_file).is_file());
+    assert!(Path::new(&recent_flat_file).is_file());
     Ok(())
 }
