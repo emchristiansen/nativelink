@@ -25,7 +25,7 @@ use nativelink_config::stores::{EvictionPolicy, FilesystemSpec};
 use nativelink_error::Error;
 use nativelink_macro::nativelink_test;
 use nativelink_store::filesystem_store::{
-    DIGEST_FOLDER_V2, FileEntry, FileEntryImpl, FilesystemStore, digest_shard,
+    DIGEST_FOLDER_V2, FileEntry, FileEntryImpl, FilesystemStore, SHARD_TEMP_PREFIX, digest_shard,
 };
 use nativelink_util::buf_channel::make_buf_channel_pair;
 use nativelink_util::common::{DigestInfo, fs, make_temp_path};
@@ -676,12 +676,18 @@ async fn read_through_entry(entry: &FileEntryImpl) -> Result<Vec<u8>, Error> {
 }
 
 async fn temp_files(dirs: &Dirs) -> Vec<String> {
+    // Retired files of sharded digests wait in their shards, under a
+    // temporary name, not in the temp directory.
     let mut names = Vec::new();
-    let mut entries = tokio::fs::read_dir(format!("{}/{DIGEST_FOLDER_V2}", dirs.temp))
-        .await
-        .expect("temp directory");
-    while let Some(entry) = entries.next_entry().await.expect("read temp directory") {
-        names.push(entry.file_name().into_string().expect("utf-8 file name"));
+    for byte in 0..=u8::MAX {
+        let shard = format!("{}/{DIGEST_FOLDER_V2}/{byte:02x}", dirs.content);
+        let mut entries = tokio::fs::read_dir(shard).await.expect("content shard");
+        while let Some(entry) = entries.next_entry().await.expect("read content shard") {
+            let name = entry.file_name().into_string().expect("utf-8 file name");
+            if name.starts_with(SHARD_TEMP_PREFIX) {
+                names.push(name);
+            }
+        }
     }
     names
 }

@@ -116,6 +116,75 @@ fn is_digest_shard_name(name: &str) -> bool {
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
+/// The name prefix of a temporary file in a shard: a file being written, or
+/// a retired file waiting to be unlinked.
+///
+/// A rename between two directories takes the filesystem-wide
+/// `s_vfs_rename_mutex` in `lock_rename()` and holds it for the whole rename,
+/// including the filesystem's own work (on ZFS, waiting in `dmu_tx_assign`).
+/// So a temp directory beside the content directory made every publish and
+/// every retirement queue on one mutex for the whole filesystem. A rename
+/// inside one directory takes only that directory's lock: a sharded file is
+/// written as `<shard>/.tmp-<temp digest>-<generation>` and renamed to its
+/// content name in the same shard, and retired the same way back.
+///
+/// The leading dot keeps the name from parsing as a digest, and the startup
+/// scan deletes any such file a crash left behind, so none is ever loaded as
+/// a blob.
+pub const SHARD_TEMP_PREFIX: &str = ".tmp-";
+
+/// The path of a temporary file of the sharded layout: in the shard of
+/// `key`, under the content directory. Temporary keys are always digests
+/// ([`make_temp_key`]), whose shard is the shard of the key they stand for
+/// (only the last eight bytes of the hash change).
+fn to_shard_temp_path(content_path: &str, key: &StoreKey<'_>, generation: Generation) -> OsString {
+    match key {
+        StoreKey::Digest(digest_info) => {
+            let shard = digest_shard(digest_info);
+            format!(
+                "{content_path}/{DIGEST_FOLDER_V2}/{shard}/{SHARD_TEMP_PREFIX}{digest_info}-{generation}"
+            )
+        }
+        StoreKey::Str(str) => {
+            format!("{content_path}/{STR_FOLDER_V2}/{SHARD_TEMP_PREFIX}{str}-{generation}")
+        }
+    }
+    .into()
+}
+
+/// The shard directories are made at startup. If the shard directory of
+/// `file_path` has gone since, makes it again and returns true. Only the
+/// shard itself is made: a missing `d2` or content directory is not
+/// recreated, and the caller's error stands.
+async fn recreate_missing_shard(file_path: &OsStr) -> bool {
+    let Some(shard_dir) = std::path::Path::new(file_path).parent() else {
+        return false;
+    };
+    let is_shard = shard_dir
+        .file_name()
+        .and_then(OsStr::to_str)
+        .is_some_and(is_digest_shard_name);
+    if !is_shard || fs::metadata(shard_dir).await.is_ok() {
+        return false;
+    }
+    match fs::create_dir(shard_dir).await {
+        Ok(()) => {
+            warn!(?shard_dir, "Recreated a missing shard directory");
+            true
+        }
+        // Another writer made it first.
+        Err(err) if err.code == Code::AlreadyExists => true,
+        Err(err) => {
+            warn!(
+                ?shard_dir,
+                ?err,
+                "Failed to recreate a missing shard directory"
+            );
+            false
+        }
+    }
+}
+
 /// The layout a newly published content file of `key` is written in.
 const fn content_version_for(key: &StoreKey<'_>) -> Version {
     match key {
@@ -1569,10 +1638,19 @@ fn get_file_path_raw<'a>(
     generation: Generation,
     version: Version,
 ) -> Cow<'a, OsStr> {
-    let folder = match path_type {
-        PathType::Content => &shared_context.content_path,
-        PathType::Temp => &shared_context.temp_path,
-        PathType::Custom(path) => return Cow::Borrowed(path),
+    let folder = match (path_type, version) {
+        (PathType::Content, _) => &shared_context.content_path,
+        // A temporary file of the sharded layout lives in its key's shard,
+        // beside the content file it becomes; see [`SHARD_TEMP_PREFIX`].
+        (PathType::Temp, Version::V2Sharded) => {
+            return Cow::Owned(to_shard_temp_path(
+                &shared_context.content_path,
+                key,
+                generation,
+            ));
+        }
+        (PathType::Temp, _) => &shared_context.temp_path,
+        (PathType::Custom(path), _) => return Cow::Borrowed(path),
     };
     Cow::Owned(to_full_path_from_key(folder, key, generation, version))
 }
@@ -1993,7 +2071,13 @@ impl FileEntry for FileEntryImpl {
         encoded_file_path: EncodedFilePath,
     ) -> Result<(Self, FileSlot, OsString), Error> {
         let temp_full_path = encoded_file_path.get_file_path().to_os_string();
-        let temp_file_result = fs::create_file(temp_full_path.clone())
+        let mut created = fs::create_file(temp_full_path.clone()).await;
+        if matches!(&created, Err(err) if err.code == Code::NotFound)
+            && recreate_missing_shard(&temp_full_path).await
+        {
+            created = fs::create_file(temp_full_path.clone()).await;
+        }
+        let temp_file_result = futures::future::ready(created)
             .or_else(|mut err| async {
                 let remove_result = fs::remove_file(&temp_full_path).await.err_tip(|| {
                     format!(
@@ -2543,14 +2627,23 @@ fn unref_batch_blocking(
 fn rename_and_record(mut encoded_file_path: async_lock::RwLockWriteGuardArc<EncodedFilePath>) {
     let from_path = encoded_file_path.get_file_path().into_owned();
     let new_key = make_temp_key(&encoded_file_path.key);
-    let to_path = to_full_path_from_key(
-        &encoded_file_path.shared_context.temp_path,
+    // A sharded file is retired to a temporary name in its own shard, so the
+    // rename stays inside one directory (see [`SHARD_TEMP_PREFIX`]). Other
+    // layouts go to the temp directory: legacy files may survive a failed
+    // migration, but only the new temporary directories are guaranteed to
+    // exist on this startup.
+    let retired_version = match encoded_file_path.version {
+        Version::V2Sharded => Version::V2Sharded,
+        Version::Flat | Version::V1 | Version::V2 => Version::V2,
+    };
+    let to_path = get_file_path_raw(
+        &PathType::Temp,
+        encoded_file_path.shared_context.as_ref(),
         &new_key,
         encoded_file_path.generation,
-        // Legacy files may survive a failed migration, but only the new
-        // temporary directories are guaranteed to exist on this startup.
-        Version::V2,
-    );
+        retired_version,
+    )
+    .into_owned();
     let renamed = std::fs::rename(&from_path, &to_path);
     if renamed.is_ok() {
         encoded_file_path.shared_context.after_retire_rename();
@@ -2565,7 +2658,7 @@ fn rename_and_record(mut encoded_file_path: async_lock::RwLockWriteGuardArc<Enco
             );
             encoded_file_path.path_type = PathType::Temp;
             encoded_file_path.key = new_key;
-            encoded_file_path.version = Version::V2;
+            encoded_file_path.version = retired_version;
         }
         Err(err) => {
             // ENOENT from rename is ambiguous: the source may be gone, or a
@@ -2592,7 +2685,7 @@ fn rename_and_record(mut encoded_file_path: async_lock::RwLockWriteGuardArc<Enco
                 );
                 encoded_file_path.path_type = PathType::Temp;
                 encoded_file_path.key = new_key;
-                encoded_file_path.version = Version::V2;
+                encoded_file_path.version = retired_version;
             } else {
                 // Either a non-ENOENT failure (EACCES, EXDEV, EBUSY, …) or
                 // ENOENT with the source still present (missing temp dir).
@@ -2732,6 +2825,33 @@ const SHARD_SCAN_BATCH: usize = 16;
 /// The number of shard batches the startup scan reads at the same time.
 const SHARD_SCAN_PARALLELISM: usize = 8;
 
+/// Why the startup scan deletes a file it finds in a shard rather than load it.
+#[derive(Debug, Clone, Copy)]
+enum StrayShardFile {
+    /// A temporary file (see [`SHARD_TEMP_PREFIX`]) that was being written or
+    /// retired when the last process ended: never a blob.
+    LeftoverTemp,
+    /// A file whose hash does not begin with its shard's name. The store reads
+    /// and evicts a digest only at its own shard's path, so such a file could
+    /// never be served or evicted; it would only take space.
+    WrongShard,
+}
+
+/// Deletes a stray file the startup scan found in a shard. A failure is
+/// logged, and the file is tried again at the next startup.
+fn remove_stray_shard_file(path: &std::path::Path, why: StrayShardFile) {
+    match std::fs::remove_file(path) {
+        Ok(()) => warn!(?path, ?why, "Removed stray file from shard folder"),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => warn!(
+            ?path,
+            ?why,
+            ?err,
+            "Failed to remove stray file from shard folder"
+        ),
+    }
+}
+
 /// Reads every regular file of each shard folder in `batch` (folder index,
 /// full path) on one blocking task: its name, access time and length. A
 /// missing shard folder holds nothing. Anything in a shard that is not a
@@ -2740,6 +2860,7 @@ async fn scan_shard_batch(batch: Vec<(usize, String)>) -> Result<Vec<FolderScann
     fs::call_with_permit(move |_permit| {
         let mut found = Vec::new();
         for (folder_index, path) in batch {
+            let shard = path.rsplit('/').next().unwrap_or_default().to_string();
             let entries = match std::fs::read_dir(&path) {
                 Ok(entries) => entries,
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
@@ -2760,6 +2881,14 @@ async fn scan_shard_batch(batch: Vec<(usize, String)>) -> Result<Vec<FolderScann
                     warn!(?path, file_name = ?entry.file_name(), "Skipping non-UTF-8 file name in shard folder");
                     continue;
                 };
+                if file_name.starts_with(SHARD_TEMP_PREFIX) {
+                    remove_stray_shard_file(&entry.path(), StrayShardFile::LeftoverTemp);
+                    continue;
+                }
+                if !file_name.starts_with(&shard) {
+                    remove_stray_shard_file(&entry.path(), StrayShardFile::WrongShard);
+                    continue;
+                }
                 let atime = metadata
                     .accessed()
                     .or_else(|_| metadata.modified())
@@ -3682,27 +3811,7 @@ async fn publish_file<Fe: FileEntry>(
             from_path.clone().into_owned(),
             final_path.clone().into_owned(),
         );
-        move || match (rename_fn)(&from_path, &final_path) {
-            // The shard directories are made at startup. If one has gone
-            // since, make it again and retry once. Only the shard itself is
-            // made: a missing `d2` or content directory still fails the
-            // publish, as does a missing source.
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                match std::path::Path::new(&final_path).parent() {
-                    Some(shard_dir) if !shard_dir.exists() => {
-                        match std::fs::create_dir(shard_dir) {
-                            Err(err) if err.kind() != std::io::ErrorKind::AlreadyExists => {
-                                return Err(err);
-                            }
-                            _ => {}
-                        }
-                        (rename_fn)(&from_path, &final_path)
-                    }
-                    _ => Err(err),
-                }
-            }
-            result => result,
-        }
+        move || (rename_fn)(&from_path, &final_path)
     })
     .await
     .map_err(Error::from)
@@ -5188,7 +5297,9 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
                 path_type: PathType::Temp,
                 key: temp_key,
                 generation,
-                version: Version::V2,
+                // Written in the shard its content file will be renamed into
+                // (see [`SHARD_TEMP_PREFIX`]).
+                version: Version::V2Sharded,
             },
         )
         .await
