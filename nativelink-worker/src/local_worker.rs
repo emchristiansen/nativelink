@@ -178,7 +178,7 @@ const DEFAULT_KILL_GRACE: Duration = Duration::from_secs(5);
 struct FinishedActionResult {
     action_result: ActionResult,
     resource_usage: Option<ActionResourceUsage>,
-    /// `REv2` `Action.do_not_cache`: the result is not written to the action cache.
+    /// Effective action cache opt-out, including the fork’s platform property.
     do_not_cache: bool,
 }
 
@@ -585,6 +585,9 @@ impl<'a, T: WorkerApiClientTrait + 'static, U: RunningActionsManager> LocalWorke
                         Update::KeepAlive(()) => {
                             self.metrics.keep_alives_received.inc();
                         }
+                        // This worker does not name itself, so the scheduler
+                        // does not send this; it has nothing to forget.
+                        Update::ExecuteResultAccepted(_) => {}
                         Update::KillOperationRequest(kill_operation_request) => {
                             let operation_id = OperationId::from(kill_operation_request.operation_id);
                             if let Err(err) = self.running_actions_manager.kill_operation(&operation_id).await {
@@ -775,9 +778,9 @@ impl<'a, T: WorkerApiClientTrait + 'static, U: RunningActionsManager> LocalWorke
                                     match res {
                                         Ok(FinishedActionResult { mut action_result, resource_usage, do_not_cache }) => {
                                             // Save in the action cache before notifying the scheduler that we've completed.
-                                            // A `do_not_cache` action's result is never written there.
+                                            // Keep uncacheable results out of both the Action Cache and historical storage.
                                             if !do_not_cache && let Some(digest_info) = action_digest.clone().and_then(|action_digest| action_digest.try_into().ok()) &&
-                                                let Err(err) = running_actions_manager.cache_action_result(digest_info, &mut action_result, digest_hasher).await {
+                                                let Err(err) = running_actions_manager.cache_action_result(digest_info, &mut action_result, digest_hasher, do_not_cache).await {
                                                     error!(
                                                         ?err,
                                                         ?action_digest,
@@ -817,6 +820,22 @@ impl<'a, T: WorkerApiClientTrait + 'static, U: RunningActionsManager> LocalWorke
                                                 // execute response turns it into the
                                                 // PreconditionFailure detail Bazel
                                                 // re-uploads and retries on.
+                                                // Name the action's own digest function
+                                                // in the context: the store only saw the
+                                                // task context, which a spawned fetch can
+                                                // lose.
+                                                let context = match e.context.clone() {
+                                                    ErrorContext::MissingDigest { hash, size, .. } => {
+                                                        ErrorContext::MissingDigest {
+                                                            hash,
+                                                            size,
+                                                            digest_function: digest_hasher
+                                                                .resource_name_segment()
+                                                                .map(str::to_string),
+                                                        }
+                                                    }
+                                                    other @ ErrorContext::None => other,
+                                                };
                                                 let action_result = ActionResult {
                                                     error: Some(
                                                         make_err!(
@@ -824,7 +843,7 @@ impl<'a, T: WorkerApiClientTrait + 'static, U: RunningActionsManager> LocalWorke
                                                             "{}",
                                                             e.message_string()
                                                         )
-                                                        .with_context(e.context.clone()),
+                                                        .with_context(context),
                                                     ),
                                                     ..ActionResult::default()
                                                 };
@@ -1186,6 +1205,7 @@ pub async fn new_local_worker(
             max_concurrent_fetches: cache_config.max_concurrent_fetches,
             experimental_get_tree_prefetch: cache_config.experimental_get_tree_prefetch,
             seal_entries: !config.experimental_readonly_input_symlinks.is_empty(),
+            experimental_clone_executables: cache_config.experimental_clone_executables,
         };
 
         match DirectoryCache::new(worker_cache_config, fast_slow_store.clone()).await {
