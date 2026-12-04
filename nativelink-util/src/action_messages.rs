@@ -80,7 +80,9 @@ pub const UNCACHEABLE_PLATFORM_PROPERTY: &str = "nativelink-uncacheable";
 
 /// Whether the platform properties ask for an uncacheable action
 /// ([`UNCACHEABLE_PLATFORM_PROPERTY`] set to `true`).
-pub fn uncacheable_by_platform<'a>(mut properties: impl Iterator<Item = (&'a str, &'a str)>) -> bool {
+pub fn uncacheable_by_platform<'a>(
+    mut properties: impl Iterator<Item = (&'a str, &'a str)>,
+) -> bool {
     properties.any(|(name, value)| name == UNCACHEABLE_PLATFORM_PROPERTY && value == "true")
 }
 

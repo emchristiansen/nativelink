@@ -26,22 +26,21 @@ use futures::join;
 use nativelink_config::stores::MemorySpec;
 use nativelink_error::{Code, Error, make_err};
 use nativelink_macro::nativelink_test;
-use nativelink_metric::MetricsComponent;
-use nativelink_metric::RootMetricsComponent;
+use nativelink_metric::{MetricsComponent, RootMetricsComponent};
 use nativelink_proto::build::bazel::remote::execution::v2::ActionResult as ProtoActionResult;
 use nativelink_scheduler::cache_lookup_scheduler::CacheLookupScheduler;
 use nativelink_scheduler::known_platform_property_provider::KnownPlatformPropertyProvider;
 use nativelink_scheduler::mock_scheduler::MockActionScheduler;
 use nativelink_store::memory_store::MemoryStore;
-use nativelink_util::action_messages::ActionInfo;
 use nativelink_util::action_messages::{
-    ActionResult, ActionStage, ActionState, ActionUniqueQualifier, OperationId,
+    ActionInfo, ActionResult, ActionStage, ActionState, ActionUniqueQualifier, OperationId,
 };
 use nativelink_util::buf_channel::{DropCloserReadHalf, DropCloserWriteHalf};
 use nativelink_util::common::DigestInfo;
 use nativelink_util::health_utils::{HealthStatusIndicator, default_health_status_indicator};
-use nativelink_util::operation_state_manager::{ActionStateResult, ActionStateResultStream};
-use nativelink_util::operation_state_manager::{ClientStateManager, OperationFilter};
+use nativelink_util::operation_state_manager::{
+    ActionStateResult, ActionStateResultStream, ClientStateManager, OperationFilter,
+};
 use nativelink_util::store_trait::{
     RemoveItemCallback, Store, StoreDriver, StoreKey, StoreLike, UploadSizeInfo,
 };

@@ -41,8 +41,8 @@ use nativelink_store::ac_utils::serialize_and_upload_message;
 use nativelink_store::default_store_factory::store_factory;
 use nativelink_store::store_manager::StoreManager;
 use nativelink_util::action_messages::{
-    ActionInfo, ActionResult, ActionStage, ActionState, ActionUniqueQualifier, OperationId, TypeUrl,
-    UNCACHEABLE_PLATFORM_PROPERTY,
+    ActionInfo, ActionResult, ActionStage, ActionState, ActionUniqueQualifier, OperationId,
+    TypeUrl, UNCACHEABLE_PLATFORM_PROPERTY,
 };
 use nativelink_util::common::DigestInfo;
 use nativelink_util::digest_hasher::DigestHasherFunc;

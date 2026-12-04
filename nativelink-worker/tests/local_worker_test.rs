@@ -397,8 +397,10 @@ async fn blake3_digest_function_registered_properly() -> Result<(), Error> {
         .simple_expect_get_finished_result(Ok(ActionResult::default()))
         .await?;
 
-    let (_, _, digest_hasher, do_not_cache) =
-        test_context.actions_manager.expect_cache_action_result().await;
+    let (_, _, digest_hasher, do_not_cache) = test_context
+        .actions_manager
+        .expect_cache_action_result()
+        .await;
     assert_eq!(digest_hasher, DigestHasherFunc::Blake3);
     assert!(!do_not_cache);
 
@@ -573,8 +575,10 @@ async fn start_action_lifecycle_test(single_use: bool, do_not_cache: bool) -> Re
         .await?;
 
     if !do_not_cache {
-        let (stored_digest, stored_result, digest_hasher, cache_opt_out) =
-            test_context.actions_manager.expect_cache_action_result().await;
+        let (stored_digest, stored_result, digest_hasher, cache_opt_out) = test_context
+            .actions_manager
+            .expect_cache_action_result()
+            .await;
         assert_eq!(stored_digest, action_digest);
         assert_eq!(stored_result, action_result.clone());
         assert_eq!(digest_hasher, DigestHasherFunc::Sha256);

@@ -244,7 +244,6 @@ pub(crate) struct MockRunningAction {
 
     rx_resp: Mutex<mpsc::UnboundedReceiver<RunningActionReturns>>,
     tx_resp: mpsc::UnboundedSender<RunningActionReturns>,
-
 }
 
 impl Default for MockRunningAction {
