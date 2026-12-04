@@ -1676,37 +1676,50 @@ impl<T: WorkerApiClientTrait + 'static, U: RunningActionsManager> LocalWorker<T,
             (sleep_fn_pin)(delay).await;
         });
 
+        let mut disconnect_error = None;
         loop {
-            // First connect to our endpoint.
-            let mut client = match (self.connection_factory)().await {
-                Ok(client) => client,
-                Err(e) => {
-                    (error_handler)(e, "connect").await;
-                    continue; // Try to connect again.
+            // No actions are accepted until registration completes.
+            // Cancel the connection attempt, registration stream, or retry delay on shutdown.
+            let (client, worker_id, dispatch_ack, memory, update_for_worker_stream) = tokio::select! {
+                biased;
+                shutdown = shutdown_rx.recv() => {
+                    let _guard = shutdown.map_err(|e| {
+                        Error::from_std_err(Code::Internal, &e).append("Failed to receive shutdown message")
+                    })?;
+                    info!("Worker received shutdown while waiting for the scheduler");
+                    return Ok(());
                 }
+                registered = async {
+                    if let Some(err) = disconnect_error.take() {
+                        (error_handler)(err, "disconnect").await;
+                    }
+                    loop {
+                        let mut client = match (self.connection_factory)().await {
+                            Ok(client) => client,
+                            Err(err) => {
+                                (error_handler)(err, "connect").await;
+                                continue;
+                            }
+                        };
+                        debug!("Connected to endpoint");
+                        match self.register_worker(&mut client).await {
+                            Ok((worker_id, dispatch_ack, memory, stream)) => {
+                                break (client, worker_id, dispatch_ack, memory, stream);
+                            }
+                            Err(err) => (error_handler)(err, "register").await,
+                        }
+                    }
+                } => registered,
             };
-
-            debug!("Connected to endpoint");
-
-            // Next register our worker with the scheduler.
-            let (inner, update_for_worker_stream) = match self.register_worker(&mut client).await {
-                Err(e) => {
-                    (error_handler)(e, "register").await;
-                    continue; // Try to connect again.
-                }
-                Ok((worker_id, dispatch_ack, memory, update_for_worker_stream)) => (
-                    LocalWorkerImpl::new(
-                        &self.config,
-                        client,
-                        worker_id,
-                        dispatch_ack,
-                        memory,
-                        self.running_actions_manager.clone(),
-                        self.metrics.clone(),
-                    ),
-                    update_for_worker_stream,
-                ),
-            };
+            let inner = LocalWorkerImpl::new(
+                &self.config,
+                client,
+                worker_id,
+                dispatch_ack,
+                memory,
+                self.running_actions_manager.clone(),
+                self.metrics.clone(),
+            );
             info!(
                 worker_id = %inner.worker_id,
                 "Worker registered with scheduler"
@@ -1757,7 +1770,7 @@ impl<T: WorkerApiClientTrait + 'static, U: RunningActionsManager> LocalWorker<T,
                     );
                 }
                 error!(?err, "Worker disconnected from scheduler, reconnecting");
-                (error_handler)(err, "disconnect").await; // Try to connect again.
+                disconnect_error = Some(err);
             } else if self.config.single_use {
                 return Ok(());
             }
