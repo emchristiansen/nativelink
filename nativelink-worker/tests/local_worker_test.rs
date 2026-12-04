@@ -383,9 +383,7 @@ async fn blake3_digest_function_registered_properly() -> Result<(), Error> {
             .await
             .map_err(|e| make_input_err!("Could not send : {:?}", e))?;
     }
-    // The running action reports `do_not_cache`, as one created from an
-    // Action with `do_not_cache` set would.
-    let running_action = Arc::new(MockRunningAction::with_do_not_cache(true));
+    let running_action = Arc::new(MockRunningAction::new());
 
     // Send and wait for response from create_and_add_action to RunningActionsManager.
     test_context
@@ -399,11 +397,10 @@ async fn blake3_digest_function_registered_properly() -> Result<(), Error> {
         .simple_expect_get_finished_result(Ok(ActionResult::default()))
         .await?;
 
-    test_context.client.expect_execution_response(Ok(())).await;
-    assert!(
-        !test_context.actions_manager.has_pending_call(),
-        "uncacheable results must bypass both cache and historical storage"
-    );
+    let (_, _, digest_hasher, do_not_cache) =
+        test_context.actions_manager.expect_cache_action_result().await;
+    assert_eq!(digest_hasher, DigestHasherFunc::Blake3);
+    assert!(!do_not_cache);
 
     Ok(())
 }
