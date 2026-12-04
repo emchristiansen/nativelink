@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::io::{ErrorKind, Read};
 use std::sync::OnceLock;
 
 use blake3::Hasher as Blake3Hasher;
@@ -27,11 +28,15 @@ use opentelemetry::context::Context;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeekExt};
+use tokio::sync::oneshot;
 
 use crate::common::DigestInfo;
 use crate::{fs, spawn_blocking};
 
 static DEFAULT_DIGEST_HASHER_FUNC: OnceLock<DigestHasherFunc> = OnceLock::new();
+
+// Amortize I/O dispatch for whole-file SHA-256 without changing generic readers.
+const SHA256_FILE_READ_BUFFER_SIZE: usize = 1024 * 1024;
 
 /// Utility function to make a context with a specific hasher function set.
 pub fn make_ctx_for_hash_func<H>(hasher: H) -> Result<Context, Error>
@@ -249,6 +254,34 @@ pub struct DigestHasherImpl {
 }
 
 impl DigestHasherImpl {
+    async fn hash_sha256_file(
+        mut self,
+        file: fs::FileSlot,
+    ) -> Result<(DigestInfo, fs::FileSlot), Error> {
+        let (cancel, pending) = oneshot::channel::<()>();
+        let result = file
+            .with_blocking_file(move |file| {
+                let mut chunk = vec![0; SHA256_FILE_READ_BUFFER_SIZE];
+                while !cancel.is_closed() {
+                    match file.read(&mut chunk) {
+                        Ok(0) => return Ok(self.finalize_digest()),
+                        Ok(size) => self.update(&chunk[..size]),
+                        Err(error) if error.kind() == ErrorKind::Interrupted => {}
+                        Err(error) => {
+                            return Err(error)
+                                .err_tip(|| "Could not read chunk during compute_from_reader");
+                        }
+                    }
+                }
+                Err(make_err!(Code::Cancelled, "SHA-256 file digest cancelled"))
+            })
+            .await
+            .err_tip(|| "In digest_for_file");
+        // Dropping the awaiting future closes the channel between blocking reads.
+        drop(pending);
+        result
+    }
+
     #[inline]
     async fn hash_file(
         &mut self,
@@ -293,20 +326,16 @@ impl DigestHasher for DigestHasherImpl {
             .stream_position()
             .await
             .err_tip(|| "Couldn't get stream position in digest_for_file")?;
-        if file_position != 0 {
-            return self.hash_file(file).await;
-        }
-        // If we are a small file, it's faster to just do it the "slow" way.
-        // Great read: https://github.com/david-slatinek/c-read-vs.-mmap
-        if let Some(size_hint) = size_hint
-            && size_hint <= fs::DEFAULT_READ_BUFF_SIZE as u64
-        {
-            return self.hash_file(file).await;
-        }
-        let file_path = file_path.as_ref().to_path_buf();
         match self.hash_func_impl {
-            DigestHasherFuncImpl::Sha256(_) => self.hash_file(file).await,
+            DigestHasherFuncImpl::Sha256(_) => self.hash_sha256_file(file).await,
+            DigestHasherFuncImpl::Blake3(_)
+                if file_position != 0
+                    || size_hint.is_some_and(|size| size <= fs::DEFAULT_READ_BUFF_SIZE as u64) =>
+            {
+                self.hash_file(file).await
+            }
             DigestHasherFuncImpl::Blake3(mut hasher) => {
+                let file_path = file_path.as_ref().to_path_buf();
                 spawn_blocking!("digest_for_file", move || {
                     hasher.update_mmap(file_path).map_err(|e| {
                         Error::from_std_err(Code::Internal, &e)
