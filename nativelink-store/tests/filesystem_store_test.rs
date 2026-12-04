@@ -2900,12 +2900,11 @@ async fn check_old_cleanup_before_variant_lease(
     const NEWCOMER_HASH: &str = "0123456789abcdef000000000000000000040000000000000123456789abcdef";
 
     let content_path = make_temp_path("content_path");
-    // With one-byte blocks the map holds exactly the blob sizes. The earlier
-    // and executable entries fit together; the newcomer's insertion evicts
-    // the earlier entry and then the executable one, in that order, in one
-    // removal.
-    let max_bytes = EARLIER.len() + EXECUTABLE.len() + 1;
-    assert!(EXECUTABLE.len() + NEWCOMER.len() >= max_bytes);
+    // Both primary blobs and the executable copy fit until the newcomer arrives.
+    // Removing the earlier blob alone still leaves enough bytes to evict the executable.
+    let executable_bytes = 2 * EXECUTABLE.len();
+    let max_bytes = EARLIER.len() + executable_bytes + 1;
+    assert!(executable_bytes + NEWCOMER.len() >= max_bytes);
     assert!(NEWCOMER.len() < max_bytes);
     let store = FilesystemStore::<FileEntryImpl>::new(&FilesystemSpec {
         content_path: content_path.clone(),
@@ -2937,6 +2936,13 @@ async fn check_old_cleanup_before_variant_lease(
     store.update_oneshot(digest, EXECUTABLE.into()).await?;
     let variant = store.get_executable_hardlink_source(&digest).await?;
     assert!(Path::new(&variant).exists());
+
+    assert!(
+        store
+            .get_evicting_map()
+            .is_resident(&StoreKey::Digest(earlier))
+    );
+    assert!(store.get_evicting_map().is_resident(&key));
 
     let eviction = background_spawn!("evicting_insertion", {
         let store = store.clone();
