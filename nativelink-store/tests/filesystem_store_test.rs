@@ -2473,6 +2473,38 @@ async fn evicting_digest_deletes_its_executable_variant() -> Result<(), Error> {
     Ok(())
 }
 
+#[cfg(unix)]
+#[nativelink_test]
+async fn publishing_an_executable_variant_evicts_for_its_allocated_bytes() -> Result<(), Error> {
+    const BLOCK: u64 = 4096;
+    let store = FilesystemStore::<FileEntryImpl>::new(&FilesystemSpec {
+        content_path: make_temp_path("content_path"),
+        temp_path: make_temp_path("temp_path"),
+        block_size: BLOCK,
+        eviction_policy: Some(EvictionPolicy {
+            max_bytes: 3 * usize::try_from(BLOCK).unwrap(),
+            ..Default::default()
+        }),
+        ..Default::default()
+    })
+    .await?;
+    let older = DigestInfo::try_new(HASH1, VALUE1.len())?;
+    let tool = DigestInfo::try_new(HASH2, VALUE2.len())?;
+    store.update_oneshot(older, VALUE1.into()).await?;
+    store.update_oneshot(tool, VALUE2.into()).await?;
+    store.lease_digest(&tool);
+    let executable = store.get_executable_hardlink_source(&tool).await?;
+    assert_eq!(store.has(older).await?, None);
+    assert_eq!(store.has(tool).await?, Some(VALUE2.len() as u64));
+    assert_eq!(
+        store.get_executable_hardlink_source(&tool).await?,
+        executable
+    );
+    store.release_digests(&[tool]).await;
+    assert_eq!(store.has(tool).await?, Some(VALUE2.len() as u64));
+    Ok(())
+}
+
 /// The warm variant path never consults the eviction index, so a toolchain
 /// binary that every action hardlinks from its variant looked idle to the LRU
 /// and was evicted first when the store filled, taking its variant with it
