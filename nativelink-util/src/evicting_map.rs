@@ -153,6 +153,8 @@ struct State<
     /// operation is using them. A key can be leased before it is inserted,
     /// which closes the admission-to-insert race for cache populations.
     leases: HashMap<K, u32>,
+    /// On-disk companions can outlive a resident generation until its deferred removal runs.
+    companion_sizes: HashMap<K, u64>,
     #[metric(help = "Total size of all items in the store")]
     sum_store_size: u64,
     #[metric(help = "Number of items currently leased and not evictable")]
@@ -290,6 +292,10 @@ impl<
     C: RemoveItemCallback<Q>,
 > State<K, Q, T, C>
 {
+    fn resident_size(&self, key: &Q, data: &T) -> u64 {
+        data.len() + self.companion_sizes.get(key).copied().unwrap_or(0)
+    }
+
     fn is_leased(&self, key: &Q) -> bool {
         self.leases.contains_key(key)
     }
@@ -320,7 +326,7 @@ impl<
 
         self.evictable_lru.pop(key.borrow());
         if let Some(entry) = self.lru.peek(key.borrow()) {
-            self.leased_bytes += entry.data.len();
+            self.leased_bytes += self.resident_size(key.borrow(), &entry.data);
         }
         self.leased_items += 1;
         self.leases.insert(key, 1);
@@ -341,7 +347,7 @@ impl<
             .0;
         self.leased_items -= 1;
         if let Some(entry) = self.lru.peek(leased_key.borrow()) {
-            self.leased_bytes -= entry.data.len();
+            self.leased_bytes -= self.resident_size(key, &entry.data);
         }
         Some(leased_key)
     }
@@ -389,31 +395,32 @@ impl<
         }
         // Keep every auxiliary resident index in sync with the main LRU.
         self.evictable_lru.pop(key);
+        let bytes = self.resident_size(key, &eviction_item.data);
         if self.is_leased(key) {
-            self.leased_bytes -= eviction_item.data.len();
+            self.leased_bytes -= bytes;
         }
-        self.sum_store_size -= eviction_item.data.len();
-        self.pending_size_delta -= saturating_i64(eviction_item.data.len());
+        self.sum_store_size -= bytes;
+        self.pending_size_delta -= saturating_i64(bytes);
         self.pending_entries_delta -= 1;
         match removal {
             Removal::Replaced => {
                 self.replaced_items.inc();
-                self.replaced_bytes.add(eviction_item.data.len());
+                self.replaced_bytes.add(bytes);
             }
             // The store's own `evicted_*` counters have always counted
             // explicit removals too; only the `OpenTelemetry` evict operation
             // is limited to removals for space or age.
             Removal::Deleted => {
                 self.evicted_items.inc();
-                self.evicted_bytes.add(eviction_item.data.len());
+                self.evicted_bytes.add(bytes);
             }
             Removal::Evicted { cause, now_seconds } => {
                 self.evicted_items.inc();
-                self.evicted_bytes.add(eviction_item.data.len());
+                self.evicted_bytes.add(bytes);
                 if self.eviction_metrics_enabled {
                     self.pending_evictions.push(CacheEviction {
                         cause,
-                        bytes: eviction_item.data.len(),
+                        bytes,
                         age_seconds: u64::try_from(
                             now_seconds.saturating_sub(eviction_item.seconds_since_anchor),
                         )
@@ -442,7 +449,7 @@ impl<
         T: Clone,
     {
         let is_leased = self.is_leased(key.borrow());
-        let new_item_size = eviction_item.data.len();
+        let new_item_size = self.resident_size(key.borrow(), &eviction_item.data);
         let replaced_item = self
             .lru
             .put(key.clone(), eviction_item)
@@ -560,6 +567,7 @@ where
                 btree: None,
                 evictable_lru: LruCache::unbounded(),
                 leases: HashMap::new(),
+                companion_sizes: HashMap::new(),
                 sum_store_size: 0,
                 leased_items: 0,
                 leased_bytes: 0,
@@ -795,6 +803,44 @@ where
         }
 
         (items_to_unref, removal_futures)
+    }
+
+    /// A companion belongs to the key across replacements, but only resident keys count
+    /// toward the eviction budget.
+    pub fn has_companion(&self, key: &Q) -> bool {
+        self.state.lock().companion_sizes.contains_key(key)
+    }
+
+    /// Record a published companion or its completed unlink under its owner's publication lock.
+    /// Cleanup is deferred because it may need that same lock.
+    pub fn set_companion_size(&self, key: K, size: Option<u64>) -> InsertCleanup<T> {
+        let (items_to_unref, removal_futures) = {
+            let mut state = self.state.lock();
+            let old = match size {
+                Some(bytes) => state.companion_sizes.insert(key.clone(), bytes),
+                None => state.companion_sizes.remove(key.borrow()),
+            };
+            if old == size || !state.lru.contains(key.borrow()) {
+                return InsertCleanup::default();
+            }
+            let old = old.unwrap_or_default();
+            let new = size.unwrap_or_default();
+            state.sum_store_size = state.sum_store_size - old + new;
+            state.pending_size_delta += saturating_i64(new) - saturating_i64(old);
+            if state.is_leased(key.borrow()) {
+                state.leased_bytes = state.leased_bytes - old + new;
+            }
+            if new > old {
+                self.evict_items(&mut state)
+            } else {
+                (Vec::new(), Vec::new())
+            }
+        };
+        self.flush_cache_size_metrics();
+        InsertCleanup {
+            items_to_unref,
+            removal_futures,
+        }
     }
 
     /// Return the size of a `key`, if not found `None` is returned.
@@ -1191,7 +1237,7 @@ where
         let mut replaced_items = Vec::new();
         let mut removal_futures = Vec::new();
         for (key, data) in inserts {
-            let new_item_size = data.len();
+            let new_item_size = state.resident_size(key.borrow(), &data);
             let eviction_item = EvictionItem {
                 seconds_since_anchor,
                 data,

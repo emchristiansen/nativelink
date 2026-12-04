@@ -3876,7 +3876,7 @@ async fn publish_file<Fe: FileEntry>(
 ///   waiting to delete it, so such a reader takes the per-digest path, whose
 ///   caller populates the digest first.
 /// - A resident generation's own removal later retires the variant.
-/// - A digest with no recorded variant ([`ExecutableVariants`]) has nothing
+/// - A digest with no recorded variant has nothing
 ///   to delete: the callback returns under the lease, with no blocking-pool
 ///   operation.
 ///
@@ -3889,7 +3889,6 @@ struct ExecutableVariantRemover<Fe: FileEntry> {
     content_path: String,
     shared_context: Arc<SharedContext>,
     executable_locks: Arc<ExecutableLocks>,
-    executable_variants: Arc<ExecutableVariants>,
     /// Weak because the map owns this callback.
     evicting_map: Weak<FsEvictingMap<'static, Fe>>,
 }
@@ -3921,16 +3920,11 @@ impl<Fe: FileEntry> RemoveItemCallback for ExecutableVariantRemover<Fe> {
             );
             retirement_detail("variant_lease");
             let lease = ExecutableVariantLease::acquire(&self.executable_locks, digest).await;
-            if !self.executable_variants.lock().contains(&digest) {
-                // No variant of this digest was materialized since the
-                // startup wipe, or its deletion has been recorded, and none
-                // can be materialized while this holds the lease: nothing to
-                // delete, so no blocking-pool operation (see
-                // [`ExecutableVariants`]).
+            let key = StoreKey::Digest(digest);
+            let map = self.evicting_map.upgrade();
+            if map.as_ref().is_some_and(|map| !map.has_companion(&key)) {
                 return;
             }
-            let evicting_map = self.evicting_map.clone();
-            let executable_variants = self.executable_variants.clone();
             let retired = self
                 .shared_context
                 .retire_blocking(RetirementKind::Variant, {
@@ -3939,11 +3933,7 @@ impl<Fe: FileEntry> RemoveItemCallback for ExecutableVariantRemover<Fe> {
                         // Released only once the unlink has really ended, even
                         // if this callback is cancelled meanwhile.
                         let _lease = lease;
-                        let key = StoreKey::Digest(digest);
-                        if evicting_map
-                            .upgrade()
-                            .is_some_and(|map| map.is_resident(&key))
-                        {
+                        if map.as_ref().is_some_and(|map| map.is_resident(&key)) {
                             return Ok(VariantRetirement::KeptForResidentGeneration);
                         }
                         let retirement = match std::fs::remove_file(&variant_path) {
@@ -3954,7 +3944,11 @@ impl<Fe: FileEntry> RemoveItemCallback for ExecutableVariantRemover<Fe> {
                             Err(err) => return Err(Error::from(err)),
                         };
                         // Still under the lease, after the unlink.
-                        executable_variants.lock().remove(&digest);
+                        if let Some(map) = map {
+                            // Removing a charge cannot displace another entry.
+                            let cleanup = map.set_companion_size(key, None);
+                            debug_assert!(cleanup.is_empty());
+                        }
                         Ok(retirement)
                     }
                 })
@@ -4017,9 +4011,6 @@ pub struct FilesystemStore<Fe: FileEntry = FileEntryImpl> {
     /// opened exactly once. See [`ExecutableVariantLease`].
     #[cfg(unix)]
     executable_locks: Arc<ExecutableLocks>,
-    /// See [`ExecutableVariants`].
-    #[cfg(unix)]
-    executable_variants: Arc<ExecutableVariants>,
     /// False when the startup wipe could not safely remove old executable
     /// variants from a read-only filesystem. Ordinary CAS reads remain
     /// available, but executable hardlink sources must not reuse stale files.
@@ -4037,24 +4028,6 @@ pub struct FilesystemStore<Fe: FileEntry = FileEntryImpl> {
 /// I/O.
 #[cfg(unix)]
 type ExecutableLocks = std::sync::Mutex<HashMap<DigestInfo, Arc<Mutex<()>>>>;
-
-/// The digests whose executable variant this store may have on disk: every
-/// digest whose variant it has materialized (or found on disk under the
-/// lease) since the startup wipe emptied the directory, less those whose
-/// variant its [`ExecutableVariantRemover`] has since deleted or found
-/// absent. A digest is added under its [`ExecutableVariantLease`] before a
-/// materialization can publish the file, and removed only under the lease
-/// after the unlink, so a digest that is not here has no variant on disk
-/// that this store made (one deleted from outside the store only leaves its
-/// digest here, costing one unlink that finds nothing).
-///
-/// It lets the remover skip the blocking-pool unlink for the evicted digests
-/// that never had a variant, nearly all of them: one blocking-pool round
-/// trip per evicted entry made the retirement drain fall behind on a busy
-/// worker (see [`RETIREMENT_RENAME_BATCH`]). Its size is bounded by the
-/// number of variants on disk.
-#[cfg(unix)]
-type ExecutableVariants = parking_lot::Mutex<std::collections::HashSet<DigestInfo>>;
 
 /// Exclusive right to materialize or delete one digest's executable variant.
 /// Materialization and [`ExecutableVariantRemover`] both hold it, and readers
@@ -4265,8 +4238,6 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
         shared_context.watch_retirement_waiters();
         #[cfg(unix)]
         let executable_locks = Arc::<ExecutableLocks>::default();
-        #[cfg(unix)]
-        let executable_variants = Arc::<ExecutableVariants>::default();
 
         #[cfg(unix)]
         let executable_variants_enabled = {
@@ -4286,7 +4257,6 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
                         content_path: spec.content_path.clone(),
                         shared_context: shared_context.clone(),
                         executable_locks: executable_locks.clone(),
-                        executable_variants: executable_variants.clone(),
                         evicting_map: Arc::downgrade(&evicting_map),
                     },
                 )));
@@ -4354,8 +4324,6 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
             flush_coalescer,
             #[cfg(unix)]
             executable_locks,
-            #[cfg(unix)]
-            executable_variants,
             #[cfg(unix)]
             executable_variants_enabled,
             atime_touch_stats: atime_writer.stats.clone(),
@@ -4718,28 +4686,32 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
         // would each open a writer for the same executable — the very window
         // ETXTBSY exploits.
         let lease = ExecutableVariantLease::acquire(&self.executable_locks, *digest).await;
-        // Recorded under the lease before the variant can be published (or
-        // when it is found below), so the digest's next removal deletes it.
-        // A failed copy leaves the digest recorded; that removal then finds
-        // nothing to delete.
-        self.executable_variants.lock().insert(*digest);
+        let key = StoreKey::Digest(*digest);
+        if !self.evicting_map.is_resident(&key) {
+            return Err(make_err!(
+                Code::NotFound,
+                "CAS blob {digest} left the store before executable publication"
+            ));
+        }
+        let size = file_entry.size_on_disk();
+        let map = self.evicting_map.clone();
+        let retirement = self.retirement.clone();
+        let record_variant = move || {
+            retirement.enqueue_cleanup(map.set_companion_size(key, Some(size)));
+        };
 
-        // Re-check: another task may have constructed it while we waited, and
-        // no removal can be deleting it while we hold the lease.
+        // Another caller may have published the variant while we waited.
         if fs::metadata(&variant_path).await.is_ok() {
+            record_variant();
             return Ok(variant_path);
         }
 
         let result = self
-            .create_executable_variant(&file_entry, &variant_path, lease)
+            .create_executable_variant(&file_entry, &variant_path, lease, record_variant)
             .await;
 
-        // The digest may have been removed mid-copy. Its removal callback then
-        // deletes the variant once this copy releases the lease, or, if it ran
-        // before the copy took the lease, left nothing to delete and this
-        // variant is untracked until the digest's next removal. A caller that
-        // keeps its inputs leased cannot see either: leased entries are not
-        // evicted.
+        // Removal during a copy waits for the variant lease before unlinking.
+        // A newer resident generation retains the same copy.
         if result.is_ok() && self.evicting_map.get(&digest.into()).await.is_none() {
             warn!(
                 %digest,
@@ -4772,6 +4744,7 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
         file_entry: &Fe,
         variant_path: &OsStr,
         lease: ExecutableVariantLease,
+        record_variant: impl FnOnce() + Send + 'static,
     ) -> Result<(), Error> {
         let src_path = file_entry
             .get_file_path_locked(|p| async move { Ok(p) })
@@ -4839,6 +4812,8 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
                     make_err!(Code::Internal, "executable-variant rename failed: {e:?}")
                 })?;
                 temp.published = true;
+                // Keep publication and charging together even if the caller is cancelled.
+                record_variant();
                 Ok(())
             }
         )
