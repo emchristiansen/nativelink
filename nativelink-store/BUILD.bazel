@@ -33,6 +33,7 @@ rust_library(
         "src/common_s3_utils.rs",
         "src/completeness_checking_store.rs",
         "src/compression_store.rs",
+        "src/constants.rs",
         "src/dedup_store.rs",
         "src/default_store_factory.rs",
         "src/existence_cache_store.rs",
