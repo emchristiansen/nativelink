@@ -44,6 +44,27 @@ pub struct FileSlot {
 }
 
 impl FileSlot {
+    /// Run blocking work on the same open file while retaining its open-file permit.
+    pub(crate) async fn with_blocking_file<T: Send + 'static>(
+        self,
+        work: impl FnOnce(&mut std::fs::File) -> Result<T, Error> + Send + 'static,
+    ) -> Result<(T, Self), Error> {
+        let Self { _permit, inner } = self;
+        let mut file = inner.into_std().await;
+        spawn_blocking!("with_blocking_file", move || {
+            let result = work(&mut file)?;
+            Ok((
+                result,
+                Self {
+                    _permit,
+                    inner: tokio::fs::File::from_std(file),
+                },
+            ))
+        })
+        .await
+        .err_tip(|| "Could not join blocking file task")?
+    }
+
     /// Advise the kernel to drop page cache for this file's contents.
     /// Only available on Linux;
     #[cfg(target_os = "linux")]

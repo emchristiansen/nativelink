@@ -17,11 +17,53 @@
 
 use std::env;
 use std::fs::{self, Permissions};
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
 use nativelink_error::ResultExt;
 use nativelink_macro::nativelink_test;
-use nativelink_util::fs::{create_dir_many, exists_many, hard_link_many, remove_dir_all};
+use nativelink_util::digest_hasher::{DigestHasher, DigestHasherFunc};
+use nativelink_util::fs::{
+    create_dir_many, exists_many, hard_link_many, open_file, remove_dir_all,
+};
+use tokio::io::{AsyncReadExt, AsyncSeekExt, SeekFrom};
+
+#[nativelink_test]
+async fn sha256_file_digest_reads_the_open_slot_through_eof()
+-> Result<(), Box<dyn core::error::Error>> {
+    const MIB: usize = 1024 * 1024;
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("input");
+    let missing = dir.path().join("missing");
+    for (size, offset) in [(0, 0), (MIB - 1, 0), (MIB, 0), (MIB + 1, 0), (MIB + 8, 7)] {
+        let bytes: Vec<u8> = (0..size).map(|i| i.to_le_bytes()[0]).collect();
+        fs::write(&path, &bytes)?;
+        let mut slot = open_file(&path, 0, u64::MAX).await?.into_inner();
+        let fd = slot.as_ref().as_raw_fd();
+        // An earlier read may have buffered bytes past the logical cursor.
+        let mut skipped = vec![0; offset];
+        slot.read_exact(&mut skipped).await?;
+        let mut expected = DigestHasherFunc::Sha256.hasher();
+        expected.update(b"prefix");
+        expected.update(&bytes[offset..]);
+        let mut hasher = DigestHasherFunc::Sha256.hasher();
+        hasher.update(b"prefix");
+
+        let (digest, mut slot) = hasher.digest_for_file(&missing, slot, Some(1)).await?;
+        assert_eq!(
+            digest,
+            expected.finalize_digest(),
+            "size {size}, offset {offset}"
+        );
+        assert_eq!(slot.as_ref().as_raw_fd(), fd);
+        assert_eq!(slot.stream_position().await?, size as u64);
+        slot.seek(SeekFrom::Start(0)).await?;
+        let mut readback = Vec::new();
+        slot.read_to_end(&mut readback).await?;
+        assert_eq!(readback, bytes);
+    }
+    Ok(())
+}
 
 /// `hard_link_many` trades one `spawn_blocking` dispatch per link for one per
 /// batch, so its whole contract is that the batch still behaves like N
