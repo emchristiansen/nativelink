@@ -2425,6 +2425,59 @@ async fn reconnect_backoff_takes_its_jitter_from_the_jitter_fn() -> Result<(), E
     Ok(())
 }
 
+#[nativelink_test]
+async fn shutdown_releases_guard_during_unavailable_scheduler_retry() -> Result<(), Error> {
+    use nativelink_util::shutdown_guard::{Priority, ShutdownGuard};
+    use nativelink_worker::local_worker::{LocalWorker, connect_to_scheduler};
+    use tokio::net::TcpSocket;
+    use tokio::sync::{broadcast, oneshot};
+    use utils::mock_running_actions_manager::MockRunningActionsManager;
+
+    // Reserve our own loopback port without listening on it.
+    let endpoint = TcpSocket::new_v4().unwrap();
+    endpoint.bind(([127, 0, 0, 1], 0).into()).unwrap();
+    let config = Arc::new(LocalWorkerConfig {
+        worker_api_endpoint: EndpointConfig {
+            uri: format!("grpc://{}", endpoint.local_addr().unwrap()),
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    let (retry_tx, retry_rx) = oneshot::channel();
+    let retry_tx = std::sync::Mutex::new(Some(retry_tx));
+    let worker = LocalWorker::new_with_connection_factory_and_actions_manager(
+        config.clone(),
+        Arc::new(MockRunningActionsManager::new()),
+        Box::new(move || {
+            let config = config.clone();
+            Box::pin(async move { connect_to_scheduler(&config).await })
+        }),
+        Box::new(move |_| {
+            retry_tx.lock().unwrap().take().unwrap().send(()).unwrap();
+            Box::pin(core::future::pending())
+        }),
+    );
+    let (shutdown_tx, shutdown_rx) = broadcast::channel(1);
+    let worker = nativelink_util::spawn!("unavailable_scheduler_worker", worker.run(shutdown_rx));
+    let bound = Duration::from_secs(5);
+    tokio::time::timeout(bound, retry_rx)
+        .await
+        .unwrap()
+        .unwrap();
+
+    let mut guard = ShutdownGuard::default();
+    shutdown_tx.send(guard.clone()).unwrap();
+    tokio::time::timeout(bound, guard.wait_for(Priority::P0))
+        .await
+        .expect("shutdown guard stayed pending in reconnect backoff");
+    tokio::time::timeout(bound, worker)
+        .await
+        .unwrap()
+        .unwrap()?;
+    drop(endpoint);
+    Ok(())
+}
+
 /// A worker that starts before its scheduler is reachable retries; those
 /// startup misses are warnings, not errors.
 #[nativelink_test]
