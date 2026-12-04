@@ -3946,7 +3946,7 @@ impl<Fe: FileEntry> RemoveItemCallback for ExecutableVariantRemover<Fe> {
                         // Still under the lease, after the unlink.
                         if let Some(map) = map {
                             // Removing a charge cannot displace another entry.
-                            let cleanup = map.set_companion_size(key, None);
+                            let cleanup = map.set_companion_size(key.into(), None);
                             debug_assert!(cleanup.is_empty());
                         }
                         Ok(retirement)
@@ -4697,7 +4697,7 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
         let map = self.evicting_map.clone();
         let retirement = self.retirement.clone();
         let record_variant = move || {
-            retirement.enqueue_cleanup(map.set_companion_size(key, Some(size)));
+            retirement.enqueue_cleanup(map.set_companion_size(key.into(), Some(size)));
         };
 
         // Another caller may have published the variant while we waited.
