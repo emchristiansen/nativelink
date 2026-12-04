@@ -5388,7 +5388,9 @@ impl<Fe: FileEntry> StoreDriver for FilesystemStore<Fe> {
     fn optimized_for(&self, optimization: StoreOptimizations) -> bool {
         matches!(
             optimization,
-            StoreOptimizations::FileUpdates | StoreOptimizations::SubscribesToUpdateOneshot
+            StoreOptimizations::FileUpdates
+                | StoreOptimizations::LargeFileUploadChunks
+                | StoreOptimizations::SubscribesToUpdateOneshot
         )
     }
 

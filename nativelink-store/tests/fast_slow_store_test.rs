@@ -3692,3 +3692,76 @@ async fn wedged_touch_does_not_hold_up_the_read() -> Result<(), Error> {
     assert_eq!(next_touch(&mut stores.touches).await, 1);
     Ok(())
 }
+
+#[nativelink_test]
+async fn local_whole_file_upload_publishes_complete_bytes_in_both_tiers() -> Result<(), Error> {
+    use nativelink_util::digest_hasher::{DigestHasher, DigestHasherFunc};
+    use tokio::io::AsyncWriteExt;
+
+    let root = tempfile::tempdir()?;
+    let tier_spec = |name: &str| FilesystemSpec {
+        content_path: root.path().join(name).join("content").display().to_string(),
+        temp_path: root.path().join(name).join("tmp").display().to_string(),
+        block_size: 1,
+        ..Default::default()
+    };
+    let fast_spec = tier_spec("fast");
+    let slow_spec = tier_spec("slow");
+    let fast = Store::new(FilesystemStore::<FileEntryImpl>::new(&fast_spec).await?);
+    let slow = Store::new(FilesystemStore::<FileEntryImpl>::new(&slow_spec).await?);
+    let store = Store::new(FastSlowStore::new(
+        &FastSlowSpec {
+            fast: StoreSpec::Filesystem(fast_spec),
+            slow: StoreSpec::Filesystem(slow_spec),
+            fast_direction: StoreDirection::default(),
+            slow_direction: StoreDirection::default(),
+            bypass_dedup_threshold_bytes: 0,
+            has_slow_write_wait_timeout_s: 0,
+            leader_inactivity_timeout_s: 0,
+        },
+        fast.clone(),
+        slow.clone(),
+    ));
+    let bytes = make_random_data(2 * MEGABYTE_SZ + 17);
+    let mut hasher = DigestHasherFunc::Sha256.hasher();
+    hasher.update(&bytes);
+    let digest = hasher.finalize_digest();
+    let upload = |len: usize| {
+        let bytes = &bytes[..len];
+        let store = &store;
+        let path = root.path().join("output");
+        async move {
+            let mut file = fs::create_file(&path).await?;
+            file.write_all(bytes).await?;
+            store
+                .update_with_whole_file(
+                    digest,
+                    path.into_os_string(),
+                    file,
+                    UploadSizeInfo::ExactSize(digest.size_bytes()),
+                )
+                .await
+        }
+    };
+
+    // A slow-tier failure with a complete source must leave the fast tier unpublished.
+    let slow_path = root.path().join("slow");
+    let parked = root.path().join("parked");
+    fs::rename(&slow_path, &parked).await?;
+    assert!(upload(bytes.len()).await.is_err());
+    assert_eq!(fast.has(digest).await?, None);
+    fs::rename(parked, slow_path).await?;
+
+    // A short source must not publish either tier.
+    assert!(upload(bytes.len() - 1).await.is_err());
+    assert_eq!(slow.has(digest).await?, None);
+    assert_eq!(fast.has(digest).await?, None);
+    // First publication and a duplicate both preserve every byte, including the final partial chunk.
+    for _ in 0..2 {
+        let (written, _) = upload(bytes.len()).await?;
+        assert_eq!(written, digest.size_bytes());
+        check_data(&slow, digest, &bytes, "slow").await?;
+        check_data(&fast, digest, &bytes, "fast").await?;
+    }
+    Ok(())
+}

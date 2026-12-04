@@ -108,6 +108,9 @@ impl UploadSizeInfo {
     }
 }
 
+/// Local CAS output files are streamed in 1 MiB chunks to amortize asynchronous read and write dispatch.
+const LOCAL_FILE_UPLOAD_CHUNK_BYTES: usize = 1024 * 1024;
+
 /// Utility to send all the data to the store from a file.
 // Note: This is not inlined because some code may want to bypass any underlying
 // optimizations that may be present in the inner store.
@@ -122,12 +125,24 @@ pub async fn slow_update_store_with_file<S: StoreDriver + ?Sized>(
         .err_tip(|| "Failed to rewind in upload_file_to_store")?;
     let (mut tx, rx) = make_buf_channel_pair();
 
+    let key = digest.into();
+    let buffer_size = if store
+        .inner_store(Some(key.borrow()))
+        .optimized_for(StoreOptimizations::LargeFileUploadChunks)
+    {
+        let (UploadSizeInfo::ExactSize(size) | UploadSizeInfo::MaxSize(size)) = upload_size;
+        usize::try_from(size)
+            .unwrap_or(usize::MAX)
+            .clamp(fs::DEFAULT_READ_BUFF_SIZE, LOCAL_FILE_UPLOAD_CHUNK_BYTES)
+    } else {
+        fs::DEFAULT_READ_BUFF_SIZE
+    };
     let update_fut = store
-        .update(digest.into(), rx, upload_size)
+        .update(key, rx, upload_size)
         .map(|r| r.err_tip(|| "Could not upload data to store in upload_file_to_store"));
     let read_data_fut = async move {
         loop {
-            let mut buf = BytesMut::with_capacity(fs::DEFAULT_READ_BUFF_SIZE);
+            let mut buf = BytesMut::with_capacity(buffer_size);
             let read = file
                 .read_buf(&mut buf)
                 .await
@@ -154,6 +169,9 @@ pub async fn slow_update_store_with_file<S: StoreDriver + ?Sized>(
 pub enum StoreOptimizations {
     /// The store can optimize the upload process when it knows the data is coming from a file.
     FileUpdates,
+
+    /// Streaming a local file into this store benefits from fewer, larger writes.
+    LargeFileUploadChunks,
 
     /// If the store will ignore the data uploads.
     NoopUpdates,
