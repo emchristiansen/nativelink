@@ -1607,7 +1607,8 @@ async fn a_waiter_admitted_after_selection_is_not_reported_waiting_on_itself() -
     const N: usize = 40;
     let _serial = SERIAL.lock().await;
     let dirs = dirs();
-    let store = open_one_lane(&dirs, N * SIZE, N * SIZE / 2).await?;
+    // Reserve room for both executable copies so setup cannot trigger an eviction.
+    let store = open_one_lane(&dirs, (N + 2) * SIZE, N * SIZE / 2).await?;
     let digests = fill(&store, N - 1).await?;
     store.set_retirement_wait_warning_for_test(
         Duration::from_millis(200),
@@ -1680,7 +1681,8 @@ async fn a_waiter_cancelled_after_selection_is_not_reported() -> Result<(), Erro
     const N: usize = 40;
     let _serial = SERIAL.lock().await;
     let dirs = dirs();
-    let store = open_one_lane(&dirs, N * SIZE, N * SIZE / 2).await?;
+    // Reserve room for all three executable copies before installing the retirement hooks.
+    let store = open_one_lane(&dirs, (N + 3) * SIZE, N * SIZE / 2).await?;
     let digests = fill(&store, N - 1).await?;
     store.set_retirement_wait_warning_for_test(
         Duration::from_millis(200),
@@ -2206,7 +2208,8 @@ async fn a_panic_mid_batch_is_counted_and_the_rest_retire() -> Result<(), Error>
     const PANIC_AT: usize = 4;
     let _serial = SERIAL.lock().await;
     let dirs = dirs();
-    let store = open_store(&dirs, N * SIZE, N * SIZE / 2).await?;
+    // The fifth rename must be the fifth victim in the same ordered batch.
+    let store = open_one_lane(&dirs, N * SIZE, N * SIZE / 2).await?;
     let digests = fill(&store, N - 1).await?;
     let renames = Arc::new(AtomicUsize::new(0));
     store.set_after_retire_rename_hook_for_test(Some(Arc::new({
@@ -2271,7 +2274,8 @@ async fn a_kept_variant_is_deleted_when_its_digest_is_later_evicted() -> Result<
     const N: usize = 40;
     let _serial = SERIAL.lock().await;
     let dirs = dirs();
-    let store = open_store(&dirs, N * SIZE, N * SIZE / 2).await?;
+    // Keep the executable copy and its primary resident until the explicit removal.
+    let store = open_store(&dirs, (N + 1) * SIZE, N * SIZE / 2).await?;
     let digests = fill(&store, N - 1).await?;
     let digest = digests[0];
     let variant_path = format!("{}.exec/{DIGEST_FOLDER_V2}/{digest}", dirs.content);
