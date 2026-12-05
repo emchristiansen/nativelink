@@ -45,7 +45,6 @@ use nativelink_util::store_trait::{
     RemoveItemCallback, Store, StoreDriver, StoreKey, StoreLike, UploadSizeInfo,
 };
 use nativelink_util::{background_spawn, spawn, spawn_blocking};
-use opentelemetry::context::{Context, FutureExt as OtelFutureExt};
 use parking_lot::Mutex;
 use pretty_assertions::assert_eq;
 use rand::rngs::SmallRng;
@@ -56,7 +55,7 @@ use tokio::sync::{Barrier, Semaphore};
 use tokio::time::sleep;
 use tokio_stream::StreamExt;
 use tokio_stream::wrappers::ReadDirStream;
-use tracing::{Instrument, debug, info};
+use tracing::{debug, info};
 
 const VALID_HASH: &str = "0123456789abcdef000000000000000000010000000000000123456789abcdef";
 
@@ -220,36 +219,8 @@ impl<Hooks: FileEntryHooks + 'static + Sync + Send> LenEntry for TestFileEntry<H
 
 impl<Hooks: FileEntryHooks + 'static + Sync + Send> Drop for TestFileEntry<Hooks> {
     fn drop(&mut self) {
-        let mut inner = self.inner.take().unwrap();
-        let shared_context = inner.get_shared_context_for_test();
-        let current_context = Context::current();
-
-        // We do this complicated bit here because tokio does not give a way to run a
-        // command that will wait for all tasks and sub spawns to complete.
-        // Sadly we need to rely on `active_drop_spawns` to hit zero to ensure that
-        // all tasks have completed.
-        let fut = async move {
-            // Drop the FileEntryImpl in a controlled setting then wait for the
-            // `active_drop_spawns` to hit zero.
-            drop(inner);
-            while shared_context.active_drop_spawns.load(Ordering::Acquire) > 0 {
-                tokio::task::yield_now().await;
-            }
-        }
-        .instrument(tracing::error_span!("test_file_entry_drop"))
-        .with_context(current_context);
-
-        #[expect(clippy::disallowed_methods, reason = "testing implementation")]
-        let thread_handle = {
-            std::thread::spawn(move || {
-                let rt = tokio::runtime::Builder::new_current_thread()
-                    .build()
-                    .unwrap();
-                rt.block_on(fut);
-            })
-        };
-        thread_handle.join().unwrap();
-        // At this point we can guarantee our file drop spawn has completed.
+        // Let the owning runtime drain its file deletions after this destructor returns.
+        drop(self.inner.take());
         Hooks::on_drop(self);
     }
 }
@@ -515,11 +486,11 @@ async fn valid_results_after_shutdown_test() -> Result<(), Error> {
 
 #[nativelink_test]
 async fn temp_files_get_deleted_on_replace_test() -> Result<(), Error> {
-    static DELETES_FINISHED: AtomicU32 = AtomicU32::new(0);
+    static ENTRIES_DROPPED: AtomicU32 = AtomicU32::new(0);
     struct LocalHooks {}
     impl FileEntryHooks for LocalHooks {
         fn on_drop<Fe: FileEntry>(_file_entry: &Fe) {
-            DELETES_FINISHED.fetch_add(1, Ordering::Relaxed);
+            ENTRIES_DROPPED.fetch_add(1, Ordering::Relaxed);
         }
     }
 
@@ -572,7 +543,7 @@ async fn temp_files_get_deleted_on_replace_test() -> Result<(), Error> {
     }
 
     loop {
-        if DELETES_FINISHED.load(Ordering::Relaxed) == 1 {
+        if ENTRIES_DROPPED.load(Ordering::Relaxed) == 1 {
             break;
         }
         tokio::task::yield_now().await;
@@ -581,9 +552,13 @@ async fn temp_files_get_deleted_on_replace_test() -> Result<(), Error> {
     assert!(logs_contain(
         "Spawned a filesystem_delete_file current_active_drop_spawns=1"
     ));
-    assert!(logs_contain(
-        "Dropped a filesystem_delete_file current_active_drop_spawns=0"
-    ));
+    tokio::time::timeout(TASK_JOIN_LIMIT, async {
+        while !logs_contain("Dropped a filesystem_delete_file current_active_drop_spawns=0") {
+            sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("the deletion must finish and be logged");
 
     check_temp_files_gone(&temp_path, &content_path).await
 }
@@ -593,11 +568,11 @@ async fn temp_files_get_deleted_on_replace_test() -> Result<(), Error> {
 // temporary file (of the object that was deleted) is cleaned up.
 #[nativelink_test]
 async fn file_continues_to_stream_on_content_replace_test() -> Result<(), Error> {
-    static DELETES_FINISHED: AtomicU32 = AtomicU32::new(0);
+    static ENTRIES_DROPPED: AtomicU32 = AtomicU32::new(0);
     struct LocalHooks {}
     impl FileEntryHooks for LocalHooks {
         fn on_drop<Fe: FileEntry>(_file_entry: &Fe) {
-            DELETES_FINISHED.fetch_add(1, Ordering::Relaxed);
+            ENTRIES_DROPPED.fetch_add(1, Ordering::Relaxed);
         }
     }
 
@@ -680,7 +655,7 @@ async fn file_continues_to_stream_on_content_replace_test() -> Result<(), Error>
     );
 
     loop {
-        if DELETES_FINISHED.load(Ordering::Relaxed) == 1 {
+        if ENTRIES_DROPPED.load(Ordering::Relaxed) == 1 {
             break;
         }
         tokio::task::yield_now().await;
@@ -695,11 +670,11 @@ async fn file_continues_to_stream_on_content_replace_test() -> Result<(), Error>
 // get deleted.
 #[nativelink_test]
 async fn file_gets_cleans_up_on_cache_eviction() -> Result<(), Error> {
-    static DELETES_FINISHED: AtomicU32 = AtomicU32::new(0);
+    static ENTRIES_DROPPED: AtomicU32 = AtomicU32::new(0);
     struct LocalHooks {}
     impl FileEntryHooks for LocalHooks {
         fn on_drop<Fe: FileEntry>(_file_entry: &Fe) {
-            DELETES_FINISHED.fetch_add(1, Ordering::Relaxed);
+            ENTRIES_DROPPED.fetch_add(1, Ordering::Relaxed);
         }
     }
 
@@ -771,7 +746,7 @@ async fn file_gets_cleans_up_on_cache_eviction() -> Result<(), Error> {
     assert_eq!(&reader_data, VALUE1, "Expected file content to match");
 
     loop {
-        if DELETES_FINISHED.load(Ordering::Relaxed) == 1 {
+        if ENTRIES_DROPPED.load(Ordering::Relaxed) == 1 {
             break;
         }
         tokio::task::yield_now().await;
