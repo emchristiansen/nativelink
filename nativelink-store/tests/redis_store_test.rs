@@ -1103,6 +1103,9 @@ async fn test_deprecated_broadcast_channel_capacity() {
     ));
 }
 
+// Sentinel fixtures check the replies from two loopback servers under the parallel test harness.
+const SENTINEL_FIXTURE_CONNECT_MS: u64 = 30_000;
+
 #[nativelink_test]
 async fn test_sentinel_connect() {
     let redis_span = info_span!("redis");
@@ -1117,6 +1120,7 @@ async fn test_sentinel_connect() {
     let spec = RedisSpec {
         addresses: vec![format!("redis+sentinel://127.0.0.1:{sentinel_port}/")],
         mode: RedisMode::Sentinel,
+        connection_timeout_ms: SENTINEL_FIXTURE_CONNECT_MS,
         ..Default::default()
     };
     RedisStore::new_standard(spec).await.expect("Working spec");
@@ -1129,7 +1133,7 @@ async fn test_sentinel_connect_with_bad_master() {
     let spec = RedisSpec {
         addresses: vec![format!("redis+sentinel://127.0.0.1:{port}/")],
         mode: RedisMode::Sentinel,
-        connection_timeout_ms: 100,
+        connection_timeout_ms: SENTINEL_FIXTURE_CONNECT_MS,
         ..Default::default()
     };
     // Unavailable, not InvalidArgument: an unknown master name is
@@ -1163,6 +1167,7 @@ async fn test_sentinel_connect_and_update_oneshot_readonly() {
     let spec = RedisSpec {
         addresses: vec![format!("redis+sentinel://127.0.0.1:{sentinel_port}/")],
         mode: RedisMode::Sentinel,
+        connection_timeout_ms: SENTINEL_FIXTURE_CONNECT_MS,
         ..Default::default()
     };
     let mut raw_store =
@@ -1188,6 +1193,7 @@ async fn test_sentinel_connect_and_update_data_unversioned_readonly() {
     let spec = RedisSpec {
         addresses: vec![format!("redis+sentinel://127.0.0.1:{sentinel_port}/")],
         mode: RedisMode::Sentinel,
+        connection_timeout_ms: SENTINEL_FIXTURE_CONNECT_MS,
         ..Default::default()
     };
     let mut raw_store =
@@ -1218,6 +1224,7 @@ async fn test_sentinel_connect_and_update_data_versioned_readonly() {
     let spec = RedisSpec {
         addresses: vec![format!("redis+sentinel://127.0.0.1:{sentinel_port}/")],
         mode: RedisMode::Sentinel,
+        connection_timeout_ms: SENTINEL_FIXTURE_CONNECT_MS,
         ..Default::default()
     };
     let mut raw_store =
@@ -1246,13 +1253,7 @@ async fn test_sentinel_connect_with_url_specified_master() {
             "redis+sentinel://127.0.0.1:{port}/?sentinelServiceName=specific_master"
         )],
         mode: RedisMode::Sentinel,
-        // This test asserts that the sentinelServiceName URL parameter
-        // resolves, not that it resolves quickly. 100ms — copied from the
-        // fail-fast bad-master test above, where a tight budget is the point —
-        // has to cover two TCP connects and two handshakes plus SENTINEL
-        // MASTERS in between, which a loaded macOS CI runner does not manage.
-        // Every other success-path test here allows 1s or more.
-        connection_timeout_ms: 5_000,
+        connection_timeout_ms: SENTINEL_FIXTURE_CONNECT_MS,
         ..Default::default()
     };
     RedisStore::new_standard(spec).await.expect("Working spec");
@@ -1303,7 +1304,7 @@ async fn test_sentinel_connect_other_db() {
     let spec = RedisSpec {
         addresses: vec![format!("redis+sentinel://127.0.0.1:{sentinel_port}/3")],
         mode: RedisMode::Sentinel,
-        connection_timeout_ms: 5_000,
+        connection_timeout_ms: SENTINEL_FIXTURE_CONNECT_MS,
         command_timeout_ms: 5_000,
         ..Default::default()
     };

@@ -45,7 +45,6 @@ use nativelink_util::store_trait::{
     RemoveItemCallback, Store, StoreDriver, StoreKey, StoreLike, UploadSizeInfo,
 };
 use nativelink_util::{background_spawn, spawn, spawn_blocking};
-use opentelemetry::context::{Context, FutureExt as OtelFutureExt};
 use parking_lot::Mutex;
 use pretty_assertions::assert_eq;
 use rand::rngs::SmallRng;
@@ -56,7 +55,7 @@ use tokio::sync::{Barrier, Semaphore};
 use tokio::time::sleep;
 use tokio_stream::StreamExt;
 use tokio_stream::wrappers::ReadDirStream;
-use tracing::{Instrument, debug, info};
+use tracing::{debug, info};
 
 const VALID_HASH: &str = "0123456789abcdef000000000000000000010000000000000123456789abcdef";
 
@@ -220,36 +219,8 @@ impl<Hooks: FileEntryHooks + 'static + Sync + Send> LenEntry for TestFileEntry<H
 
 impl<Hooks: FileEntryHooks + 'static + Sync + Send> Drop for TestFileEntry<Hooks> {
     fn drop(&mut self) {
-        let mut inner = self.inner.take().unwrap();
-        let shared_context = inner.get_shared_context_for_test();
-        let current_context = Context::current();
-
-        // We do this complicated bit here because tokio does not give a way to run a
-        // command that will wait for all tasks and sub spawns to complete.
-        // Sadly we need to rely on `active_drop_spawns` to hit zero to ensure that
-        // all tasks have completed.
-        let fut = async move {
-            // Drop the FileEntryImpl in a controlled setting then wait for the
-            // `active_drop_spawns` to hit zero.
-            drop(inner);
-            while shared_context.active_drop_spawns.load(Ordering::Acquire) > 0 {
-                tokio::task::yield_now().await;
-            }
-        }
-        .instrument(tracing::error_span!("test_file_entry_drop"))
-        .with_context(current_context);
-
-        #[expect(clippy::disallowed_methods, reason = "testing implementation")]
-        let thread_handle = {
-            std::thread::spawn(move || {
-                let rt = tokio::runtime::Builder::new_current_thread()
-                    .build()
-                    .unwrap();
-                rt.block_on(fut);
-            })
-        };
-        thread_handle.join().unwrap();
-        // At this point we can guarantee our file drop spawn has completed.
+        // Let the owning runtime drain its file deletions after this destructor returns.
+        drop(self.inner.take());
         Hooks::on_drop(self);
     }
 }
@@ -515,11 +486,11 @@ async fn valid_results_after_shutdown_test() -> Result<(), Error> {
 
 #[nativelink_test]
 async fn temp_files_get_deleted_on_replace_test() -> Result<(), Error> {
-    static DELETES_FINISHED: AtomicU32 = AtomicU32::new(0);
+    static ENTRIES_DROPPED: AtomicU32 = AtomicU32::new(0);
     struct LocalHooks {}
     impl FileEntryHooks for LocalHooks {
         fn on_drop<Fe: FileEntry>(_file_entry: &Fe) {
-            DELETES_FINISHED.fetch_add(1, Ordering::Relaxed);
+            ENTRIES_DROPPED.fetch_add(1, Ordering::Relaxed);
         }
     }
 
@@ -572,7 +543,7 @@ async fn temp_files_get_deleted_on_replace_test() -> Result<(), Error> {
     }
 
     loop {
-        if DELETES_FINISHED.load(Ordering::Relaxed) == 1 {
+        if ENTRIES_DROPPED.load(Ordering::Relaxed) == 1 {
             break;
         }
         tokio::task::yield_now().await;
@@ -581,9 +552,13 @@ async fn temp_files_get_deleted_on_replace_test() -> Result<(), Error> {
     assert!(logs_contain(
         "Spawned a filesystem_delete_file current_active_drop_spawns=1"
     ));
-    assert!(logs_contain(
-        "Dropped a filesystem_delete_file current_active_drop_spawns=0"
-    ));
+    tokio::time::timeout(TASK_JOIN_LIMIT, async {
+        while !logs_contain("Dropped a filesystem_delete_file current_active_drop_spawns=0") {
+            sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("the deletion must finish and be logged");
 
     check_temp_files_gone(&temp_path, &content_path).await
 }
@@ -593,11 +568,11 @@ async fn temp_files_get_deleted_on_replace_test() -> Result<(), Error> {
 // temporary file (of the object that was deleted) is cleaned up.
 #[nativelink_test]
 async fn file_continues_to_stream_on_content_replace_test() -> Result<(), Error> {
-    static DELETES_FINISHED: AtomicU32 = AtomicU32::new(0);
+    static ENTRIES_DROPPED: AtomicU32 = AtomicU32::new(0);
     struct LocalHooks {}
     impl FileEntryHooks for LocalHooks {
         fn on_drop<Fe: FileEntry>(_file_entry: &Fe) {
-            DELETES_FINISHED.fetch_add(1, Ordering::Relaxed);
+            ENTRIES_DROPPED.fetch_add(1, Ordering::Relaxed);
         }
     }
 
@@ -680,7 +655,7 @@ async fn file_continues_to_stream_on_content_replace_test() -> Result<(), Error>
     );
 
     loop {
-        if DELETES_FINISHED.load(Ordering::Relaxed) == 1 {
+        if ENTRIES_DROPPED.load(Ordering::Relaxed) == 1 {
             break;
         }
         tokio::task::yield_now().await;
@@ -695,11 +670,11 @@ async fn file_continues_to_stream_on_content_replace_test() -> Result<(), Error>
 // get deleted.
 #[nativelink_test]
 async fn file_gets_cleans_up_on_cache_eviction() -> Result<(), Error> {
-    static DELETES_FINISHED: AtomicU32 = AtomicU32::new(0);
+    static ENTRIES_DROPPED: AtomicU32 = AtomicU32::new(0);
     struct LocalHooks {}
     impl FileEntryHooks for LocalHooks {
         fn on_drop<Fe: FileEntry>(_file_entry: &Fe) {
-            DELETES_FINISHED.fetch_add(1, Ordering::Relaxed);
+            ENTRIES_DROPPED.fetch_add(1, Ordering::Relaxed);
         }
     }
 
@@ -771,7 +746,7 @@ async fn file_gets_cleans_up_on_cache_eviction() -> Result<(), Error> {
     assert_eq!(&reader_data, VALUE1, "Expected file content to match");
 
     loop {
-        if DELETES_FINISHED.load(Ordering::Relaxed) == 1 {
+        if ENTRIES_DROPPED.load(Ordering::Relaxed) == 1 {
             break;
         }
         tokio::task::yield_now().await;
@@ -2056,6 +2031,14 @@ impl RenameGate {
     /// inside a held rename cannot release it, so this is what ends that test.
     fn release_after(&self, limit: Duration, released: u32) -> bool {
         let state = self.state.lock().unwrap();
+        // Measure time spent inside the gate, starting when the rename arrives.
+        // The drop guard also wakes us if setup fails before reaching the gate.
+        let state = self
+            .changed
+            .wait_while(state, |state| {
+                state.entered == 0 && state.released < released
+            })
+            .unwrap();
         let (mut state, wait) = self
             .changed
             .wait_timeout_while(state, limit, |state| state.released < released)
@@ -2620,7 +2603,7 @@ async fn start_delayed_removal(
     digest: DigestInfo,
 ) -> Result<
     (
-        tokio::sync::OwnedSemaphorePermit,
+        Vec<tokio::sync::OwnedSemaphorePermit>,
         tokio::task::JoinHandle<bool>,
     ),
     Error,
@@ -5026,13 +5009,8 @@ async fn wait_until_retired_files_deleted(
     .map_err(|_| make_err!(Code::DeadlineExceeded, "retired files were not deleted"))
 }
 
-/// The files of entries retired together (an eviction retires thousands)
-/// are deleted one at a time from one blocking-pool thread. Nearly all are in
-/// the temp directory, where the kernel performs one unlink at a time: a task
-/// per file (as before) deleted them no faster, but put one blocking thread
-/// per file to sleep on the directory's lock until none was left for any
-/// other file operation in the process. A file already gone is counted as
-/// deleted.
+/// Files retired together in one lane are deleted one at a time by that lane's drain.
+/// A file already gone is counted as deleted.
 #[test]
 fn retired_files_are_deleted_from_one_blocking_thread() -> Result<(), Error> {
     const RETIRED_FILES: u64 = 256;
@@ -5067,6 +5045,57 @@ fn retired_files_are_deleted_from_one_blocking_thread() -> Result<(), Error> {
     })
 }
 
+/// A blocked retirement lane leaves its own temporary file queued while a
+/// different shard can finish deleting its file.
+#[nativelink_test]
+async fn shard_deletions_share_rename_admission() -> Result<(), Error> {
+    let store = FilesystemStore::<FileEntryImpl>::new(&FilesystemSpec {
+        content_path: make_temp_path("content"),
+        temp_path: make_temp_path("temp"),
+        ..Default::default()
+    })
+    .await?;
+    let first = DigestInfo::new([0; 32], 1);
+    let lane = store.retirement_lane_of_digest_for_test(&first);
+    let other = (1..=u8::MAX)
+        .map(|shard| DigestInfo::new([shard; 32], 1))
+        .find(|key| store.retirement_lane_of_digest_for_test(key) != lane)
+        .expect("at least two retirement lanes");
+    let (mut first_entry, first_file, first_path) = store
+        .make_temp_file(make_temp_key(&StoreKey::Digest(first)))
+        .await?;
+    let (other_entry, other_file, other_path) = store
+        .make_temp_file(make_temp_key(&StoreKey::Digest(other)))
+        .await?;
+    drop((first_file, other_file));
+    let mut permits = store.hold_retirement_admission_for_test().await;
+    let held = permits.swap_remove(lane);
+    drop(permits);
+    let context = first_entry.get_shared_context_for_test();
+    drop(first_entry);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while store.waiting_retirements_for_test() == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("unlink did not wait for its shard");
+    drop(other_entry);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while tokio::fs::try_exists(&other_path).await? {
+            tokio::task::yield_now().await;
+        }
+        Ok::<_, std::io::Error>(())
+    })
+    .await
+    .expect("another shard's unlink waited for the held shard")?;
+    assert!(tokio::fs::try_exists(&first_path).await?);
+    drop(held);
+    wait_until_retired_files_deleted(&context).await?;
+    assert!(!tokio::fs::try_exists(first_path).await?);
+    Ok(())
+}
+
 /// A drain that never ran (its runtime shut down before the blocking pool
 /// started it) must not stop later retirements from deleting files: the next
 /// one starts a new drain, which deletes the files the lost drain left too.
@@ -5084,7 +5113,20 @@ fn retirement_after_a_lost_drain_deletes_the_files_it_left() -> Result<(), Error
             ..Default::default()
         })
         .await?;
-        let entries = make_retirable_entries(&store, 2).await?;
+        let first = DigestInfo::new([0; 32], 1);
+        let first_lane = store.retirement_lane_of_digest_for_test(&first);
+        let other = (1..=u8::MAX)
+            .map(|shard| DigestInfo::new([shard; 32], 1))
+            .find(|key| store.retirement_lane_of_digest_for_test(key) != first_lane)
+            .expect("the next retirement should be in another lane");
+        let mut entries = Vec::new();
+        for digest in [first, other] {
+            let (entry, file, _) = store
+                .make_temp_file(make_temp_key(&StoreKey::Digest(digest)))
+                .await?;
+            drop(file);
+            entries.push(entry);
+        }
         Ok::<_, Error>((store, entries))
     })?;
     let shared_context = entries[0].get_shared_context_for_test();
@@ -5107,13 +5149,7 @@ fn retirement_after_a_lost_drain_deletes_the_files_it_left() -> Result<(), Error
     })
 }
 
-/// Cleanups overlap: each write retires the entries its insertion displaced
-/// after it releases its write permit, and explicit removals retire their
-/// entry themselves. However many overlap, the store runs one retirement
-/// operation (a rename into the temp directory or an executable-variant
-/// unlink) at a time, plus its one drain deleting retired files: the kernel
-/// performs those renames one at a time per filesystem, so more operations
-/// in flight only hold more blocking-pool threads.
+/// Overlapping cleanups in a single lane share that lane's retirement admission and deletion drain.
 ///
 /// The bound is measured as the store's closures on the blocking pool at
 /// once, from submission to the end of the closure, not as threads the
@@ -5145,11 +5181,14 @@ fn check_overlapping_retirements(
     runtime.block_on(async {
         let content_path = make_temp_path("content_path");
         let temp_path = make_temp_path("temp_path");
-        let store = FilesystemStore::<FileEntryImpl>::new(&FilesystemSpec {
-            content_path: content_path.clone(),
-            temp_path: temp_path.clone(),
-            ..Default::default()
-        })
+        let store = FilesystemStore::<FileEntryImpl>::new_with_retirement_lanes_for_test(
+            &FilesystemSpec {
+                content_path: content_path.clone(),
+                temp_path: temp_path.clone(),
+                ..Default::default()
+            },
+            1,
+        )
         .await?;
         let keys = (0..RETIRING_ENTRIES)
             .map(|i| DigestInfo::try_new(&format!("{i:064x}"), 1).map(StoreKey::Digest))

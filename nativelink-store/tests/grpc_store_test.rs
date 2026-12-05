@@ -435,6 +435,8 @@ async fn event_sink_uses_payload_size_and_rejects_cache_operations() -> Result<(
     let mut spec = test_spec(format!("http://127.0.0.1:{port}"), false);
     spec.store_type = StoreType::EventSink;
     spec.instance_name = "bep".into();
+    // Allow the loopback server to answer while the other store tests are running.
+    spec.rpc_timeout_s = 30;
     let store = GrpcStore::new(&spec)?;
     let key = StoreKey::from("BepEvent:be:test:1");
     let payload = b"event payload with a length different from its storage key";
@@ -500,6 +502,8 @@ async fn event_sink_rejects_incomplete_acknowledgement() -> Result<(), Error> {
     let (_, port) = spawn_bytestream_server(server).await;
     let mut spec = test_spec(format!("http://127.0.0.1:{port}"), false);
     spec.store_type = StoreType::EventSink;
+    // The server's incomplete acknowledgement must reach the client.
+    spec.rpc_timeout_s = 30;
     let store = GrpcStore::new(&spec)?;
     let err = store
         .update_oneshot(StoreKey::from("event-ack"), "event payload".into())
@@ -517,6 +521,8 @@ async fn event_sink_retry_preserves_upload_identity_after_lost_ack() -> Result<(
     let mut spec = test_spec(format!("http://127.0.0.1:{port}"), false);
     spec.store_type = StoreType::EventSink;
     spec.retry.max_retries = 1;
+    // Reserve the single retry for the acknowledgement the server deliberately loses.
+    spec.rpc_timeout_s = 30;
     let store = GrpcStore::new(&spec)?;
     let payload = b"event delivered before the acknowledgement was lost";
     store

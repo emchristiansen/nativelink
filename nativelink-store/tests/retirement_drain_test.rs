@@ -60,12 +60,8 @@ fn dirs() -> Dirs {
     }
 }
 
-async fn open_store(
-    dirs: &Dirs,
-    max_bytes: usize,
-    evict_bytes: usize,
-) -> Result<Arc<FilesystemStore>, Error> {
-    FilesystemStore::<FileEntryImpl>::new(&FilesystemSpec {
+fn store_spec(dirs: &Dirs, max_bytes: usize, evict_bytes: usize) -> FilesystemSpec {
+    FilesystemSpec {
         content_path: dirs.content.clone(),
         temp_path: dirs.temp.clone(),
         eviction_policy: Some(EvictionPolicy {
@@ -75,7 +71,27 @@ async fn open_store(
         }),
         block_size: 1,
         ..Default::default()
-    })
+    }
+}
+
+async fn open_store(
+    dirs: &Dirs,
+    max_bytes: usize,
+    evict_bytes: usize,
+) -> Result<Arc<FilesystemStore>, Error> {
+    FilesystemStore::<FileEntryImpl>::new(&store_spec(dirs, max_bytes, evict_bytes)).await
+}
+
+// These fixtures exercise contention or batching within one directory lane.
+async fn open_one_lane(
+    dirs: &Dirs,
+    max_bytes: usize,
+    evict_bytes: usize,
+) -> Result<Arc<FilesystemStore>, Error> {
+    FilesystemStore::<FileEntryImpl>::new_with_retirement_lanes_for_test(
+        &store_spec(dirs, max_bytes, evict_bytes),
+        1,
+    )
     .await
 }
 
@@ -571,14 +587,14 @@ fn restart_after_unretired_queue_recovers() -> Result<(), Error> {
     let _serial = SERIAL.blocking_lock();
     let dirs = dirs();
     let first = own_runtime();
-    let digests = run_on(&first, async {
+    let (digests, admission) = run_on(&first, async {
         let store = open_store(&dirs, N * SIZE, N * SIZE / 2).await?;
         let digests = fill(&store, N - 1).await?;
         let admission = store.hold_retirement_admission_for_test().await;
         timeout(Duration::from_secs(5), write(&store, N))
             .await
             .expect("an evicting write waited for its eviction batch")?;
-        assert!(store.retirement_accounting().queued_units > 0);
+        assert!(store.retirement_accounting().queued_bytes > 0);
         // A stale lower generation of a resident digest, as a crash between
         // a supersession and its retirement leaves.
         let resident = digests[N - 2];
@@ -590,10 +606,11 @@ fn restart_after_unretired_queue_recovers() -> Result<(), Error> {
         )
         .await
         .expect("plant stale generation");
-        drop(admission);
-        Ok::<_, Error>(digests)
+        Ok::<_, Error>((digests, admission))
     })?;
+    // Stop the old drain while the victims are still on disk.
     drop(first);
+    drop(admission);
 
     let second = own_runtime();
     run_on(&second, async {
@@ -1023,7 +1040,7 @@ async fn a_stalled_drain_names_the_admission_holder() -> Result<(), Error> {
     const INTERVAL: Duration = Duration::from_millis(100);
     let _serial = SERIAL.lock().await;
     let dirs = dirs();
-    let store = open_store(&dirs, N * SIZE, N * SIZE / 2).await?;
+    let store = open_one_lane(&dirs, N * SIZE, N * SIZE / 2).await?;
     let digests = fill(&store, N - 1).await?;
     store.set_retirement_report_interval_for_test(INTERVAL);
 
@@ -1324,7 +1341,7 @@ async fn a_long_admission_wait_is_reported_once_per_holder_with_its_release() ->
     const RELEASED: &str = "Reported filesystem retirement admission holder released";
     let _serial = SERIAL.lock().await;
     let dirs = dirs();
-    let store = open_store(&dirs, N * SIZE, N * SIZE / 2).await?;
+    let store = open_one_lane(&dirs, N * SIZE, N * SIZE / 2).await?;
     let digests = fill(&store, N - 1).await?;
     store.set_retirement_wait_warning_for_test(
         Duration::from_millis(200),
@@ -1591,7 +1608,8 @@ async fn a_waiter_admitted_after_selection_is_not_reported_waiting_on_itself() -
     const N: usize = 40;
     let _serial = SERIAL.lock().await;
     let dirs = dirs();
-    let store = open_store(&dirs, N * SIZE, N * SIZE / 2).await?;
+    // Reserve room for both executable copies so setup cannot trigger an eviction.
+    let store = open_one_lane(&dirs, (N + 2) * SIZE, N * SIZE / 2).await?;
     let digests = fill(&store, N - 1).await?;
     store.set_retirement_wait_warning_for_test(
         Duration::from_millis(200),
@@ -1664,7 +1682,8 @@ async fn a_waiter_cancelled_after_selection_is_not_reported() -> Result<(), Erro
     const N: usize = 40;
     let _serial = SERIAL.lock().await;
     let dirs = dirs();
-    let store = open_store(&dirs, N * SIZE, N * SIZE / 2).await?;
+    // Reserve room for all three executable copies before installing the retirement hooks.
+    let store = open_one_lane(&dirs, (N + 3) * SIZE, N * SIZE / 2).await?;
     let digests = fill(&store, N - 1).await?;
     store.set_retirement_wait_warning_for_test(
         Duration::from_millis(200),
@@ -1760,7 +1779,7 @@ async fn a_long_admission_wait_is_reported_after_the_watch_runtime_shut_down() -
         let runtime = own_runtime();
         let opened = run_on(&runtime, async move {
             let dirs = Dirs { content, temp };
-            let store = open_store(&dirs, N * SIZE, N * SIZE / 2).await?;
+            let store = open_one_lane(&dirs, N * SIZE, N * SIZE / 2).await?;
             let digests = fill(&store, N - 1).await?;
             Ok::<_, Error>((store, digests))
         });
@@ -1877,7 +1896,7 @@ async fn waiting_retirements_are_reported_after_the_watch_runtime_shuts_down_und
         let runtime = own_runtime();
         let opened = run_on(&runtime, async move {
             let dirs = Dirs { content, temp };
-            let store = open_store(&dirs, N * SIZE, N * SIZE / 2).await?;
+            let store = open_one_lane(&dirs, N * SIZE, N * SIZE / 2).await?;
             let digests = fill(&store, N - 1).await?;
             Ok::<_, Error>((store, digests))
         });
@@ -2041,7 +2060,7 @@ async fn an_eviction_batch_is_renamed_in_few_retirement_operations() -> Result<(
     const N: usize = 2048;
     let _serial = SERIAL.lock().await;
     let dirs = dirs();
-    let store = open_store(&dirs, N * SIZE, N * SIZE / 2).await?;
+    let store = open_one_lane(&dirs, N * SIZE, N * SIZE / 2).await?;
     let digests = fill(&store, N - 1).await?;
     let operations = Arc::new(AtomicUsize::new(0));
     store.set_before_retirement_operation_hook_for_test(Some(Arc::new({
@@ -2190,7 +2209,8 @@ async fn a_panic_mid_batch_is_counted_and_the_rest_retire() -> Result<(), Error>
     const PANIC_AT: usize = 4;
     let _serial = SERIAL.lock().await;
     let dirs = dirs();
-    let store = open_store(&dirs, N * SIZE, N * SIZE / 2).await?;
+    // The fifth rename must be the fifth victim in the same ordered batch.
+    let store = open_one_lane(&dirs, N * SIZE, N * SIZE / 2).await?;
     let digests = fill(&store, N - 1).await?;
     let renames = Arc::new(AtomicUsize::new(0));
     store.set_after_retire_rename_hook_for_test(Some(Arc::new({
@@ -2255,7 +2275,8 @@ async fn a_kept_variant_is_deleted_when_its_digest_is_later_evicted() -> Result<
     const N: usize = 40;
     let _serial = SERIAL.lock().await;
     let dirs = dirs();
-    let store = open_store(&dirs, N * SIZE, N * SIZE / 2).await?;
+    // Keep the executable copy and its primary resident until the explicit removal.
+    let store = open_store(&dirs, (N + 1) * SIZE, N * SIZE / 2).await?;
     let digests = fill(&store, N - 1).await?;
     let digest = digests[0];
     let variant_path = format!("{}.exec/{DIGEST_FOLDER_V2}/{digest}", dirs.content);

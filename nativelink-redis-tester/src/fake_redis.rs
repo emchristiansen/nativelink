@@ -222,14 +222,15 @@ pub(crate) async fn fake_redis_internal<H>(
         info!("Accepted new connection");
         let local_handler = handler_iter.next().unwrap();
         background_spawn!("thread", async move {
+            let mut buf = vec![0; 8192];
             loop {
-                let mut buf = vec![0; 8192];
                 let res = stream.read(&mut buf).await.unwrap();
-                if res != 0 {
-                    let output = local_handler(&buf[..res]);
-                    if !output.is_empty() {
-                        stream.write_all(output.as_bytes()).await.unwrap();
-                    }
+                if res == 0 {
+                    break;
+                }
+                let output = local_handler(&buf[..res]);
+                if !output.is_empty() {
+                    stream.write_all(output.as_bytes()).await.unwrap();
                 }
             }
         });
