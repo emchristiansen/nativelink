@@ -769,7 +769,11 @@ impl SharedContext {
                 permit = &mut acquire => {
                     return permit.map_err(|err: tokio::sync::AcquireError| Error::from_std_err(Code::Internal, &err));
                 }
-                () = &mut watch_ended => {}
+                () = &mut watch_ended => {
+                    // A closing runtime can drop a new watcher synchronously.
+                    // Yield so it can cancel this waiter before we start another watcher.
+                    tokio::task::yield_now().await;
+                }
             }
         }
     }
@@ -5962,6 +5966,33 @@ mod retirement_admission_tests {
     use tokio::sync::oneshot;
 
     use super::{FILESYSTEM_RETIREMENT_PARALLELISM, SharedContext};
+
+    #[test]
+    fn shutdown_while_waiting_for_admission_returns_control_to_the_runtime() {
+        use futures::FutureExt;
+
+        #[expect(clippy::disallowed_methods, reason = "the test needs a closed runtime")]
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let handle = runtime.handle().clone();
+        drop(runtime);
+        let ctx = Arc::new(SharedContext::new(String::new(), String::new(), 1));
+        let held = ctx.lanes[0].admission.clone().try_acquire_owned().unwrap();
+        let (sent, received) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let _entered = handle.enter();
+                // A closed runtime drops each new watcher immediately.
+                let pending = ctx.acquire_retirement_admission(0).now_or_never().is_none();
+                sent.send(pending).unwrap();
+            });
+            let first_poll = received.recv_timeout(Duration::from_secs(5));
+            // Even a spinning poll can finish and join on the failure path.
+            drop(held);
+            assert_eq!(first_poll, Ok(true));
+        });
+    }
 
     /// A retirement operation that has started keeps the store's admission
     /// after its caller is cancelled, until the operation itself returns, so
