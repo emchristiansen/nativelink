@@ -304,6 +304,11 @@ impl AwaitedAction {
         self.action_info = action_info;
     }
 
+    pub(crate) fn set_priority(&mut self, priority: i32) {
+        Arc::make_mut(&mut self.action_info).priority = priority;
+        self.sort_key = PersistedSortKey::from_action_info(&self.action_info);
+    }
+
     pub(crate) fn set_client_operation_id(&mut self, client_operation_id: OperationId) {
         Arc::make_mut(&mut self.state).client_operation_id = client_operation_id;
     }
