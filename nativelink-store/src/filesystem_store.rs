@@ -20,6 +20,7 @@ use core::time::Duration;
 use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
 use std::ffi::{OsStr, OsString};
+use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
 use std::io::SeekFrom;
 use std::panic::AssertUnwindSafe;
 use std::sync::{Arc, Weak};
@@ -50,7 +51,7 @@ use nativelink_util::store_trait::RemoveItemCallback;
 use nativelink_util::store_trait::{
     RemoveCallback, StoreDriver, StoreKey, StoreKeyBorrow, StoreOptimizations, UploadSizeInfo,
 };
-use nativelink_util::{background_spawn, background_spawn_blocking, spawn_blocking};
+use nativelink_util::{background_spawn, spawn_blocking};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeekExt, AsyncWriteExt, Take};
 use tokio::sync::Semaphore;
 use tokio::time::timeout;
@@ -59,7 +60,9 @@ use tracing::{debug, error, info, trace, warn};
 
 use crate::callback_utils::RemoveCallbackHolder;
 use crate::cas_utils::is_zero_digest;
-use crate::constants::{ATIME_TOUCH_QUEUE_CAPACITY, FILESYSTEM_ATIME_TOUCH_INTERVAL};
+use crate::constants::{
+    ATIME_TOUCH_QUEUE_CAPACITY, FILESYSTEM_ATIME_TOUCH_INTERVAL, FILESYSTEM_RETIREMENT_LANES,
+};
 
 // Default size to allocate memory of the buffer when reading files.
 const DEFAULT_BUFF_SIZE: usize = 32 * 1024;
@@ -211,6 +214,7 @@ pub enum FileType {
 
 #[derive(Clone, Copy, Debug)]
 enum RetirementKind {
+    Delete,
     Rename,
     Variant,
 }
@@ -227,18 +231,17 @@ pub struct SharedContext {
     temp_path: String,
     #[metric(help = "Path to the configured content path")]
     content_path: String,
-    /// Files of retired entries waiting to be deleted. See
-    /// [`SharedContext::retire_file`].
-    retired_files: parking_lot::Mutex<RetiredFiles>,
-    /// Admits one retirement operation of this store at a time. See
-    /// [`SharedContext::retire_blocking`].
-    retirement: Arc<Semaphore>,
-    /// The operation holding `retirement`, if any. Diagnostic only: the
-    /// retirement drain names it in its backlog report while a unit is
-    /// pending (see [`RetirementQueue::report_backlog`]).
-    retirement_holder: RetirementHolderSlot,
-    /// Retirements waiting for `retirement`, and when the waiting warning is
-    /// due. Diagnostic only: see [`RetirementWaiters`].
+    /// The store's retirement lanes, [`FILESYSTEM_RETIREMENT_LANES`] of them.
+    /// Every retirement operation ([`SharedContext::retire_blocking`]) and
+    /// every deletion of a retired file ([`SharedContext::retire_file`]) acts
+    /// in one directory, and runs in that directory's lane
+    /// ([`SharedContext::lane_of`]). A lane runs one retirement operation at
+    /// a time, including deletions.
+    /// Different lanes run in parallel.
+    lanes: RetirementLanes,
+    interrupted_deletions: AtomicBool,
+    /// Retirements waiting for their lane's admission, and when the waiting
+    /// warning is due. Diagnostic only: see [`RetirementWaiters`].
     retirement_waiters: Arc<RetirementWaiters>,
     /// Test hook run on the blocking pool right after a retirement rename
     /// has succeeded and before its new path is recorded. See
@@ -254,15 +257,56 @@ pub struct SharedContext {
     /// Retired-file drains from their submission to the blocking pool to
     /// their end. See [`SharedContext::retire_file`].
     file_deletions: Arc<BlockingOccupancy>,
+    /// Test hook run on the blocking pool by a retired-file drain before
+    /// each deletion. See
+    /// [`FilesystemStore::set_before_file_deletion_hook_for_test`].
+    before_file_deletion: RetireRenameHook,
 }
 
-/// The store's current retirement-admission holder, shared by its
+/// A lane's current retirement-admission holder, shared by its
 /// [`SharedContext`] (which sets it) and its [`RetirementQueue`] (which
 /// reports it). Ported from the holder diagnostic of nix-config 530c24d7,
 /// without its timer: a retirement waiting for the admission arms no timer,
 /// so a retirement future carried to another runtime (a requeued unit) holds
 /// no timer of a runtime that may have shut down.
 type RetirementHolderSlot = Arc<parking_lot::Mutex<Option<RetirementHolder>>>;
+
+/// One retirement lane of a store. See [`SharedContext::lane_of`].
+#[derive(Debug)]
+struct RetirementLane {
+    /// Admits one retirement operation of this lane at a time. See
+    /// [`SharedContext::retire_blocking`].
+    admission: Arc<Semaphore>,
+    /// The operation holding `admission`, if any. Diagnostic only: the
+    /// retirement drain names the longest-held lane's holder in its backlog
+    /// report while a unit is pending (see [`RetirementQueue::report_backlog`]).
+    holder: RetirementHolderSlot,
+    /// Files of this lane's retired entries waiting to be deleted. See
+    /// [`SharedContext::retire_file`].
+    retired_files: parking_lot::Mutex<RetiredFiles>,
+}
+
+impl Default for RetirementLane {
+    fn default() -> Self {
+        Self {
+            admission: Arc::new(Semaphore::new(1)),
+            holder: Arc::default(),
+            retired_files: parking_lot::Mutex::default(),
+        }
+    }
+}
+
+/// A store's retirement lanes, shared by its [`SharedContext`] and its
+/// [`RetirementQueue`].
+type RetirementLanes = Arc<[RetirementLane]>;
+
+/// The holder of `lanes` that has held its admission longest, if any.
+fn longest_retirement_holder(lanes: &[RetirementLane]) -> Option<RetirementHolder> {
+    lanes
+        .iter()
+        .filter_map(|lane| lane.holder.lock().clone())
+        .min_by_key(|holder| holder.acquired)
+}
 
 /// Numbers retirement admissions for [`RetirementHolder::operation_id`].
 static NEXT_RETIREMENT_ID: AtomicU64 = AtomicU64::new(0);
@@ -272,6 +316,8 @@ static NEXT_RETIREMENT_ID: AtomicU64 = AtomicU64::new(0);
 #[derive(Clone, Debug)]
 struct RetirementHolder {
     operation_id: u64,
+    /// The lane whose admission it holds.
+    lane: usize,
     write_id: Option<u64>,
     write_key: Option<String>,
     kind: RetirementKind,
@@ -317,6 +363,8 @@ const RETIREMENT_WAIT_CHECK: Duration = Duration::from_secs(1);
 /// One retirement waiting for the admission.
 #[derive(Clone, Debug)]
 struct RetirementWaiter {
+    /// The lane whose admission it waits for.
+    lane: usize,
     write_id: Option<u64>,
     kind: RetirementKind,
     since: Instant,
@@ -408,49 +456,58 @@ impl RetirementWaiters {
         Duration::from_millis(self.check_ms.load(Ordering::Relaxed))
     }
 
-    /// Logs the longest-waiting retirement past the warning threshold, naming
-    /// the holder, unless that holder has already been reported.
+    /// Logs each retirement waiting past the warning threshold, longest
+    /// first, naming the holder of its lane, unless that holder has already
+    /// been reported: at most one warning per holder.
     ///
-    /// The waiter is selected, and the holder read and marked reported, under
-    /// the waiters' lock, taken before the holder's (the only place both are
-    /// held; nothing takes them in the other order). A selected waiter is
-    /// therefore still waiting while the holder is read: it cannot have been
+    /// The waiters are selected, and each holder read and marked reported,
+    /// under the waiters' lock, taken before a holder's (the only place both
+    /// are held; nothing takes them in the other order). A selected waiter is
+    /// therefore still waiting while its holder is read: it cannot have been
     /// cancelled, nor admitted (a retirement leaves the waiters before it
-    /// publishes itself as the holder, see [`SharedContext::retire_blocking`]),
-    /// so it is never reported as waiting on itself, and a waiter that is
-    /// gone never uses up the next holder's one warning. The warning is
-    /// logged after both locks are released.
-    fn warn_once_per_holder(&self, holder: &RetirementHolderSlot) {
+    /// publishes itself as its lane's holder, see
+    /// [`SharedContext::retire_blocking`]), so it is never reported as
+    /// waiting on itself, and a waiter that is gone never uses up the next
+    /// holder's one warning. The warnings are logged after every lock is
+    /// released.
+    fn warn_once_per_holder(&self, lanes: &[RetirementLane]) {
         let warning = Duration::from_millis(self.warning_ms.load(Ordering::Relaxed));
-        let report = {
+        let reports = {
             let waiting = self.waiting.lock();
-            let Some((operation_id, waiter)) = waiting
+            let mut overdue: Vec<(u64, RetirementWaiter)> = waiting
                 .iter()
-                .max_by_key(|(_, waiter)| waiter.since.elapsed())
                 .filter(|(_, waiter)| waiter.since.elapsed() >= warning)
                 .map(|(operation_id, waiter)| (*operation_id, waiter.clone()))
-            else {
+                .collect();
+            if overdue.is_empty() {
                 return;
-            };
+            }
+            overdue.sort_by_key(|(_, waiter)| waiter.since);
             let selected = self.selected.0.lock().clone();
             if let Some(selected) = selected {
                 selected();
             }
-            let mut holder = holder.lock();
-            holder.as_mut().and_then(|holder| {
-                if holder.reported {
-                    None
-                } else {
-                    holder.reported = true;
-                    Some((operation_id, waiter, holder.clone()))
-                }
-            })
+            overdue
+                .into_iter()
+                .filter_map(|(operation_id, waiter)| {
+                    let mut holder = lanes[waiter.lane].holder.lock();
+                    holder.as_mut().and_then(|holder| {
+                        if holder.reported {
+                            None
+                        } else {
+                            holder.reported = true;
+                            Some((operation_id, waiter, holder.clone()))
+                        }
+                    })
+                })
+                .collect::<Vec<_>>()
         };
-        if let Some((operation_id, waiter, holder)) = report {
+        for (operation_id, waiter, holder) in reports {
             warn!(
                 operation_id,
                 write_id = ?waiter.write_id,
                 kind = ?waiter.kind,
+                lane = waiter.lane,
                 waited_ms = waiter.since.elapsed().as_millis(),
                 holder = ?(
                     holder.operation_id,
@@ -499,7 +556,7 @@ async fn watch_retirement_waiters(watch: RetirementWatch) {
         };
         context
             .retirement_waiters
-            .warn_once_per_holder(&context.retirement_holder);
+            .warn_once_per_holder(&context.lanes);
     }
 }
 
@@ -566,19 +623,22 @@ struct RetiredFiles {
 }
 
 impl SharedContext {
-    fn new(temp_path: String, content_path: String) -> Self {
+    /// A context with `lanes` retirement lanes; at least one.
+    fn new(temp_path: String, content_path: String, lanes: usize) -> Self {
         Self {
             active_drop_spawns: AtomicU64::new(0),
             temp_path,
             content_path,
-            retired_files: parking_lot::Mutex::default(),
-            retirement: Arc::new(Semaphore::new(1)),
-            retirement_holder: Arc::default(),
+            lanes: (0..lanes.max(1))
+                .map(|_| RetirementLane::default())
+                .collect(),
+            interrupted_deletions: AtomicBool::new(false),
             retirement_waiters: Arc::default(),
             after_retire_rename: RetireRenameHook::default(),
             before_retirement_operation: RetireRenameHook::default(),
             retirement_operations: Arc::default(),
             file_deletions: Arc::default(),
+            before_file_deletion: RetireRenameHook::default(),
         }
     }
 
@@ -596,6 +656,36 @@ impl SharedContext {
         if let Some(hook) = hook {
             hook();
         }
+    }
+
+    /// The retirement lane of `directory`: a fixed hash of its path, so every
+    /// operation in one directory takes the same lane and the store's
+    /// directories spread over its lanes.
+    ///
+    /// The kernel serializes the operations of one directory on that
+    /// directory's inode lock (a create, a rename inside it, an unlink), and
+    /// a rename between two directories also takes the filesystem-wide
+    /// `s_vfs_rename_mutex`. Operations in different directories that stay
+    /// inside their directory do not contend. A sharded file is retired by a
+    /// rename inside its own shard ([`SHARD_TEMP_PREFIX`]) and deleted there,
+    /// so retirements of different shards run in parallel, while the files
+    /// of the other layouts, retired into the temp directory (`d2`, or `s2`
+    /// for a string key), share that directory's lane and so still run one
+    /// at a time.
+    fn lane_of(&self, directory: &OsStr) -> usize {
+        let hash = BuildHasherDefault::<DefaultHasher>::default().hash_one(directory);
+        let lanes = self.lanes.len() as u64;
+        // The remainder is below the lane count, so it always fits.
+        usize::try_from(hash % lanes).unwrap_or_default()
+    }
+
+    /// The retirement lane of the directory holding `file_path`.
+    fn lane_of_file(&self, file_path: &OsStr) -> usize {
+        self.lane_of(
+            std::path::Path::new(file_path)
+                .parent()
+                .map_or(file_path, std::path::Path::as_os_str),
+        )
     }
 
     /// Starts the watch task for this store's waiting retirements
@@ -626,18 +716,19 @@ impl SharedContext {
         );
     }
 
-    /// Waits for this store's retirement admission, keeping a watch task
-    /// running for the waiting retirements meanwhile: one is started on this
-    /// runtime now if none is running, and again whenever a running one ends
-    /// while this waits (its runtime shut down while this one survives). The
-    /// wake-up is registered before the check, so an end between the two is
-    /// not missed. The same acquire future is kept throughout, so the waiter
-    /// keeps its place in the admission's queue; dropping this future drops
+    /// Waits for the admission of retirement lane `lane`, keeping a watch
+    /// task running for the waiting retirements meanwhile: one is started on
+    /// this runtime now if none is running, and again whenever a running one
+    /// ends while this waits (its runtime shut down while this one survives).
+    /// The wake-up is registered before the check, so an end between the two
+    /// is not missed. The same acquire future is kept throughout, so the
+    /// waiter keeps its place in the lane's queue; dropping this future drops
     /// it, as before.
     async fn acquire_retirement_admission(
         self: &Arc<Self>,
+        lane: usize,
     ) -> Result<tokio::sync::OwnedSemaphorePermit, Error> {
-        let acquire = self.retirement.clone().acquire_owned();
+        let acquire = self.lanes[lane].admission.clone().acquire_owned();
         tokio::pin!(acquire);
         loop {
             let watch_ended = self.retirement_waiters.watch_ended.notified();
@@ -654,25 +745,28 @@ impl SharedContext {
         }
     }
 
-    /// Runs `operation`, a retirement operation of this store, on the
-    /// blocking pool once no other one is running: the rename of an evicted
-    /// entry's file into the temp directory ([`FileEntryImpl::unref`]) or the
-    /// unlink of an evicted digest's executable variant
-    /// ([`ExecutableVariantRemover`]).
+    /// Runs `operation`, a retirement operation of this store in a directory
+    /// of retirement lane `lane` ([`Self::lane_of`]), on the blocking pool
+    /// once no other operation of that lane is running: the rename of an
+    /// evicted entry's file to its temporary name ([`FileEntryImpl::unref`])
+    /// or the unlink of an evicted digest's executable variant
+    /// ([`ExecutableVariantRemover`]). Operations of one lane are admitted in
+    /// the order they arrive; the lanes run in parallel, so at most
+    /// [`FILESYSTEM_RETIREMENT_LANES`] operations run at once.
     ///
-    /// The kernel performs one rename between two directories at a time per
-    /// filesystem, and one unlink at a time per directory. Evictions retire
-    /// thousands of entries at once, and several cleanups can overlap (each
-    /// write retires what its insertion displaced after releasing its write
-    /// permit); admitted together, each waiting operation held a
-    /// blocking-pool thread, until none was left for any other file
-    /// operation in the process, while retiring nothing faster. Waiting here
-    /// holds no thread. The admission moves into the blocking closure, so the
-    /// next operation starts only when this one has really finished, even if
-    /// the caller is dropped meanwhile; a closure dropped before it starts
-    /// releases it unrun. It takes no open-file permit: a rename or an unlink
-    /// opens no file, and waiting for one while admitted could hold every
-    /// retirement of the store behind the writers whose files it retires.
+    /// The kernel performs one operation at a time in a directory (see
+    /// [`Self::lane_of`]). Evictions retire thousands of entries at once, and
+    /// several cleanups can overlap (each write retires what its insertion
+    /// displaced after releasing its write permit); admitted together, each
+    /// operation waiting on a directory held a blocking-pool thread, until
+    /// none was left for any other file operation in the process, while
+    /// retiring nothing faster. Waiting here holds no thread. The admission
+    /// moves into the blocking closure, so the lane's next operation starts
+    /// only when this one has really finished, even if the caller is dropped
+    /// meanwhile; a closure dropped before it starts releases it unrun. It
+    /// takes no open-file permit: a rename or an unlink opens no file, and
+    /// waiting for one while admitted could hold every retirement of the
+    /// lane behind the writers whose files it retires.
     ///
     /// One operation may rename several entries' files in a row (up to
     /// [`RETIREMENT_RENAME_BATCH`], see [`FileEntry::try_unref_batch`]): it
@@ -682,11 +776,13 @@ impl SharedContext {
     async fn retire_blocking<T: Send + 'static>(
         self: &Arc<Self>,
         kind: RetirementKind,
+        lane: usize,
         operation: impl FnOnce() -> T + Send + 'static,
     ) -> Result<T, Error> {
         let trace = RETIRE_TRACE.try_with(Arc::clone).ok();
         if let Some(trace) = &trace {
             trace.retirement_detail(match kind {
+                RetirementKind::Delete => "delete_admission",
                 RetirementKind::Rename => "rename_admission",
                 RetirementKind::Variant => "variant_admission",
             });
@@ -695,15 +791,18 @@ impl SharedContext {
         let waiting = self.retirement_waiters.wait(
             operation_id,
             RetirementWaiter {
+                lane,
                 write_id: trace.as_ref().map(|t| t.id),
                 kind,
                 since: Instant::now(),
             },
         );
-        let permit = self.acquire_retirement_admission().await?;
+        let permit = self.acquire_retirement_admission(lane).await?;
         drop(waiting);
-        *self.retirement_holder.lock() = Some(RetirementHolder {
+        let holder = &self.lanes[lane].holder;
+        *holder.lock() = Some(RetirementHolder {
             operation_id,
+            lane,
             write_id: trace.as_ref().map(|t| t.id),
             write_key: trace.as_ref().map(|t| t.key.clone()),
             kind,
@@ -711,17 +810,23 @@ impl SharedContext {
             reported: false,
         });
         let admission = RetirementAdmission {
-            holder: self.retirement_holder.clone(),
+            holder: holder.clone(),
             permit: Some(permit),
         };
         if let Some(trace) = &trace {
             trace.retirement_detail(match kind {
+                RetirementKind::Delete => "delete_queue",
                 RetirementKind::Rename => "rename_queue",
                 RetirementKind::Variant => "variant_queue",
             });
         }
-        let occupied = self.retirement_operations.enter();
-        let before_operation = self.before_retirement_operation.0.lock().clone();
+        let (occupied, before_operation) = match kind {
+            RetirementKind::Delete => (self.file_deletions.enter(), None),
+            RetirementKind::Rename | RetirementKind::Variant => (
+                self.retirement_operations.enter(),
+                self.before_retirement_operation.0.lock().clone(),
+            ),
+        };
         spawn_blocking!("filesystem_store_retire", move || {
             // Dropped in reverse: the closure stops counting as occupied
             // before its admission lets the next operation be submitted.
@@ -729,6 +834,7 @@ impl SharedContext {
             let _occupied = occupied;
             if let Some(trace) = &trace {
                 trace.retirement_detail(match kind {
+                    RetirementKind::Delete => "delete_operation",
                     RetirementKind::Rename => "rename_operation",
                     RetirementKind::Variant => "variant_operation",
                 });
@@ -739,6 +845,7 @@ impl SharedContext {
             let result = operation();
             if let Some(trace) = &trace {
                 trace.retirement_detail(match kind {
+                    RetirementKind::Delete => "delete_completion_handoff",
                     RetirementKind::Rename => "rename_completion_handoff",
                     RetirementKind::Variant => "variant_completion_handoff",
                 });
@@ -751,59 +858,99 @@ impl SharedContext {
 
     /// Deletes the file of a retired entry, in the background.
     ///
-    /// Retired files are deleted one at a time, in the order they were
-    /// retired, by at most one drain task per store. Nearly all of them are in
-    /// the store's temp directory, which an eviction fills with one file per
-    /// evicted entry (thousands at once), and the kernel performs only one
-    /// unlink at a time in a directory: each holds the directory's inode lock.
-    /// A task per file, as before, put one blocking-pool thread per file to
-    /// sleep on that lock, until no thread was left for any other file
-    /// operation in the process (reads, writes and fsyncs of every store and
-    /// the worker), while deleting no faster than one thread does.
+    /// Retired files are deleted in the lane of their directory
+    /// ([`Self::lane_of`]): one at a time per lane, in the order they were
+    /// retired, by at most one drain task per lane. An eviction retires
+    /// thousands of files at once, and the kernel performs only one unlink
+    /// at a time in a directory: each holds the directory's inode lock. A
+    /// task per file, as before the drains, put one blocking-pool thread per
+    /// file to sleep on that lock, until no thread was left for any other
+    /// file operation in the process (reads, writes and fsyncs of every
+    /// store and the worker), while deleting no faster than one thread does.
+    /// The lanes delete in parallel, so a store holds at most
+    /// [`FILESYSTEM_RETIREMENT_LANES`] threads deleting.
     fn retire_file(self: &Arc<Self>, file_path: OsString) {
-        let mut retired_files = self.retired_files.lock();
-        retired_files.paths.push_back(file_path);
-        if retired_files.draining {
-            // The running drain takes the file before it can find the queue
-            // empty: both happen under this lock.
+        let lane = self.lane_of_file(&file_path);
+        self.lanes[lane]
+            .retired_files
+            .lock()
+            .paths
+            .push_back(file_path);
+        if self.interrupted_deletions.swap(false, Ordering::AcqRel) {
+            // The old runtime may have dropped a drain for a different shard.
+            for lane in 0..self.lanes.len() {
+                self.start_deletions(lane);
+            }
+        } else {
+            self.start_deletions(lane);
+        }
+    }
+
+    fn start_deletions(self: &Arc<Self>, lane: usize) {
+        let mut queue = self.lanes[lane].retired_files.lock();
+        if queue.draining || queue.paths.is_empty() {
             return;
         }
-        retired_files.draining = true;
-        drop(retired_files);
+        queue.draining = true;
+        drop(queue);
         let drain = RetiredFileDrain {
-            occupied: Some(self.file_deletions.enter()),
             shared_context: self.clone(),
+            lane,
             finished: false,
         };
-        background_spawn_blocking!("filesystem_delete_files", move || drain.run());
+        background_spawn!("filesystem_delete_files", drain.run());
     }
 }
 
-/// The one task allowed to delete a store's retired files, while it exists.
-/// Dropping it unfinished (its blocking closure was dropped without running
-/// to the end, e.g. at runtime shutdown) lets the next retired file start a
-/// new drain, which also deletes the files this one left queued.
+/// The one task allowed to delete the retired files of a store's lane, while
+/// it exists. Dropping it unfinished (its blocking closure was dropped without
+/// running to the end, e.g. at runtime shutdown) lets the lane's next retired
+/// file start a new drain, which also deletes the files this one left queued.
 struct RetiredFileDrain {
-    /// Released under the queue's lock just before `draining` is cleared, so
-    /// a successor drain is counted only after this one has stopped.
-    occupied: Option<OccupancyGuard>,
     shared_context: Arc<SharedContext>,
+    /// The lane whose retired files it deletes.
+    lane: usize,
     finished: bool,
 }
 
 impl RetiredFileDrain {
-    fn run(mut self) {
+    async fn run(mut self) {
+        let context = self.shared_context.clone();
         loop {
+            // Keep the drain guard inside the submitted closure: cancellation
+            // cannot start a successor before that closure releases admission.
+            match context
+                .retire_blocking(RetirementKind::Delete, self.lane, move || {
+                    self.delete_batch();
+                    self
+                })
+                .await
+            {
+                Ok(drain) if drain.finished => return,
+                Ok(drain) => self = drain,
+                Err(error) => {
+                    error!(?error, "Retired-file deletion batch interrupted");
+                    return;
+                }
+            }
+        }
+    }
+
+    fn delete_batch(&mut self) {
+        for _ in 0..RETIREMENT_RENAME_BATCH {
             let file_path = {
-                let mut retired_files = self.shared_context.retired_files.lock();
+                let mut retired_files = self.shared_context.lanes[self.lane].retired_files.lock();
                 let Some(file_path) = retired_files.paths.pop_front() else {
-                    self.occupied = None;
                     retired_files.draining = false;
                     self.finished = true;
                     return;
                 };
                 file_path
             };
+            let before_deletion = self.shared_context.before_file_deletion.0.lock().clone();
+            if let Some(before_deletion) = before_deletion {
+                before_deletion();
+            }
             // Deliberately NOT `fs::remove_file`: unlinking opens no file, so
             // it needs no open-file permit, and waiting for one here could
             // hold the drain behind the writers whose files it is deleting.
@@ -835,8 +982,10 @@ impl RetiredFileDrain {
 impl Drop for RetiredFileDrain {
     fn drop(&mut self) {
         if !self.finished {
-            let mut retired_files = self.shared_context.retired_files.lock();
-            self.occupied = None;
+            let mut retired_files = self.shared_context.lanes[self.lane].retired_files.lock();
+            self.shared_context
+                .interrupted_deletions
+                .store(true, Ordering::Release);
             retired_files.draining = false;
         }
     }
@@ -910,15 +1059,18 @@ impl<Fe> RetirementState<Fe> {
 /// evict_bytes`, and the release of an action's input leases can evict an
 /// even larger batch (a leased entry cannot be evicted, so the map can be
 /// over its limit when the leases end). Each evicted entry's file has to be
-/// renamed into the temp directory, one rename at a time (see
-/// [`SharedContext::retire_blocking`]). Run by the writer, or by the action
-/// teardown that released the leases, that batch held the writer or the
-/// teardown for all of it, and every concurrent writer that queued behind it
-/// for the retirement admission. Here the cleanup is queued instead, and one
-/// drain task per store runs it, in order: each cleanup's remove callbacks,
-/// then its unrefs, as [`InsertCleanup`] runs them. Consecutive unrefs run as
-/// one batch of up to `RETIREMENT_RENAME_BATCH` renames in one admitted
-/// operation; a batch never spans a remove callback, so the order is kept.
+/// renamed to a temporary name, one rename at a time in each retirement lane
+/// (see [`SharedContext::retire_blocking`]). Run by the writer, or by the
+/// action teardown that released the leases, that batch held the writer or
+/// the teardown for all of it, and every concurrent writer that queued behind
+/// it for the retirement admission. Here the cleanup is queued instead, and
+/// one drain task per store runs it, in order: each cleanup's remove
+/// callbacks, then its unrefs, as [`InsertCleanup`] runs them. Consecutive
+/// unrefs run as one batch of up to `RETIREMENT_RENAME_BATCH`, split by lane
+/// into one admitted operation per lane, the lanes in parallel and each
+/// lane's renames in queue order; a batch never spans a remove callback, and
+/// the drain starts the next unit only once the whole batch has finished, so
+/// the order is kept.
 ///
 /// Contracts:
 /// - Enqueueing cannot fail and does not wait. An entry is out of the map
@@ -940,8 +1092,9 @@ pub struct RetirementQueue<Fe> {
     state: parking_lot::Mutex<RetirementState<Fe>>,
     /// The store's content path, naming the store in backlog reports.
     content_path: String,
-    /// The store's retirement-admission holder, named in backlog reports.
-    holder: RetirementHolderSlot,
+    /// The store's retirement lanes, whose longest-held admission holder is
+    /// named in backlog reports.
+    lanes: RetirementLanes,
     /// How long a drain runs between backlog reports, in milliseconds. See
     /// [`RetirementDrain::run`].
     report_every_ms: AtomicU64,
@@ -1004,10 +1157,10 @@ const RETIREMENT_REPORT_EVERY: Duration = Duration::from_secs(10);
 const RETIREMENT_RENAME_BATCH: usize = 256;
 
 impl<Fe: FileEntry> RetirementQueue<Fe> {
-    fn new(content_path: String, holder: RetirementHolderSlot) -> Self {
+    fn new(content_path: String, lanes: RetirementLanes) -> Self {
         Self {
             content_path,
-            holder,
+            lanes,
             report_every_ms: AtomicU64::new(
                 u64::try_from(RETIREMENT_REPORT_EVERY.as_millis()).unwrap_or(u64::MAX),
             ),
@@ -1144,9 +1297,10 @@ impl<Fe: FileEntry> RetirementQueue<Fe> {
             Some((kind, since)) => (kind, since.elapsed().as_millis()),
             None => ("none", 0),
         };
-        let holder = self.holder.lock().clone().map(|h| {
+        let holder = longest_retirement_holder(&self.lanes).map(|h| {
             (
                 h.operation_id,
+                h.lane,
                 h.write_id,
                 h.write_key,
                 h.kind,
@@ -1981,7 +2135,8 @@ pub trait FileEntry: LenEntry + Send + Sync + Debug + 'static {
     /// returning one [`UnrefOutcome`] per entry. The retirement drain uses it
     /// for a batch of consecutive unrefs when [`Self::BATCHES_UNREFS`] is set.
     /// The default runs them one after another; [`FileEntryImpl`] renames all
-    /// the entries it can lock in one admitted retirement operation.
+    /// the entries it can lock in one admitted retirement operation per
+    /// retirement lane, the lanes in parallel.
     fn try_unref_batch(entries: &[Arc<Self>]) -> impl Future<Output = Vec<UnrefOutcome>> + Send
     where
         Self: Sized,
@@ -2139,54 +2294,79 @@ impl FileEntry for FileEntryImpl {
         true
     }
 
-    /// Renames the files of all of `entries` in one admitted retirement
-    /// operation, in order. Each entry's path lock is taken inside that
-    /// operation, without waiting, just before its rename, and released as
-    /// soon as the rename is recorded: an entry a reader holds is `Busy` and
-    /// untouched, as in [`Self::try_unref`], and an operation that never
-    /// starts locks nothing (every entry is `NotRun`).
+    /// Renames the files of all of `entries`, one admitted retirement
+    /// operation per retirement lane ([`retirement_lane`]), the lanes in
+    /// parallel and each lane's entries in their order in `entries`. Each
+    /// entry's path lock is taken inside its lane's operation, without
+    /// waiting, just before its rename, and released as soon as the rename is
+    /// recorded: an entry a reader holds is `Busy` and untouched, as in
+    /// [`Self::try_unref`], and an operation that never starts locks nothing
+    /// (each of its entries is `NotRun`). An entry whose path lock is held for
+    /// writing when its lane is chosen (by a retirement of its own) is `Busy`
+    /// too, and goes to no lane.
     async fn try_unref_batch(entries: &[Arc<Self>]) -> Vec<UnrefOutcome> {
-        // The store's context, from any entry no one is renaming. A shared
-        // lock taken and dropped at once: it never waits.
-        let Some(shared_context) = entries.iter().find_map(|entry| {
-            entry
+        let mut outcomes = vec![UnrefOutcome::Busy; entries.len()];
+        // The entries of each lane, by their index in `entries`, in order.
+        // The lane is read under a shared lock taken and dropped at once: it
+        // never waits.
+        let mut lanes: Vec<(usize, Arc<SharedContext>, Vec<usize>)> = Vec::new();
+        for (index, entry) in entries.iter().enumerate() {
+            let Some((lane, shared_context)) = entry
                 .encoded_file_path
                 .try_read()
-                .map(|path| path.shared_context.clone())
-        }) else {
-            // Every entry's lock is held for writing, by retirements of
-            // their own: each is busy, as `try_unref` would find it.
-            return vec![UnrefOutcome::Busy; entries.len()];
-        };
-        let locks: Vec<_> = entries
-            .iter()
-            .map(|entry| entry.encoded_file_path.clone())
-            .collect();
-        let count = locks.len();
-        let progress = Arc::new(BatchProgress::default());
-        let renamed = shared_context
-            .retire_blocking(RetirementKind::Rename, {
-                let progress = progress.clone();
-                move || unref_batch_blocking(&locks, &progress)
-            })
-            .await;
-        retirement_detail("entry_after_rename");
-        match renamed {
-            Ok(outcomes) => outcomes,
-            Err(err) => {
-                // The operation panicked part-way, or never ran. The entries
-                // it finished are retired; the one it had started panicked;
-                // the rest were never touched.
-                let done = progress.done.lock().clone();
-                let started = progress.started.load(Ordering::Acquire);
-                let mut outcomes = done;
-                if started > outcomes.len() {
-                    outcomes.push(UnrefOutcome::Panicked(format!("{err:?}")));
-                }
-                outcomes.resize(count, UnrefOutcome::NotRun);
-                outcomes
+                .map(|path| (retirement_lane(&path), path.shared_context.clone()))
+            else {
+                continue;
+            };
+            match lanes
+                .iter_mut()
+                .find(|(other, ctx, _)| *other == lane && Arc::ptr_eq(ctx, &shared_context))
+            {
+                Some((_, _, indices)) => indices.push(index),
+                None => lanes.push((lane, shared_context, vec![index])),
             }
         }
+        let renamed =
+            futures::future::join_all(lanes.into_iter().map(|(lane, shared_context, indices)| {
+                let locks: Vec<_> = indices
+                    .iter()
+                    .map(|&index| entries[index].encoded_file_path.clone())
+                    .collect();
+                async move {
+                    let progress = Arc::new(BatchProgress::default());
+                    let renamed = shared_context
+                        .retire_blocking(RetirementKind::Rename, lane, {
+                            let progress = progress.clone();
+                            move || unref_batch_blocking(&locks, &progress)
+                        })
+                        .await;
+                    let outcomes = match renamed {
+                        Ok(outcomes) => outcomes,
+                        Err(err) => {
+                            // The operation panicked part-way, or never ran.
+                            // The entries it finished are retired; the one it
+                            // had started panicked; the rest were never
+                            // touched.
+                            let mut outcomes = progress.done.lock().clone();
+                            let started = progress.started.load(Ordering::Acquire);
+                            if started > outcomes.len() {
+                                outcomes.push(UnrefOutcome::Panicked(format!("{err:?}")));
+                            }
+                            outcomes.resize(indices.len(), UnrefOutcome::NotRun);
+                            outcomes
+                        }
+                    };
+                    (indices, outcomes)
+                }
+            }))
+            .await;
+        retirement_detail("entry_after_rename");
+        for (indices, lane_outcomes) in renamed {
+            for (index, outcome) in indices.into_iter().zip(lane_outcomes) {
+                outcomes[index] = outcome;
+            }
+        }
+        outcomes
     }
 
     fn read_file_part(
@@ -2563,8 +2743,9 @@ async fn unref_locked(encoded_file_path: async_lock::RwLockWriteGuardArc<Encoded
         return;
     }
     let shared_context = encoded_file_path.shared_context.clone();
+    let lane = retirement_lane(&encoded_file_path);
     let renamed = shared_context
-        .retire_blocking(RetirementKind::Rename, move || {
+        .retire_blocking(RetirementKind::Rename, lane, move || {
             rename_and_record(encoded_file_path);
         })
         .await;
@@ -2586,8 +2767,8 @@ struct BatchProgress {
     done: parking_lot::Mutex<Vec<UnrefOutcome>>,
 }
 
-/// The blocking body of [`FileEntryImpl::try_unref_batch`], run under the
-/// store's retirement admission: for each entry in order, takes its path
+/// The blocking body of [`FileEntryImpl::try_unref_batch`] for one retirement
+/// lane, run under that lane's admission: for each entry in order, takes its path
 /// lock without waiting (`Busy` if a reader holds it), and unless it is
 /// already a temp file renames its file and records the new path
 /// ([`rename_and_record`]), releasing the lock before the next entry. Each
@@ -2619,17 +2800,18 @@ fn unref_batch_blocking(
     progress.done.lock().clone()
 }
 
-/// Renames the entry's content file into the temp directory and records the
-/// outcome in the entry, under the entry's path write guard. Runs on the
-/// blocking pool under the store's retirement admission.
-fn rename_and_record(mut encoded_file_path: async_lock::RwLockWriteGuardArc<EncodedFilePath>) {
-    let from_path = encoded_file_path.get_file_path().into_owned();
+/// Where [`rename_and_record`] renames the file of `encoded_file_path`: its
+/// temporary key, the layout it is retired in, and its temporary path.
+///
+/// A sharded file is retired to a temporary name in its own shard, so the
+/// rename stays inside one directory (see [`SHARD_TEMP_PREFIX`]). Other
+/// layouts go to the temp directory: legacy files may survive a failed
+/// migration, but only the new temporary directories are guaranteed to
+/// exist on this startup.
+fn retirement_target(
+    encoded_file_path: &EncodedFilePath,
+) -> (StoreKey<'static>, Version, OsString) {
     let new_key = make_temp_key(&encoded_file_path.key);
-    // A sharded file is retired to a temporary name in its own shard, so the
-    // rename stays inside one directory (see [`SHARD_TEMP_PREFIX`]). Other
-    // layouts go to the temp directory: legacy files may survive a failed
-    // migration, but only the new temporary directories are guaranteed to
-    // exist on this startup.
     let retired_version = match encoded_file_path.version {
         Version::V2Sharded => Version::V2Sharded,
         Version::Flat | Version::V1 | Version::V2 => Version::V2,
@@ -2642,6 +2824,42 @@ fn rename_and_record(mut encoded_file_path: async_lock::RwLockWriteGuardArc<Enco
         retired_version,
     )
     .into_owned();
+    (new_key, retired_version, to_path)
+}
+
+/// The retirement lane ([`SharedContext::lane_of`]) of the rename that
+/// retires the file of `encoded_file_path`: the lane of the directory it is
+/// renamed into. For a sharded file that is its own shard, the only
+/// directory the rename touches; for another layout it is the temp
+/// directory, which every such rename enters.
+fn retirement_lane(encoded_file_path: &EncodedFilePath) -> usize {
+    let context = &encoded_file_path.shared_context;
+    // Only the tail of the hash changes for a temporary key.
+    // Selecting a lane must not allocate another temporary file identity.
+    if encoded_file_path.version == Version::V2Sharded {
+        let digest = encoded_file_path.key.borrow().into_digest();
+        context.lane_of(
+            std::path::Path::new(&context.content_path)
+                .join(DIGEST_FOLDER_V2)
+                .join(digest_shard(&digest))
+                .as_os_str(),
+        )
+    } else {
+        context.lane_of(
+            std::path::Path::new(&context.temp_path)
+                .join(DIGEST_FOLDER_V2)
+                .as_os_str(),
+        )
+    }
+}
+
+/// Renames the entry's content file to its temporary name and records the
+/// outcome in the entry, under the entry's path write guard. Runs on the
+/// blocking pool under the admission of its retirement lane
+/// ([`retirement_lane`]).
+fn rename_and_record(mut encoded_file_path: async_lock::RwLockWriteGuardArc<EncodedFilePath>) {
+    let from_path = encoded_file_path.get_file_path().into_owned();
+    let (new_key, retired_version, to_path) = retirement_target(&encoded_file_path);
     let renamed = std::fs::rename(&from_path, &to_path);
     if renamed.is_ok() {
         encoded_file_path.shared_context.after_retire_rename();
@@ -3925,9 +4143,10 @@ impl<Fe: FileEntry> RemoveItemCallback for ExecutableVariantRemover<Fe> {
             if map.as_ref().is_some_and(|map| !map.has_companion(&key)) {
                 return;
             }
+            let lane = self.shared_context.lane_of_file(OsStr::new(&variant_path));
             let retired = self
                 .shared_context
-                .retire_blocking(RetirementKind::Variant, {
+                .retire_blocking(RetirementKind::Variant, lane, {
                     let variant_path = variant_path.clone();
                     move || {
                         // Released only once the unlink has really ended, even
@@ -4174,6 +4393,25 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
         spec: &FilesystemSpec,
         rename_fn: fn(&OsStr, &OsStr) -> Result<(), std::io::Error>,
     ) -> Result<Arc<Self>, Error> {
+        Self::new_with_retirement_lanes(spec, rename_fn, FILESYSTEM_RETIREMENT_LANES).await
+    }
+
+    /// A store with `lanes` retirement lanes instead of
+    /// [`FILESYSTEM_RETIREMENT_LANES`], so a test of what one lane does (its
+    /// admission, its holder and its waiters) can put every retirement in
+    /// one lane.
+    pub async fn new_with_retirement_lanes_for_test(
+        spec: &FilesystemSpec,
+        lanes: usize,
+    ) -> Result<Arc<Self>, Error> {
+        Self::new_with_retirement_lanes(spec, |from, to| std::fs::rename(from, to), lanes).await
+    }
+
+    async fn new_with_retirement_lanes(
+        spec: &FilesystemSpec,
+        rename_fn: fn(&OsStr, &OsStr) -> Result<(), std::io::Error>,
+        lanes: usize,
+    ) -> Result<Arc<Self>, Error> {
         /// Makes every folder of `folders` under `path` on one blocking task.
         async fn create_subdirs(
             path: &str,
@@ -4234,6 +4472,7 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
         let shared_context = Arc::new(SharedContext::new(
             spec.temp_path.clone(),
             spec.content_path.clone(),
+            lanes,
         ));
         shared_context.watch_retirement_waiters();
         #[cfg(unix)]
@@ -4306,7 +4545,7 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
 
         let retirement = Arc::new(RetirementQueue::new(
             shared_context.content_path.clone(),
-            shared_context.retirement_holder.clone(),
+            shared_context.lanes.clone(),
         ));
         let atime_writer = AtimeWriter::start();
         Ok(Arc::new_cyclic(|weak_self| Self {
@@ -4435,6 +4674,16 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
         hook: Option<Arc<dyn Fn() + Send + Sync>>,
     ) {
         *self.shared_context.before_retirement_operation.0.lock() = hook;
+    }
+
+    /// Runs `hook` on the blocking pool in every retired-file drain of this
+    /// store, before each deletion, so a test can hold a deletion in
+    /// progress.
+    pub fn set_before_file_deletion_hook_for_test(
+        &self,
+        hook: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) {
+        *self.shared_context.before_file_deletion.0.lock() = hook;
     }
 
     /// Sets how long a retirement drain runs between backlog reports (see
@@ -5141,16 +5390,35 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
         self.evicting_map.clone()
     }
 
-    /// Takes this store's retirement admission (see
-    /// [`SharedContext::retire_blocking`]) until the permit is dropped, so a
-    /// test can stand in for a slow earlier retirement without making one.
-    pub async fn hold_retirement_admission_for_test(&self) -> tokio::sync::OwnedSemaphorePermit {
-        self.shared_context
-            .retirement
-            .clone()
-            .acquire_owned()
-            .await
-            .expect("retirement admission is never closed")
+    /// Takes the admission of every retirement lane of this store (see
+    /// [`SharedContext::retire_blocking`]) until the permits are dropped, so a
+    /// test can stand in for slow earlier retirements without making them.
+    /// The lanes are taken in order, one at a time; a retirement operation
+    /// holds one lane, so this never deadlocks with one.
+    pub async fn hold_retirement_admission_for_test(
+        &self,
+    ) -> Vec<tokio::sync::OwnedSemaphorePermit> {
+        let mut permits = Vec::with_capacity(self.shared_context.lanes.len());
+        for lane in self.shared_context.lanes.iter() {
+            permits.push(
+                lane.admission
+                    .clone()
+                    .acquire_owned()
+                    .await
+                    .expect("retirement admission is never closed"),
+            );
+        }
+        permits
+    }
+
+    /// The retirement lane of the shard directory `digest` is published into,
+    /// so a test can tell which digests' retirements share a lane.
+    pub fn retirement_lane_of_digest_for_test(&self, digest: &DigestInfo) -> usize {
+        let content_path = &self.shared_context.content_path;
+        let shard = digest_shard(digest);
+        self.shared_context.lane_of(OsStr::new(&format!(
+            "{content_path}/{DIGEST_FOLDER_V2}/{shard}"
+        )))
     }
 
     /// Callers holding or queued for `digest`'s executable-variant lease, so a
@@ -5669,7 +5937,7 @@ mod retirement_admission_tests {
     use nativelink_util::background_spawn;
     use tokio::sync::oneshot;
 
-    use super::SharedContext;
+    use super::{FILESYSTEM_RETIREMENT_LANES, SharedContext};
 
     /// A retirement operation that has started keeps the store's admission
     /// after its caller is cancelled, until the operation itself returns, so
@@ -5677,13 +5945,17 @@ mod retirement_admission_tests {
     /// Adapted from the independent review's probe (`t_d05da3eb`, run7610).
     #[nativelink_test]
     async fn started_retirement_keeps_admission_after_caller_abort() -> Result<(), Error> {
-        let ctx = Arc::new(SharedContext::new(String::new(), String::new()));
+        let ctx = Arc::new(SharedContext::new(
+            String::new(),
+            String::new(),
+            FILESYSTEM_RETIREMENT_LANES,
+        ));
         let (entered_tx, entered_rx) = oneshot::channel();
         let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
         let first = background_spawn!("first_retirement", {
             let ctx = ctx.clone();
             async move {
-                ctx.retire_blocking(super::RetirementKind::Rename, move || {
+                ctx.retire_blocking(super::RetirementKind::Rename, 0, move || {
                     entered_tx.send(()).unwrap();
                     release_rx.recv().unwrap();
                 })
@@ -5697,7 +5969,7 @@ mod retirement_admission_tests {
         first.abort();
         assert!(first.await.unwrap_err().is_cancelled());
         assert_eq!(
-            ctx.retirement.available_permits(),
+            ctx.lanes[0].admission.available_permits(),
             0,
             "the started operation keeps admission"
         );
@@ -5706,7 +5978,7 @@ mod retirement_admission_tests {
         let second = background_spawn!("second_retirement", {
             let ctx = ctx.clone();
             async move {
-                ctx.retire_blocking(super::RetirementKind::Rename, move || {
+                ctx.retire_blocking(super::RetirementKind::Rename, 0, move || {
                     second_tx.send(()).unwrap();
                 })
                 .await
@@ -5728,7 +6000,91 @@ mod retirement_admission_tests {
             .expect("the second operation never ran")
             .unwrap();
         second.await.unwrap()?;
-        assert_eq!(ctx.retirement.available_permits(), 1);
+        assert_eq!(ctx.lanes[0].admission.available_permits(), 1);
+        Ok(())
+    }
+
+    /// Every directory has one lane, the same each time it is asked, and the
+    /// 256 content shards spread over every lane.
+    #[test]
+    fn each_directory_has_one_lane_and_the_shards_use_every_lane() {
+        let ctx = SharedContext::new(
+            "/temp".to_string(),
+            "/content".to_string(),
+            FILESYSTEM_RETIREMENT_LANES,
+        );
+        let lanes: std::collections::HashSet<usize> = super::all_digest_shards()
+            .map(|shard| {
+                let directory = format!("/content/{}/{shard}", super::DIGEST_FOLDER_V2);
+                let lane = ctx.lane_of(std::ffi::OsStr::new(&directory));
+                assert_eq!(lane, ctx.lane_of(std::ffi::OsStr::new(&directory)));
+                assert_eq!(
+                    lane,
+                    ctx.lane_of_file(std::ffi::OsStr::new(&format!("{directory}/.tmp-x-1")))
+                );
+                lane
+            })
+            .collect();
+        assert_eq!(lanes.len(), crate::constants::FILESYSTEM_RETIREMENT_LANES);
+    }
+
+    /// An operation in another lane runs while one is held; a second
+    /// operation in the held lane waits until the first has finished.
+    #[nativelink_test]
+    async fn lanes_run_in_parallel_and_one_lane_runs_one_operation() -> Result<(), Error> {
+        let ctx = Arc::new(SharedContext::new(
+            String::new(),
+            String::new(),
+            FILESYSTEM_RETIREMENT_LANES,
+        ));
+        let (entered_tx, entered_rx) = oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let first = background_spawn!("held_lane_retirement", {
+            let ctx = ctx.clone();
+            async move {
+                ctx.retire_blocking(super::RetirementKind::Rename, 0, move || {
+                    entered_tx.send(()).unwrap();
+                    release_rx.recv().unwrap();
+                })
+                .await
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(5), entered_rx)
+            .await
+            .expect("the first operation never started")
+            .unwrap();
+
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            ctx.retire_blocking(super::RetirementKind::Rename, 1, || ()),
+        )
+        .await
+        .expect("an operation of another lane waited for the held lane")?;
+
+        let (same_tx, mut same_rx) = oneshot::channel();
+        let same = background_spawn!("same_lane_retirement", {
+            let ctx = ctx.clone();
+            async move {
+                ctx.retire_blocking(super::RetirementKind::Variant, 0, move || {
+                    same_tx.send(()).unwrap();
+                })
+                .await
+            }
+        });
+        for _ in 0..32 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            matches!(same_rx.try_recv(), Err(oneshot::error::TryRecvError::Empty)),
+            "a second operation of the held lane ran beside the first"
+        );
+        release_tx.send(()).unwrap();
+        first.await.unwrap()?;
+        tokio::time::timeout(Duration::from_secs(5), same_rx)
+            .await
+            .expect("the held lane's second operation never ran")
+            .unwrap();
+        same.await.unwrap()?;
         Ok(())
     }
 }
@@ -5740,7 +6096,7 @@ mod write_trace_tests {
     use nativelink_error::{Error, make_err};
     use nativelink_util::store_trait::StoreKey;
 
-    use super::{CallerWaiting, WritePhase, WriteTrace};
+    use super::{CallerWaiting, FILESYSTEM_RETIREMENT_LANES, WritePhase, WriteTrace};
 
     fn trace_in(phase: WritePhase) -> (std::sync::Arc<WriteTrace>, CallerWaiting) {
         let trace = WriteTrace::start(&StoreKey::Str(Cow::Borrowed("key")), WritePhase::CreateTemp);
@@ -5781,13 +6137,22 @@ mod write_trace_tests {
         use core::task::Poll;
 
         use futures::poll;
-        let ctx = std::sync::Arc::new(super::SharedContext::new(String::new(), String::new()));
-        let permit = ctx.retirement.clone().acquire_owned().await.unwrap();
+        let ctx = std::sync::Arc::new(super::SharedContext::new(
+            String::new(),
+            String::new(),
+            FILESYSTEM_RETIREMENT_LANES,
+        ));
+        let permit = ctx.lanes[0]
+            .admission
+            .clone()
+            .acquire_owned()
+            .await
+            .unwrap();
         let (trace, caller) = trace_in(WritePhase::Retire);
         trace.retirement_stage("callbacks", 3);
         let future = super::RETIRE_TRACE.scope(
             trace.clone(),
-            ctx.retire_blocking(super::RetirementKind::Rename, || ()),
+            ctx.retire_blocking(super::RetirementKind::Rename, 0, || ()),
         );
         tokio::pin!(future);
         assert!(matches!(poll!(&mut future), Poll::Pending));
@@ -5810,7 +6175,11 @@ mod write_trace_tests {
     #[nativelink_macro::nativelink_test]
     async fn concurrent_scopes_keep_operation_and_admission_attributed() {
         use std::time::Duration;
-        let ctx = std::sync::Arc::new(super::SharedContext::new(String::new(), String::new()));
+        let ctx = std::sync::Arc::new(super::SharedContext::new(
+            String::new(),
+            String::new(),
+            FILESYSTEM_RETIREMENT_LANES,
+        ));
         let (first, first_caller) = trace_in(WritePhase::Retire);
         let (second, second_caller) = trace_in(WritePhase::Retire);
         first.retirement_stage("callbacks", 3);
@@ -5820,7 +6189,7 @@ mod write_trace_tests {
         let first_task = tokio::spawn(super::RETIRE_TRACE.scope(first.clone(), {
             let ctx = ctx.clone();
             async move {
-                ctx.retire_blocking(super::RetirementKind::Rename, move || {
+                ctx.retire_blocking(super::RetirementKind::Rename, 0, move || {
                     entered_tx.send(()).unwrap();
                     release_rx.recv().unwrap();
                 })
@@ -5835,7 +6204,7 @@ mod write_trace_tests {
         let second_task = tokio::spawn(super::RETIRE_TRACE.scope(second.clone(), {
             let ctx = ctx.clone();
             async move {
-                ctx.retire_blocking(super::RetirementKind::Variant, || ())
+                ctx.retire_blocking(super::RetirementKind::Variant, 0, || ())
                     .await
                     .unwrap();
             }
@@ -5903,12 +6272,16 @@ mod write_trace_tests {
                 .await
                 .unwrap()
                 .unwrap();
-            let ctx = std::sync::Arc::new(super::SharedContext::new(String::new(), String::new()));
+            let ctx = std::sync::Arc::new(super::SharedContext::new(
+                String::new(),
+                String::new(),
+                FILESYSTEM_RETIREMENT_LANES,
+            ));
             let (trace, caller) = trace_in(WritePhase::Retire);
             trace.retirement_stage("unrefs", 2);
             let future = super::RETIRE_TRACE.scope(
                 trace.clone(),
-                ctx.retire_blocking(super::RetirementKind::Rename, || ()),
+                ctx.retire_blocking(super::RetirementKind::Rename, 0, || ()),
             );
             tokio::pin!(future);
             assert!(matches!(

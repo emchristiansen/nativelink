@@ -60,12 +60,8 @@ fn dirs() -> Dirs {
     }
 }
 
-async fn open_store(
-    dirs: &Dirs,
-    max_bytes: usize,
-    evict_bytes: usize,
-) -> Result<Arc<FilesystemStore>, Error> {
-    FilesystemStore::<FileEntryImpl>::new(&FilesystemSpec {
+fn store_spec(dirs: &Dirs, max_bytes: usize, evict_bytes: usize) -> FilesystemSpec {
+    FilesystemSpec {
         content_path: dirs.content.clone(),
         temp_path: dirs.temp.clone(),
         eviction_policy: Some(EvictionPolicy {
@@ -75,7 +71,27 @@ async fn open_store(
         }),
         block_size: 1,
         ..Default::default()
-    })
+    }
+}
+
+async fn open_store(
+    dirs: &Dirs,
+    max_bytes: usize,
+    evict_bytes: usize,
+) -> Result<Arc<FilesystemStore>, Error> {
+    FilesystemStore::<FileEntryImpl>::new(&store_spec(dirs, max_bytes, evict_bytes)).await
+}
+
+// These fixtures exercise contention or batching within one directory lane.
+async fn open_one_lane(
+    dirs: &Dirs,
+    max_bytes: usize,
+    evict_bytes: usize,
+) -> Result<Arc<FilesystemStore>, Error> {
+    FilesystemStore::<FileEntryImpl>::new_with_retirement_lanes_for_test(
+        &store_spec(dirs, max_bytes, evict_bytes),
+        1,
+    )
     .await
 }
 
@@ -1023,7 +1039,7 @@ async fn a_stalled_drain_names_the_admission_holder() -> Result<(), Error> {
     const INTERVAL: Duration = Duration::from_millis(100);
     let _serial = SERIAL.lock().await;
     let dirs = dirs();
-    let store = open_store(&dirs, N * SIZE, N * SIZE / 2).await?;
+    let store = open_one_lane(&dirs, N * SIZE, N * SIZE / 2).await?;
     let digests = fill(&store, N - 1).await?;
     store.set_retirement_report_interval_for_test(INTERVAL);
 
@@ -1324,7 +1340,7 @@ async fn a_long_admission_wait_is_reported_once_per_holder_with_its_release() ->
     const RELEASED: &str = "Reported filesystem retirement admission holder released";
     let _serial = SERIAL.lock().await;
     let dirs = dirs();
-    let store = open_store(&dirs, N * SIZE, N * SIZE / 2).await?;
+    let store = open_one_lane(&dirs, N * SIZE, N * SIZE / 2).await?;
     let digests = fill(&store, N - 1).await?;
     store.set_retirement_wait_warning_for_test(
         Duration::from_millis(200),
@@ -1591,7 +1607,7 @@ async fn a_waiter_admitted_after_selection_is_not_reported_waiting_on_itself() -
     const N: usize = 40;
     let _serial = SERIAL.lock().await;
     let dirs = dirs();
-    let store = open_store(&dirs, N * SIZE, N * SIZE / 2).await?;
+    let store = open_one_lane(&dirs, N * SIZE, N * SIZE / 2).await?;
     let digests = fill(&store, N - 1).await?;
     store.set_retirement_wait_warning_for_test(
         Duration::from_millis(200),
@@ -1664,7 +1680,7 @@ async fn a_waiter_cancelled_after_selection_is_not_reported() -> Result<(), Erro
     const N: usize = 40;
     let _serial = SERIAL.lock().await;
     let dirs = dirs();
-    let store = open_store(&dirs, N * SIZE, N * SIZE / 2).await?;
+    let store = open_one_lane(&dirs, N * SIZE, N * SIZE / 2).await?;
     let digests = fill(&store, N - 1).await?;
     store.set_retirement_wait_warning_for_test(
         Duration::from_millis(200),
@@ -1760,7 +1776,7 @@ async fn a_long_admission_wait_is_reported_after_the_watch_runtime_shut_down() -
         let runtime = own_runtime();
         let opened = run_on(&runtime, async move {
             let dirs = Dirs { content, temp };
-            let store = open_store(&dirs, N * SIZE, N * SIZE / 2).await?;
+            let store = open_one_lane(&dirs, N * SIZE, N * SIZE / 2).await?;
             let digests = fill(&store, N - 1).await?;
             Ok::<_, Error>((store, digests))
         });
@@ -1877,7 +1893,7 @@ async fn waiting_retirements_are_reported_after_the_watch_runtime_shuts_down_und
         let runtime = own_runtime();
         let opened = run_on(&runtime, async move {
             let dirs = Dirs { content, temp };
-            let store = open_store(&dirs, N * SIZE, N * SIZE / 2).await?;
+            let store = open_one_lane(&dirs, N * SIZE, N * SIZE / 2).await?;
             let digests = fill(&store, N - 1).await?;
             Ok::<_, Error>((store, digests))
         });
@@ -2041,7 +2057,7 @@ async fn an_eviction_batch_is_renamed_in_few_retirement_operations() -> Result<(
     const N: usize = 2048;
     let _serial = SERIAL.lock().await;
     let dirs = dirs();
-    let store = open_store(&dirs, N * SIZE, N * SIZE / 2).await?;
+    let store = open_one_lane(&dirs, N * SIZE, N * SIZE / 2).await?;
     let digests = fill(&store, N - 1).await?;
     let operations = Arc::new(AtomicUsize::new(0));
     store.set_before_retirement_operation_hook_for_test(Some(Arc::new({

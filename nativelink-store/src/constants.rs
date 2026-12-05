@@ -53,3 +53,23 @@ pub const FILESYSTEM_ATIME_TOUCH_INTERVAL: Duration = Duration::from_hours(1);
 /// worker's touch) offers one. The queue holds weak references, 8 bytes each,
 /// so a full queue of the largest batches is about 8 MiB.
 pub const ATIME_TOUCH_QUEUE_CAPACITY: usize = 64;
+
+/// The number of retirement lanes of a `FilesystemStore`: how many retirement
+/// operations (renames of evicted files to their temporary names, unlinks of
+/// executable variants) and how many deletions of retired files it runs at
+/// once. Each directory belongs to one lane, so two operations in one
+/// directory never run together. See
+/// [`crate::filesystem_store::SharedContext`].
+///
+/// Provenance: chosen by the build master on 2026-12-05 from a measurement of
+/// the workstation's NativeLink server that day (10:46 to 10:58 PST, CAS on a
+/// ZFS dataset, 256 content shards). The store made about 715 CAS writes and
+/// 475 evictions a second, so about 700 files a second had to be retired,
+/// while its one retirement admission and one deletion drain let ZFS record
+/// only 96 to 293 unlinks a second, that is 3.4 to 10 ms an operation, one at
+/// a time. Evicted files piled up: 4,135,095 files (1,623 GiB) on disk against
+/// 1.12 million indexed entries (1,135 GiB).
+/// The 32 lanes allow independent directories to overlap while bounding the
+/// combined number of admitted rename and deletion closures to 32.
+/// Aggregate throughput on ZFS still needs measurement.
+pub const FILESYSTEM_RETIREMENT_LANES: usize = 32;

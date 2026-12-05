@@ -5067,6 +5067,57 @@ fn retired_files_are_deleted_from_one_blocking_thread() -> Result<(), Error> {
     })
 }
 
+/// A blocked retirement lane leaves its own temporary file queued while a
+/// different shard can finish deleting its file.
+#[nativelink_test]
+async fn shard_deletions_share_rename_admission() -> Result<(), Error> {
+    let store = FilesystemStore::<FileEntryImpl>::new(&FilesystemSpec {
+        content_path: make_temp_path("content"),
+        temp_path: make_temp_path("temp"),
+        ..Default::default()
+    })
+    .await?;
+    let first = DigestInfo::new([0; 32], 1);
+    let lane = store.retirement_lane_of_digest_for_test(&first);
+    let other = (1..=u8::MAX)
+        .map(|shard| DigestInfo::new([shard; 32], 1))
+        .find(|key| store.retirement_lane_of_digest_for_test(key) != lane)
+        .expect("at least two retirement lanes");
+    let (first_entry, first_file, first_path) = store
+        .make_temp_file(make_temp_key(&StoreKey::Digest(first)))
+        .await?;
+    let (other_entry, other_file, other_path) = store
+        .make_temp_file(make_temp_key(&StoreKey::Digest(other)))
+        .await?;
+    drop((first_file, other_file));
+    let mut permits = store.hold_retirement_admission_for_test().await;
+    let held = permits.swap_remove(lane);
+    drop(permits);
+    let context = first_entry.get_shared_context_for_test();
+    drop(first_entry);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while store.waiting_retirements_for_test() == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("unlink did not wait for its shard");
+    drop(other_entry);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while tokio::fs::try_exists(&other_path).await? {
+            tokio::task::yield_now().await;
+        }
+        Ok::<_, std::io::Error>(())
+    })
+    .await
+    .expect("another shard's unlink waited for the held shard")?;
+    assert!(tokio::fs::try_exists(&first_path).await?);
+    drop(held);
+    wait_until_retired_files_deleted(&context).await?;
+    assert!(!tokio::fs::try_exists(first_path).await?);
+    Ok(())
+}
+
 /// A drain that never ran (its runtime shut down before the blocking pool
 /// started it) must not stop later retirements from deleting files: the next
 /// one starts a new drain, which deletes the files the lost drain left too.
@@ -5084,7 +5135,20 @@ fn retirement_after_a_lost_drain_deletes_the_files_it_left() -> Result<(), Error
             ..Default::default()
         })
         .await?;
-        let entries = make_retirable_entries(&store, 2).await?;
+        let first = DigestInfo::new([0; 32], 1);
+        let first_lane = store.retirement_lane_of_digest_for_test(&first);
+        let other = (1..=u8::MAX)
+            .map(|shard| DigestInfo::new([shard; 32], 1))
+            .find(|key| store.retirement_lane_of_digest_for_test(key) != first_lane)
+            .expect("the next retirement should be in another lane");
+        let mut entries = Vec::new();
+        for digest in [first, other] {
+            let (entry, file, _) = store
+                .make_temp_file(make_temp_key(&StoreKey::Digest(digest)))
+                .await?;
+            drop(file);
+            entries.push(entry);
+        }
         Ok::<_, Error>((store, entries))
     })?;
     let shared_context = entries[0].get_shared_context_for_test();
@@ -5145,11 +5209,14 @@ fn check_overlapping_retirements(
     runtime.block_on(async {
         let content_path = make_temp_path("content_path");
         let temp_path = make_temp_path("temp_path");
-        let store = FilesystemStore::<FileEntryImpl>::new(&FilesystemSpec {
-            content_path: content_path.clone(),
-            temp_path: temp_path.clone(),
-            ..Default::default()
-        })
+        let store = FilesystemStore::<FileEntryImpl>::new_with_retirement_lanes_for_test(
+            &FilesystemSpec {
+                content_path: content_path.clone(),
+                temp_path: temp_path.clone(),
+                ..Default::default()
+            },
+            1,
+        )
         .await?;
         let keys = (0..RETIRING_ENTRIES)
             .map(|i| DigestInfo::try_new(&format!("{i:064x}"), 1).map(StoreKey::Digest))
