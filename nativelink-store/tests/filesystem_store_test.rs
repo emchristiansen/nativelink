@@ -5026,13 +5026,8 @@ async fn wait_until_retired_files_deleted(
     .map_err(|_| make_err!(Code::DeadlineExceeded, "retired files were not deleted"))
 }
 
-/// The files of entries retired together (an eviction retires thousands)
-/// are deleted one at a time from one blocking-pool thread. Nearly all are in
-/// the temp directory, where the kernel performs one unlink at a time: a task
-/// per file (as before) deleted them no faster, but put one blocking thread
-/// per file to sleep on the directory's lock until none was left for any
-/// other file operation in the process. A file already gone is counted as
-/// deleted.
+/// Files retired together in one lane are deleted one at a time by that lane's drain.
+/// A file already gone is counted as deleted.
 #[test]
 fn retired_files_are_deleted_from_one_blocking_thread() -> Result<(), Error> {
     const RETIRED_FILES: u64 = 256;
@@ -5171,13 +5166,7 @@ fn retirement_after_a_lost_drain_deletes_the_files_it_left() -> Result<(), Error
     })
 }
 
-/// Cleanups overlap: each write retires the entries its insertion displaced
-/// after it releases its write permit, and explicit removals retire their
-/// entry themselves. However many overlap, the store runs one retirement
-/// operation (a rename into the temp directory or an executable-variant
-/// unlink) at a time, plus its one drain deleting retired files: the kernel
-/// performs those renames one at a time per filesystem, so more operations
-/// in flight only hold more blocking-pool threads.
+/// Overlapping cleanups in a single lane share that lane's retirement admission and deletion drain.
 ///
 /// The bound is measured as the store's closures on the blocking pool at
 /// once, from submission to the end of the closure, not as threads the

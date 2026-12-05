@@ -256,8 +256,8 @@ pub struct SharedContext {
     /// Retirement operations from their submission to the blocking pool to
     /// the end of their closure. See [`SharedContext::retire_blocking`].
     retirement_operations: Arc<BlockingOccupancy>,
-    /// Retired-file drains from their submission to the blocking pool to
-    /// their end. See [`SharedContext::retire_file`].
+    /// Admitted retired-file deletion batches from submission to the end of their blocking closure.
+    /// See [`SharedContext::retire_blocking`].
     file_deletions: Arc<BlockingOccupancy>,
     /// Test hook run on the blocking pool by a retired-file drain before
     /// each deletion. See
