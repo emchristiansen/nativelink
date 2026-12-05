@@ -158,7 +158,7 @@ fn to_shard_temp_path(content_path: &str, key: &StoreKey<'_>, generation: Genera
 /// shard itself is made: a missing `d2` or content directory is not
 /// recreated, and the caller's error stands.
 async fn recreate_missing_shard(file_path: &OsStr) -> bool {
-    let Some(shard_dir) = std::path::Path::new(file_path).parent() else {
+    let Some(shard_dir) = Path::new(file_path).parent() else {
         return false;
     };
     let is_shard = shard_dir
@@ -703,9 +703,9 @@ impl SharedContext {
     /// The retirement lane of the directory holding `file_path`.
     fn lane_of_file(&self, file_path: &OsStr) -> usize {
         self.lane_of(
-            std::path::Path::new(file_path)
+            Path::new(file_path)
                 .parent()
-                .map_or(file_path, std::path::Path::as_os_str),
+                .map_or(file_path, Path::as_os_str),
         )
     }
 
@@ -2868,14 +2868,14 @@ fn retirement_lane(encoded_file_path: &EncodedFilePath) -> usize {
     if encoded_file_path.version == Version::V2Sharded {
         let digest = encoded_file_path.key.borrow().into_digest();
         context.lane_of(
-            std::path::Path::new(&context.content_path)
+            Path::new(&context.content_path)
                 .join(DIGEST_FOLDER_V2)
                 .join(digest_shard(&digest))
                 .as_os_str(),
         )
     } else {
         context.lane_of(
-            std::path::Path::new(&context.temp_path)
+            Path::new(&context.temp_path)
                 .join(DIGEST_FOLDER_V2)
                 .as_os_str(),
         )
@@ -3084,7 +3084,7 @@ enum StrayShardFile {
 
 /// Deletes a stray file the startup scan found in a shard. A failure is
 /// logged, and the file is tried again at the next startup.
-fn remove_stray_shard_file(path: &std::path::Path, why: StrayShardFile) {
+fn remove_stray_shard_file(path: &Path, why: StrayShardFile) {
     match std::fs::remove_file(path) {
         Ok(()) => warn!(?path, ?why, "Removed stray file from shard folder"),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
