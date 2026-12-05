@@ -292,7 +292,7 @@ impl SortedAwaitedActions {
             operation_id: new_awaited_action.operation_id().clone(),
         });
 
-        let Some(sorted_awaited_action) = maybe_sorted_awaited_action else {
+        let Some(mut sorted_awaited_action) = maybe_sorted_awaited_action else {
             return Err(make_err!(
                 Code::Internal,
                 "sorted_action_info_hash_keys and action_info_hash_key_to_awaited_action are out of sync - {} - {:?}",
@@ -301,6 +301,7 @@ impl SortedAwaitedActions {
             ));
         };
 
+        sorted_awaited_action.sort_key = new_awaited_action.sort_key();
         self.insert_sort_map_for_stage(&new_awaited_action.state().stage, &sorted_awaited_action)
             .err_tip(|| "In AwaitedActionDb::update_awaited_action")?;
         Ok(())
@@ -702,6 +703,10 @@ impl<I: InstantWrapper, NowFn: Fn() -> I + Clone + Send + Sync> AwaitedActionDbI
                 .stage
                 .is_same_stage(&new_awaited_action.state().stage);
 
+            if !is_same_stage || old_awaited_action.sort_key() != new_awaited_action.sort_key() {
+                self.sorted_action_info_hash_keys
+                    .process_state_changes(&old_awaited_action, &new_awaited_action)?;
+            }
             if !is_same_stage {
                 // Record metrics for stage transitions
                 let metrics = &*EXECUTION_METRICS;
@@ -754,8 +759,6 @@ impl<I: InstantWrapper, NowFn: Fn() -> I + Clone + Send + Sync> AwaitedActionDbI
                     metrics.execution_completed_count.add(1, &result_attrs);
                 }
 
-                self.sorted_action_info_hash_keys
-                    .process_state_changes(&old_awaited_action, &new_awaited_action)?;
                 Self::process_state_changes_for_hash_key_map(
                     &mut self.action_info_hash_key_to_awaited_action,
                     &new_awaited_action,
@@ -890,21 +893,26 @@ impl<I: InstantWrapper, NowFn: Fn() -> I + Clone + Send + Sync> AwaitedActionDbI
         &mut self,
         client_operation_id: &OperationId,
         unique_qualifier: &ActionUniqueQualifier,
-        // TODO(palfrey) To simplify the scheduler 2024 refactor, we
-        // removed the ability to upgrade priorities of actions.
-        // we should add priority upgrades back in.
-        _priority: i32,
+        priority: i32,
     ) -> Result<Option<MemoryAwaitedActionSubscriber<I, NowFn>>, Error> {
         let unique_key = match unique_qualifier {
             ActionUniqueQualifier::Cacheable(unique_key) => unique_key,
             ActionUniqueQualifier::Uncacheable(_unique_key) => return Ok(None),
         };
 
-        let Some(operation_id) = self.action_info_hash_key_to_awaited_action.get(unique_key) else {
+        let Some(operation_id) = self
+            .action_info_hash_key_to_awaited_action
+            .get(unique_key)
+            .cloned()
+        else {
             return Ok(None); // Not currently running.
         };
 
-        let Some(tx) = self.operation_id_to_awaited_action.get(operation_id) else {
+        let Some(tx) = self
+            .operation_id_to_awaited_action
+            .get(&operation_id)
+            .cloned()
+        else {
             return Err(make_err!(
                 Code::Internal,
                 "operation_id_to_awaited_action and action_info_hash_key_to_awaited_action are out of sync for {unique_key:?} - {operation_id}"
@@ -917,9 +925,22 @@ impl<I: InstantWrapper, NowFn: Fn() -> I + Clone + Send + Sync> AwaitedActionDbI
             tx.borrow()
         );
 
+        // Promote the existing queued operation, keeping its original age.
+        // The versioned update forces an in-progress match to retry with the new order.
+        let promotion = {
+            let action = tx.borrow();
+            (matches!(action.state().stage, ActionStage::Queued)
+                && priority > action.action_info().priority)
+                .then(|| action.clone())
+        };
+        if let Some(mut promoted) = promotion {
+            promoted.set_priority(priority);
+            self.update_awaited_action(promoted)?;
+        }
+
         let maybe_connected_clients = self
             .connected_clients_for_operation_id
-            .get_mut(operation_id);
+            .get_mut(&operation_id);
         let Some(connected_clients) = maybe_connected_clients else {
             return Err(make_err!(
                 Code::Internal,
@@ -939,7 +960,7 @@ impl<I: InstantWrapper, NowFn: Fn() -> I + Clone + Send + Sync> AwaitedActionDbI
         });
         let subscription = tx.subscribe();
         let client_awaited_action = Arc::new(ClientAwaitedAction::new(
-            operation_id.clone(),
+            operation_id,
             self.action_event_tx.clone(),
         ));
 

@@ -25,7 +25,7 @@ use std::time::SystemTime;
 
 use futures::StreamExt;
 use nativelink_config::stores::{EvictionPolicy, RedisSpec};
-use nativelink_error::Error;
+use nativelink_error::{Code, Error};
 use nativelink_macro::nativelink_test;
 use nativelink_redis_tester::FakeRedisBackend;
 use nativelink_scheduler::awaited_action_db::{
@@ -36,7 +36,7 @@ use nativelink_scheduler::memory_awaited_action_db::MemoryAwaitedActionDb;
 use nativelink_scheduler::store_awaited_action_db::StoreAwaitedActionDb;
 use nativelink_store::redis_store::{RedisStore, RedisSubscriptionManager};
 use nativelink_util::action_messages::{
-    ActionInfo, ActionUniqueKey, ActionUniqueQualifier, OperationId,
+    ActionInfo, ActionStage, ActionUniqueKey, ActionUniqueQualifier, OperationId, WorkerId,
 };
 use nativelink_util::common::DigestInfo;
 use nativelink_util::digest_hasher::DigestHasherFunc;
@@ -135,6 +135,111 @@ async fn memory_backend_serves_highest_priority_then_oldest() -> Result<(), Erro
         MockInstantWrapped::default,
     );
     assert_eq!(queued_order(&db).await?, EXPECTED);
+    Ok(())
+}
+
+#[nativelink_test]
+async fn memory_backend_promotes_a_shared_queued_action() -> Result<(), Error> {
+    let db = MemoryAwaitedActionDb::new(
+        &EvictionPolicy::default(),
+        Arc::new(Notify::new()),
+        MockInstantWrapped::default,
+    );
+    let timeout = Duration::from_mins(1);
+    let older_author = db
+        .add_action(
+            OperationId::from("older-author"),
+            action(1, 0, 50_000),
+            timeout,
+        )
+        .await?;
+    let shared_author = db
+        .add_action(
+            OperationId::from("shared-author"),
+            action(2, 0, 100_000),
+            timeout,
+        )
+        .await?;
+    let stale = shared_author.borrow().await?;
+    let landing = db
+        .add_action(
+            OperationId::from("landing"),
+            action(2, 100, 150_000),
+            timeout,
+        )
+        .await?;
+    let later_author = db
+        .add_action(
+            OperationId::from("later-author"),
+            action(2, 0, 200_000),
+            timeout,
+        )
+        .await?;
+
+    let promoted = landing.borrow().await?;
+    assert_eq!(promoted.operation_id(), stale.operation_id());
+    assert_eq!(promoted.action_info().priority, 100);
+    assert_eq!(
+        promoted.action_info().insert_timestamp,
+        stale.action_info().insert_timestamp
+    );
+    assert_eq!(later_author.borrow().await?.action_info().priority, 100);
+    assert_eq!(
+        db.update_awaited_action(stale).await.unwrap_err().code,
+        Code::Aborted
+    );
+
+    let queued = db
+        .get_range_of_actions(
+            SortedAwaitedActionState::Queued,
+            Bound::Unbounded,
+            Bound::Unbounded,
+            true,
+        )
+        .await?;
+    let mut queued = core::pin::pin!(queued);
+    let first = queued.next().await.unwrap()?.borrow().await?;
+    let second = queued.next().await.unwrap()?.borrow().await?;
+    assert_eq!(first.operation_id(), promoted.operation_id());
+    assert_eq!(
+        second.operation_id(),
+        older_author.borrow().await?.operation_id()
+    );
+    assert!(queued.next().await.is_none());
+    Ok(())
+}
+
+#[nativelink_test]
+async fn memory_backend_keeps_the_worker_for_a_shared_executing_action() -> Result<(), Error> {
+    let db = MemoryAwaitedActionDb::new(
+        &EvictionPolicy::default(),
+        Arc::new(Notify::new()),
+        MockInstantWrapped::default,
+    );
+    let timeout = Duration::from_mins(1);
+    let author = db
+        .add_action(OperationId::from("author"), action(1, 0, 50_000), timeout)
+        .await?;
+    let mut executing = author.borrow().await?;
+    let worker_id = WorkerId::from(String::from("worker"));
+    let now = SystemTime::UNIX_EPOCH + Duration::from_secs(51);
+    let mut state = executing.state().clone();
+    Arc::make_mut(&mut state).stage = ActionStage::Executing;
+    executing.set_worker_id(Some(worker_id), now);
+    executing.worker_set_state(state, now);
+    db.update_awaited_action(executing).await?;
+
+    let landing = db
+        .add_action(
+            OperationId::from("landing"),
+            action(1, 100, 100_000),
+            timeout,
+        )
+        .await?;
+    let shared = landing.borrow().await?;
+    assert_eq!(shared.operation_id(), author.borrow().await?.operation_id());
+    assert_eq!(shared.action_info().priority, 0);
+    assert!(matches!(shared.state().stage, ActionStage::Executing));
     Ok(())
 }
 
