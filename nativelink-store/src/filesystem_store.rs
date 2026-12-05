@@ -2870,21 +2870,14 @@ fn retirement_lane(encoded_file_path: &EncodedFilePath) -> usize {
     let context = &encoded_file_path.shared_context;
     // Only the tail of the hash changes for a temporary key.
     // Selecting a lane must not allocate another temporary file identity.
-    if encoded_file_path.version == Version::V2Sharded {
-        let digest = encoded_file_path.key.borrow().into_digest();
-        context.lane_of(
-            Path::new(&context.content_path)
-                .join(DIGEST_FOLDER_V2)
-                .join(digest_shard(&digest))
-                .as_os_str(),
-        )
-    } else {
-        context.lane_of(
-            Path::new(&context.temp_path)
-                .join(DIGEST_FOLDER_V2)
-                .as_os_str(),
-        )
-    }
+    let directory = match (&encoded_file_path.key, encoded_file_path.version) {
+        (StoreKey::Digest(digest), Version::V2Sharded) => Path::new(&context.content_path)
+            .join(DIGEST_FOLDER_V2)
+            .join(digest_shard(digest)),
+        (StoreKey::Str(_), Version::V2Sharded) => Path::new(&context.content_path).join(STR_FOLDER_V2),
+        _ => Path::new(&context.temp_path).join(DIGEST_FOLDER_V2),
+    };
+    context.lane_of(directory.as_os_str())
 }
 
 /// Renames the entry's content file to its temporary name and records the
