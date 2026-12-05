@@ -1005,6 +1005,11 @@ impl RetiredFileDrain {
                 "Dropped a filesystem_delete_file"
             );
         }
+        let mut retired_files = self.shared_context.lanes[self.lane].retired_files.lock();
+        if retired_files.paths.is_empty() {
+            retired_files.draining = false;
+            self.finished = true;
+        }
     }
 }
 
