@@ -20,9 +20,9 @@ use core::time::Duration;
 use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
 use std::ffi::{OsStr, OsString};
-use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
 use std::io::SeekFrom;
 use std::panic::AssertUnwindSafe;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Weak};
 use std::time::{Instant, SystemTime};
 
@@ -61,7 +61,7 @@ use tracing::{debug, error, info, trace, warn};
 use crate::callback_utils::RemoveCallbackHolder;
 use crate::cas_utils::is_zero_digest;
 use crate::constants::{
-    ATIME_TOUCH_QUEUE_CAPACITY, FILESYSTEM_ATIME_TOUCH_INTERVAL, FILESYSTEM_RETIREMENT_LANES,
+    ATIME_TOUCH_QUEUE_CAPACITY, FILESYSTEM_ATIME_TOUCH_INTERVAL, FILESYSTEM_RETIREMENT_PARALLELISM,
 };
 
 // Default size to allocate memory of the buffer when reading files.
@@ -231,7 +231,7 @@ pub struct SharedContext {
     temp_path: String,
     #[metric(help = "Path to the configured content path")]
     content_path: String,
-    /// The store's retirement lanes, [`FILESYSTEM_RETIREMENT_LANES`] of them.
+    /// Each content shard has its own retirement lane.
     /// Every retirement operation ([`SharedContext::retire_blocking`]) and
     /// every deletion of a retired file ([`SharedContext::retire_file`]) acts
     /// in one directory, and runs in that directory's lane
@@ -239,6 +239,8 @@ pub struct SharedContext {
     /// a time, including deletions.
     /// Different lanes run in parallel.
     lanes: RetirementLanes,
+    directory_lanes: HashMap<PathBuf, usize>,
+    retirement_capacity: Arc<Semaphore>,
     interrupted_deletions: AtomicBool,
     /// Retirements waiting for their lane's admission, and when the waiting
     /// warning is due. Diagnostic only: see [`RetirementWaiters`].
@@ -332,7 +334,12 @@ struct RetirementHolder {
 /// cancelled, and clears the record before releasing the admission.
 struct RetirementAdmission {
     holder: RetirementHolderSlot,
-    permit: Option<tokio::sync::OwnedSemaphorePermit>,
+    permit: Option<RetirementPermits>,
+}
+
+struct RetirementPermits {
+    _directory: tokio::sync::OwnedSemaphorePermit,
+    _capacity: tokio::sync::OwnedSemaphorePermit,
 }
 
 impl Drop for RetirementAdmission {
@@ -623,15 +630,30 @@ struct RetiredFiles {
 }
 
 impl SharedContext {
-    /// A context with `lanes` retirement lanes; at least one.
-    fn new(temp_path: String, content_path: String, lanes: usize) -> Self {
+    /// A single-lane test store deliberately routes every directory to lane zero.
+    fn new(temp_path: String, content_path: String, parallelism: usize) -> Self {
+        let mut directory_lanes = HashMap::new();
+        if parallelism > 1 {
+            let shard_root = Path::new(&content_path).join(DIGEST_FOLDER_V2);
+            for shard in all_digest_shards() {
+                let index = directory_lanes.len() + 1;
+                directory_lanes.insert(shard_root.join(shard), index);
+            }
+            #[cfg(unix)]
+            {
+                let variants = format!("{content_path}{EXECUTABLE_DIR_SUFFIX}");
+                let index = directory_lanes.len() + 1;
+                directory_lanes.insert(Path::new(&variants).join(DIGEST_FOLDER_V2), index);
+            }
+        }
+        let lane_count = directory_lanes.len() + 1;
         Self {
             active_drop_spawns: AtomicU64::new(0),
             temp_path,
             content_path,
-            lanes: (0..lanes.max(1))
-                .map(|_| RetirementLane::default())
-                .collect(),
+            lanes: (0..lane_count).map(|_| RetirementLane::default()).collect(),
+            directory_lanes,
+            retirement_capacity: Arc::new(Semaphore::new(parallelism.max(1))),
             interrupted_deletions: AtomicBool::new(false),
             retirement_waiters: Arc::default(),
             after_retire_rename: RetireRenameHook::default(),
@@ -658,9 +680,8 @@ impl SharedContext {
         }
     }
 
-    /// The retirement lane of `directory`: a fixed hash of its path, so every
-    /// operation in one directory takes the same lane and the store's
-    /// directories spread over its lanes.
+    /// Content shards and the executable variant directory have distinct lanes.
+    /// Other layouts use the shared legacy lane.
     ///
     /// The kernel serializes the operations of one directory on that
     /// directory's inode lock (a create, a rename inside it, an unlink), and
@@ -673,10 +694,10 @@ impl SharedContext {
     /// for a string key), share that directory's lane and so still run one
     /// at a time.
     fn lane_of(&self, directory: &OsStr) -> usize {
-        let hash = BuildHasherDefault::<DefaultHasher>::default().hash_one(directory);
-        let lanes = self.lanes.len() as u64;
-        // The remainder is below the lane count, so it always fits.
-        usize::try_from(hash % lanes).unwrap_or_default()
+        self.directory_lanes
+            .get(Path::new(directory))
+            .copied()
+            .unwrap_or(0)
     }
 
     /// The retirement lane of the directory holding `file_path`.
@@ -727,8 +748,16 @@ impl SharedContext {
     async fn acquire_retirement_admission(
         self: &Arc<Self>,
         lane: usize,
-    ) -> Result<tokio::sync::OwnedSemaphorePermit, Error> {
-        let acquire = self.lanes[lane].admission.clone().acquire_owned();
+    ) -> Result<RetirementPermits, Error> {
+        let acquire = async {
+            // Join the directory queue first so a busy shard cannot reserve capacity needed by unrelated shards.
+            let directory = self.lanes[lane].admission.clone().acquire_owned().await?;
+            let capacity = self.retirement_capacity.clone().acquire_owned().await?;
+            Ok(RetirementPermits {
+                _directory: directory,
+                _capacity: capacity,
+            })
+        };
         tokio::pin!(acquire);
         loop {
             let watch_ended = self.retirement_waiters.watch_ended.notified();
@@ -738,7 +767,7 @@ impl SharedContext {
             tokio::select! {
                 biased;
                 permit = &mut acquire => {
-                    return permit.map_err(|err| Error::from_std_err(Code::Internal, &err));
+                    return permit.map_err(|err: tokio::sync::AcquireError| Error::from_std_err(Code::Internal, &err));
                 }
                 () = &mut watch_ended => {}
             }
@@ -752,7 +781,7 @@ impl SharedContext {
     /// or the unlink of an evicted digest's executable variant
     /// ([`ExecutableVariantRemover`]). Operations of one lane are admitted in
     /// the order they arrive; the lanes run in parallel, so at most
-    /// [`FILESYSTEM_RETIREMENT_LANES`] operations run at once.
+    /// [`FILESYSTEM_RETIREMENT_PARALLELISM`] operations run at once.
     ///
     /// The kernel performs one operation at a time in a directory (see
     /// [`Self::lane_of`]). Evictions retire thousands of entries at once, and
@@ -868,7 +897,7 @@ impl SharedContext {
     /// file operation in the process (reads, writes and fsyncs of every
     /// store and the worker), while deleting no faster than one thread does.
     /// The lanes delete in parallel, so a store holds at most
-    /// [`FILESYSTEM_RETIREMENT_LANES`] threads deleting.
+    /// [`FILESYSTEM_RETIREMENT_PARALLELISM`] threads deleting.
     fn retire_file(self: &Arc<Self>, file_path: OsString) {
         let lane = self.lane_of_file(&file_path);
         self.lanes[lane]
@@ -4393,13 +4422,10 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
         spec: &FilesystemSpec,
         rename_fn: fn(&OsStr, &OsStr) -> Result<(), std::io::Error>,
     ) -> Result<Arc<Self>, Error> {
-        Self::new_with_retirement_lanes(spec, rename_fn, FILESYSTEM_RETIREMENT_LANES).await
+        Self::new_with_retirement_lanes(spec, rename_fn, FILESYSTEM_RETIREMENT_PARALLELISM).await
     }
 
-    /// A store with `lanes` retirement lanes instead of
-    /// [`FILESYSTEM_RETIREMENT_LANES`], so a test of what one lane does (its
-    /// admission, its holder and its waiters) can put every retirement in
-    /// one lane.
+    /// Tests may pass one to put every retirement in the same directory queue.
     pub async fn new_with_retirement_lanes_for_test(
         spec: &FilesystemSpec,
         lanes: usize,
@@ -5937,7 +5963,7 @@ mod retirement_admission_tests {
     use nativelink_util::background_spawn;
     use tokio::sync::oneshot;
 
-    use super::{FILESYSTEM_RETIREMENT_LANES, SharedContext};
+    use super::{FILESYSTEM_RETIREMENT_PARALLELISM, SharedContext};
 
     /// A retirement operation that has started keeps the store's admission
     /// after its caller is cancelled, until the operation itself returns, so
@@ -5948,7 +5974,7 @@ mod retirement_admission_tests {
         let ctx = Arc::new(SharedContext::new(
             String::new(),
             String::new(),
-            FILESYSTEM_RETIREMENT_LANES,
+            FILESYSTEM_RETIREMENT_PARALLELISM,
         ));
         let (entered_tx, entered_rx) = oneshot::channel();
         let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
@@ -6004,14 +6030,13 @@ mod retirement_admission_tests {
         Ok(())
     }
 
-    /// Every directory has one lane, the same each time it is asked, and the
-    /// 256 content shards spread over every lane.
+    /// The rename and unlink of each shard share a lane, distinct from every other shard.
     #[test]
-    fn each_directory_has_one_lane_and_the_shards_use_every_lane() {
+    fn each_shard_has_its_own_lane_for_both_rename_and_unlink() {
         let ctx = SharedContext::new(
             "/temp".to_string(),
             "/content".to_string(),
-            FILESYSTEM_RETIREMENT_LANES,
+            FILESYSTEM_RETIREMENT_PARALLELISM,
         );
         let lanes: std::collections::HashSet<usize> = super::all_digest_shards()
             .map(|shard| {
@@ -6025,7 +6050,21 @@ mod retirement_admission_tests {
                 lane
             })
             .collect();
-        assert_eq!(lanes.len(), crate::constants::FILESYSTEM_RETIREMENT_LANES);
+        assert_eq!(lanes.len(), super::all_digest_shards().count());
+        assert!(!lanes.contains(&ctx.lane_of(std::ffi::OsStr::new("/temp/d2"))));
+    }
+
+    #[nativelink_test]
+    async fn unrelated_directories_share_the_store_capacity() -> Result<(), Error> {
+        let ctx = Arc::new(SharedContext::new(String::new(), String::new(), 2));
+        let first = ctx.acquire_retirement_admission(1).await?;
+        let _second = ctx.acquire_retirement_admission(2).await?;
+        let third = ctx.acquire_retirement_admission(3);
+        tokio::pin!(third);
+        assert!(futures::poll!(&mut third).is_pending());
+        drop(first);
+        third.await?;
+        Ok(())
     }
 
     /// An operation in another lane runs while one is held; a second
@@ -6035,7 +6074,7 @@ mod retirement_admission_tests {
         let ctx = Arc::new(SharedContext::new(
             String::new(),
             String::new(),
-            FILESYSTEM_RETIREMENT_LANES,
+            FILESYSTEM_RETIREMENT_PARALLELISM,
         ));
         let (entered_tx, entered_rx) = oneshot::channel();
         let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
@@ -6096,7 +6135,7 @@ mod write_trace_tests {
     use nativelink_error::{Error, make_err};
     use nativelink_util::store_trait::StoreKey;
 
-    use super::{CallerWaiting, FILESYSTEM_RETIREMENT_LANES, WritePhase, WriteTrace};
+    use super::{CallerWaiting, FILESYSTEM_RETIREMENT_PARALLELISM, WritePhase, WriteTrace};
 
     fn trace_in(phase: WritePhase) -> (std::sync::Arc<WriteTrace>, CallerWaiting) {
         let trace = WriteTrace::start(&StoreKey::Str(Cow::Borrowed("key")), WritePhase::CreateTemp);
@@ -6140,7 +6179,7 @@ mod write_trace_tests {
         let ctx = std::sync::Arc::new(super::SharedContext::new(
             String::new(),
             String::new(),
-            FILESYSTEM_RETIREMENT_LANES,
+            FILESYSTEM_RETIREMENT_PARALLELISM,
         ));
         let permit = ctx.lanes[0]
             .admission
@@ -6178,7 +6217,7 @@ mod write_trace_tests {
         let ctx = std::sync::Arc::new(super::SharedContext::new(
             String::new(),
             String::new(),
-            FILESYSTEM_RETIREMENT_LANES,
+            FILESYSTEM_RETIREMENT_PARALLELISM,
         ));
         let (first, first_caller) = trace_in(WritePhase::Retire);
         let (second, second_caller) = trace_in(WritePhase::Retire);
@@ -6275,7 +6314,7 @@ mod write_trace_tests {
             let ctx = std::sync::Arc::new(super::SharedContext::new(
                 String::new(),
                 String::new(),
-                FILESYSTEM_RETIREMENT_LANES,
+                FILESYSTEM_RETIREMENT_PARALLELISM,
             ));
             let (trace, caller) = trace_in(WritePhase::Retire);
             trace.retirement_stage("unrefs", 2);
