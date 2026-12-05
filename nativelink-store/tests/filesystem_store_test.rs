@@ -2056,6 +2056,14 @@ impl RenameGate {
     /// inside a held rename cannot release it, so this is what ends that test.
     fn release_after(&self, limit: Duration, released: u32) -> bool {
         let state = self.state.lock().unwrap();
+        // Measure time spent inside the gate, starting when the rename arrives.
+        // The drop guard also wakes us if setup fails before reaching the gate.
+        let state = self
+            .changed
+            .wait_while(state, |state| {
+                state.entered == 0 && state.released < released
+            })
+            .unwrap();
         let (mut state, wait) = self
             .changed
             .wait_timeout_while(state, limit, |state| state.released < released)
