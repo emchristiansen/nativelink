@@ -2620,7 +2620,7 @@ async fn start_delayed_removal(
     digest: DigestInfo,
 ) -> Result<
     (
-        tokio::sync::OwnedSemaphorePermit,
+        Vec<tokio::sync::OwnedSemaphorePermit>,
         tokio::task::JoinHandle<bool>,
     ),
     Error,
@@ -5083,7 +5083,7 @@ async fn shard_deletions_share_rename_admission() -> Result<(), Error> {
         .map(|shard| DigestInfo::new([shard; 32], 1))
         .find(|key| store.retirement_lane_of_digest_for_test(key) != lane)
         .expect("at least two retirement lanes");
-    let (first_entry, first_file, first_path) = store
+    let (mut first_entry, first_file, first_path) = store
         .make_temp_file(make_temp_key(&StoreKey::Digest(first)))
         .await?;
     let (other_entry, other_file, other_path) = store
