@@ -587,14 +587,14 @@ fn restart_after_unretired_queue_recovers() -> Result<(), Error> {
     let _serial = SERIAL.blocking_lock();
     let dirs = dirs();
     let first = own_runtime();
-    let digests = run_on(&first, async {
+    let (digests, admission) = run_on(&first, async {
         let store = open_store(&dirs, N * SIZE, N * SIZE / 2).await?;
         let digests = fill(&store, N - 1).await?;
         let admission = store.hold_retirement_admission_for_test().await;
         timeout(Duration::from_secs(5), write(&store, N))
             .await
             .expect("an evicting write waited for its eviction batch")?;
-        assert!(store.retirement_accounting().queued_units > 0);
+        assert!(store.retirement_accounting().queued_bytes > 0);
         // A stale lower generation of a resident digest, as a crash between
         // a supersession and its retirement leaves.
         let resident = digests[N - 2];
@@ -606,10 +606,11 @@ fn restart_after_unretired_queue_recovers() -> Result<(), Error> {
         )
         .await
         .expect("plant stale generation");
-        drop(admission);
-        Ok::<_, Error>(digests)
+        Ok::<_, Error>((digests, admission))
     })?;
+    // Stop the old drain while the victims are still on disk.
     drop(first);
+    drop(admission);
 
     let second = own_runtime();
     run_on(&second, async {
