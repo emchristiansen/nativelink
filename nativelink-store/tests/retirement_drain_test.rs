@@ -2320,3 +2320,65 @@ async fn a_kept_variant_is_deleted_when_its_digest_is_later_evicted() -> Result<
     );
     Ok(())
 }
+
+/// Measure live files while writers outrun retirement, before allowing the drain to catch up.
+#[nativelink_test]
+async fn sustained_writes_bound_live_names_while_retirement_lags() -> Result<(), Error> {
+    const LIMIT: usize = 64;
+    const EVICT: usize = 16;
+    const WRITERS: usize = 4;
+    const WRITES: usize = 256;
+    let _serial = SERIAL.lock().await;
+    let dirs = dirs();
+    let store = open_store(&dirs, LIMIT * SIZE, EVICT * SIZE).await?;
+    let admission = store.hold_retirement_admission_for_test().await;
+    let writers: Vec<_> = (0..WRITERS)
+        .map(|writer| {
+            let store = store.clone();
+            tokio::spawn(async move {
+                for index in (writer..WRITES).step_by(WRITERS) {
+                    write(&store, index).await?;
+                }
+                Ok::<_, Error>(())
+            })
+        })
+        .collect();
+
+    // Sample the disk at a stable cut: all writers either finished or await space.
+    eventually("writers finish or wait for retirement space", || {
+        writers.iter().filter(|writer| writer.is_finished()).count()
+            + usize::try_from(store.retirement_accounting().waiting_reservations).unwrap()
+            == WRITERS
+    })
+    .await;
+    let mut live_bytes = 0;
+    for byte in 0..=u8::MAX {
+        let shard = format!("{}/{DIGEST_FOLDER_V2}/{byte:02x}", dirs.content);
+        let mut files = tokio::fs::read_dir(shard).await?;
+        while let Some(file) = files.next_entry().await? {
+            if !file
+                .file_name()
+                .as_encoded_bytes()
+                .starts_with(SHARD_TEMP_PREFIX.as_bytes())
+            {
+                live_bytes += file.metadata().await?.len();
+            }
+        }
+    }
+    drop(admission);
+    for writer in writers {
+        timeout(WAIT, writer)
+            .await
+            .expect("writer resumed")
+            .expect("writer joined")?;
+    }
+    settle(&store).await;
+    // Allow one eviction window of live backlog plus the writes already in flight.
+    let bound = ((LIMIT + EVICT + WRITERS) * SIZE) as u64;
+    eprintln!("live bytes at stalled retirement: {live_bytes}; allowed: {bound}; writes: {WRITES}");
+    assert!(
+        live_bytes <= bound,
+        "{live_bytes} live bytes exceeded {bound}"
+    );
+    Ok(())
+}
