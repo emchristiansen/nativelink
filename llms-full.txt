@@ -10267,6 +10267,10 @@ can finish after a replacement arrives without moving the replacement's file.
 If several generations survive a shutdown, startup keeps the newest generation
 for each key, subject to the eviction policy.
 
+Digest files are retired inside their own shard directory.
+Within a store, retirement renames and deletions share the same admission for that directory.
+Work in separate shards can proceed concurrently, up to the store's fixed retirement limit.
+
 Startup migrates the earlier `d/` and `s/` layout, and the older flat digest
 layout, into the new directories. A file that cannot be moved remains readable
 from its original location, and migration is retried on the next startup.
