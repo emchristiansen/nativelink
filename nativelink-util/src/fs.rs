@@ -39,7 +39,7 @@ pub const DEFAULT_READ_BUFF_SIZE: usize = 0x4000;
 #[derive(Debug)]
 pub struct FileSlot {
     // We hold the permit because once it is dropped it goes back into the queue.
-    _permit: SemaphorePermit<'static>,
+    permit: SemaphorePermit<'static>,
     inner: tokio::fs::File,
 }
 
@@ -49,14 +49,14 @@ impl FileSlot {
         self,
         work: impl FnOnce(&mut std::fs::File) -> Result<T, Error> + Send + 'static,
     ) -> Result<(T, Self), Error> {
-        let Self { _permit, inner } = self;
+        let Self { permit, inner } = self;
         let mut file = inner.into_std().await;
         spawn_blocking!("with_blocking_file", move || {
             let result = work(&mut file)?;
             Ok((
                 result,
                 Self {
-                    _permit,
+                    permit,
                     inner: tokio::fs::File::from_std(file),
                 },
             ))
@@ -317,7 +317,7 @@ pub async fn open_file(
     })
     .await?;
     Ok(FileSlot {
-        _permit: permit,
+        permit,
         inner: tokio::fs::File::from_std(os_file),
     }
     .take(limit))
@@ -339,7 +339,7 @@ pub async fn create_file(path: impl AsRef<Path>) -> Result<FileSlot, Error> {
     })
     .await?;
     Ok(FileSlot {
-        _permit: permit,
+        permit,
         inner: tokio::fs::File::from_std(os_file),
     })
 }

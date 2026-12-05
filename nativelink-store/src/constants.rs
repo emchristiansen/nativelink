@@ -57,7 +57,7 @@ pub const ATIME_TOUCH_QUEUE_CAPACITY: usize = 64;
 /// The maximum combined number of retirement renames, variant unlinks and retired-file deletions running in one store.
 ///
 /// Provenance: chosen by the build master on 2026-12-05 from a measurement of
-/// the workstation's NativeLink server that day (10:46 to 10:58 PST, CAS on a
+/// the workstation's `NativeLink` server that day (10:46 to 10:58 PST, CAS on a
 /// ZFS dataset, 256 content shards). The store made about 715 CAS writes and
 /// 475 evictions a second, so about 700 files a second had to be retired,
 /// while its one retirement admission and one deletion drain let ZFS record
