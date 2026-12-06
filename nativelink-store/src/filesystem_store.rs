@@ -748,10 +748,14 @@ impl SharedContext {
     async fn acquire_retirement_admission(
         self: &Arc<Self>,
         lane: usize,
+        directory: Option<tokio::sync::OwnedSemaphorePermit>,
     ) -> Result<RetirementPermits, Error> {
         let acquire = async {
             // Join the directory queue first so a busy shard cannot reserve capacity needed by unrelated shards.
-            let directory = self.lanes[lane].admission.clone().acquire_owned().await?;
+            let directory = match directory {
+                Some(permit) => permit,
+                None => self.lanes[lane].admission.clone().acquire_owned().await?,
+            };
             let capacity = self.retirement_capacity.clone().acquire_owned().await?;
             Ok(RetirementPermits {
                 _directory: directory,
@@ -812,6 +816,17 @@ impl SharedContext {
         lane: usize,
         operation: impl FnOnce() -> T + Send + 'static,
     ) -> Result<T, Error> {
+        self.retire_with_directory(kind, lane, None, operation)
+            .await
+    }
+
+    async fn retire_with_directory<T: Send + 'static>(
+        self: &Arc<Self>,
+        kind: RetirementKind,
+        lane: usize,
+        directory: Option<tokio::sync::OwnedSemaphorePermit>,
+        operation: impl FnOnce() -> T + Send + 'static,
+    ) -> Result<T, Error> {
         let trace = RETIRE_TRACE.try_with(Arc::clone).ok();
         if let Some(trace) = &trace {
             trace.retirement_detail(match kind {
@@ -830,7 +845,7 @@ impl SharedContext {
                 since: Instant::now(),
             },
         );
-        let permit = self.acquire_retirement_admission(lane).await?;
+        let permit = self.acquire_retirement_admission(lane, directory).await?;
         drop(waiting);
         let holder = &self.lanes[lane].holder;
         *holder.lock() = Some(RetirementHolder {
@@ -1105,8 +1120,8 @@ impl<Fe> RetirementState<Fe> {
 /// one drain task per store runs it, in order: each cleanup's remove
 /// callbacks, then its unrefs, as [`InsertCleanup`] runs them. Consecutive
 /// unrefs run as one batch of up to `RETIREMENT_RENAME_BATCH`, split by lane
-/// into one admitted operation per lane, the lanes in parallel and each
-/// lane's renames in queue order; a batch never spans a remove callback, and
+/// with available lanes sharing one admitted operation and busy lanes waiting
+/// independently, each lane's renames in queue order; a batch never spans a remove callback, and
 /// the drain starts the next unit only once the whole batch has finished, so
 /// the order is kept.
 ///
@@ -2333,9 +2348,9 @@ impl FileEntry for FileEntryImpl {
     }
 
     /// Renames the files of all of `entries`, one admitted retirement
-    /// operation per retirement lane ([`retirement_lane`]), the lanes in
-    /// parallel and each lane's entries in their order in `entries`. Each
-    /// entry's path lock is taken inside its lane's operation, without
+    /// operation for the available lanes of each store and one per waiting lane.
+    /// Each lane keeps its entries in their order in `entries`.
+    /// An entry's path lock is taken inside its lane's operation, without
     /// waiting, just before its rename, and released as soon as the rename is
     /// recorded: an entry a reader holds is `Busy` and untouched, as in
     /// [`Self::try_unref`], and an operation that never starts locks nothing
@@ -2364,18 +2379,53 @@ impl FileEntry for FileEntryImpl {
                 None => lanes.push((lane, shared_context, vec![index])),
             }
         }
-        let renamed =
-            futures::future::join_all(lanes.into_iter().map(|(lane, shared_context, indices)| {
+        // Combine immediately available directories into one job per store.
+        // Contended directories still wait independently, without holding any other permit.
+        let mut jobs: Vec<RenameJob> = Vec::new();
+        for (lane, context, indices) in lanes {
+            let directory = context.lanes[lane]
+                .admission
+                .clone()
+                .try_acquire_owned()
+                .ok();
+            if let Some(job) = jobs
+                .iter_mut()
+                .find(|job| job.directory.is_some() && Arc::ptr_eq(&job.context, &context))
+                && let Some(permit) = directory
+            {
+                job.extra_directories.push(permit);
+                job.indices.extend(indices);
+                continue;
+            }
+            jobs.push(RenameJob {
+                lane,
+                context,
+                indices,
+                directory,
+                extra_directories: Vec::new(),
+            });
+        }
+        let renamed = futures::future::join_all(jobs.into_iter().map(
+            |RenameJob {
+                 lane,
+                 context,
+                 indices,
+                 directory,
+                 extra_directories,
+             }| {
                 let locks: Vec<_> = indices
                     .iter()
                     .map(|&index| entries[index].encoded_file_path.clone())
                     .collect();
                 async move {
                     let progress = Arc::new(BatchProgress::default());
-                    let renamed = shared_context
-                        .retire_blocking(RetirementKind::Rename, lane, {
+                    let renamed = context
+                        .retire_with_directory(RetirementKind::Rename, lane, directory, {
                             let progress = progress.clone();
-                            move || unref_batch_blocking(&locks, &progress)
+                            move || {
+                                let _directories = extra_directories;
+                                unref_batch_blocking(&locks, &progress)
+                            }
                         })
                         .await;
                     let outcomes = match renamed {
@@ -2396,8 +2446,9 @@ impl FileEntry for FileEntryImpl {
                     };
                     (indices, outcomes)
                 }
-            }))
-            .await;
+            },
+        ))
+        .await;
         retirement_detail("entry_after_rename");
         for (indices, lane_outcomes) in renamed {
             for (index, outcome) in indices.into_iter().zip(lane_outcomes) {
@@ -2795,6 +2846,15 @@ async fn unref_locked(encoded_file_path: async_lock::RwLockWriteGuardArc<Encoded
     }
 }
 
+/// All directories in a job are already admitted, or it waits for its single directory.
+struct RenameJob {
+    lane: usize,
+    context: Arc<SharedContext>,
+    indices: Vec<usize>,
+    directory: Option<tokio::sync::OwnedSemaphorePermit>,
+    extra_directories: Vec<tokio::sync::OwnedSemaphorePermit>,
+}
+
 /// How far a batch's blocking closure ([`unref_batch_blocking`]) got, read
 /// by its caller when the closure did not return (it panicked).
 #[derive(Debug, Default)]
@@ -2806,7 +2866,7 @@ struct BatchProgress {
 }
 
 /// The blocking body of [`FileEntryImpl::try_unref_batch`] for one retirement
-/// lane, run under that lane's admission: for each entry in order, takes its path
+/// job, run under the admissions of all of its lanes: for each entry in order, takes its path
 /// lock without waiting (`Busy` if a reader holds it), and unless it is
 /// already a temp file renames its file and records the new path
 /// ([`rename_and_record`]), releasing the lock before the next entry. Each
@@ -4752,8 +4812,7 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
 
     /// Sets the cap on queued plus reserved bytes that writes wait for (see
     /// [`RetirementQueue::reserve`]). `None` makes reservations
-    /// count only. No configuration sets it: enabling it is a separate
-    /// decision.
+    /// count only, overriding the limit derived from the eviction policy.
     pub fn set_retirement_reservation_cap(&self, cap: Option<u64>) {
         self.retirement.state.lock().cap = cap;
         self.retirement.space_freed.notify_waiters();
@@ -6004,7 +6063,10 @@ mod retirement_admission_tests {
             scope.spawn(|| {
                 let _entered = handle.enter();
                 // A closed runtime drops each new watcher immediately.
-                let pending = ctx.acquire_retirement_admission(0).now_or_never().is_none();
+                let pending = ctx
+                    .acquire_retirement_admission(0, None)
+                    .now_or_never()
+                    .is_none();
                 sent.send(pending).unwrap();
             });
             let first_poll = received.recv_timeout(Duration::from_secs(5));
@@ -6106,9 +6168,9 @@ mod retirement_admission_tests {
     #[nativelink_test]
     async fn unrelated_directories_share_the_store_capacity() -> Result<(), Error> {
         let ctx = Arc::new(SharedContext::new(String::new(), String::new(), 2));
-        let first = ctx.acquire_retirement_admission(1).await?;
-        let _second = ctx.acquire_retirement_admission(2).await?;
-        let third = ctx.acquire_retirement_admission(3);
+        let first = ctx.acquire_retirement_admission(1, None).await?;
+        let _second = ctx.acquire_retirement_admission(2, None).await?;
+        let third = ctx.acquire_retirement_admission(3, None);
         tokio::pin!(third);
         assert!(futures::poll!(&mut third).is_pending());
         drop(first);

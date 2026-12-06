@@ -2057,10 +2057,11 @@ async fn assert_victims_retired(
 #[nativelink_test]
 async fn an_eviction_batch_is_renamed_in_few_retirement_operations() -> Result<(), Error> {
     use core::sync::atomic::{AtomicUsize, Ordering};
-    const N: usize = 2048;
+    // Half the resident files fit in one drain batch, spread among real shard lanes.
+    const N: usize = 256;
     let _serial = SERIAL.lock().await;
     let dirs = dirs();
-    let store = open_one_lane(&dirs, N * SIZE, N * SIZE / 2).await?;
+    let store = open_store(&dirs, N * SIZE, N * SIZE / 2).await?;
     let digests = fill(&store, N - 1).await?;
     let operations = Arc::new(AtomicUsize::new(0));
     store.set_before_retirement_operation_hook_for_test(Some(Arc::new({
@@ -2087,7 +2088,8 @@ async fn an_eviction_batch_is_renamed_in_few_retirement_operations() -> Result<(
     );
     assert_victims_retired(&store, &dirs, &digests, N).await?;
     let operations = operations.load(Ordering::SeqCst);
-    let evicted = N / 2 - 1;
+    let evicted = N - store.get_evicting_map().len_for_test();
+    eprintln!("{evicted} evicted files; {operations} admitted rename operations");
     assert!(
         operations > 0 && operations * 64 <= evicted,
         "{evicted} evictions took {operations} retirement operations"
@@ -2335,9 +2337,36 @@ async fn sustained_writes_bound_live_names_while_retirement_lags() -> Result<(),
     let writers: Vec<_> = (0..WRITERS)
         .map(|writer| {
             let store = store.clone();
+            let incoming = std::path::Path::new(&dirs.temp).join(format!("incoming-{writer}"));
             tokio::spawn(async move {
                 for index in (writer..WRITES).step_by(WRITERS) {
-                    write(&store, index).await?;
+                    let (digest, data) = blob(index);
+                    match writer {
+                        0 => store.update_oneshot(digest, data).await?,
+                        1 => {
+                            tokio::fs::write(&incoming, data).await?;
+                            let file = fs::open_file(&incoming, 0, 0).await?.into_inner();
+                            store
+                                .update_with_whole_file(
+                                    digest,
+                                    incoming.clone().into(),
+                                    file,
+                                    UploadSizeInfo::ExactSize(SIZE as u64),
+                                )
+                                .await?;
+                        }
+                        _ => {
+                            let size = if writer == 2 {
+                                UploadSizeInfo::ExactSize(SIZE as u64)
+                            } else {
+                                UploadSizeInfo::MaxSize(SIZE as u64)
+                            };
+                            let (mut tx, rx) = make_buf_channel_pair();
+                            tx.send(data).await?;
+                            tx.send_eof()?;
+                            store.update(digest, rx, size).await?;
+                        }
+                    }
                 }
                 Ok::<_, Error>(())
             })
