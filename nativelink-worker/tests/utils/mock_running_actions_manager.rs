@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use async_lock::Mutex;
 use nativelink_error::{Error, make_input_err};
@@ -42,6 +43,7 @@ pub(crate) struct MockRunningActionsManager {
     rx_resp: Mutex<mpsc::UnboundedReceiver<RunningActionManagerReturns>>,
     tx_resp: mpsc::UnboundedSender<RunningActionManagerReturns>,
 
+    pub(crate) stall_kill_all: AtomicBool,
     rx_kill_all: Mutex<mpsc::UnboundedReceiver<()>>,
     tx_kill_all: mpsc::UnboundedSender<()>,
 
@@ -69,6 +71,7 @@ impl MockRunningActionsManager {
             tx_call,
             rx_resp: Mutex::new(rx_resp),
             tx_resp,
+            stall_kill_all: AtomicBool::new(false),
             rx_kill_all: Mutex::new(rx_kill_all),
             tx_kill_all,
             rx_kill_operation: Mutex::new(rx_kill_operation),
@@ -206,6 +209,9 @@ impl RunningActionsManager for MockRunningActionsManager {
         self.tx_kill_all
             .send(())
             .expect("Could not send request to mpsc");
+        if self.stall_kill_all.load(Ordering::Acquire) {
+            core::future::pending::<()>().await;
+        }
     }
 
     fn memory_peaks(&self) -> Vec<(String, u64)> {
@@ -238,7 +244,7 @@ enum RunningActionReturns {
 #[derive(Debug)]
 pub(crate) struct MockRunningAction {
     /// What `do_not_cache` answers.
-    do_not_cache: core::sync::atomic::AtomicBool,
+    do_not_cache: AtomicBool,
     rx_call: Mutex<mpsc::UnboundedReceiver<RunningActionCalls>>,
     tx_call: mpsc::UnboundedSender<RunningActionCalls>,
 
@@ -266,14 +272,13 @@ impl MockRunningAction {
             tx_call,
             rx_resp: Mutex::new(rx_resp),
             tx_resp,
-            do_not_cache: core::sync::atomic::AtomicBool::new(do_not_cache),
+            do_not_cache: AtomicBool::new(do_not_cache),
         }
     }
 
     /// Makes the action answer `do_not_cache` with `value`, as an `Action.do_not_cache` one would.
     pub(crate) fn set_do_not_cache(&self, value: bool) {
-        self.do_not_cache
-            .store(value, core::sync::atomic::Ordering::Relaxed);
+        self.do_not_cache.store(value, Ordering::Relaxed);
     }
 
     pub(crate) async fn simple_expect_get_finished_result(
@@ -516,7 +521,6 @@ impl RunningAction for MockRunningAction {
     }
 
     fn do_not_cache(&self) -> bool {
-        self.do_not_cache
-            .load(core::sync::atomic::Ordering::Relaxed)
+        self.do_not_cache.load(Ordering::Relaxed)
     }
 }

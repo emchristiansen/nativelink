@@ -359,13 +359,15 @@ pub(crate) async fn setup_local_worker_with_config(
     );
     let (shutdown_tx_test, _) = broadcast::channel::<ShutdownGuard>(BROADCAST_CAPACITY);
 
+    let shutdown_rx = shutdown_tx_test.subscribe();
     let registration = worker.registration();
     let drop_guard = spawn!("local_worker_spawn", async move {
-        worker.run(shutdown_tx_test.subscribe()).await
+        worker.run(shutdown_rx).await
     });
 
     let (tx_stream, streaming_response) = setup_grpc_stream();
     TestContext {
+        shutdown_tx: shutdown_tx_test,
         client: mock_worker_api_client,
         actions_manager,
 
@@ -393,6 +395,7 @@ pub(crate) async fn setup_local_worker(
 }
 
 pub(crate) struct TestContext {
+    pub shutdown_tx: broadcast::Sender<ShutdownGuard>,
     pub client: MockWorkerApiClient,
     pub actions_manager: Arc<MockRunningActionsManager>,
 
