@@ -517,6 +517,7 @@ impl<'a, T: WorkerApiClientTrait + 'static, U: RunningActionsManager> LocalWorke
         &self,
         update_for_worker_stream: Streaming<UpdateForWorker>,
         shutdown_rx: &mut broadcast::Receiver<ShutdownGuard>,
+        shutdown_guard: &mut Option<ShutdownGuard>,
     ) -> Result<(), Error> {
         // This big block of logic is designed to help simplify upstream components. Upstream
         // components can write standard futures that return a `Result<(), Error>` and this block
@@ -545,7 +546,8 @@ impl<'a, T: WorkerApiClientTrait + 'static, U: RunningActionsManager> LocalWorke
         // A counter of actions that are in-flight, this is similar to actions_in_transit but
         // includes the AC upload and notification to the scheduler.
         let actions_in_flight = Arc::new(AtomicU64::new(0));
-        // Set to true when shutting down, this stops any new StartAction.
+        // A connected worker drains while continuing to service its scheduler stream.
+        let mut drain = futures::future::Fuse::terminated();
         let mut shutting_down = false;
 
         loop {
@@ -566,7 +568,7 @@ impl<'a, T: WorkerApiClientTrait + 'static, U: RunningActionsManager> LocalWorke
                 return Ok(());
             }
             select! {
-                maybe_update = update_for_worker_stream.next() => if !shutting_down || maybe_update.is_some() {
+                maybe_update = update_for_worker_stream.next() => {
                     match maybe_update
                         .err_tip(|| "UpdateForWorker stream closed early")?
                         .err_tip(|| "Got error in UpdateForWorker stream")?
@@ -578,9 +580,9 @@ impl<'a, T: WorkerApiClientTrait + 'static, U: RunningActionsManager> LocalWorke
                                 "Got ConnectionResult in LocalWorker::run which should never happen"
                             ));
                         }
-                        // TODO(palfrey) We should possibly do something with this notification.
                         Update::Disconnect(()) => {
                             self.metrics.disconnects_received.inc();
+                            return Err(make_err!(Code::Unavailable, "Scheduler evicted this worker"));
                         }
                         Update::KeepAlive(()) => {
                             self.metrics.keep_alives_received.inc();
@@ -948,11 +950,15 @@ impl<'a, T: WorkerApiClientTrait + 'static, U: RunningActionsManager> LocalWorke
                     futures.push(fut);
                 },
                 res = futures.next() => res.err_tip(|| "Keep-alive should always pending. Likely unable to send data to scheduler")??,
+                result = drain => {
+                    drop(shutdown_guard.take());
+                    result?;
+                },
                 complete_msg = shutdown_rx.recv().fuse() => {
                     warn!("Worker loop received shutdown signal. Shutting down worker...",);
                     let mut grpc_client = self.grpc_client.clone();
-                    let shutdown_guard = complete_msg.map_err(|e|
-                        Error::from_std_err(Code::Internal, &e).append("Failed to receive shutdown message"))?;
+                    *shutdown_guard = Some(complete_msg.map_err(|e|
+                        Error::from_std_err(Code::Internal, &e).append("Failed to receive shutdown message"))?);
                     let actions_in_flight = actions_in_flight.clone();
                     let actions_notify = actions_notify.clone();
                     let drain_on_shutdown = self.config.drain_on_shutdown;
@@ -996,11 +1002,9 @@ impl<'a, T: WorkerApiClientTrait + 'static, U: RunningActionsManager> LocalWorke
                             // this worker, of which there should be none.
                             going_away_result = send_going_away(&mut grpc_client, false, going_away_deadline).await;
                         }
-                        // Allow shutdown to occur now.
-                        drop(shutdown_guard);
                         going_away_result
                     };
-                    futures.push(shutdown_future.boxed());
+                    drain = shutdown_future.boxed().fuse();
                     shutting_down = true;
                 },
             };
@@ -1728,41 +1732,72 @@ impl<T: WorkerApiClientTrait + 'static, U: RunningActionsManager> LocalWorker<T,
             self.registration.set_registered(true);
 
             // Now listen for connections and run all other services.
-            let run_result = inner.run(update_for_worker_stream, &mut shutdown_rx).await;
+            let mut shutdown_guard = None;
+            let run_result = inner
+                .run(
+                    update_for_worker_stream,
+                    &mut shutdown_rx,
+                    &mut shutdown_guard,
+                )
+                .await;
             self.registration.set_registered(false);
             if let Err(err) = run_result {
-                // Give in-transit actions a chance to settle before we kill
-                // them, so their results still reach the scheduler.
-                const ITERATIONS: usize = 1_000;
+                let cleanup = async {
+                    // Give in-transit actions a chance to settle before we kill
+                    // them, so their results still reach the scheduler.
+                    const ITERATIONS: usize = 1_000;
 
-                let sleep_duration = ACTIONS_IN_TRANSIT_TIMEOUT_S / ITERATIONS as f32;
-                let mut drained = false;
-                for _ in 0..ITERATIONS {
-                    if inner.actions_in_transit.load(Ordering::Acquire) == 0 {
-                        drained = true;
-                        break;
+                    let sleep_duration = ACTIONS_IN_TRANSIT_TIMEOUT_S / ITERATIONS as f32;
+                    let mut drained = false;
+                    for _ in 0..ITERATIONS {
+                        if inner.actions_in_transit.load(Ordering::Acquire) == 0 {
+                            drained = true;
+                            break;
+                        }
+                        (sleep_fn_pin)(Duration::from_secs_f32(sleep_duration)).await;
                     }
-                    (sleep_fn_pin)(Duration::from_secs_f32(sleep_duration)).await;
-                }
-                if !drained {
-                    // Deliberately not fatal. Returning here propagates out of
-                    // the worker's main loop and aborts the process, so a
-                    // scheduler blip that happened to catch an action in
-                    // transit took the whole worker down — and every action it
-                    // held then had to run again elsewhere. At fleet scale that
-                    // is a restart storm. kill_all() below discards these
-                    // actions anyway, so the wait is a courtesy and overrunning
-                    // it costs nothing beyond the actions we were already
-                    // giving up on.
-                    error!(
-                        actions_in_transit = inner.actions_in_transit.load(Ordering::Acquire),
-                        "Actions in transit did not reach zero before we disconnected from the scheduler"
-                    );
-                }
+                    if !drained {
+                        // Deliberately not fatal. Returning here propagates out of
+                        // the worker's main loop and aborts the process, so a
+                        // scheduler blip that happened to catch an action in
+                        // transit took the whole worker down — and every action it
+                        // held then had to run again elsewhere. At fleet scale that
+                        // is a restart storm. kill_all() below discards these
+                        // actions anyway, so the wait is a courtesy and overrunning
+                        // it costs nothing beyond the actions we were already
+                        // giving up on.
+                        error!(
+                            actions_in_transit = inner.actions_in_transit.load(Ordering::Acquire),
+                            "Actions in transit did not reach zero before we disconnected from the scheduler"
+                        );
+                    }
 
-                // Kill off any existing actions because if we re-connect, we'll
-                // get some more and it might resource lock us.
-                self.running_actions_manager.kill_all().await;
+                    // Kill off any existing actions because if we re-connect, we'll
+                    // get some more and it might resource lock us.
+                    self.running_actions_manager.kill_all().await;
+                };
+                tokio::pin!(cleanup);
+                // The shutdown broadcast and the scheduler's eviction travel independently.
+                // Give cancelled actions time to reap their children in either arrival order.
+                let shutdown = async {
+                    match shutdown_guard.take() {
+                        Some(guard) => Ok(guard),
+                        None => shutdown_rx.recv().await,
+                    }
+                };
+                tokio::select! {
+                    biased;
+                    message = shutdown => {
+                        let _guard = message.map_err(|e|
+                            Error::from_std_err(Code::Internal, &e).append("Failed to receive shutdown message"))?;
+                        const EVICTED_WORKER_CLEANUP: Duration = Duration::from_secs(3);
+                        if time::timeout(EVICTED_WORKER_CLEANUP, cleanup).await.is_err() {
+                            warn!("Evicted worker cleanup still pending at shutdown deadline");
+                        }
+                        return Ok(());
+                    }
+                    () = &mut cleanup => {}
+                }
 
                 if self.config.single_use && inner.accepted_action.load(Ordering::Acquire) {
                     return Err(
@@ -1771,7 +1806,7 @@ impl<T: WorkerApiClientTrait + 'static, U: RunningActionsManager> LocalWorker<T,
                 }
                 error!(?err, "Worker disconnected from scheduler, reconnecting");
                 disconnect_error = Some(err);
-            } else if self.config.single_use {
+            } else if shutdown_guard.is_some() || self.config.single_use {
                 return Ok(());
             }
         }

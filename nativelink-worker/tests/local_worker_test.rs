@@ -2076,6 +2076,9 @@ async fn scheduler_eviction_ends_shutdown_with_an_action_in_flight() -> Result<(
         ..Default::default()
     })
     .await;
+    ctx.client
+        .keep_alives_succeed
+        .store(true, Ordering::Release);
     let stream = ctx.maybe_streaming_response.take().unwrap();
     ctx.client.expect_connect_worker(Ok(stream)).await;
     send_update(
@@ -2105,6 +2108,7 @@ async fn scheduler_eviction_ends_shutdown_with_an_action_in_flight() -> Result<(
     })
     .await
     .expect("worker did not begin draining");
+    assert!(futures::poll!(Box::pin(guard.wait_for(Priority::P0))).is_pending());
 
     send_update(
         &ctx,
