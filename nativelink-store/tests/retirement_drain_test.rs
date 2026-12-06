@@ -2057,10 +2057,11 @@ async fn assert_victims_retired(
 #[nativelink_test]
 async fn an_eviction_batch_is_renamed_in_few_retirement_operations() -> Result<(), Error> {
     use core::sync::atomic::{AtomicUsize, Ordering};
-    const N: usize = 2048;
+    // Half the resident files fit in one drain batch, spread among real shard lanes.
+    const N: usize = 256;
     let _serial = SERIAL.lock().await;
     let dirs = dirs();
-    let store = open_one_lane(&dirs, N * SIZE, N * SIZE / 2).await?;
+    let store = open_store(&dirs, N * SIZE, N * SIZE / 2).await?;
     let digests = fill(&store, N - 1).await?;
     let operations = Arc::new(AtomicUsize::new(0));
     store.set_before_retirement_operation_hook_for_test(Some(Arc::new({
@@ -2087,7 +2088,8 @@ async fn an_eviction_batch_is_renamed_in_few_retirement_operations() -> Result<(
     );
     assert_victims_retired(&store, &dirs, &digests, N).await?;
     let operations = operations.load(Ordering::SeqCst);
-    let evicted = N / 2 - 1;
+    let evicted = N - store.get_evicting_map().len_for_test();
+    eprintln!("{evicted} evicted files; {operations} admitted rename operations");
     assert!(
         operations > 0 && operations * 64 <= evicted,
         "{evicted} evictions took {operations} retirement operations"
@@ -2317,6 +2319,140 @@ async fn a_kept_variant_is_deleted_when_its_digest_is_later_evicted() -> Result<
     assert!(
         std::fs::metadata(&variant_path).is_err(),
         "the evicted digest's variant was deleted"
+    );
+    Ok(())
+}
+
+/// Measure live files while writers outrun retirement, before allowing the drain to catch up.
+#[nativelink_test]
+#[ignore = "Bounding live files with stalled retirement requires byte reservations (part b)."]
+async fn sustained_writes_bound_live_names_while_retirement_lags() -> Result<(), Error> {
+    const LIMIT: usize = 64;
+    const EVICT: usize = 16;
+    const WRITERS: usize = 4;
+    const WRITES: usize = 256;
+    let _serial = SERIAL.lock().await;
+    let dirs = dirs();
+    let store = open_store(&dirs, LIMIT * SIZE, EVICT * SIZE).await?;
+    let admission = store.hold_retirement_admission_for_test().await;
+    let writers: Vec<_> = (0..WRITERS)
+        .map(|writer| {
+            let store = store.clone();
+            let incoming = std::path::Path::new(&dirs.temp).join(format!("incoming-{writer}"));
+            tokio::spawn(async move {
+                for index in (writer..WRITES).step_by(WRITERS) {
+                    let (digest, data) = blob(index);
+                    match writer {
+                        0 => store.update_oneshot(digest, data).await?,
+                        1 => {
+                            tokio::fs::write(&incoming, data).await?;
+                            let file = fs::open_file(&incoming, 0, 0).await?.into_inner();
+                            store
+                                .update_with_whole_file(
+                                    digest,
+                                    incoming.clone().into(),
+                                    file,
+                                    UploadSizeInfo::ExactSize(SIZE as u64),
+                                )
+                                .await?;
+                        }
+                        _ => {
+                            let size = if writer == 2 {
+                                UploadSizeInfo::ExactSize(SIZE as u64)
+                            } else {
+                                UploadSizeInfo::MaxSize(SIZE as u64)
+                            };
+                            let (mut tx, rx) = make_buf_channel_pair();
+                            tx.send(data).await?;
+                            tx.send_eof()?;
+                            store.update(digest, rx, size).await?;
+                        }
+                    }
+                }
+                Ok::<_, Error>(())
+            })
+        })
+        .collect();
+
+    // Sample the disk at a stable cut: all writers either finished or await space.
+    eventually("writers finish or wait for retirement space", || {
+        writers.iter().filter(|writer| writer.is_finished()).count()
+            + usize::try_from(store.retirement_accounting().waiting_reservations).unwrap()
+            == WRITERS
+    })
+    .await;
+    let mut live_bytes = 0;
+    for byte in 0..=u8::MAX {
+        let shard = format!("{}/{DIGEST_FOLDER_V2}/{byte:02x}", dirs.content);
+        let mut files = tokio::fs::read_dir(shard).await?;
+        while let Some(file) = files.next_entry().await? {
+            if !file
+                .file_name()
+                .as_encoded_bytes()
+                .starts_with(SHARD_TEMP_PREFIX.as_bytes())
+            {
+                live_bytes += file.metadata().await?.len();
+            }
+        }
+    }
+    drop(admission);
+    for writer in writers {
+        timeout(WAIT, writer)
+            .await
+            .expect("writer resumed")
+            .expect("writer joined")?;
+    }
+    settle(&store).await;
+    // Allow one eviction window of live backlog plus the writes already in flight.
+    let bound = ((LIMIT + EVICT + WRITERS) * SIZE) as u64;
+    eprintln!("live bytes at stalled retirement: {live_bytes}; allowed: {bound}; writes: {WRITES}");
+    assert!(
+        live_bytes <= bound,
+        "{live_bytes} live bytes exceeded {bound}"
+    );
+    Ok(())
+}
+
+/// Sample live names during repeated eviction windows with the drain running.
+#[nativelink_test]
+async fn live_names_remain_bounded_under_continuous_writes() -> Result<(), Error> {
+    const LIMIT: usize = 512;
+    const WINDOW: usize = 64;
+    let _serial = SERIAL.lock().await;
+    let dirs = dirs();
+    let store = open_store(&dirs, LIMIT * SIZE, WINDOW * SIZE).await?;
+    let writer = tokio::spawn(async move {
+        for index in 0..LIMIT * 8 {
+            write(&store, index).await?;
+        }
+        Ok::<_, Error>(store)
+    });
+    let mut peak = 0;
+    loop {
+        let mut bytes = 0;
+        for shard in 0..=u8::MAX {
+            let path = format!("{}/{DIGEST_FOLDER_V2}/{shard:02x}", dirs.content);
+            let mut entries = tokio::fs::read_dir(path).await?;
+            while let Some(entry) = entries.next_entry().await? {
+                if !entry
+                    .file_name()
+                    .as_encoded_bytes()
+                    .starts_with(SHARD_TEMP_PREFIX.as_bytes())
+                {
+                    bytes += SIZE;
+                }
+            }
+        }
+        peak = peak.max(bytes);
+        if writer.is_finished() {
+            break;
+        }
+    }
+    let store = writer.await.expect("writer joined")?;
+    settle(&store).await;
+    assert!(
+        peak > 0 && peak <= (LIMIT + WINDOW) * SIZE,
+        "peak live bytes: {peak}"
     );
     Ok(())
 }
