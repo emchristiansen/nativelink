@@ -1051,7 +1051,7 @@ struct RetirementState<Fe> {
     reserved_bytes: u64,
     /// Largest `queued_bytes + reserved_bytes` seen right after a change.
     peak_bytes: u64,
-    /// `None` (the default): reservations are only counted, never waited
+    /// `None` (no byte eviction policy): reservations are only counted, never waited
     /// for. `Some(cap)`: see [`RetirementQueue::reserve`].
     cap: Option<u64>,
     /// Unrefs handed to detached tasks that have not finished.
@@ -1195,7 +1195,7 @@ const RETIREMENT_REPORT_EVERY: Duration = Duration::from_secs(10);
 const RETIREMENT_RENAME_BATCH: usize = 256;
 
 impl<Fe: FileEntry> RetirementQueue<Fe> {
-    fn new(content_path: String, lanes: RetirementLanes) -> Self {
+    fn new(content_path: String, lanes: RetirementLanes, cap: Option<u64>) -> Self {
         Self {
             content_path,
             lanes,
@@ -1208,7 +1208,7 @@ impl<Fe: FileEntry> RetirementQueue<Fe> {
                 queued_bytes: 0,
                 reserved_bytes: 0,
                 peak_bytes: 0,
-                cap: None,
+                cap,
                 detached_in_flight: 0,
                 detached_total: 0,
                 detached_started_total: 0,
@@ -2878,7 +2878,9 @@ fn retirement_lane(encoded_file_path: &EncodedFilePath) -> usize {
         (StoreKey::Digest(digest), Version::V2Sharded) => Path::new(&context.content_path)
             .join(DIGEST_FOLDER_V2)
             .join(digest_shard(digest)),
-        (StoreKey::Str(_), Version::V2Sharded) => Path::new(&context.content_path).join(STR_FOLDER_V2),
+        (StoreKey::Str(_), Version::V2Sharded) => {
+            Path::new(&context.content_path).join(STR_FOLDER_V2)
+        }
         _ => Path::new(&context.temp_path).join(DIGEST_FOLDER_V2),
     };
     context.lane_of(directory.as_os_str())
@@ -4571,9 +4573,23 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
             })
             .ok();
 
+        // Give an eviction window room to retire while the next window is written.
+        // With no low watermark the only configured window is the full store.
+        let cap = (eviction_policy.max_bytes != 0).then(|| {
+            let window = if eviction_policy.evict_bytes == 0 {
+                eviction_policy.max_bytes
+            } else {
+                eviction_policy
+                    .evict_bytes
+                    .saturating_mul(2)
+                    .min(eviction_policy.max_bytes)
+            };
+            window as u64
+        });
         let retirement = Arc::new(RetirementQueue::new(
             shared_context.content_path.clone(),
             shared_context.lanes.clone(),
+            cap,
         ));
         let atime_writer = AtimeWriter::start();
         Ok(Arc::new_cyclic(|weak_self| Self {
@@ -4735,7 +4751,7 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
     }
 
     /// Sets the cap on queued plus reserved bytes that writes wait for (see
-    /// [`RetirementQueue::reserve`]). `None`, the default, makes reservations
+    /// [`RetirementQueue::reserve`]). `None` makes reservations
     /// count only. No configuration sets it: enabling it is a separate
     /// decision.
     pub fn set_retirement_reservation_cap(&self, cap: Option<u64>) {
@@ -5130,7 +5146,7 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
         final_key: StoreKey<'static>,
         mut reader: DropCloserReadHalf,
         upload_size: UploadSizeInfo,
-        reservation: Option<SpaceReservation<Fe>>,
+        reservation: SpaceReservation<Fe>,
         trace: &Arc<WriteTrace>,
     ) -> Result<u64, Error> {
         trace.enter(WritePhase::Write);
@@ -5182,7 +5198,7 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
         mut temp_file: FileSlot,
         data_size: u64,
         final_key: StoreKey<'static>,
-        reservation: Option<SpaceReservation<Fe>>,
+        reservation: SpaceReservation<Fe>,
         trace: &Arc<WriteTrace>,
     ) -> Result<(), Error> {
         let store = self
@@ -5273,8 +5289,6 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
             }
             .await;
             drop(permit);
-            // Published (now counted by the map) or failed.
-            drop(reservation);
             let published = match published {
                 Ok(published) => published,
                 Err(err) => {
@@ -5293,6 +5307,8 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
             // records how many units it handed to the store's drain.
             trace.enter(WritePhase::Retire);
             let queued = published.defer(&store.retirement);
+            // Charge the victims before releasing the incoming write’s reservation.
+            drop(reservation);
             trace.retirement_stage("queued", queued);
             trace.end(outcome.to_owned());
             Ok(())
@@ -5301,7 +5317,12 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
         .err_tip(|| "Failed to join finalize task in filesystem store")?
     }
 
-    async fn emplace_file(&self, key: StoreKey<'static>, entry: Arc<Fe>) -> Result<(), Error> {
+    async fn emplace_file(
+        &self,
+        key: StoreKey<'static>,
+        entry: Arc<Fe>,
+        reservation: SpaceReservation<Fe>,
+    ) -> Result<(), Error> {
         let evicting_map = self.evicting_map.clone();
         let retirement = self.retirement.clone();
         let rename_fn = self.rename_fn;
@@ -5348,6 +5369,7 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
             publish_file(&evicting_map, rename_fn, key, entry)
                 .await?
                 .defer(&retirement);
+            drop(reservation);
             Ok(())
         })
         .await
@@ -5488,12 +5510,9 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
         reader.peek().await?;
 
         // Reserve before the temp file takes an open-file permit (see
-        // `RetirementQueue::reserve`). A write of unknown size reserves
-        // nothing: its size is known only once it has been written.
-        let reservation = match upload_size {
-            UploadSizeInfo::ExactSize(size) => Some(self.retirement.reserve(size).await),
-            UploadSizeInfo::MaxSize(_) => None,
-        };
+        // `RetirementQueue::reserve`).
+        let (UploadSizeInfo::ExactSize(size) | UploadSizeInfo::MaxSize(size)) = upload_size;
+        let reservation = self.retirement.reserve(size).await;
 
         trace.enter(WritePhase::CreateTemp);
         let (entry, temp_file, temp_full_path) = self.make_temp_file(temp_key).await?;
@@ -5544,7 +5563,7 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
             temp_file,
             data.len() as u64,
             key.into_owned(),
-            Some(reservation),
+            reservation,
             trace,
         )
         .await
@@ -5718,7 +5737,8 @@ impl<Fe: FileEntry> StoreDriver for FilesystemStore<Fe> {
             file.advise_dontneed();
         }
         drop(file);
-        self.emplace_file(key.into_owned(), Arc::new(entry))
+        let reservation = self.retirement.reserve(file_size).await;
+        self.emplace_file(key.into_owned(), Arc::new(entry), reservation)
             .await
             .err_tip(|| "Could not move file into store in upload_file_to_store, maybe dest is on different volume?")?;
         return Ok((file_size, None));
