@@ -6680,3 +6680,67 @@ async fn write_recreates_a_missing_shard() -> Result<(), Error> {
     );
     Ok(())
 }
+
+/// Writing a digest that is already stored, again and again, leaves exactly
+/// one file for it once retirement has settled: every displaced or superseded
+/// generation is retired, whether the writes overlap or follow one another.
+#[nativelink_test(flavor = "multi_thread", worker_threads = 4)]
+async fn rewriting_a_stored_digest_leaves_one_file() -> Result<(), Error> {
+    const ROUNDS: usize = 4;
+    const WRITERS: usize = 16;
+    let content_path = make_temp_path("content_path");
+    let store = FilesystemStore::<FileEntryImpl>::new(&FilesystemSpec {
+        content_path: content_path.clone(),
+        temp_path: make_temp_path("temp_path"),
+        ..Default::default()
+    })
+    .await?;
+    let digest = digest_in_shard(0x40, VALUE1);
+    let shard = digest_content_dir(&content_path, &digest);
+    let prefix = format!("{digest}-");
+    let retired = Arc::new(AtomicU64::new(0));
+    store.set_after_retire_rename_hook_for_test(Some(Arc::new({
+        let retired = retired.clone();
+        move || {
+            retired.fetch_add(1, Ordering::Relaxed);
+        }
+    })));
+    for _ in 0..ROUNDS {
+        let barrier = Arc::new(Barrier::new(WRITERS));
+        let writers: Vec<_> = (0..WRITERS)
+            .map(|_| {
+                let (store, barrier) = (store.clone(), barrier.clone());
+                spawn!("rewrite_stored_digest", async move {
+                    barrier.wait().await;
+                    store.update_oneshot(digest, VALUE1.into()).await
+                })
+            })
+            .collect();
+        for writer in writers {
+            writer.await.unwrap()?;
+        }
+        // One more write of the stored digest, after the others finished.
+        store.update_oneshot(digest, VALUE1.into()).await?;
+    }
+    store.retirement_settled_for_test().await;
+    wait_for_empty_temp_dir(&content_path).await?;
+    let files: Vec<String> = list_file_names(&shard)
+        .await?
+        .into_iter()
+        .filter(|name| name.starts_with(&prefix))
+        .collect();
+    assert!(
+        retired.load(Ordering::Relaxed) > 0,
+        "the overlapping writes must have published more than one generation"
+    );
+    assert_eq!(
+        files.len(),
+        1,
+        "exactly one generation of a rewritten digest must stay on disk, found {files:?}"
+    );
+    assert_eq!(
+        store.get_part_unchunked(digest, 0, None).await?,
+        VALUE1.as_bytes()
+    );
+    Ok(())
+}
