@@ -27,7 +27,6 @@ use nativelink_util::common::fs::set_open_file_limit;
 use nativelink_util::digest_hasher::{DigestHasherFunc, set_default_digest_hasher_func};
 use nativelink_util::fs;
 #[cfg(any(target_family = "unix", windows))]
-use nativelink_util::shutdown_guard::Priority;
 use nativelink_util::shutdown_guard::ShutdownGuard;
 use nativelink_util::store_trait::{
     DEFAULT_DIGEST_SIZE_HEALTH_CHECK_CFG, set_default_digest_size_health_check,
@@ -76,7 +75,7 @@ async fn inner_main(
     shutdown_tx: broadcast::Sender<ShutdownGuard>,
     scheduler_shutdown_tx: Sender<()>,
 ) -> Result<(), Error> {
-    let server = nativelink::build_server(cfg, shutdown_tx, scheduler_shutdown_tx).await?;
+    let server = nativelink::build_server(cfg, shutdown_tx.clone(), scheduler_shutdown_tx).await?;
 
     let result = select! {
         result = try_join_all(server.root_futures) => result.map(|_| ()),
@@ -159,24 +158,10 @@ fn main() -> Result<(), Box<dyn core::error::Error>> {
     ))?;
     set_default_digest_size_health_check(global_cfg.default_digest_size_health_check)?;
 
-    // Initiates the shutdown process by broadcasting the shutdown signal via the `oneshot::Sender` to all listeners.
-    // Each listener will perform its cleanup and then drop its `oneshot::Sender`, signaling completion.
-    // Once all `oneshot::Sender` instances are dropped, the worker knows it can safely terminate.
+    // Keep the shutdown channel open while the server is running.
     let (shutdown_tx, _) = broadcast::channel::<ShutdownGuard>(BROADCAST_CAPACITY);
-    #[cfg(any(target_family = "unix", windows))]
-    let shutdown_tx_clone = shutdown_tx.clone();
-    #[cfg(any(target_family = "unix", windows))]
-    let mut shutdown_guard = ShutdownGuard::default();
+    let (scheduler_shutdown_tx, _scheduler_shutdown_rx) = oneshot::channel();
 
-    let (scheduler_shutdown_tx, scheduler_shutdown_rx) = oneshot::channel();
-
-    // Not used on platforms without a signal handler
-    #[cfg(not(any(target_family = "unix", windows)))]
-    drop(scheduler_shutdown_rx);
-
-    // SIGINT takes the SIGTERM path: a worker stopped from a terminal
-    // drains like one stopped by its supervisor. A second SIGINT during
-    // the drain exits at once, for the operator who meant it.
     #[cfg(target_family = "unix")]
     #[expect(clippy::disallowed_methods, reason = "signal handler on main runtime")]
     runtime.spawn(async move {
@@ -184,25 +169,12 @@ fn main() -> Result<(), Box<dyn core::error::Error>> {
         let mut sigint = signal(SignalKind::interrupt()).expect("Failed to listen to SIGINT");
         let exit_code = tokio::select! {
             _ = sigterm.recv() => { warn!("Process terminated via SIGTERM"); 143 }
-            _ = sigint.recv() => { warn!("Process terminated via SIGINT, draining; send it again to exit at once"); 130 }
+            _ = sigint.recv() => { warn!("Process terminated via SIGINT"); 130 }
         };
-        tokio::spawn(async move {
-            sigint.recv().await;
-            eprintln!("User terminated process via second SIGINT");
-            std::process::exit(130);
-        });
-        drop(shutdown_tx_clone.send(shutdown_guard.clone()));
-        scheduler_shutdown_rx
-            .await
-            .expect("Failed to receive scheduler shutdown");
-        let () = shutdown_guard.wait_for(Priority::P0).await;
-        warn!("Successfully shut down nativelink.");
         std::process::exit(exit_code);
     });
 
-    // Keep shutdown_tx alive on Windows and drain cleanly on console/supervisor
-    // termination signals. CTRL_LOGOFF is deliberately omitted because Windows
-    // delivers it to services whenever any interactive user logs off.
+    // Windows delivers CTRL_LOGOFF to services whenever an interactive user logs off.
     #[cfg(windows)]
     #[expect(clippy::disallowed_methods, reason = "signal handler on main runtime")]
     runtime.spawn(async move {
@@ -213,22 +185,11 @@ fn main() -> Result<(), Box<dyn core::error::Error>> {
         let mut sig_ctrl_close = ctrl_close().expect("Failed to listen to CTRL_CLOSE");
         let mut sig_ctrl_shutdown = ctrl_shutdown().expect("Failed to listen to CTRL_SHUTDOWN");
         let exit_code = tokio::select! {
-            _ = sig_ctrl_c.recv() => { warn!("Process terminated via CTRL_C, draining; send it again to exit at once"); 130 }
+            _ = sig_ctrl_c.recv() => { warn!("Process terminated via CTRL_C"); 130 }
             _ = sig_ctrl_break.recv() => { warn!("Process terminated via CTRL_BREAK"); 143 }
             _ = sig_ctrl_close.recv() => { warn!("Process terminated via CTRL_CLOSE"); 143 }
             _ = sig_ctrl_shutdown.recv() => { warn!("Process terminated via CTRL_SHUTDOWN"); 143 }
         };
-        tokio::spawn(async move {
-            sig_ctrl_c.recv().await;
-            eprintln!("User terminated process via second CTRL_C");
-            std::process::exit(130);
-        });
-        drop(shutdown_tx_clone.send(shutdown_guard.clone()));
-        scheduler_shutdown_rx
-            .await
-            .expect("Failed to receive scheduler shutdown");
-        let () = shutdown_guard.wait_for(Priority::P0).await;
-        warn!("Successfully shut down nativelink.");
         std::process::exit(exit_code);
     });
 
