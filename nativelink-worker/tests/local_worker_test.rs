@@ -2067,6 +2067,62 @@ async fn a_worker_at_capacity_declines_the_next_dispatch() -> Result<(), Error> 
     Ok(())
 }
 
+#[nativelink_test]
+async fn scheduler_eviction_ends_shutdown_with_an_action_in_flight() -> Result<(), Error> {
+    use nativelink_util::shutdown_guard::{Priority, ShutdownGuard};
+
+    let mut ctx = setup_local_worker_with_config(LocalWorkerConfig {
+        drain_on_shutdown: true,
+        ..Default::default()
+    })
+    .await;
+    let stream = ctx.maybe_streaming_response.take().unwrap();
+    ctx.client.expect_connect_worker(Ok(stream)).await;
+    send_update(
+        &ctx,
+        &UpdateForWorker {
+            update: Some(Update::ConnectionResult(ConnectionResult {
+                worker_id: "foobar".into(),
+                dispatch_ack: true,
+                ..Default::default()
+            })),
+        },
+    )
+    .await?;
+    send_update(&ctx, &start_reserving("stuck", 0)).await?;
+    ctx.client.expect_execute_accepted(Ok(())).await;
+    let action = Arc::new(MockRunningAction::new());
+    ctx.actions_manager
+        .expect_create_and_add_action(Ok(action))
+        .await;
+
+    let mut guard = ShutdownGuard::default();
+    ctx.shutdown_tx.send(guard.clone()).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while ctx.client.going_away_count.load(Ordering::Relaxed) == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("worker did not begin draining");
+
+    send_update(
+        &ctx,
+        &UpdateForWorker {
+            update: Some(Update::Disconnect(())),
+        },
+    )
+    .await?;
+    drop(ctx.maybe_tx_stream.take());
+    tokio::time::timeout(Duration::from_secs(5), async {
+        ctx.actions_manager.expect_kill_all().await;
+        guard.wait_for(Priority::P0).await;
+    })
+    .await
+    .expect("evicted worker kept draining an unpublishable action");
+    Ok(())
+}
+
 /// An action still fetching its inputs does not hold an execution slot.
 /// With `max_inflight_tasks` 1, one action stuck in its input fetch (its
 /// `prepare_action`, which reads the inputs from the CAS, never returns)
