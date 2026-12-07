@@ -1200,12 +1200,9 @@ mod tests {
             .map(DigestInfo::size_bytes)
             .sum::<u64>();
 
-        // With one-byte blocks the fast store holds exactly the blob sizes.
-        // The earlier and executable entries fit beside the protos; the
-        // newcomer's insertion evicts the earlier entry and then the
-        // executable one, in that order, in one removal. Populating either
-        // the executable or the inline input later evicts the newcomer.
-        let max_bytes = proto_bytes + (EARLIER.len() + EXECUTABLE.len() + 1) as u64;
+        // The store charges both the executable blob and its variant.
+        // Leave one byte below the eviction threshold until the newcomer displaces both entries.
+        let max_bytes = proto_bytes + (EARLIER.len() + 2 * EXECUTABLE.len() + 1) as u64;
         let fast_config = FilesystemSpec {
             content_path: make_temp_path("content_path"),
             temp_path: make_temp_path("temp_path"),
@@ -1217,7 +1214,7 @@ mod tests {
             ..Default::default()
         };
         let fast_store: Arc<FilesystemStore> = FilesystemStore::new(&fast_config).await?;
-        let slow_store = MemoryStore::new(&MemorySpec::default());
+        let slow_store = MeteredSlowStore::new();
         let cas_store = FastSlowStore::new(
             &FastSlowSpec {
                 fast: StoreSpec::Filesystem(fast_config),
@@ -1246,13 +1243,6 @@ mod tests {
                 signal: Some(executable_cleanup_done.clone()),
                 wait: None,
             },
-            // Whoever evicts the newcomer lets the old cleanup run and waits
-            // until it has finished with the executable's variant.
-            OnRemoval {
-                key: newcomer,
-                signal: Some(earlier_cleanup_release.clone()),
-                wait: Some(executable_cleanup_done.clone()),
-            },
         ] {
             fast_store
                 .clone()
@@ -1272,6 +1262,7 @@ mod tests {
             .update_oneshot(executable, EXECUTABLE.into())
             .await?;
         slow_store
+            .inner
             .as_ref()
             .update_oneshot(inline, INLINE.into())
             .await?;
@@ -1279,21 +1270,22 @@ mod tests {
             .get_executable_hardlink_source(&executable)
             .await?;
 
-        let eviction = tokio::spawn({
-            let fast_store = fast_store.clone();
-            async move {
-                fast_store
-                    .as_ref()
-                    .update_oneshot(newcomer, NEWCOMER.into())
-                    .await
-            }
-        });
+        let executable_key = StoreKey::Digest(executable);
+        assert!(fast_store.get_evicting_map().is_resident(&executable_key));
+        assert!(
+            fast_store
+                .get_evicting_map()
+                .is_resident(&StoreKey::Digest(earlier))
+        );
+        fast_store
+            .as_ref()
+            .update_oneshot(newcomer, NEWCOMER.into())
+            .await?;
         drop(
             tokio::time::timeout(Duration::from_mins(1), earlier_cleanup_entered.acquire())
                 .await
                 .expect("the eviction never reached the earlier entry's cleanup"),
         );
-        let executable_key = StoreKey::Digest(executable);
         assert!(!fast_store.get_evicting_map().is_resident(&executable_key));
         assert_eq!(
             fast_store.executable_variant_lease_claims_for_test(&executable),
@@ -1343,22 +1335,32 @@ mod tests {
                 },
             )
             .await?;
-        let prepared = action.clone().prepare_action().await;
-        // The newcomer's eviction, which waits for the old cleanup to finish,
-        // happened while the worker populated an input, so before it made
-        // the hardlinks.
+        // Pause the inline read after executable resolution and before the hardlink batch.
+        let (entered, paused) = oneshot::channel();
+        let (resume, released) = oneshot::channel();
+        *slow_store.pause_read.lock().unwrap() = Some((inline, entered, released));
+        let prepare = action.clone().prepare_action();
+        tokio::pin!(prepare);
+        tokio::select! {
+            result = &mut prepare => panic!("preparation ended before the inline read: {:?}", result.err()),
+            result = tokio::time::timeout(Duration::from_mins(1), paused) => result??,
+        }
+        assert!(fast_store.get_evicting_map().is_resident(&executable_key));
+        assert!(!Path::new(action.get_work_directory()).join("tool").exists());
+        earlier_cleanup_release.add_permits(1);
+        drop(
+            tokio::time::timeout(Duration::from_mins(1), executable_cleanup_done.acquire())
+                .await??,
+        );
+        assert!(Path::new(&variant).exists());
+        resume.send(()).unwrap();
+        let prepared = prepare.await?;
         assert!(
             !fast_store
                 .get_evicting_map()
                 .is_resident(&StoreKey::Digest(newcomer)),
-            "the old cleanup must have run during preparation"
+            "preparation must evict the newcomer"
         );
-        let prepared = prepared.map_err(|err| {
-            format!("preparing the action failed after the old variant cleanup ran: {err:?}")
-        })?;
-        tokio::time::timeout(Duration::from_mins(1), eviction)
-            .await
-            .expect("the eviction did not finish")??;
 
         let tool = format!("{}/tool", prepared.get_work_directory());
         assert_eq!(std::fs::read(&tool)?, EXECUTABLE);
