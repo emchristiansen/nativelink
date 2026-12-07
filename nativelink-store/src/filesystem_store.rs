@@ -4285,6 +4285,18 @@ impl<Fe: FileEntry> RemoveItemCallback for ExecutableVariantRemover<Fe> {
     }
 }
 
+/// Keeps the named blobs resident while their resolved filesystem paths are in use.
+struct DigestPins<'a, Fe: FileEntry> {
+    store: &'a FilesystemStore<Fe>,
+    digests: &'a [DigestInfo],
+}
+
+impl<Fe: FileEntry> Drop for DigestPins<'_, Fe> {
+    fn drop(&mut self) {
+        self.store.release_resident_digests(self.digests);
+    }
+}
+
 #[derive(Debug, MetricsComponent)]
 pub struct FilesystemStore<Fe: FileEntry = FileEntryImpl> {
     #[metric]
@@ -4671,11 +4683,27 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
         self.evicting_map.lease_key(StoreKeyBorrow::from(key));
     }
 
+    /// Pin before resolution so a miss is protected as soon as it is populated.
+    #[must_use = "hold the pins until the resolved paths have been used"]
+    pub fn pin_digests<'a>(&'a self, digests: &'a [DigestInfo]) -> impl Drop + 'a {
+        for digest in digests {
+            self.lease_digest(digest);
+        }
+        DigestPins {
+            store: self,
+            digests,
+        }
+    }
+
     /// Release a batch of action-input leases and trim retained entries once.
     ///
     /// The entries the release evicts are retired by the store's
     /// [`RetirementQueue`]; this does not wait for them.
     pub async fn release_digests(&self, digests: &[DigestInfo]) {
+        self.release_resident_digests(digests);
+    }
+
+    fn release_resident_digests(&self, digests: &[DigestInfo]) {
         let cleanup = self
             .evicting_map
             .release_keys_deferring_cleanup(digests.iter().map(|digest| StoreKey::Digest(*digest)));

@@ -282,6 +282,10 @@ it means any publicly-trusted certificate for that hostname is accepted.
 
 ## The sandbox is not a security boundary [#the-sandbox-is-not-a-security-boundary]
 
+Ordinary staged hardlinks share their source inode with the worker cache.
+Inputs that need a custom mode or timestamp get a private copy before the worker applies those attributes.
+<SourceLink file="nativelink-worker/src/running_actions_manager.rs" symbol="materialize_inline_nodes" />
+
 For isolation from state left by an earlier action, development builds offer
 the opt-in [`single_use` lifecycle](/reference/nativelink-config/main#localworkerconfig).
 It requires a launcher that replaces the container and its writable volumes

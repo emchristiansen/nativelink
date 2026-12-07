@@ -1431,6 +1431,8 @@ fn download_to_directory_with_mounts<'a>(
         // whole tree used there, rate-limited and in the background.
         cas_store.touch_slow_store(files.iter().map(|file| StoreKey::Digest(file.digest)));
 
+        let digests: Vec<_> = files.iter().map(|file| file.digest).collect();
+        let _pins = filesystem_store.get_ref().pin_digests(&digests);
         let (exec_files, plain_files): (Vec<_>, Vec<_>) =
             files.into_iter().partition(|file| file.executable);
         let mut links =
@@ -1461,13 +1463,8 @@ struct PendingLink {
     /// executable variant, which is a private file outside the entry map and so
     /// has no entry to hold.
     ///
-    /// A held entry pins the inode but does not stop an eviction from renaming
-    /// the blob, and a variant is deleted outright by the eviction callback, so
-    /// a link in the batch can still find its source gone; [`relink_evicted_input`]
-    /// then fetches the blob back and links it at once. An operator who sees
-    /// those repairs often is running the store at its ceiling and should enable
-    /// `experimental_active_input_leases`, since a leased digest is not evicted,
-    /// or raise the store's `max_bytes`.
+    /// The batch separately leases each digest so LRU eviction cannot rename its source.
+    /// If a path still disappears, `relink_evicted_input` resolves it again.
     _keepalive: Option<Arc<FileEntryImpl>>,
 }
 
@@ -1726,15 +1723,8 @@ fn hardlink_error(filesystem_store: Pin<&FilesystemStore>, link: &PendingLink, e
 
 /// Makes one hardlink again after the batch found its source gone.
 ///
-/// Every source of an input tree is resolved before the first link is made,
-/// and a store at its ceiling can evict a blob in between: eviction renames a
-/// plain blob out from under the path that was resolved, and deletes an
-/// executable variant outright. The blob is still in the slow tier, so it is
-/// fetched back and linked at once. A plain blob is linked inside its entry's
-/// path lock, which an eviction has to take to rename it, so this link cannot
-/// lose the same race again; a variant is linked straight after it is
-/// resolved, which leaves a window of one call where the batch left a whole
-/// tree's worth.
+/// Batch leases exclude LRU eviction, but explicit removals can still invalidate a source path.
+/// Re-resolve it and link a plain blob under the entry path lock, or an executable immediately after resolution.
 async fn relink_evicted_input(
     cas_store: &FastSlowStore,
     filesystem_store: Pin<&FilesystemStore>,
@@ -2139,6 +2129,8 @@ async fn materialize_inline_nodes(
                     mtime,
                     custom_unix_mode,
                 } => {
+                    // Competing link batches may already pin every other resident blob.
+                    let _pin = filesystem_store.get_ref().pin_digests(std::slice::from_ref(&digest));
                     {
                         let _permit = acquire_download_permit(downloads).await?;
                         cas_store.populate_fast_store(digest.into()).await?;

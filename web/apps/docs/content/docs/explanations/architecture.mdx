@@ -95,6 +95,9 @@ the merge rule, the ordering rule and the retry rule.
 
 A worker fetches the action's inputs from the CAS, materialises them into a
 directory, runs the command, uploads the outputs, and reports back.
+During input staging, the worker pins each batch's source blobs in the fast filesystem store until the hardlinks exist.
+<SourceLink file="nativelink-worker/src/running_actions_manager.rs" symbol="download_to_directory_with_mounts" />
+
 Linux workers can optionally share cached input directories between actions
 through [read-only mounts](/reference/nativelink-config/main#localworkerconfig),
 avoiding repeated directory creation.
