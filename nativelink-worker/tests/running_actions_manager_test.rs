@@ -69,6 +69,8 @@ mod tests {
     use nativelink_store::ac_utils::compute_buf_digest;
     use nativelink_store::ac_utils::{get_and_decode_digest, serialize_and_upload_message};
     use nativelink_store::fast_slow_store::FastSlowStore;
+    #[cfg(target_family = "unix")]
+    use nativelink_store::filesystem_store::FileEntry;
     use nativelink_store::filesystem_store::FilesystemStore;
     use nativelink_store::memory_store::MemoryStore;
     #[cfg(target_family = "unix")]
@@ -1661,13 +1663,9 @@ mod tests {
         Ok(download_dir)
     }
 
-    /// Every source of a tree is resolved before the batch links any of them,
-    /// and a fast store at its ceiling evicts between the two: here the
-    /// executable's fetch evicts the plain blob, whose resolved path is then
-    /// gone when the batch reaches it. The link is made again from a fresh
-    /// fetch instead of failing the action.
+    /// A plain source remains linkable while the batch fetches an executable.
     #[nativelink_test]
-    async fn download_to_directory_relinks_plain_input_evicted_during_staging()
+    async fn download_to_directory_keeps_plain_input_during_staging()
     -> Result<(), Box<dyn core::error::Error>> {
         const PLAIN_CONTENT: &str = "plain input";
         const EXEC_CONTENT: &str = "#!/bin/sh\nexit 0\n";
@@ -1723,13 +1721,9 @@ mod tests {
         Ok(())
     }
 
-    /// An executable is resolved to its variant before the batch, and a file
-    /// that needs a private copy is fetched after it: in a store that holds one
-    /// blob that fetch evicts the executable, whose variant the eviction
-    /// deletes before the batch can link it. The variant is built again from a
-    /// fresh fetch and linked.
+    /// A resolved executable survives the fetch of a private copy in a one-entry store.
     #[nativelink_test]
-    async fn download_to_directory_relinks_executable_input_evicted_during_staging()
+    async fn download_to_directory_keeps_executable_input_during_staging()
     -> Result<(), Box<dyn core::error::Error>> {
         const EXEC_CONTENT: &str = "#!/bin/sh\necho tool\n";
         const STAMPED_CONTENT: &str = "stamped";
@@ -5191,6 +5185,7 @@ exit 0
     #[cfg(target_family = "unix")]
     #[derive(Debug)]
     struct MeteredSlowStore {
+        pause_read: Mutex<Option<(DigestInfo, oneshot::Sender<()>, oneshot::Receiver<()>)>>,
         inner: Arc<MemoryStore>,
         in_flight: AtomicU64,
         max_in_flight: AtomicU64,
@@ -5200,6 +5195,7 @@ exit 0
     impl MeteredSlowStore {
         fn new() -> Arc<Self> {
             Arc::new(Self {
+                pause_read: Mutex::new(None),
                 inner: MemoryStore::new(&MemorySpec::default()),
                 in_flight: AtomicU64::new(0),
                 max_in_flight: AtomicU64::new(0),
@@ -5259,6 +5255,21 @@ exit 0
             offset: u64,
             length: Option<u64>,
         ) -> Result<(), Error> {
+            let pause = {
+                let mut gate = self.pause_read.lock().unwrap();
+                if gate
+                    .as_ref()
+                    .is_some_and(|(digest, _, _)| key == StoreKey::Digest(*digest))
+                {
+                    gate.take()
+                } else {
+                    None
+                }
+            };
+            if let Some((_, entered, resume)) = pause {
+                entered.send(()).unwrap();
+                resume.await.unwrap();
+            }
             let now_in_flight = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
             self.max_in_flight
                 .fetch_max(now_in_flight, Ordering::SeqCst);
@@ -5302,7 +5313,9 @@ exit 0
     /// A fast filesystem tier over a metered slow store, as a worker's CAS
     /// is laid out.
     #[cfg(target_family = "unix")]
-    async fn metered_cas() -> Result<
+    async fn metered_cas(
+        eviction_policy: Option<EvictionPolicy>,
+    ) -> Result<
         (
             Arc<FilesystemStore>,
             Arc<MeteredSlowStore>,
@@ -5313,7 +5326,7 @@ exit 0
         let fast_config = FilesystemSpec {
             content_path: make_temp_path("content_path"),
             temp_path: make_temp_path("temp_path"),
-            eviction_policy: None,
+            eviction_policy,
             ..Default::default()
         };
         let fast_store = FilesystemStore::new(&fast_config).await?;
@@ -5398,7 +5411,7 @@ exit 0
         const FILES: u8 = 40;
         const PERMITS: usize = 3;
 
-        let (fast_store, slow_store, cas_store) = metered_cas().await?;
+        let (fast_store, slow_store, cas_store) = metered_cas(None).await?;
         let root_digest = seed_tree(&slow_store, 1, FILES).await?;
 
         let download_dir = make_temp_path("download_dir");
@@ -5422,6 +5435,58 @@ exit 0
         Ok(())
     }
 
+    /// Stop the first action's executable fetch after its plain source is resolved.
+    /// The competing action fills the one-entry store before the first batch links.
+    #[cfg(target_family = "unix")]
+    #[nativelink_test]
+    async fn competing_action_cannot_evict_a_resolved_link_source()
+    -> Result<(), Box<dyn core::error::Error>> {
+        let (fast, slow, cas) = metered_cas(Some(EvictionPolicy {
+            max_count: 1,
+            ..Default::default()
+        }))
+        .await?;
+        let blob = |byte| DigestInfo::new([byte; 32], 1);
+        let node = |byte, name: &str, executable| FileNode {
+            name: name.into(),
+            digest: Some(blob(byte).into()),
+            is_executable: executable,
+            ..Default::default()
+        };
+        for byte in [1, 2, 3] {
+            slow.inner
+                .as_ref()
+                .update_oneshot(blob(byte), vec![byte].into())
+                .await?;
+        }
+        let (entered, resolved) = oneshot::channel();
+        let (resume, paused) = oneshot::channel();
+        *slow.pause_read.lock().unwrap() = Some((blob(2), entered, paused));
+        let first = stage_tree(
+            &slow.inner,
+            &cas,
+            &fast,
+            vec![node(1, "plain", false), node(2, "tool", true)],
+        );
+        let second = async {
+            resolved.await.unwrap();
+            let dir = stage_tree(&slow.inner, &cas, &fast, vec![node(3, "other", false)]).await?;
+            assert_eq!(fs::read(format!("{dir}/other")).await?, [3]);
+            // Record the inode before the first batch runs so a repair by
+            // refetching identical bytes cannot pass as a hit.
+            let entry = fast.get_file_entry_for_digest(&blob(1)).await?;
+            let inode = entry
+                .get_file_path_locked(|path| async move { Ok(fs::metadata(path).await?.ino()) })
+                .await?;
+            resume.send(()).unwrap();
+            Ok::<_, Error>(inode)
+        };
+        let (dir, inode) = tokio::try_join!(first, second)?;
+        assert_eq!(fs::metadata(format!("{dir}/plain")).await?.ino(), inode);
+        assert_eq!(fs::read(format!("{dir}/tool")).await?, [2]);
+        Ok(())
+    }
+
     /// The pool is the worker's, not the call's: two actions staging cold
     /// trees at the same time share its permits, so together they never
     /// have more reads open against the slow store than it holds.
@@ -5431,7 +5496,7 @@ exit 0
         const FILES: u8 = 40;
         const PERMITS: usize = 3;
 
-        let (fast_store, slow_store, cas_store) = metered_cas().await?;
+        let (fast_store, slow_store, cas_store) = metered_cas(None).await?;
         let root_a = seed_tree(&slow_store, 1, FILES).await?;
         let root_b = seed_tree(&slow_store, 2, FILES).await?;
         let dir_a = make_temp_path("download_dir_a");
