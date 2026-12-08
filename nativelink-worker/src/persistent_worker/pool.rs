@@ -34,6 +34,7 @@ use tracing::{debug, info, warn};
 
 use super::live_worker::LiveWorker;
 use super::protocol::WireFormat;
+use crate::running_actions_manager::ActionProcesses;
 
 /// Default per-key bound on live workers. Matches Bazel's `worker_max_instances`
 /// default and keeps memory pressure bounded without operator intervention.
@@ -277,6 +278,7 @@ impl KeyState {
 #[derive(Debug)]
 struct PoolInner {
     config: PoolConfig,
+    processes: Arc<ActionProcesses>,
     state: Mutex<HashMap<WorkerKey, KeyState>>,
     /// Woken whenever a worker is returned or a slot is freed, for an
     /// `acquire` waiting on a key at its cap.
@@ -337,9 +339,14 @@ impl PersistentWorkerPool {
     }
 
     pub fn new(config: PoolConfig) -> Self {
+        Self::with_processes(config, Arc::default())
+    }
+
+    pub(crate) fn with_processes(config: PoolConfig, processes: Arc<ActionProcesses>) -> Self {
         Self {
             inner: Arc::new(PoolInner {
                 config,
+                processes,
                 state: Mutex::new(HashMap::new()),
                 returned: Notify::new(),
             }),
@@ -408,13 +415,14 @@ impl PersistentWorkerPool {
 
         // Lock released; spawn outside the critical section.
         let count_slot = CountSlotGuard::new(self.inner.clone(), key.clone());
-        let spawn_result = LiveWorker::spawn(
+        let spawn_result = LiveWorker::spawn_tracked(
             executable_path,
             &key.startup_args,
             key.wire_format,
             working_dir,
             &key.env,
             self.inner.config.namespaced,
+            &self.inner.processes,
         );
         let worker = match spawn_result {
             Ok(w) => w,

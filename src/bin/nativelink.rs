@@ -74,24 +74,17 @@ async fn inner_main(
     scheduler_shutdown_tx: Sender<()>,
     signal_rx: oneshot::Receiver<i32>,
 ) -> Result<Option<i32>, Error> {
-    let server = nativelink::build_server(cfg, shutdown_tx.clone(), scheduler_shutdown_tx).await?;
+    let mut server =
+        nativelink::build_server(cfg, shutdown_tx.clone(), scheduler_shutdown_tx).await?;
 
-    let mut roots = try_join_all(server.root_futures);
+    let mut roots = try_join_all(core::mem::take(&mut server.root_futures));
     let result = select! {
         biased;
         Ok(code) = signal_rx => {
-            server.store_manager.stop_filesystems();
-            drop(roots);
-            let _ = shutdown_tx.send(ShutdownGuard::default());
-            if let Err(error) = server.store_manager.checkpoint_filesystems().await {
-                warn!(?error, "Shutdown completed with filesystem checkpoint errors");
-            } else {
-                warn!("Successfully shut down nativelink.");
-            }
-            return Ok(Some(code));
+            return Ok(Some(server.finish_signal_shutdown(&shutdown_tx, code).await));
         }
         result = &mut roots => result.map(|_| ()),
-        result = server.single_use_complete_rx, if server.single_use_enabled => {
+        result = &mut server.single_use_complete_rx, if server.single_use_enabled => {
             result.map_err(|err| make_err!(Code::Internal, "Single-use worker completion channel closed: {err}"))
         },
     };
@@ -190,7 +183,7 @@ fn main() -> Result<(), Box<dyn core::error::Error>> {
         let mut sigint = signal(SignalKind::interrupt()).expect("Failed to listen to SIGINT");
         let exit_code = tokio::select! {
             _ = sigterm.recv() => { warn!("Process terminated via SIGTERM"); 143 }
-            _ = sigint.recv() => { warn!("Process terminated via SIGINT, draining; send it again to exit at once"); 130 }
+            _ = sigint.recv() => { warn!("Process terminated via SIGINT; send it again to exit at once"); 130 }
         };
         tokio::spawn(async move {
             sigint.recv().await;
@@ -213,7 +206,7 @@ fn main() -> Result<(), Box<dyn core::error::Error>> {
         let mut sig_ctrl_close = ctrl_close().expect("Failed to listen to CTRL_CLOSE");
         let mut sig_ctrl_shutdown = ctrl_shutdown().expect("Failed to listen to CTRL_SHUTDOWN");
         let exit_code = tokio::select! {
-            _ = sig_ctrl_c.recv() => { warn!("Process terminated via CTRL_C, draining; send it again to exit at once"); 130 }
+            _ = sig_ctrl_c.recv() => { warn!("Process terminated via CTRL_C; send it again to exit at once"); 130 }
             _ = sig_ctrl_break.recv() => { warn!("Process terminated via CTRL_BREAK"); 143 }
             _ = sig_ctrl_close.recv() => { warn!("Process terminated via CTRL_CLOSE"); 143 }
             _ = sig_ctrl_shutdown.recv() => { warn!("Process terminated via CTRL_SHUTDOWN"); 143 }

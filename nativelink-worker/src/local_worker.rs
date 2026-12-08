@@ -541,14 +541,9 @@ impl<'a, T: WorkerApiClientTrait + 'static, U: RunningActionsManager> LocalWorke
         let mut add_future_rx = UnboundedReceiverStream::new(add_future_rx).fuse();
 
         let mut update_for_worker_stream = update_for_worker_stream.fuse();
-        // A notify which is triggered every time actions_in_flight is subtracted.
-        let actions_notify = Arc::new(tokio::sync::Notify::new());
         // A counter of actions that are in-flight, this is similar to actions_in_transit but
         // includes the AC upload and notification to the scheduler.
         let actions_in_flight = Arc::new(AtomicU64::new(0));
-        // A connected worker drains while continuing to service its scheduler stream.
-        let mut drain = futures::future::Fuse::terminated();
-        let mut shutting_down = false;
 
         loop {
             if self.config.single_use
@@ -601,9 +596,7 @@ impl<'a, T: WorkerApiClientTrait + 'static, U: RunningActionsManager> LocalWorke
                             }
                         }
                         Update::StartAction(start_execute) => {
-                            // Don't accept any new requests if we're shutting down.
-                            if shutting_down || (self.config.single_use
-                                && self.accepted_action.load(Ordering::Acquire)) {
+                            if self.config.single_use && self.accepted_action.load(Ordering::Acquire) {
                                 if self.dispatch_ack {
                                     futures.push(self.decline(start_execute.operation_id, Refusal::ShuttingDown));
                                 } else if let Some(instance_name) = start_execute.execute_request.map(|request| request.instance_name) {
@@ -893,9 +886,7 @@ impl<'a, T: WorkerApiClientTrait + 'static, U: RunningActionsManager> LocalWorke
                             };
 
                             let actions_in_flight = actions_in_flight.clone();
-                            let actions_notify = actions_notify.clone();
                             let actions_in_flight_fail = actions_in_flight.clone();
-                            let actions_notify_fail = actions_notify.clone();
                             let running_operations_done = running_operations.clone();
                             let running_operations_fail = running_operations.clone();
                             let tracked_done = tracked_operation_id.clone();
@@ -925,7 +916,6 @@ impl<'a, T: WorkerApiClientTrait + 'static, U: RunningActionsManager> LocalWorke
                                         .send(make_publish_future(res).then(move |res| {
                                             running_operations_done.lock().remove(&tracked_done);
                                             actions_in_flight.fetch_sub(1, Ordering::Release);
-                                            actions_notify.notify_one();
                                             core::future::ready(res)
                                         }).boxed())
                                         .map_err(|err|
@@ -937,7 +927,6 @@ impl<'a, T: WorkerApiClientTrait + 'static, U: RunningActionsManager> LocalWorke
                                     // If the make_publish_future is not run we still need to notify.
                                     running_operations_fail.lock().remove(&tracked_fail);
                                     actions_in_flight_fail.fetch_sub(1, Ordering::Release);
-                                    actions_notify_fail.notify_one();
                                     core::future::ready(Err(err))
                                 })
                                 .boxed()
@@ -950,62 +939,16 @@ impl<'a, T: WorkerApiClientTrait + 'static, U: RunningActionsManager> LocalWorke
                     futures.push(fut);
                 },
                 res = futures.next() => res.err_tip(|| "Keep-alive should always pending. Likely unable to send data to scheduler")??,
-                result = drain => {
-                    drop(shutdown_guard.take());
-                    result?;
-                },
                 complete_msg = shutdown_rx.recv().fuse() => {
-                    warn!("Worker loop received shutdown signal. Shutting down worker...",);
-                    let mut grpc_client = self.grpc_client.clone();
+                    warn!("Worker loop received shutdown signal");
                     *shutdown_guard = Some(complete_msg.map_err(|e|
                         Error::from_std_err(Code::Internal, &e).append("Failed to receive shutdown message"))?);
-                    let actions_in_flight = actions_in_flight.clone();
-                    let actions_notify = actions_notify.clone();
-                    let drain_on_shutdown = self.config.drain_on_shutdown;
-                    // The GoingAway messages below are bounded: a stalled
-                    // connection must not hold the pod past its grace
-                    // period. One that fails or misses is logged and the
-                    // shutdown goes on, the in-flight actions still drained;
-                    // the scheduler removes this worker when the stream
-                    // closes either way.
-                    let going_away_deadline = self.going_away_deadline();
-                    let drain_deadline = if self.config.max_action_timeout_s == 0 {
-                        DEFAULT_MAX_ACTION_TIMEOUT
-                    } else {
-                        Duration::from_secs(self.config.max_action_timeout_s as u64)
-                    };
-                    let shutdown_future = async move {
-                        // Said first on a drain, so nothing new is dispatched
-                        // here while the running actions finish; the
-                        // scheduler removes this worker when the stream
-                        // closes.
-                        let mut going_away_result = if drain_on_shutdown {
-                            send_going_away(&mut grpc_client, true, going_away_deadline).await
-                        } else {
-                            Ok(())
-                        };
-                        // Wait for in-flight operations to be fully completed,
-                        // for as long as one action is allowed to run.
-                        let wait = async {
-                            while actions_in_flight.load(Ordering::Acquire) > 0 {
-                                actions_notify.notified().await;
-                            }
-                        };
-                        if time::timeout(drain_deadline, wait).await.is_err() {
-                            error!(
-                                actions_in_flight = actions_in_flight.load(Ordering::Acquire),
-                                "Drain deadline passed with actions still in flight; shutting down anyway"
-                            );
-                        }
-                        if !drain_on_shutdown {
-                            // Sending this message immediately evicts all jobs from
-                            // this worker, of which there should be none.
-                            going_away_result = send_going_away(&mut grpc_client, false, going_away_deadline).await;
-                        }
-                        going_away_result
-                    };
-                    drain = shutdown_future.boxed().fuse();
-                    shutting_down = true;
+                    self.running_actions_manager.kill_all_now();
+                    drop(futures);
+                    drop(add_future_rx);
+                    let mut grpc_client = self.grpc_client.clone();
+                    let _ = send_going_away(&mut grpc_client, false, self.going_away_deadline()).await;
+                    return Ok(());
                 },
             };
         }
@@ -1547,6 +1490,11 @@ impl<T: WorkerApiClientTrait + 'static, U: RunningActionsManager> LocalWorker<T,
         &self.config.name
     }
 
+    /// The action manager used by this worker, for signal shutdown in the same process.
+    pub fn actions_manager(&self) -> Arc<U> {
+        self.running_actions_manager.clone()
+    }
+
     async fn register_worker(
         &self,
         client: &mut T,
@@ -1690,6 +1638,7 @@ impl<T: WorkerApiClientTrait + 'static, U: RunningActionsManager> LocalWorker<T,
                     let _guard = shutdown.map_err(|e| {
                         Error::from_std_err(Code::Internal, &e).append("Failed to receive shutdown message")
                     })?;
+                    self.running_actions_manager.kill_all_now();
                     info!("Worker received shutdown while waiting for the scheduler");
                     return Ok(());
                 }
@@ -1777,8 +1726,7 @@ impl<T: WorkerApiClientTrait + 'static, U: RunningActionsManager> LocalWorker<T,
                     self.running_actions_manager.kill_all().await;
                 };
                 tokio::pin!(cleanup);
-                // The shutdown broadcast and the scheduler's eviction travel independently.
-                // Give cancelled actions time to reap their children in either arrival order.
+                // The shutdown broadcast and scheduler eviction can arrive in either order.
                 let shutdown = async {
                     match shutdown_guard.take() {
                         Some(guard) => Ok(guard),
@@ -1790,10 +1738,7 @@ impl<T: WorkerApiClientTrait + 'static, U: RunningActionsManager> LocalWorker<T,
                     message = shutdown => {
                         let _guard = message.map_err(|e|
                             Error::from_std_err(Code::Internal, &e).append("Failed to receive shutdown message"))?;
-                        const EVICTED_WORKER_CLEANUP: Duration = Duration::from_secs(3);
-                        if time::timeout(EVICTED_WORKER_CLEANUP, cleanup).await.is_err() {
-                            warn!("Evicted worker cleanup still pending at shutdown deadline");
-                        }
+                        self.running_actions_manager.kill_all_now();
                         return Ok(());
                     }
                     () = &mut cleanup => {}

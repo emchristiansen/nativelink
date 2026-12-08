@@ -1802,13 +1802,8 @@ pub struct LocalWorkerConfig {
     #[serde(default)]
     pub timeout_handled_externally: bool,
 
-    /// On shutdown, tell the scheduler at once that this worker is draining
-    /// so it stops dispatching here, then finish the running actions (up to
-    /// `max_action_timeout_s`) and exit. Off, the worker finishes first and
-    /// only then announces itself, while the scheduler keeps offering it
-    /// work it has to refuse. Needs a scheduler that understands the drain
-    /// flag (v1.7.3+); an older one removes the worker and requeues its
-    /// actions as soon as the message arrives.
+    /// Legacy setting accepted for existing configurations.
+    /// Shutdown always kills running actions and immediately tells the scheduler the worker is going away.
     /// Default: false
     #[serde(default)]
     pub drain_on_shutdown: bool,

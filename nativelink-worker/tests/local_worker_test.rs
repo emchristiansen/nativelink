@@ -2055,9 +2055,11 @@ async fn a_worker_at_capacity_declines_the_next_dispatch() -> Result<(), Error> 
 }
 
 #[nativelink_test]
-async fn scheduler_eviction_ends_shutdown_with_an_action_in_flight() -> Result<(), Error> {
+async fn shutdown_evicts_the_worker_without_waiting_for_an_in_flight_action() -> Result<(), Error> {
     use nativelink_util::shutdown_guard::{Priority, ShutdownGuard};
 
+    // Allows a loaded runner to deliver a local shutdown while the mock action remains pending.
+    const SHUTDOWN_TEST_BOUND: Duration = Duration::from_secs(5);
     let mut ctx = setup_local_worker_with_config(LocalWorkerConfig {
         drain_on_shutdown: true,
         ..Default::default()
@@ -2088,36 +2090,21 @@ async fn scheduler_eviction_ends_shutdown_with_an_action_in_flight() -> Result<(
 
     let mut guard = ShutdownGuard::default();
     ctx.shutdown_tx.send(guard.clone()).unwrap();
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while ctx.client.going_away_count.load(Ordering::Relaxed) == 0 {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("worker did not begin draining");
-    assert!(futures::poll!(Box::pin(guard.wait_for(Priority::P0))).is_pending());
-
-    send_update(
-        &ctx,
-        &UpdateForWorker {
-            update: Some(Update::Disconnect(())),
-        },
-    )
-    .await?;
-    drop(ctx.maybe_tx_stream.take());
-    tokio::time::timeout(Duration::from_secs(5), async {
-        ctx.actions_manager.expect_kill_all().await;
-        guard.wait_for(Priority::P0).await;
-    })
-    .await
-    .expect("evicted worker kept draining an unpublishable action");
-    Ok(())
+    tokio::time::timeout(SHUTDOWN_TEST_BOUND, guard.wait_for(Priority::P0))
+        .await
+        .expect("worker waited for the in-flight action");
+    assert!(ctx.actions_manager.killed_all_now.load(Ordering::Acquire));
+    assert_eq!(ctx.client.going_away_count.load(Ordering::Relaxed), 1);
+    assert!(!ctx.client.going_away_drain.load(Ordering::Relaxed));
+    ctx.finish().await
 }
 
 #[nativelink_test]
 async fn shutdown_arriving_during_disconnected_worker_cleanup_is_bounded() -> Result<(), Error> {
     use nativelink_util::shutdown_guard::{Priority, ShutdownGuard};
 
+    // Bounds guard release when the mock never returns from disconnect cleanup.
+    const SHUTDOWN_TEST_BOUND: Duration = Duration::from_secs(5);
     let mut ctx = setup_local_worker(HashMap::new()).await;
     ctx.actions_manager
         .stall_kill_all
@@ -2139,9 +2126,10 @@ async fn shutdown_arriving_during_disconnected_worker_cleanup_is_bounded() -> Re
 
     let mut guard = ShutdownGuard::default();
     ctx.shutdown_tx.send(guard.clone()).unwrap();
-    tokio::time::timeout(Duration::from_secs(10), guard.wait_for(Priority::P0))
+    tokio::time::timeout(SHUTDOWN_TEST_BOUND, guard.wait_for(Priority::P0))
         .await
         .expect("stalled disconnect cleanup held the shutdown guard");
+    assert!(ctx.actions_manager.killed_all_now.load(Ordering::Acquire));
     ctx.finish().await
 }
 

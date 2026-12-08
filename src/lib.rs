@@ -63,6 +63,9 @@ use nativelink_util::shutdown_guard::ShutdownGuard;
 use nativelink_util::task::TaskExecutor;
 use nativelink_util::{background_spawn, fs, spawn};
 use nativelink_worker::local_worker::{WorkerRegistration, new_local_worker};
+use nativelink_worker::running_actions_manager::{
+    RunningActionsManager, RunningActionsManagerImpl,
+};
 use rustls_pki_types::pem::PemObject;
 use rustls_pki_types::{CertificateRevocationListDer, PrivateKeyDer};
 use tokio::net::{TcpListener, TcpSocket, TcpStream};
@@ -194,12 +197,37 @@ const fn into_encoding(from: HttpCompressionAlgorithm) -> Option<CompressionEnco
 
 pub struct Server {
     pub store_manager: Arc<StoreManager>,
+    worker_actions: Vec<Arc<RunningActionsManagerImpl>>,
     #[allow(clippy::type_complexity)]
     pub root_futures: Vec<Pin<Box<dyn Future<Output = Result<(), Error>> + Send>>>,
     pub single_use_enabled: bool,
     pub single_use_complete_rx: oneshot::Receiver<()>,
     #[cfg(test)]
     action_schedulers: Vec<Weak<dyn KnownPlatformPropertyProvider>>,
+}
+
+impl Server {
+    /// Stop local actions and checkpoint the stores before returning the signal exit code.
+    pub async fn finish_signal_shutdown(
+        &mut self,
+        shutdown_tx: &broadcast::Sender<ShutdownGuard>,
+        code: i32,
+    ) -> i32 {
+        for manager in &self.worker_actions {
+            manager.kill_all_now();
+        }
+        self.store_manager.stop_filesystems();
+        let _ = shutdown_tx.send(ShutdownGuard::default());
+        if let Err(error) = self.store_manager.checkpoint_filesystems().await {
+            warn!(
+                ?error,
+                "Shutdown completed with filesystem checkpoint errors"
+            );
+        } else {
+            warn!("Successfully shut down nativelink.");
+        }
+        code
+    }
 }
 
 impl std::fmt::Debug for Server {
@@ -352,6 +380,7 @@ async fn construct_server(
     }
 
     let mut root_futures: Vec<BoxFuture<Result<(), Error>>> = Vec::new();
+    let mut worker_actions = Vec::new();
     let (single_use_complete_tx, single_use_complete_rx) = oneshot::channel();
     let mut single_use_complete_tx = Some(single_use_complete_tx);
     let single_use_enabled = cfg.workers.as_ref().is_some_and(|workers| {
@@ -1002,6 +1031,7 @@ async fn construct_server(
                     .await
                     .err_tip(|| "Could not make LocalWorker")?
                     .with_registration(worker_registrations[i].clone());
+                    worker_actions.push(local_worker.actions_manager());
 
                     let name = if local_worker.name().is_empty() {
                         format!("worker_{i}")
@@ -1054,6 +1084,7 @@ async fn construct_server(
     }));
     Ok(Server {
         store_manager,
+        worker_actions,
         root_futures,
         single_use_enabled,
         single_use_complete_rx,
@@ -1174,6 +1205,178 @@ mod tests {
             },
         });
 
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[nativelink_test]
+    async fn signal_kills_a_running_action_and_its_grandchild_before_exit() -> Result<(), Error> {
+        use nativelink_config::cas_server::LocalWorkerConfig;
+        use nativelink_proto::build::bazel::remote::execution::v2::{
+            Action, Command, Directory, ExecuteRequest, command::EnvironmentVariable,
+            digest_function::Value as DigestFunction,
+        };
+        use nativelink_proto::com::github::trace_machina::nativelink::remote_execution::StartExecute;
+        use nativelink_store::ac_utils::serialize_and_upload_message;
+        use nativelink_util::action_messages::OperationId;
+        use nativelink_util::digest_hasher::DigestHasherFunc;
+        use nativelink_util::store_trait::StoreLike;
+        use nativelink_worker::running_actions_manager::RunningAction;
+        use std::path::Path;
+        use std::time::Duration;
+
+        // Leaves room for process delivery and two temporary-store checkpoints on a loaded runner.
+        const TEST_BOUND: Duration = Duration::from_secs(10);
+        // Poll at a small fraction of the bound so the test normally returns as soon as the kernel acts.
+        const POLL_INTERVAL: Duration = Duration::from_millis(10);
+        // The child must outlast both the test and the former shutdown grace.
+        const ACTION_SLEEP_SECONDS: &str = "3600";
+        const SIGTERM_EXIT_CODE: i32 = 143;
+        const PROGRAM: &str = r#"printf '%s\n' "$$" > parent.pid
+sh -c 'trap "" TERM; printf "%s\n" "$$" > child.pid; exec sleep "$1"' child "$1" &
+wait"#;
+
+        let root = nativelink_util::common::make_temp_path("shutdown-with-action");
+        let config = CasConfig::try_from_json5_str(&format!(
+            r#"{{
+                stores: [{{name: "cas", fast_slow: {{
+                    fast: {{filesystem: {{content_path: "{root}/fast", temp_path: "{root}/fast-tmp"}}}},
+                    slow: {{filesystem: {{content_path: "{root}/slow", temp_path: "{root}/slow-tmp"}}}}
+                }} }}], servers: []
+            }}"#
+        ))?;
+        let (shutdown_tx, _) = broadcast::channel(1);
+        let (scheduler, _receiver) = oneshot::channel();
+        let mut server = build_server(config, shutdown_tx.clone(), scheduler).await?;
+        let cas = server.store_manager.get_store("cas").unwrap();
+        let worker = new_local_worker(
+            Arc::new(LocalWorkerConfig {
+                work_directory: format!("{root}/actions"),
+                use_namespaces: Some(false),
+                ..Default::default()
+            }),
+            cas.clone(),
+            None,
+            cas.clone(),
+        )
+        .await?;
+        let manager = worker.actions_manager();
+        server.worker_actions.push(manager.clone());
+
+        let command = Command {
+            arguments: ["sh", "-c", PROGRAM, "parent", ACTION_SLEEP_SECONDS]
+                .map(str::to_owned)
+                .into(),
+            environment_variables: vec![EnvironmentVariable {
+                name: "PATH".into(),
+                value: std::env::var("PATH").unwrap(),
+            }],
+            ..Default::default()
+        };
+        let command_digest = serialize_and_upload_message(
+            &command,
+            cas.as_pin(),
+            &mut DigestHasherFunc::Sha256.hasher(),
+        )
+        .await?;
+        let input_digest = serialize_and_upload_message(
+            &Directory::default(),
+            cas.as_pin(),
+            &mut DigestHasherFunc::Sha256.hasher(),
+        )
+        .await?;
+        let action = Action {
+            command_digest: Some(command_digest.into()),
+            input_root_digest: Some(input_digest.into()),
+            ..Default::default()
+        };
+        let digest = serialize_and_upload_message(
+            &action,
+            cas.as_pin(),
+            &mut DigestHasherFunc::Sha256.hasher(),
+        )
+        .await?;
+        let start = StartExecute {
+            operation_id: OperationId::default().to_string(),
+            execute_request: Some(ExecuteRequest {
+                action_digest: Some(digest.into()),
+                digest_function: DigestFunction::Sha256.into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let action = manager
+            .create_and_add_action("test-worker".into(), start.clone())
+            .await?
+            .prepare_action()
+            .await?;
+
+        let work = Path::new(action.get_work_directory()).to_path_buf();
+        let execution = spawn!("shutdown_test_action", action.execute());
+        let pids = tokio::time::timeout(TEST_BOUND, async {
+            loop {
+                let parent = std::fs::read_to_string(work.join("parent.pid"))
+                    .ok()
+                    .and_then(|text| text.strip_suffix('\n')?.parse::<u32>().ok());
+                let child = std::fs::read_to_string(work.join("child.pid"))
+                    .ok()
+                    .and_then(|text| text.strip_suffix('\n')?.parse::<u32>().ok());
+                if let (Some(parent), Some(child)) = (parent, child) {
+                    break [parent, child];
+                }
+                tokio::time::sleep(POLL_INTERVAL).await;
+            }
+        })
+        .await
+        .expect("action and grandchild did not start");
+
+        tokio::time::timeout(TEST_BOUND, async {
+            assert_eq!(
+                server
+                    .finish_signal_shutdown(&shutdown_tx, SIGTERM_EXIT_CODE)
+                    .await,
+                SIGTERM_EXIT_CODE
+            );
+            for pid in pids {
+                loop {
+                    match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+                        Ok(stat)
+                            if stat
+                                .rsplit_once(") ")
+                                .is_some_and(|(_, fields)| fields.starts_with("Z ")) =>
+                        {
+                            break;
+                        }
+                        Ok(_) => tokio::time::sleep(POLL_INTERVAL).await,
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
+                        Err(error) => panic!("could not check action process {pid}: {error}"),
+                    }
+                }
+            }
+        })
+        .await
+        .expect("signal shutdown waited for an action or left it running");
+        for tier in ["fast", "slow"] {
+            assert!(
+                Path::new(&root)
+                    .join(tier)
+                    .join(".nativelink-index/clean")
+                    .is_file()
+            );
+        }
+        assert_eq!(
+            manager
+                .create_and_add_action("test-worker".into(), start)
+                .await
+                .unwrap_err()
+                .code,
+            Code::Cancelled,
+        );
+        execution
+            .await
+            .err_tip(|| "Joining the stopped test action")??
+            .cleanup()
+            .await?;
         Ok(())
     }
 

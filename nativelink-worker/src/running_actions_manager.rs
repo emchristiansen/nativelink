@@ -73,7 +73,7 @@ use nativelink_util::metrics_utils::{AsyncCounterWrapper, CounterWithTime};
 use nativelink_util::store_trait::{Store, StoreKey, StoreLike, UploadSizeInfo};
 use nativelink_util::task::JoinHandleDropGuard;
 use nativelink_util::{background_spawn, spawn, spawn_blocking};
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 use prost::Message;
 use relative_path::RelativePath;
 use scopeguard::{ScopeGuard, guard};
@@ -585,6 +585,89 @@ fn signal_action(action_pgid: u32, watch: &ActionMemoryWatch, signal: i32) -> bo
         delivered |= signal_process_group(pgid, signal);
     }
     delivered
+}
+
+/// Serializes final shutdown with process creation without serializing concurrent launches.
+#[derive(Debug, Default)]
+pub(crate) struct ActionProcesses {
+    stopped: RwLock<bool>,
+    #[cfg(target_family = "unix")]
+    groups: Mutex<HashMap<u32, Arc<ActionMemoryWatch>>>,
+}
+
+impl ActionProcesses {
+    fn stopped(&self) -> bool {
+        *self.stopped.read()
+    }
+
+    pub(crate) fn spawn(
+        self: &Arc<Self>,
+        command: &mut process::Command,
+        watch: &Arc<ActionMemoryWatch>,
+    ) -> Result<(process::Child, ActionProcess), Error> {
+        let stopped = self.stopped.read();
+        if *stopped {
+            return Err(make_err!(Code::Cancelled, "Worker is shutting down"));
+        }
+        let child = command.spawn()?;
+        #[cfg(target_family = "unix")]
+        if let Some(pgid) = child.id() {
+            self.groups.lock().insert(pgid, watch.clone());
+        }
+        #[cfg(not(target_family = "unix"))]
+        let _ = watch;
+        let registration = ActionProcess {
+            #[cfg(target_family = "unix")]
+            processes: self.clone(),
+            #[cfg(target_family = "unix")]
+            pgid: child.id(),
+            #[cfg(target_family = "unix")]
+            watch: watch.clone(),
+        };
+        Ok((child, registration))
+    }
+
+    fn kill_all_now(&self) {
+        let mut stopped = self.stopped.write();
+        *stopped = true;
+        #[cfg(target_family = "unix")]
+        for (pgid, watch) in self.groups.lock().drain() {
+            signal_action(pgid, &watch, libc::SIGKILL);
+        }
+    }
+}
+
+/// Keeps a child group visible to shutdown until execution has ended or been dropped.
+#[derive(Debug)]
+pub(crate) struct ActionProcess {
+    #[cfg(target_family = "unix")]
+    processes: Arc<ActionProcesses>,
+    #[cfg(target_family = "unix")]
+    pgid: Option<u32>,
+    #[cfg(target_family = "unix")]
+    watch: Arc<ActionMemoryWatch>,
+}
+
+impl ActionProcess {
+    fn finish(&mut self) -> bool {
+        #[cfg(target_family = "unix")]
+        if let Some(pgid) = self.pgid.take() {
+            let mut groups = self.processes.groups.lock();
+            if let std::collections::hash_map::Entry::Occupied(entry) = groups.entry(pgid)
+                && Arc::ptr_eq(entry.get(), &self.watch)
+            {
+                entry.remove();
+                return signal_action(pgid, &self.watch, libc::SIGKILL);
+            }
+        }
+        false
+    }
+}
+
+impl Drop for ActionProcess {
+    fn drop(&mut self) {
+        self.finish();
+    }
 }
 
 async fn finish_action_resource_usage_sampler(
@@ -3933,7 +4016,7 @@ impl RunningActionImpl {
                                         // outlives this action and serves
                                         // others, so it is never a pressure
                                         // kill's victim.
-                                        watch: Arc::new(ActionMemoryWatch::default()),
+                                        watch: lease.worker().process_watch(),
                                     },
                                     // Its outcome is classified against no limit.
                                     None,
@@ -4155,8 +4238,10 @@ impl RunningActionImpl {
         #[cfg(target_family = "unix")]
         command_builder.process_group(0);
 
-        let mut child_process = command_builder
-            .spawn()
+        let (mut child_process, mut process_group) = self
+            .running_actions_manager
+            .processes
+            .spawn(&mut command_builder, &self.memory_watch)
             .err_tip(|| format!("Could not execute command {args:?}"))?;
         // Ours until the wait below collects it; the reaper leaves it alone.
         let _owned_child = crate::reaper::OwnedChild::new(child_process.id());
@@ -4269,10 +4354,6 @@ impl RunningActionImpl {
         });
         let mut over_limit_fut = over_limit_rx.fuse();
 
-        // The group to end when the action's own process has exited; taken
-        // before the guard owns the child.
-        #[cfg(target_family = "unix")]
-        let action_pgid = child_process.id();
         let mut child_process_guard = guard(child_process, |mut child_process| {
             let result: Result<Option<std::process::ExitStatus>, std::io::Error> =
                 child_process.try_wait();
@@ -4287,12 +4368,6 @@ impl RunningActionImpl {
                     );
                     background_spawn!("running_actions_manager_kill_child_process", async move {
                         drop(child_process.kill().await);
-                        // The leader is gone; take its group with it so
-                        // helpers it forked do not outlive the action.
-                        #[cfg(target_family = "unix")]
-                        if let Some(pgid) = action_pgid {
-                            signal_process_group(pgid, libc::SIGKILL);
-                        }
                     });
                 }
             }
@@ -4499,11 +4574,7 @@ impl RunningActionImpl {
                     // daemonized) holding the pipes open, and without this
                     // the action would sit here until its timeout. The
                     // sandboxes Bazel runs locally end them the same way.
-                    #[cfg(target_family = "unix")]
-                    let had_stragglers = action_pgid
-                        .is_some_and(|pgid| signal_action(pgid, &self.memory_watch, libc::SIGKILL));
-                    #[cfg(not(target_family = "unix"))]
-                    let had_stragglers = false;
+                    let had_stragglers = process_group.finish();
                     // An action that exited on its own with nothing left in
                     // its group closes its pipes itself, and its output is
                     // the result, so that read runs to the end: a reader
@@ -5397,6 +5468,9 @@ pub trait RunningActionsManager: Sync + Send + Sized + Unpin + 'static {
 
     fn kill_all(&self) -> impl Future<Output = ()> + Send;
 
+    /// Permanently stop this worker's actions without waiting for their cleanup.
+    fn kill_all_now(&self);
+
     fn kill_operation(
         &self,
         operation_id: &OperationId,
@@ -5928,6 +6002,7 @@ pub struct RunningActionsManagerImpl {
     /// The process table every action's resource-usage sampler shares.
     process_table: Arc<ProcessTableCache>,
     running_actions: Mutex<HashMap<OperationId, Weak<RunningActionImpl>>>,
+    processes: Arc<ActionProcesses>,
     /// Set once the memory pressure monitor has been started; it starts
     /// with the first action, so a manager that never runs one never
     /// reads the cgroup.
@@ -6033,8 +6108,11 @@ impl RunningActionsManagerImpl {
             .get_arc()
             .err_tip(|| "FilesystemStore's internal Arc was lost")?;
         let (action_done_tx, _) = watch::channel(());
-        let persistent_worker_pool =
-            PersistentWorkerPool::new(args.execution_configuration.persistent_workers.pool);
+        let processes = Arc::new(ActionProcesses::default());
+        let persistent_worker_pool = PersistentWorkerPool::with_processes(
+            args.execution_configuration.persistent_workers.pool,
+            processes.clone(),
+        );
         let persistent_worker_sweeper = persistent_worker_pool.spawn_sweeper();
         let max_downloads = args.execution_configuration.max_concurrent_input_downloads;
         let input_downloads = input_download_pool(max_downloads);
@@ -6058,6 +6136,7 @@ impl RunningActionsManagerImpl {
             max_download_timeout: args.max_download_timeout,
             timeout_handled_externally: args.timeout_handled_externally,
             running_actions: Mutex::new(HashMap::new()),
+            processes,
             pressure_monitor_started: AtomicBool::new(false),
             action_done_tx,
             callbacks,
@@ -6613,6 +6692,9 @@ impl RunningActionsManager for RunningActionsManagerImpl {
         worker_id: String,
         start_execute: StartExecute,
     ) -> Result<Arc<RunningActionImpl>, Error> {
+        if self.processes.stopped() {
+            return Err(make_err!(Code::Cancelled, "Worker is shutting down"));
+        }
         self.ensure_memory_pressure_monitor();
         self.metrics
             .create_and_add_action
@@ -6678,6 +6760,9 @@ impl RunningActionsManager for RunningActionsManagerImpl {
                 ));
                 {
                     let mut running_actions = self.running_actions.lock();
+                    if self.processes.stopped() {
+                        return Err(make_err!(Code::Cancelled, "Worker is shutting down"));
+                    }
                     // Check if action already exists and is still alive
                     if let Some(existing_weak) = running_actions.get(&operation_id)
                         && let Some(_existing_action) = existing_weak.upgrade() {
@@ -6746,6 +6831,19 @@ impl RunningActionsManager for RunningActionsManagerImpl {
         };
         Self::kill_operation(running_action).await;
         Ok(())
+    }
+
+    fn kill_all_now(&self) {
+        self.processes.kill_all_now();
+        let actions: Vec<_> = self
+            .running_actions
+            .lock()
+            .values()
+            .filter_map(Weak::upgrade)
+            .collect();
+        for action in actions {
+            action.kill_token.send_replace(true);
+        }
     }
 
     // Note: When the future returns the process should be fully killed and cleaned up.
