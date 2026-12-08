@@ -3285,7 +3285,7 @@ type FsEvictingMap<'a, Fe> =
 /// Reconcile directory entries before admitting any checkpoint entries to the map.
 fn reconcile_checkpoint_files(
     checkpoint: &crate::filesystem_checkpoint::Checkpoint,
-) -> Result<(), crate::filesystem_checkpoint::Refusal> {
+) -> Result<usize, crate::filesystem_checkpoint::Refusal> {
     use crate::filesystem_checkpoint::{DIRECTORY, Refusal};
     use std::collections::HashSet;
     let content = &checkpoint.identity.content_path;
@@ -3332,10 +3332,11 @@ fn reconcile_checkpoint_files(
     if !listed.is_empty() {
         return Err(Refusal::MissingContent);
     }
+    let unlisted_files_removed = strays.len();
     for path in strays {
         std::fs::remove_file(path).map_err(io_error)?;
     }
-    Ok(())
+    Ok(unlisted_files_removed)
 }
 
 async fn add_files_to_cache<Fe: FileEntry>(
@@ -4672,6 +4673,7 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
             content_path: spec.content_path.clone(),
             digest_layout: Version::V2Sharded,
         };
+        let restore_started = Instant::now();
         let candidate = fs::call_with_permit(move |_| {
             let candidate = read_clean(&identity).and_then(|checkpoint| {
                 let anchor = SystemTime::UNIX_EPOCH
@@ -4682,8 +4684,8 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
             });
             invalidate_on_startup(Path::new(&identity.content_path))?;
             Ok(candidate.and_then(|(anchor, checkpoint)| {
-                reconcile_checkpoint_files(&checkpoint)?;
-                Ok((anchor, checkpoint))
+                let unlisted_files_removed = reconcile_checkpoint_files(&checkpoint)?;
+                Ok((anchor, (checkpoint, unlisted_files_removed)))
             }))
         })
         .await
@@ -4767,8 +4769,11 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
         } else {
             spec.block_size
         };
-        let next_generation = if let Some(checkpoint) = checkpoint {
+        let next_generation = if let Some((checkpoint, unlisted_files_removed)) = checkpoint {
+            let entry_count = checkpoint.entries.len();
+            let mut total_bytes_restored = 0_u64;
             for entry in checkpoint.entries {
+                total_bytes_restored = total_bytes_restored.saturating_add(entry.actual_length);
                 let path = EncodedFilePath {
                     shared_context: shared_context.clone(),
                     path_type: PathType::Content,
@@ -4786,9 +4791,18 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
                     .insert_with_time(entry.key.into(), Arc::new(file), entry.seconds_since_anchor)
                     .await;
             }
+            tracing::info!(
+                content_path = %spec.content_path,
+                entry_count,
+                total_bytes_restored,
+                unlisted_files_removed,
+                elapsed_ms = u64::try_from(restore_started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                "Restored filesystem store index from checkpoint"
+            );
             checkpoint.next_generation
         } else {
-            add_files_to_cache(
+            let scan_started = Instant::now();
+            let next_generation = add_files_to_cache(
                 evicting_map.as_ref(),
                 &anchor_time,
                 &shared_context,
@@ -4796,7 +4810,13 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
                 rename_fn,
                 migrate,
             )
-            .await?
+            .await?;
+            tracing::info!(
+                content_path = %spec.content_path,
+                elapsed_ms = u64::try_from(scan_started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                "Finished scanning filesystem store"
+            );
+            next_generation
         };
         prune_temp_path(&shared_context.temp_path).await?;
 
