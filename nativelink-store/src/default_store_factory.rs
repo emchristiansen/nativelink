@@ -122,7 +122,11 @@ pub fn store_factory<'a>(
                 store_factory(&spec.fast, store_manager, None).await?,
                 store_factory(&spec.slow, store_manager, None).await?,
             ),
-            StoreSpec::Filesystem(spec) => <FilesystemStore>::new(spec).await?,
+            StoreSpec::Filesystem(spec) => {
+                let store = <FilesystemStore>::new(spec).await?;
+                store_manager.register_filesystem(store.clone());
+                store
+            }
             StoreSpec::RefStore(spec) => RefStore::new(spec, Arc::downgrade(store_manager)),
             StoreSpec::SizePartitioning(spec) => SizePartitioningStore::new(
                 spec,

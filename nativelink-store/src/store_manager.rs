@@ -23,13 +23,43 @@ use parking_lot::RwLock;
 pub struct StoreManager {
     #[metric]
     stores: RwLock<HashMap<String, Store>>,
+    filesystem: RwLock<Vec<std::sync::Arc<crate::filesystem_store::FilesystemStore>>>,
 }
 
 impl StoreManager {
     pub fn new() -> Self {
         Self {
             stores: RwLock::new(HashMap::new()),
+            filesystem: RwLock::default(),
         }
+    }
+
+    pub(crate) fn register_filesystem(
+        &self,
+        store: std::sync::Arc<crate::filesystem_store::FilesystemStore>,
+    ) {
+        self.filesystem.write().push(store);
+    }
+
+    pub fn stop_filesystems(&self) {
+        for store in self.filesystem.read().iter() {
+            store.stop_mutations();
+        }
+    }
+
+    pub async fn checkpoint_filesystems(&self) -> Result<(), Error> {
+        let stores = self.filesystem.read().clone();
+        let results =
+            futures::future::join_all(stores.iter().map(|store| store.checkpoint_on_shutdown()))
+                .await;
+        let mut outcome = Ok(());
+        for result in results {
+            if let Err(error) = result {
+                tracing::error!(?error, "Filesystem store checkpoint failed");
+                outcome = Err(error);
+            }
+        }
+        outcome
     }
 
     pub fn add_store(&self, name: &str, store: Store) -> Result<(), Error> {

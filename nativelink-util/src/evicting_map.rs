@@ -728,6 +728,18 @@ where
         i32::try_from(self.anchor_time.elapsed().as_secs()).unwrap_or(i32::MAX)
     }
 
+    /// Captures resident entries in eviction order with their original age anchor.
+    pub fn checkpoint_entries(&self) -> (u64, Vec<(K, T, i32)>) {
+        let state = self.state.lock();
+        let entries = state
+            .lru
+            .iter()
+            .rev()
+            .map(|(key, item)| (key.clone(), item.data.clone(), item.seconds_since_anchor))
+            .collect();
+        (self.anchor_time.unix_timestamp(), entries)
+    }
+
     // Gets a debugging snapshot of the state of the map. It's inevitably out of date by the time it gets sent to the user
     // but does provide a momentary glimpse into possible issues e.g. if current_bytes is close to max_bytes
     pub fn get_snapshot(&self) -> EvictionSnapshot {

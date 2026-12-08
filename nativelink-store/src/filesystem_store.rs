@@ -64,6 +64,40 @@ use crate::constants::{
     ATIME_TOUCH_QUEUE_CAPACITY, FILESYSTEM_ATIME_TOUCH_INTERVAL, FILESYSTEM_RETIREMENT_PARALLELISM,
 };
 
+/// Once all input is available the store may finish its write without the client.
+/// Ordinary caller cancellation keeps its existing behavior until shutdown starts.
+struct AcceptedWrite<'a, T: Send + 'static> {
+    stopping: &'a tokio_util::sync::CancellationToken,
+    operation: Option<futures::future::BoxFuture<'static, Result<T, Error>>>,
+}
+
+impl<T: Send + 'static> Drop for AcceptedWrite<'_, T> {
+    fn drop(&mut self) {
+        if self.stopping.is_cancelled()
+            && let Some(write) = self.operation.take()
+        {
+            background_spawn!("filesystem_shutdown_write", async move {
+                if let Err(error) = write.await {
+                    warn!(?error, "Accepted write failed during filesystem shutdown");
+                }
+            });
+        }
+    }
+}
+
+async fn finish_accepted_write<T: Send + 'static>(
+    stopping: &tokio_util::sync::CancellationToken,
+    write: impl Future<Output = Result<T, Error>> + Send + 'static,
+) -> Result<T, Error> {
+    let mut pending = AcceptedWrite {
+        stopping,
+        operation: Some(write.boxed()),
+    };
+    let result = pending.operation.as_mut().unwrap().await;
+    pending.operation.take();
+    result
+}
+
 // Default size to allocate memory of the buffer when reading files.
 const DEFAULT_BUFF_SIZE: usize = 32 * 1024;
 // Default block size of all major filesystems is 4KB
@@ -222,12 +256,11 @@ enum RetirementKind {
 
 #[derive(Debug, MetricsComponent)]
 pub struct SharedContext {
-    // Used in testing to know how many active drop() spawns are running.
-    // TODO(palfrey) It is probably a good idea to use a spin lock during
-    // destruction of the store to ensure that all files are actually
-    // deleted (similar to how it is done in tests).
+    // Shutdown waits for every deletion already submitted to a retirement lane.
     #[metric(help = "Number of active drop spawns")]
     pub active_drop_spawns: AtomicU64,
+    deletions_changed: tokio::sync::Notify,
+    deletion_failed: AtomicBool,
     #[metric(help = "Path to the configured temp path")]
     temp_path: String,
     #[metric(help = "Path to the configured content path")]
@@ -650,6 +683,8 @@ impl SharedContext {
         let lane_count = directory_lanes.len() + 1;
         Self {
             active_drop_spawns: AtomicU64::new(0),
+            deletions_changed: Default::default(),
+            deletion_failed: AtomicBool::new(false),
             temp_path,
             content_path,
             lanes: (0..lane_count).map(|_| RetirementLane::default()).collect(),
@@ -1011,14 +1046,22 @@ impl RetiredFileDrain {
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
                     debug!(?file_path, "File already gone, nothing to delete");
                 }
-                Err(err) => error!(?file_path, ?err, "Failed to delete file"),
+                Err(err) => {
+                    self.shared_context
+                        .deletion_failed
+                        .store(true, Ordering::Release);
+                    error!(?file_path, ?err, "Failed to delete file");
+                }
             }
             // .fetch_sub returns previous value, so we subtract one to get approximate current value
             let current_active_drop_spawns = self
                 .shared_context
                 .active_drop_spawns
-                .fetch_sub(1, Ordering::Relaxed)
+                .fetch_sub(1, Ordering::AcqRel)
                 - 1;
+            if current_active_drop_spawns == 0 {
+                self.shared_context.deletions_changed.notify_waiters();
+            }
             debug!(
                 ?current_active_drop_spawns,
                 ?file_path,
@@ -1041,6 +1084,7 @@ impl Drop for RetiredFileDrain {
                 .interrupted_deletions
                 .store(true, Ordering::Release);
             retired_files.draining = false;
+            self.shared_context.deletions_changed.notify_waiters();
         }
     }
 }
@@ -2009,7 +2053,8 @@ pub struct AtimeTouchStats {
 /// keeps an evicted entry, or its file, alive.
 #[derive(Debug)]
 struct AtimeWriter<Fe> {
-    queue: tokio::sync::mpsc::Sender<Vec<Weak<Fe>>>,
+    queue: parking_lot::Mutex<Option<tokio::sync::mpsc::Sender<Vec<Weak<Fe>>>>>,
+    finished: tokio_util::sync::CancellationToken,
     stats: Arc<AtimeTouchStats>,
 }
 
@@ -2019,18 +2064,27 @@ impl<Fe: FileEntry> AtimeWriter<Fe> {
     fn start() -> Self {
         let (queue, receiver) = tokio::sync::mpsc::channel(ATIME_TOUCH_QUEUE_CAPACITY);
         let stats = Arc::new(AtimeTouchStats::default());
-        background_spawn!(
-            "filesystem_store_atime_writer",
-            run_atime_writer(receiver, stats.clone())
-        );
-        Self { queue, stats }
+        let finished = tokio_util::sync::CancellationToken::new();
+        let done = finished.clone().drop_guard();
+        let worker_stats = stats.clone();
+        background_spawn!("filesystem_store_atime_writer", async move {
+            let _done = done;
+            run_atime_writer(receiver, worker_stats).await;
+        });
+        Self {
+            queue: parking_lot::Mutex::new(Some(queue)),
+            stats,
+            finished,
+        }
     }
 
     /// Queues `entries` for an access-time write, or drops them if the queue
     /// is full.
     fn offer(&self, entries: Vec<Weak<Fe>>) {
         let count = entries.len() as u64;
-        if let Err(err) = self.queue.try_send(entries) {
+        let queue = self.queue.lock();
+        let Some(sender) = queue.as_ref() else { return };
+        if let Err(err) = sender.try_send(entries) {
             self.stats.dropped.fetch_add(count, Ordering::Relaxed);
             debug!(
                 files = count,
@@ -2939,7 +2993,9 @@ fn retirement_lane(encoded_file_path: &EncodedFilePath) -> usize {
         (StoreKey::Digest(digest), Version::V2Sharded) => Path::new(&context.content_path)
             .join(DIGEST_FOLDER_V2)
             .join(digest_shard(digest)),
-        (StoreKey::Str(_), Version::V2Sharded) => Path::new(&context.content_path).join(STR_FOLDER_V2),
+        (StoreKey::Str(_), Version::V2Sharded) => {
+            Path::new(&context.content_path).join(STR_FOLDER_V2)
+        }
         _ => Path::new(&context.temp_path).join(DIGEST_FOLDER_V2),
     };
     context.lane_of(directory.as_os_str())
@@ -3318,15 +3374,17 @@ async fn add_files_to_cache<Fe: FileEntry>(
                 // We need to filter out folders - we do not want to try to cache
                 // the per-version key folders, nor the shard folders under
                 // `d2`, which the loader reads as folders of their own.
-                let is_file = metadata.is_file()
-                    || !([
-                        STR_FOLDER_V2,
-                        DIGEST_FOLDER_V2,
-                        STR_FOLDER_V1,
-                        DIGEST_FOLDER_V1,
-                    ]
-                    .contains(&file_name.as_str())
-                        || (metadata.is_dir() && is_digest_shard_name(&file_name)));
+                let is_file = !(folder.is_none()
+                    && file_name == crate::filesystem_checkpoint::DIRECTORY)
+                    && (metadata.is_file()
+                        || !([
+                            STR_FOLDER_V2,
+                            DIGEST_FOLDER_V2,
+                            STR_FOLDER_V1,
+                            DIGEST_FOLDER_V1,
+                        ]
+                        .contains(&file_name.as_str())
+                            || (metadata.is_dir() && is_digest_shard_name(&file_name))));
                 // Using access time is not perfect, but better than random. We do not update the
                 // atime when a file is actually "touched", we rely on whatever the filesystem does
                 // when we read the file (usually update on read).
@@ -4311,6 +4369,8 @@ pub struct FilesystemStore<Fe: FileEntry = FileEntryImpl> {
     /// See [`FilesystemSpec::evict_page_cache`]. When false (the default) the
     /// per-blob `posix_fadvise(DONTNEED)` calls are skipped.
     evict_page_cache: bool,
+    stopping: tokio_util::sync::CancellationToken,
+    disk_work: Arc<RwLock<()>>,
     weak_self: Weak<Self>,
     /// Where entries that left `evicting_map` through an insertion or a
     /// lease release wait to be retired. See [`RetirementQueue`].
@@ -4539,6 +4599,12 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
             .await
         }
 
+        let content = PathBuf::from(&spec.content_path);
+        fs::call_with_permit(move |_| {
+            crate::filesystem_checkpoint::invalidate(&content).map_err(Error::from)
+        })
+        .await
+        .err_tip(|| "Invalidating filesystem checkpoint")?;
         let now = SystemTime::now();
 
         let empty_policy = nativelink_config::stores::EvictionPolicy::default();
@@ -4655,6 +4721,8 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
             block_size,
             read_buffer_size,
             evict_page_cache: spec.evict_page_cache,
+            stopping: Default::default(),
+            disk_work: Default::default(),
             weak_self: weak_self.clone(),
             retirement,
             rename_fn,
@@ -4671,6 +4739,91 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
         }))
     }
 
+    fn admit(&self) -> Result<async_lock::RwLockReadGuardArc<()>, Error> {
+        self.disk_work
+            .try_read_arc()
+            .filter(|_| !self.stopping.is_cancelled())
+            .ok_or_else(|| make_err!(Code::Unavailable, "Filesystem store is shutting down"))
+    }
+
+    pub(crate) fn stop_mutations(&self) {
+        self.stopping.cancel();
+    }
+
+    pub async fn checkpoint_on_shutdown(&self) -> Result<(), Error> {
+        use crate::filesystem_checkpoint::{Checkpoint, IndexEntry, StoreIdentity};
+        self.stop_mutations();
+        let _exclusive = self.disk_work.write().await;
+        self.atime_writer.queue.lock().take();
+        self.atime_writer.finished.cancelled().await;
+        self.retirement.wait_settled().await;
+        if self.retirement.accounting().panicked_units_total != 0 {
+            return Err(make_err!(
+                Code::Internal,
+                "Filesystem retirement did not complete"
+            ));
+        }
+        loop {
+            let changed = self.shared_context.deletions_changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            if self
+                .shared_context
+                .interrupted_deletions
+                .load(Ordering::Acquire)
+            {
+                return Err(make_err!(
+                    Code::Internal,
+                    "Filesystem retirement interrupted"
+                ));
+            }
+            if self
+                .shared_context
+                .active_drop_spawns
+                .load(Ordering::Acquire)
+                == 0
+            {
+                break;
+            }
+            changed.await;
+        }
+        if self.shared_context.deletion_failed.load(Ordering::Acquire) {
+            return Err(make_err!(
+                Code::Internal,
+                "Filesystem store failed to delete a retired file"
+            ));
+        }
+        let (anchor_unix_seconds, resident) = self.evicting_map.checkpoint_entries();
+        let mut entries = Vec::with_capacity(resident.len());
+        for (key, file, seconds_since_anchor) in resident {
+            let path = file.get_encoded_file_path().read().await;
+            entries.push(IndexEntry {
+                key: key.into(),
+                layout: path.version,
+                generation: file.generation(),
+                actual_length: file.data_size(),
+                seconds_since_anchor,
+            });
+        }
+        let checkpoint = Checkpoint {
+            identity: StoreIdentity {
+                content_path: self.shared_context.content_path.clone(),
+                digest_layout: Version::V2Sharded,
+            },
+            next_generation: Generation::new(self.next_generation.load(Ordering::Relaxed)),
+            anchor_unix_seconds,
+            entries,
+        };
+        fs::call_with_permit(move |_| crate::filesystem_checkpoint::publish(&checkpoint))
+            .await
+            .err_tip(|| {
+                format!(
+                    "Writing filesystem checkpoint in {}",
+                    self.shared_context.content_path
+                )
+            })
+    }
+
     pub fn get_arc(&self) -> Option<Arc<Self>> {
         self.weak_self.upgrade()
     }
@@ -4680,6 +4833,7 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
     /// an absent digest resident: until it is populated, its executable
     /// variant is not served (see [`Self::get_executable_hardlink_source`]).
     pub fn lease_digest(&self, digest: &DigestInfo) {
+        let Ok(_work) = self.admit() else { return };
         let key: StoreKey<'static> = (*digest).into();
         self.evicting_map.lease_key(StoreKeyBorrow::from(key));
     }
@@ -4705,6 +4859,7 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
     }
 
     fn release_resident_digests(&self, digests: &[DigestInfo]) {
+        let Ok(_work) = self.admit() else { return };
         let cleanup = self
             .evicting_map
             .release_keys_deferring_cleanup(digests.iter().map(|digest| StoreKey::Digest(*digest)));
@@ -4885,6 +5040,17 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
         &self,
         digests: &[DigestInfo],
     ) -> Vec<Result<OsString, Error>> {
+        let Ok(_work) = self.admit() else {
+            return digests
+                .iter()
+                .map(|_| {
+                    Err(make_err!(
+                        Code::Unavailable,
+                        "Filesystem store is shutting down"
+                    ))
+                })
+                .collect();
+        };
         let hits = self.materialized_variants(digests).await;
         let hit_keys: Vec<StoreKey<'static>> = digests
             .iter()
@@ -5020,6 +5186,7 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
         &self,
         digest: &DigestInfo,
     ) -> Result<OsString, Error> {
+        let _work = self.admit()?;
         if !self.executable_variants_enabled {
             return Err(make_err!(
                 Code::FailedPrecondition,
@@ -5062,7 +5229,10 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
         let size = file_entry.size_on_disk();
         let map = self.evicting_map.clone();
         let retirement = self.retirement.clone();
+        let work = Arc::new(_work);
+        let publication = work.clone();
         let record_variant = move || {
+            let _work = publication;
             retirement.enqueue_cleanup(map.set_companion_size(key.into(), Some(size)));
         };
 
@@ -5188,6 +5358,7 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
     }
 
     pub async fn get_file_entry_for_digest(&self, digest: &DigestInfo) -> Result<Arc<Fe>, Error> {
+        let _work = self.admit()?;
         // Zero-digest blobs have no backing file on disk (FilesystemStore
         // never persists zero-byte content). The previous implementation
         // returned a synthetic FileEntry whose content_path did not exist,
@@ -5217,6 +5388,7 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
         entry: Fe,
         mut temp_file: FileSlot,
         final_key: StoreKey<'static>,
+        work: async_lock::RwLockReadGuardArc<()>,
         mut reader: DropCloserReadHalf,
         upload_size: UploadSizeInfo,
         reservation: Option<SpaceReservation<Fe>>,
@@ -5225,9 +5397,7 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
         trace.enter(WritePhase::Write);
         let mut data_size = 0;
         loop {
-            let mut data = reader
-                .recv()
-                .await
+            let mut data = tokio::select! { biased; () = self.stopping.cancelled() => return Err(make_err!(Code::Unavailable, "Upload interrupted by shutdown")), result = reader.recv() => result }
                 .err_tip(|| "Failed to receive data in filesystem store")?;
             let data_len = data.len();
             if data_len == 0 {
@@ -5241,8 +5411,24 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
         }
 
         upload_size.validate_size(data_size)?;
-        self.finalize_temp_file(entry, temp_file, data_size, final_key, reservation, trace)
-            .await?;
+        let store = self
+            .get_arc()
+            .err_tip(|| "Store disappeared after upload")?;
+        let trace = trace.clone();
+        finish_accepted_write(&self.stopping, async move {
+            Pin::new(store.as_ref())
+                .finalize_temp_file(
+                    entry,
+                    temp_file,
+                    data_size,
+                    final_key,
+                    work,
+                    reservation,
+                    &trace,
+                )
+                .await
+        })
+        .await?;
         Ok(data_size)
     }
 
@@ -5271,12 +5457,14 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
         mut temp_file: FileSlot,
         data_size: u64,
         final_key: StoreKey<'static>,
+        work: async_lock::RwLockReadGuardArc<()>,
         reservation: Option<SpaceReservation<Fe>>,
         trace: &Arc<WriteTrace>,
     ) -> Result<(), Error> {
         let store = self
             .get_arc()
             .err_tip(|| "Filesystem store dropped while finalizing a write")?;
+        let work = Arc::new(work);
         *entry.data_size_mut() = data_size;
         let entry = Arc::new(entry);
         // A blob identical to the stored one needs no second copy. The check
@@ -5290,9 +5478,11 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
         let (is_duplicate, mut temp_file, reservation) =
             background_spawn!("filesystem_store_check_duplicate", {
                 let evicting_map = self.evicting_map.clone();
+                let duplicate_work = work.clone();
                 let (final_key, entry) = (final_key.clone(), entry.clone());
                 let trace = trace.clone();
                 async move {
+                    let _work = duplicate_work;
                     let is_duplicate = check_duplicate_files_with(
                         &evicting_map,
                         &final_key,
@@ -5322,6 +5512,7 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
         trace.enter(WritePhase::Flush);
         let trace = trace.clone();
         background_spawn!("filesystem_store_finalize_file", async move {
+            let _work = work;
             let published: Result<AfterPublication<Fe>, Error> = async {
                 // tokio defers write errors to the next write or flush call, so without an explicit flush
                 // the final write's failure is silently swallowed by `sync_all`, and a truncated file would
@@ -5390,7 +5581,12 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
         .err_tip(|| "Failed to join finalize task in filesystem store")?
     }
 
-    async fn emplace_file(&self, key: StoreKey<'static>, entry: Arc<Fe>) -> Result<(), Error> {
+    async fn emplace_file(
+        &self,
+        key: StoreKey<'static>,
+        entry: Arc<Fe>,
+        work: async_lock::RwLockReadGuardArc<()>,
+    ) -> Result<(), Error> {
         let evicting_map = self.evicting_map.clone();
         let retirement = self.retirement.clone();
         let rename_fn = self.rename_fn;
@@ -5398,6 +5594,7 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
         // We need to guarantee that this will get to the end even if the parent future is dropped.
         // See: https://github.com/TraceMachina/nativelink/issues/495
         background_spawn!("filesystem_store_emplace_file", async move {
+            let _work = work;
             // Sometimes we get files to emplace that are identical to the existing files
             // Due to the evict/remove/replace cycle taking some amount of time, we actually
             // want to drop these
@@ -5574,23 +5771,32 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
         // have the FileSlots and not on those which can't.  To work around
         // this we don't take the FileSlot until there's something on the
         // reader available to know that the populator is active.
-        reader.peek().await?;
+        tokio::select! {
+            biased;
+            () = self.stopping.cancelled() => return Err(make_err!(Code::Unavailable, "Upload interrupted by shutdown")),
+            result = reader.peek() => result?,
+        };
 
         // Reserve before the temp file takes an open-file permit (see
         // `RetirementQueue::reserve`). A write of unknown size reserves
         // nothing: its size is known only once it has been written.
+        let work = self.admit()?;
         let reservation = match upload_size {
-            UploadSizeInfo::ExactSize(size) => Some(self.retirement.reserve(size).await),
+            UploadSizeInfo::ExactSize(size) => Some(tokio::select! {
+                () = self.stopping.cancelled() => return Err(make_err!(Code::Unavailable, "Upload interrupted by shutdown")),
+                reservation = self.retirement.reserve(size) => reservation,
+            }),
             UploadSizeInfo::MaxSize(_) => None,
         };
 
         trace.enter(WritePhase::CreateTemp);
-        let (entry, temp_file, temp_full_path) = self.make_temp_file(temp_key).await?;
+        let (entry, temp_file, temp_full_path) = self.make_temp_file_admitted(temp_key).await?;
 
         self.update_file(
             entry,
             temp_file,
             key.into_owned(),
+            work,
             reader,
             upload_size,
             reservation,
@@ -5609,15 +5815,16 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
         self: Pin<&Self>,
         key: StoreKey<'_>,
         data: Bytes,
+        work: async_lock::RwLockReadGuardArc<()>,
         trace: &Arc<WriteTrace>,
     ) -> Result<(), Error> {
         let temp_key = make_temp_key(&key);
         // Reserve before the temp file takes an open-file permit.
         let reservation = self.retirement.reserve(data.len() as u64).await;
-        let (entry, mut temp_file, temp_full_path) = self
-            .make_temp_file(temp_key)
-            .await
-            .err_tip(|| "Failed to create temp file in filesystem store update_oneshot")?;
+        let (entry, mut temp_file, temp_full_path) =
+            self.make_temp_file_admitted(temp_key)
+                .await
+                .err_tip(|| "Failed to create temp file in filesystem store update_oneshot")?;
 
         trace.enter(WritePhase::Write);
         // Write directly without channel overhead
@@ -5633,6 +5840,7 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
             temp_file,
             data.len() as u64,
             key.into_owned(),
+            work,
             Some(reservation),
             trace,
         )
@@ -5642,6 +5850,14 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
 
     // Separated out so tests can use this
     pub async fn make_temp_file(
+        &self,
+        temp_key: StoreKey<'static>,
+    ) -> Result<(Fe, FileSlot, OsString), Error> {
+        let _work = self.admit()?;
+        self.make_temp_file_admitted(temp_key).await
+    }
+
+    async fn make_temp_file_admitted(
         &self,
         temp_key: StoreKey<'static>,
     ) -> Result<(Fe, FileSlot, OsString), Error> {
@@ -5671,6 +5887,7 @@ impl<Fe: FileEntry> StoreDriver for FilesystemStore<Fe> {
     }
 
     async fn remove(self: Pin<&Self>, key: StoreKey<'_>) -> Result<bool, Error> {
+        let _work = self.admit()?;
         Ok(self.evicting_map.remove(&key.into_owned()).await)
     }
 
@@ -5679,6 +5896,7 @@ impl<Fe: FileEntry> StoreDriver for FilesystemStore<Fe> {
         keys: &[StoreKey<'_>],
         results: &mut [Option<u64>],
     ) -> Result<(), Error> {
+        let _work = self.admit()?;
         let own_keys = keys
             .iter()
             .map(|sk| sk.borrow().into_owned())
@@ -5730,7 +5948,7 @@ impl<Fe: FileEntry> StoreDriver for FilesystemStore<Fe> {
         upload_size: UploadSizeInfo,
     ) -> Result<u64, Error> {
         if is_zero_digest(key.borrow()) {
-            let size = reader.drain().await?;
+            let size = tokio::select! { () = self.stopping.cancelled() => return Err(make_err!(Code::Unavailable, "Upload interrupted by shutdown")), result = reader.drain() => result? };
             UploadSizeInfo::ExactSize(0).validate_size(size)?;
             upload_size.validate_size(size)?;
             return Ok(0);
@@ -5738,7 +5956,19 @@ impl<Fe: FileEntry> StoreDriver for FilesystemStore<Fe> {
 
         let trace = WriteTrace::start(&key, WritePhase::AwaitData);
         let caller = CallerWaiting(Some(trace.clone()));
-        let result = self.update_traced(key, reader, upload_size, &trace).await;
+        // The store must wake and release an incomplete upload at shutdown even if
+        // its client never polls this request again.
+        let store = self
+            .get_arc()
+            .err_tip(|| "Store disappeared before upload")?;
+        let key = key.into_owned();
+        let result = nativelink_util::spawn!("filesystem_store_stream_upload", async move {
+            Pin::new(store.as_ref())
+                .update_traced(key, reader, upload_size, &trace)
+                .await
+        })
+        .await
+        .err_tip(|| "Joining filesystem upload")?;
         caller.returned(&result);
         result
     }
@@ -5760,7 +5990,17 @@ impl<Fe: FileEntry> StoreDriver for FilesystemStore<Fe> {
 
         let trace = WriteTrace::start(&key, WritePhase::CreateTemp);
         let caller = CallerWaiting(Some(trace.clone()));
-        let result = self.update_oneshot_traced(key, data, &trace).await;
+        let store = self
+            .get_arc()
+            .err_tip(|| "Store disappeared before write")?;
+        let work = self.admit()?;
+        let key = key.into_owned();
+        let result = finish_accepted_write(&self.stopping, async move {
+            Pin::new(store.as_ref())
+                .update_oneshot_traced(key, data, work, &trace)
+                .await
+        })
+        .await;
         caller.returned(&result);
         result
     }
@@ -5772,45 +6012,52 @@ impl<Fe: FileEntry> StoreDriver for FilesystemStore<Fe> {
         mut file: FileSlot,
         upload_size: UploadSizeInfo,
     ) -> Result<(u64, Option<FileSlot>), Error> {
-        file.flush()
-            .await
-            .err_tip(|| "Flushing whole-file upload before checking its size")?;
-        let file_size = file
-            .as_ref()
-            .metadata()
-            .await
-            .err_tip(|| format!("While reading metadata for {}", path.display()))?
-            .len();
-        upload_size.validate_size(file_size)?;
-        if is_zero_digest(key.borrow()) {
-            UploadSizeInfo::ExactSize(0).validate_size(file_size)?;
-            // Empty CAS blobs are implicit; ordinary empty values still need a file.
-            return Ok((0, None));
-        }
-        let generation = self.get_and_update_generation()?;
-        let entry = Fe::create(
-            file_size,
-            self.block_size,
-            generation,
-            RwLock::new(EncodedFilePath {
-                shared_context: self.shared_context.clone(),
-                path_type: PathType::Custom(path),
-                key: key.borrow().into_owned(),
+        let work = self.admit()?;
+        let store = self
+            .get_arc()
+            .err_tip(|| "Store disappeared before file upload")?;
+        let key = key.into_owned();
+        finish_accepted_write(&self.stopping, async move {
+            file.flush()
+                .await
+                .err_tip(|| "Flushing whole-file upload before checking its size")?;
+            let file_size = file
+                .as_ref()
+                .metadata()
+                .await
+                .err_tip(|| format!("While reading metadata for {}", path.display()))?
+                .len();
+            upload_size.validate_size(file_size)?;
+            if is_zero_digest(key.borrow()) {
+                UploadSizeInfo::ExactSize(0).validate_size(file_size)?;
+                // Empty CAS blobs are implicit; ordinary empty values still need a file.
+                return Ok((0, None));
+            }
+            let generation = store.get_and_update_generation()?;
+            let entry = Fe::create(
+                file_size,
+                store.block_size,
                 generation,
-                version: Version::V2,
-            }),
-        );
-        // We are done with the file, if we hold a reference to the file here, it could
-        // result in a deadlock if `emplace_file()` also needs file descriptors.
-        trace!(?file, "Dropping file to to update_with_whole_file");
-        if self.evict_page_cache {
-            file.advise_dontneed();
-        }
-        drop(file);
-        self.emplace_file(key.into_owned(), Arc::new(entry))
-            .await
-            .err_tip(|| "Could not move file into store in upload_file_to_store, maybe dest is on different volume?")?;
-        return Ok((file_size, None));
+                RwLock::new(EncodedFilePath {
+                    shared_context: store.shared_context.clone(),
+                    path_type: PathType::Custom(path),
+                    key: key.borrow().into_owned(),
+                    generation,
+                    version: Version::V2,
+                }),
+            );
+            // We are done with the file, if we hold a reference to the file here, it could
+            // result in a deadlock if `emplace_file()` also needs file descriptors.
+            trace!(?file, "Dropping file to to update_with_whole_file");
+            if store.evict_page_cache {
+                file.advise_dontneed();
+            }
+            drop(file);
+            store.emplace_file(key.into_owned(), Arc::new(entry), work)
+                .await
+                .err_tip(|| "Could not move file into store in upload_file_to_store, maybe dest is on different volume?")?;
+            Ok((file_size, None))
+        }).await
     }
 
     async fn get_part(
@@ -5829,6 +6076,7 @@ impl<Fe: FileEntry> StoreDriver for FilesystemStore<Fe> {
                 .err_tip(|| "Failed to send zero EOF in filesystem store get_part")?;
             return Ok(());
         }
+        let _work = self.admit()?;
         let owned_key = key.into_owned();
         let entry = self.evicting_map.get(&owned_key).await.ok_or_else(|| {
             make_err!(
@@ -5869,9 +6117,7 @@ impl<Fe: FileEntry> StoreDriver for FilesystemStore<Fe> {
             if buf.is_empty() {
                 break; // EOF.
             }
-            writer
-                .send(buf.freeze())
-                .await
+            tokio::select! { () = self.stopping.cancelled() => return Err(make_err!(Code::Unavailable, "Download interrupted by shutdown")), result = writer.send(buf.freeze()) => result }
                 .err_tip(|| "Failed to send chunk in filesystem store get_part")?;
         }
         if self.evict_page_cache {
