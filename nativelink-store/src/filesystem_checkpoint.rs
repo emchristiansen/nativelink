@@ -200,6 +200,10 @@ pub struct Checkpoint {
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Refusal {
+    MissingMarker,
+    InvalidMarker,
+    InvalidAnchor,
+    MissingContent,
     VersionMismatch(u32),
     CountMismatch { declared: u64, decoded: u64 },
     HashMismatch,
@@ -250,6 +254,24 @@ fn read_text<'a>(input: &mut &'a [u8]) -> Result<&'a str, Refusal> {
     let len = usize::try_from(u64::from_le_bytes(take(input)?)).map_err(|_| Refusal::Truncated)?;
     let bytes = input.split_off(..len).ok_or(Refusal::Truncated)?;
     std::str::from_utf8(bytes).map_err(|_| Refusal::InvalidUtf8)
+}
+
+pub(crate) fn read_clean(expected: &StoreIdentity) -> Result<Checkpoint, Refusal> {
+    let dir = std::path::Path::new(&expected.content_path).join(DIRECTORY);
+    let marker = std::fs::symlink_metadata(dir.join("clean")).map_err(|err| match err.kind() {
+        io::ErrorKind::NotFound => Refusal::MissingMarker,
+        kind => Refusal::Unreadable(kind),
+    })?;
+    if !marker.is_file() || marker.len() != 0 {
+        return Err(Refusal::InvalidMarker);
+    }
+    let path = dir.join("index");
+    let metadata = std::fs::symlink_metadata(&path).map_err(|e| Refusal::Unreadable(e.kind()))?;
+    if !metadata.is_file() {
+        return Err(Refusal::Unreadable(io::ErrorKind::InvalidData));
+    }
+    let index = std::fs::File::open(path).map_err(|e| Refusal::Unreadable(e.kind()))?;
+    Checkpoint::read(index, expected)
 }
 
 impl Checkpoint {
