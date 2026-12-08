@@ -564,8 +564,7 @@ fn signal_process_group(pgid: u32, signal: i32) -> bool {
     let Ok(pgid) = i32::try_from(pgid) else {
         return false;
     };
-    // SAFETY: killpg only takes integers and has no memory safety
-    // considerations; a stale group id is reported as ESRCH, not acted on.
+    // SAFETY: killpg takes integer arguments and does not access Rust memory.
     unsafe { libc::killpg(pgid, signal) == 0 }
 }
 
@@ -578,8 +577,16 @@ fn signal_process_group(pgid: u32, signal: i32) -> bool {
 fn signal_action(action_pgid: u32, watch: &ActionMemoryWatch, signal: i32) -> bool {
     let mut seeds = watch.process_groups.lock().clone();
     seeds.push(action_pgid);
-    let mut groups = action_membership_live(&seeds).groups;
-    groups.insert(action_pgid);
+    signal_action_groups(&seeds, [action_pgid], signal)
+}
+
+#[cfg(target_family = "unix")]
+fn signal_action_groups(seeds: &[u32], roots: impl IntoIterator<Item = u32>, signal: i32) -> bool {
+    if seeds.is_empty() {
+        return false;
+    }
+    let mut groups = action_membership_live(seeds).groups;
+    groups.extend(roots);
     let mut delivered = false;
     for pgid in groups {
         delivered |= signal_process_group(pgid, signal);
@@ -587,12 +594,39 @@ fn signal_action(action_pgid: u32, watch: &ActionMemoryWatch, signal: i32) -> bo
     delivered
 }
 
+#[derive(Debug)]
+struct WorkerShuttingDown;
+
+impl From<WorkerShuttingDown> for Error {
+    fn from(_: WorkerShuttingDown) -> Self {
+        make_err!(Code::Cancelled, "Worker is shutting down")
+    }
+}
+
+/// Which groups a registered process can seed when it is signalled.
+#[derive(Debug)]
+pub(crate) enum ActionProcessGroup {
+    Action(Arc<ActionMemoryWatch>),
+    /// A pooled worker outlives each sampler and seeds from its own group.
+    PersistentWorker,
+}
+
+impl ActionProcessGroup {
+    #[cfg(target_family = "unix")]
+    fn add_seeds(&self, pgid: u32, seeds: &mut Vec<u32>) {
+        seeds.push(pgid);
+        if let Self::Action(watch) = self {
+            seeds.extend(watch.process_groups.lock().iter().copied());
+        }
+    }
+}
+
 /// Serializes final shutdown with process creation without serializing concurrent launches.
 #[derive(Debug, Default)]
 pub(crate) struct ActionProcesses {
     stopped: RwLock<bool>,
     #[cfg(target_family = "unix")]
-    groups: Mutex<HashMap<u32, Arc<ActionMemoryWatch>>>,
+    groups: Mutex<HashMap<u32, Arc<ActionProcessGroup>>>,
 }
 
 impl ActionProcesses {
@@ -603,36 +637,46 @@ impl ActionProcesses {
     pub(crate) fn spawn(
         self: &Arc<Self>,
         command: &mut process::Command,
-        watch: &Arc<ActionMemoryWatch>,
+        group: ActionProcessGroup,
     ) -> Result<(process::Child, ActionProcess), Error> {
         let stopped = self.stopped.read();
         if *stopped {
-            return Err(make_err!(Code::Cancelled, "Worker is shutting down"));
+            return Err(WorkerShuttingDown.into());
         }
         let child = command.spawn()?;
         #[cfg(target_family = "unix")]
-        if let Some(pgid) = child.id() {
-            self.groups.lock().insert(pgid, watch.clone());
-        }
+        let group = {
+            let group = Arc::new(group);
+            if let Some(pgid) = child.id() {
+                self.groups.lock().insert(pgid, group.clone());
+            }
+            group
+        };
         #[cfg(not(target_family = "unix"))]
-        let _ = watch;
+        if let ActionProcessGroup::Action(watch) = group {
+            drop(watch);
+        }
         let registration = ActionProcess {
             #[cfg(target_family = "unix")]
             processes: self.clone(),
             #[cfg(target_family = "unix")]
             pgid: child.id(),
             #[cfg(target_family = "unix")]
-            watch: watch.clone(),
+            group,
         };
         Ok((child, registration))
     }
 
     fn kill_all_now(&self) {
-        let mut stopped = self.stopped.write();
-        *stopped = true;
+        *self.stopped.write() = true;
         #[cfg(target_family = "unix")]
-        for (pgid, watch) in self.groups.lock().drain() {
-            signal_action(pgid, &watch, libc::SIGKILL);
+        {
+            let registered = core::mem::take(&mut *self.groups.lock());
+            let mut seeds = Vec::new();
+            for (&pgid, group) in &registered {
+                group.add_seeds(pgid, &mut seeds);
+            }
+            signal_action_groups(&seeds, registered.into_keys(), libc::SIGKILL);
         }
     }
 }
@@ -645,19 +689,28 @@ pub(crate) struct ActionProcess {
     #[cfg(target_family = "unix")]
     pgid: Option<u32>,
     #[cfg(target_family = "unix")]
-    watch: Arc<ActionMemoryWatch>,
+    group: Arc<ActionProcessGroup>,
 }
 
 impl ActionProcess {
     fn finish(&mut self) -> bool {
         #[cfg(target_family = "unix")]
         if let Some(pgid) = self.pgid.take() {
-            let mut groups = self.processes.groups.lock();
-            if let std::collections::hash_map::Entry::Occupied(entry) = groups.entry(pgid)
-                && Arc::ptr_eq(entry.get(), &self.watch)
-            {
-                entry.remove();
-                return signal_action(pgid, &self.watch, libc::SIGKILL);
+            let group = {
+                let mut groups = self.processes.groups.lock();
+                match groups.entry(pgid) {
+                    std::collections::hash_map::Entry::Occupied(entry)
+                        if Arc::ptr_eq(entry.get(), &self.group) =>
+                    {
+                        Some(entry.remove())
+                    }
+                    _ => None,
+                }
+            };
+            if let Some(group) = group {
+                let mut seeds = Vec::new();
+                group.add_seeds(pgid, &mut seeds);
+                return signal_action_groups(&seeds, [pgid], libc::SIGKILL);
             }
         }
         false
@@ -891,8 +944,7 @@ pub fn action_member_pids(action_pgid: u32, worker_pgid: u32, procs: &[ProcEntry
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct ActionMembers {
     pub pids: HashSet<u32>,
-    /// Every group holding a member. A seed group with no process left is
-    /// not here, so a group id the kernel reuses later is never signalled.
+    /// Every group holding a member in this process table.
     pub groups: HashSet<u32>,
 }
 
@@ -4012,11 +4064,8 @@ impl RunningActionImpl {
                                         memory_limit_kb: None,
                                         disk_limit_kb: None,
                                         over_limit_tx: None,
-                                        // A detached watch: the process
-                                        // outlives this action and serves
-                                        // others, so it is never a pressure
-                                        // kill's victim.
-                                        watch: lease.worker().process_watch(),
+                                        // Keep the lease's sampling history separate from shutdown.
+                                        watch: Arc::new(ActionMemoryWatch::default()),
                                     },
                                     // Its outcome is classified against no limit.
                                     None,
@@ -4241,7 +4290,10 @@ impl RunningActionImpl {
         let (mut child_process, mut process_group) = self
             .running_actions_manager
             .processes
-            .spawn(&mut command_builder, &self.memory_watch)
+            .spawn(
+                &mut command_builder,
+                ActionProcessGroup::Action(self.memory_watch.clone()),
+            )
             .err_tip(|| format!("Could not execute command {args:?}"))?;
         // Ours until the wait below collects it; the reaper leaves it alone.
         let _owned_child = crate::reaper::OwnedChild::new(child_process.id());
@@ -6693,7 +6745,7 @@ impl RunningActionsManager for RunningActionsManagerImpl {
         start_execute: StartExecute,
     ) -> Result<Arc<RunningActionImpl>, Error> {
         if self.processes.stopped() {
-            return Err(make_err!(Code::Cancelled, "Worker is shutting down"));
+            return Err(WorkerShuttingDown.into());
         }
         self.ensure_memory_pressure_monitor();
         self.metrics
@@ -6761,7 +6813,7 @@ impl RunningActionsManager for RunningActionsManagerImpl {
                 {
                     let mut running_actions = self.running_actions.lock();
                     if self.processes.stopped() {
-                        return Err(make_err!(Code::Cancelled, "Worker is shutting down"));
+                        return Err(WorkerShuttingDown.into());
                     }
                     // Check if action already exists and is still alive
                     if let Some(existing_weak) = running_actions.get(&operation_id)
@@ -6979,6 +7031,37 @@ mod tests {
     use pretty_assertions::assert_eq;
 
     use super::*;
+
+    #[cfg(target_family = "unix")]
+    #[test]
+    fn a_persistent_worker_seeds_shutdown_from_its_own_group() {
+        let worker_group = 10;
+        let descendant_group = 11;
+        let reused_group = 12;
+        let table = [
+            ProcEntry {
+                pid: 10,
+                ppid: 1,
+                pgrp: worker_group,
+            },
+            ProcEntry {
+                pid: 11,
+                ppid: 10,
+                pgrp: descendant_group,
+            },
+            ProcEntry {
+                pid: 12,
+                ppid: 1,
+                pgrp: reused_group,
+            },
+        ];
+        let mut seeds = Vec::new();
+        ActionProcessGroup::PersistentWorker.add_seeds(worker_group, &mut seeds);
+        assert_eq!(
+            action_membership(&seeds, 1, &table).groups,
+            HashSet::from([worker_group, descendant_group,])
+        );
+    }
 
     #[test]
     fn only_missing_digest_is_tagged_as_missing_input() {

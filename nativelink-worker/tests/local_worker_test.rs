@@ -2061,7 +2061,6 @@ async fn shutdown_evicts_the_worker_without_waiting_for_an_in_flight_action() ->
     // Allows a loaded runner to deliver a local shutdown while the mock action remains pending.
     const SHUTDOWN_TEST_BOUND: Duration = Duration::from_secs(5);
     let mut ctx = setup_local_worker_with_config(LocalWorkerConfig {
-        drain_on_shutdown: true,
         ..Default::default()
     })
     .await;

@@ -43,7 +43,7 @@ use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tracing::{debug, warn};
 
 use super::protocol::{WireFormat, WorkRequest, WorkResponse};
-use crate::running_actions_manager::{ActionMemoryWatch, ActionProcess, ActionProcesses};
+use crate::running_actions_manager::{ActionProcess, ActionProcessGroup, ActionProcesses};
 
 /// Default time we wait for a single `WorkResponse` after writing a request.
 /// Beyond this we kill the worker and surface a `DeadlineExceeded` error.
@@ -57,7 +57,6 @@ pub struct LiveWorker {
     /// when the worker is dropped without `shutdown` being called.
     child: Child,
     _process: ActionProcess,
-    process_watch: Arc<ActionMemoryWatch>,
     /// Registered with the reaper for as long as the child is ours to wait on.
     _owned: crate::reaper::OwnedChild,
     stdin: ChildStdin,
@@ -156,13 +155,14 @@ impl LiveWorker {
             "Spawning persistent worker"
         );
 
-        let process_watch = Arc::new(ActionMemoryWatch::default());
-        let (mut child, process) = processes.spawn(&mut cmd, &process_watch).err_tip(|| {
-            format!(
-                "Spawning persistent worker {} with args {startup_args:?}",
-                executable.display()
-            )
-        })?;
+        let (mut child, process) = processes
+            .spawn(&mut cmd, ActionProcessGroup::PersistentWorker)
+            .err_tip(|| {
+                format!(
+                    "Spawning persistent worker {} with args {startup_args:?}",
+                    executable.display()
+                )
+            })?;
         // Ours until shutdown waits on it, however long it idles; the
         // reaper leaves it alone.
         let owned = crate::reaper::OwnedChild::new(child.id());
@@ -178,7 +178,6 @@ impl LiveWorker {
         Ok(Self {
             child,
             _process: process,
-            process_watch,
             _owned: owned,
             stdin,
             stdout: BufReader::new(stdout),
@@ -187,10 +186,6 @@ impl LiveWorker {
             last_used: Instant::now(),
             working_dir: working_dir.to_path_buf(),
         })
-    }
-
-    pub(crate) fn process_watch(&self) -> Arc<ActionMemoryWatch> {
-        self.process_watch.clone()
     }
 
     pub const fn wire_format(&self) -> WireFormat {

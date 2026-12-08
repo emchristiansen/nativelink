@@ -195,6 +195,9 @@ const fn into_encoding(from: HttpCompressionAlgorithm) -> Option<CompressionEnco
     }
 }
 
+/// The shell exit status for termination by SIGTERM.
+pub const SIGTERM_EXIT_CODE: i32 = 143;
+
 pub struct Server {
     pub store_manager: Arc<StoreManager>,
     worker_actions: Vec<Arc<RunningActionsManagerImpl>>,
@@ -217,7 +220,7 @@ impl Server {
             manager.kill_all_now();
         }
         self.store_manager.stop_filesystems();
-        let _ = shutdown_tx.send(ShutdownGuard::default());
+        drop(shutdown_tx.send(ShutdownGuard::default()));
         if let Err(error) = self.store_manager.checkpoint_filesystems().await {
             warn!(
                 ?error,
@@ -1211,7 +1214,9 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[nativelink_test]
     async fn signal_kills_a_running_action_and_its_grandchild_before_exit() -> Result<(), Error> {
-        use nativelink_config::cas_server::LocalWorkerConfig;
+        use nativelink_config::cas_server::{
+            LocalWorkerConfig, UploadActionResultConfig, UploadCacheResultsStrategy,
+        };
         use nativelink_proto::build::bazel::remote::execution::v2::{
             Action, Command, Directory, ExecuteRequest, command::EnvironmentVariable,
             digest_function::Value as DigestFunction,
@@ -1231,7 +1236,6 @@ mod tests {
         const POLL_INTERVAL: Duration = Duration::from_millis(10);
         // The child must outlast both the test and the former shutdown grace.
         const ACTION_SLEEP_SECONDS: &str = "3600";
-        const SIGTERM_EXIT_CODE: i32 = 143;
         const PROGRAM: &str = r#"printf '%s\n' "$$" > parent.pid
 sh -c 'trap "" TERM; printf "%s\n" "$$" > child.pid; exec sleep "$1"' child "$1" &
 wait"#;
@@ -1253,6 +1257,10 @@ wait"#;
             Arc::new(LocalWorkerConfig {
                 work_directory: format!("{root}/actions"),
                 use_namespaces: Some(false),
+                upload_action_result: UploadActionResultConfig {
+                    upload_ac_results_strategy: UploadCacheResultsStrategy::Never,
+                    ..Default::default()
+                },
                 ..Default::default()
             }),
             cas.clone(),

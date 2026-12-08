@@ -182,7 +182,7 @@ fn main() -> Result<(), Box<dyn core::error::Error>> {
         let mut sigterm = signal(SignalKind::terminate()).expect("Failed to listen to SIGTERM");
         let mut sigint = signal(SignalKind::interrupt()).expect("Failed to listen to SIGINT");
         let exit_code = tokio::select! {
-            _ = sigterm.recv() => { warn!("Process terminated via SIGTERM"); 143 }
+            _ = sigterm.recv() => { warn!("Process terminated via SIGTERM"); nativelink::SIGTERM_EXIT_CODE }
             _ = sigint.recv() => { warn!("Process terminated via SIGINT; send it again to exit at once"); 130 }
         };
         tokio::spawn(async move {
@@ -207,9 +207,9 @@ fn main() -> Result<(), Box<dyn core::error::Error>> {
         let mut sig_ctrl_shutdown = ctrl_shutdown().expect("Failed to listen to CTRL_SHUTDOWN");
         let exit_code = tokio::select! {
             _ = sig_ctrl_c.recv() => { warn!("Process terminated via CTRL_C; send it again to exit at once"); 130 }
-            _ = sig_ctrl_break.recv() => { warn!("Process terminated via CTRL_BREAK"); 143 }
-            _ = sig_ctrl_close.recv() => { warn!("Process terminated via CTRL_CLOSE"); 143 }
-            _ = sig_ctrl_shutdown.recv() => { warn!("Process terminated via CTRL_SHUTDOWN"); 143 }
+            _ = sig_ctrl_break.recv() => { warn!("Process terminated via CTRL_BREAK"); nativelink::SIGTERM_EXIT_CODE }
+            _ = sig_ctrl_close.recv() => { warn!("Process terminated via CTRL_CLOSE"); nativelink::SIGTERM_EXIT_CODE }
+            _ = sig_ctrl_shutdown.recv() => { warn!("Process terminated via CTRL_SHUTDOWN"); nativelink::SIGTERM_EXIT_CODE }
         };
         tokio::spawn(async move {
             sig_ctrl_c.recv().await;
@@ -253,10 +253,10 @@ mod tests {
         let (shutdown, _) = broadcast::channel(1);
         let (scheduler, _receiver) = oneshot::channel();
         let (signal, received) = oneshot::channel();
-        signal.send(143).unwrap();
+        signal.send(nativelink::SIGTERM_EXIT_CODE).unwrap();
         assert_eq!(
             inner_main(config, shutdown, scheduler, received).await?,
-            Some(143)
+            Some(nativelink::SIGTERM_EXIT_CODE)
         );
         for tier in ["fast", "slow"] {
             assert!(

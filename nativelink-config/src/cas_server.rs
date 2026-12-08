@@ -1802,12 +1802,6 @@ pub struct LocalWorkerConfig {
     #[serde(default)]
     pub timeout_handled_externally: bool,
 
-    /// Legacy setting accepted for existing configurations.
-    /// Shutdown always kills running actions and immediately tells the scheduler the worker is going away.
-    /// Default: false
-    #[serde(default)]
-    pub drain_on_shutdown: bool,
-
     /// Kill an action that grows past its memory reservation before the
     /// pod's cgroup limit does. On cgroup v2 the container cgroup carries
     /// `memory.oom.group`, so the kernel's kill takes the worker and every

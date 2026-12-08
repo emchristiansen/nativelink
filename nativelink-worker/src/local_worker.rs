@@ -947,7 +947,7 @@ impl<'a, T: WorkerApiClientTrait + 'static, U: RunningActionsManager> LocalWorke
                     drop(futures);
                     drop(add_future_rx);
                     let mut grpc_client = self.grpc_client.clone();
-                    let _ = send_going_away(&mut grpc_client, false, self.going_away_deadline()).await;
+                    drop(send_going_away(&mut grpc_client, false, self.going_away_deadline()).await);
                     return Ok(());
                 },
             };
