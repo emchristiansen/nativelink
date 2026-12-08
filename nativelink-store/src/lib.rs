@@ -25,6 +25,7 @@ pub mod dedup_store;
 pub mod default_store_factory;
 pub mod existence_cache_store;
 pub mod fast_slow_store;
+pub mod filesystem_checkpoint;
 pub mod filesystem_store;
 pub mod gcs_client;
 pub mod gcs_store;

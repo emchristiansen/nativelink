@@ -76,7 +76,8 @@ pub const STR_FOLDER_V2: &str = "s2";
 pub const DIGEST_FOLDER_V2: &str = "d2";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Version {
+/// Filesystem naming layout of a content entry.
+pub enum Version {
     Flat,
     V1,
     /// `{folder}/d2/<hash>-<size>-<generation>`: every digest file in one
