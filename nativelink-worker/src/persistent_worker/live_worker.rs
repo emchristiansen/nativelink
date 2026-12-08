@@ -32,6 +32,7 @@
 use core::time::Duration;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::Arc;
 use std::time::Instant;
 
 use bytes::BytesMut;
@@ -42,6 +43,7 @@ use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tracing::{debug, warn};
 
 use super::protocol::{WireFormat, WorkRequest, WorkResponse};
+use crate::running_actions_manager::{ActionProcess, ActionProcessGroup, ActionProcesses};
 
 /// Default time we wait for a single `WorkResponse` after writing a request.
 /// Beyond this we kill the worker and surface a `DeadlineExceeded` error.
@@ -54,6 +56,7 @@ pub struct LiveWorker {
     /// Spawned child process. Kept on the struct so its Drop kills the process
     /// when the worker is dropped without `shutdown` being called.
     child: Child,
+    _process: ActionProcess,
     /// Registered with the reaper for as long as the child is ours to wait on.
     _owned: crate::reaper::OwnedChild,
     stdin: ChildStdin,
@@ -84,6 +87,26 @@ impl LiveWorker {
         working_dir: &Path,
         env: &[(String, String)],
         namespaced: bool,
+    ) -> Result<Self, Error> {
+        Self::spawn_tracked(
+            executable,
+            startup_args,
+            wire_format,
+            working_dir,
+            env,
+            namespaced,
+            &Arc::default(),
+        )
+    }
+
+    pub(crate) fn spawn_tracked(
+        executable: &Path,
+        startup_args: &[String],
+        wire_format: WireFormat,
+        working_dir: &Path,
+        env: &[(String, String)],
+        namespaced: bool,
+        processes: &Arc<ActionProcesses>,
     ) -> Result<Self, Error> {
         let mut cmd = Command::new(executable);
         cmd.args(startup_args)
@@ -132,12 +155,14 @@ impl LiveWorker {
             "Spawning persistent worker"
         );
 
-        let mut child = cmd.spawn().err_tip(|| {
-            format!(
-                "Spawning persistent worker {} with args {startup_args:?}",
-                executable.display()
-            )
-        })?;
+        let (mut child, process) = processes
+            .spawn(&mut cmd, ActionProcessGroup::PersistentWorker)
+            .err_tip(|| {
+                format!(
+                    "Spawning persistent worker {} with args {startup_args:?}",
+                    executable.display()
+                )
+            })?;
         // Ours until shutdown waits on it, however long it idles; the
         // reaper leaves it alone.
         let owned = crate::reaper::OwnedChild::new(child.id());
@@ -152,6 +177,7 @@ impl LiveWorker {
 
         Ok(Self {
             child,
+            _process: process,
             _owned: owned,
             stdin,
             stdout: BufReader::new(stdout),

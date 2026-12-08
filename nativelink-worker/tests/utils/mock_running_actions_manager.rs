@@ -44,6 +44,7 @@ pub(crate) struct MockRunningActionsManager {
     tx_resp: mpsc::UnboundedSender<RunningActionManagerReturns>,
 
     pub(crate) stall_kill_all: AtomicBool,
+    pub(crate) killed_all_now: AtomicBool,
     rx_kill_all: Mutex<mpsc::UnboundedReceiver<()>>,
     tx_kill_all: mpsc::UnboundedSender<()>,
 
@@ -72,6 +73,7 @@ impl MockRunningActionsManager {
             rx_resp: Mutex::new(rx_resp),
             tx_resp,
             stall_kill_all: AtomicBool::new(false),
+            killed_all_now: AtomicBool::new(false),
             rx_kill_all: Mutex::new(rx_kill_all),
             tx_kill_all,
             rx_kill_operation: Mutex::new(rx_kill_operation),
@@ -212,6 +214,10 @@ impl RunningActionsManager for MockRunningActionsManager {
         if self.stall_kill_all.load(Ordering::Acquire) {
             core::future::pending::<()>().await;
         }
+    }
+
+    fn kill_all_now(&self) {
+        self.killed_all_now.store(true, Ordering::Release);
     }
 
     fn memory_peaks(&self) -> Vec<(String, u64)> {
