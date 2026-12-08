@@ -4285,11 +4285,6 @@ exit 0
                     .write_all(TEST_WRAPPER_SCRIPT_CONTENT.as_bytes())
                     .unwrap();
                 test_wrapper_script_handle.sync_all().unwrap();
-                // Note: Github runners appear to use some kind of filesystem driver
-                // that does not sync data as expected. This is the easiest solution.
-                // See: https://github.com/pantsbuild/pants/issues/10507
-                // See: https://github.com/moby/moby/issues/9547
-                std::process::Command::new("sync").output().unwrap();
             }
             test_wrapper_script
         };
@@ -4460,11 +4455,6 @@ exit 0
                     .write_all(TEST_WRAPPER_SCRIPT_CONTENT.as_bytes())
                     .unwrap();
                 test_wrapper_script_handle.sync_all().unwrap();
-                // Note: Github runners appear to use some kind of filesystem driver
-                // that does not sync data as expected. This is the easiest solution.
-                // See: https://github.com/pantsbuild/pants/issues/10507
-                // See: https://github.com/moby/moby/issues/9547
-                std::process::Command::new("sync").output().unwrap();
             }
             test_wrapper_script
         };
@@ -8265,11 +8255,6 @@ exit 1
                     .write_all(TEST_WRAPPER_SCRIPT_CONTENT.as_bytes())
                     .unwrap();
                 test_wrapper_script_handle.sync_all().unwrap();
-                // Note: Github runners appear to use some kind of filesystem driver
-                // that does not sync data as expected. This is the easiest solution.
-                // See: https://github.com/pantsbuild/pants/issues/10507
-                // See: https://github.com/moby/moby/issues/9547
-                std::process::Command::new("sync").output().unwrap();
             }
             test_wrapper_script
         };
@@ -8416,8 +8401,6 @@ exec \"$@\"
                     .write_all(TEST_WRAPPER_SCRIPT_CONTENT.as_bytes())
                     .unwrap();
                 test_wrapper_script_handle.sync_all().unwrap();
-                // See `entrypoint_sends_timeout_via_side_channel`.
-                std::process::Command::new("sync").output().unwrap();
             }
             test_wrapper_script
         };

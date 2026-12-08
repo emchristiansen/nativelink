@@ -738,13 +738,8 @@ async fn experimental_precondition_script_fails() -> Result<(), Error> {
         let precondition_script = format!("{temp_path}/precondition.sh");
         let precondition_script_tmp = format!("{precondition_script}.tmp");
 
-        // We use std::fs::File here because we sometimes get strange bugs here
-        // that result in: "Text file busy (os error 26)" if it is an executable.
-        // It is likely because somewhere the file descriptor does not get closed
-        // in tokio's async context.
         {
-            // We write to a temporary file and then rename it to force the kernel
-            // to flush all related file descriptors fully before we use it.
+            // Close the writable handle before publishing the executable.
             let mut file = std::fs::OpenOptions::new()
                 .create(true)
                 .truncate(true)
@@ -754,16 +749,8 @@ async fn experimental_precondition_script_fails() -> Result<(), Error> {
                 .unwrap();
             file.write_all(b"#!/bin/sh\nexit 1\n").unwrap();
             file.sync_all().unwrap();
-            // Note: Github runners appear to use some kind of filesystem driver
-            // that does not sync data as expected. This is the easiest solution.
-            // See: https://github.com/pantsbuild/pants/issues/10507
-            // See: https://github.com/moby/moby/issues/9547
-            std::process::Command::new("sync").output().unwrap();
         }
         std::fs::rename(&precondition_script_tmp, &precondition_script).unwrap();
-        // Add a small delay to ensure the file system has fully released the file
-        // This helps avoid "Text file busy" errors on some Linux environments
-        sleep(Duration::from_millis(100)).await;
         precondition_script
     };
     #[cfg(target_family = "windows")]
