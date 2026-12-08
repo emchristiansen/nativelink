@@ -505,6 +505,11 @@ async fn checkpoint_matches_resident_index_and_cuts_open_upload() -> Result<(), 
     std::fs::write(&stray, b"unlisted")?;
     let reopened = FilesystemStore::<FileEntryImpl>::new(&spec).await?;
     assert!(!stray.exists());
+    let restore_fields = format!(
+        "Restored filesystem store index from checkpoint content_path={} entry_count=2 total_bytes_restored=14 unlisted_files_removed=1 elapsed_ms=",
+        spec.content_path
+    );
+    assert!(logs_contain(&restore_fields));
     reopened.checkpoint_on_shutdown().await?;
     let restored =
         Checkpoint::read(std::fs::File::open(directory.join("index"))?, &identity).unwrap();
@@ -619,6 +624,21 @@ async fn checkpoint_refusals_scan_unlisted_files() -> Result<(), Error> {
         let reopened = Store::new(FilesystemStore::<FileEntryImpl>::new(&spec).await?);
         assert_eq!(reopened.has("extra").await?, Some(8), "{case}");
         assert!(!dir.join("clean").exists(), "{case}");
+        let scan_fields = format!(
+            "Finished scanning filesystem store content_path={} elapsed_ms=",
+            spec.content_path
+        );
+        logs_assert(|lines: &[&str]| {
+            let scans = lines
+                .iter()
+                .filter(|line| line.contains(&scan_fields))
+                .count();
+            if scans == 2 {
+                Ok(())
+            } else {
+                Err(format!("{case}: expected two scans, found {scans}"))
+            }
+        });
     }
     Ok(())
 }
