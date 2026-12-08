@@ -27,6 +27,8 @@ use nativelink_util::store_trait::StoreKey;
 use crate::filesystem_store::{Generation, Version};
 
 const FORMAT_VERSION: u32 = 1;
+// Version, entry count, payload length, and payload hash on the wire.
+const HEADER_LEN: usize = 4 + 8 + 8 + blake3::OUT_LEN;
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct StoreIdentity {
@@ -66,6 +68,7 @@ pub enum Refusal {
     IdentityMismatch,
     Truncated,
     Unreadable(io::ErrorKind),
+    InvalidUtf8,
     InvalidLayout(u8),
     InvalidKey,
     InvalidGeneration,
@@ -108,7 +111,7 @@ fn write_text(out: &mut Vec<u8>, text: &str) {
 fn read_text<'a>(input: &mut &'a [u8]) -> Result<&'a str, Refusal> {
     let len = usize::try_from(u64::from_le_bytes(take(input)?)).map_err(|_| Refusal::Truncated)?;
     let bytes = input.split_off(..len).ok_or(Refusal::Truncated)?;
-    std::str::from_utf8(bytes).map_err(|_| Refusal::Unreadable(io::ErrorKind::InvalidData))
+    std::str::from_utf8(bytes).map_err(|_| Refusal::InvalidUtf8)
 }
 
 impl Checkpoint {
@@ -118,6 +121,11 @@ impl Checkpoint {
             return Err(Refusal::InvalidGeneration);
         }
         for entry in &self.entries {
+            if let StoreKey::Digest(key) = &entry.key
+                && i64::try_from(key.size_bytes()).is_err()
+            {
+                return Err(Refusal::InvalidKey);
+            }
             if entry.generation >= self.next_generation
                 || (matches!(entry.layout, Version::Flat | Version::V1)
                     && entry.generation.inner() != 0)
@@ -177,12 +185,13 @@ impl Checkpoint {
     }
 
     pub fn read(mut reader: impl Read, expected: &StoreIdentity) -> Result<Self, Refusal> {
-        let mut data = Vec::new();
-        reader.read_to_end(&mut data).map_err(|e| match e.kind() {
+        let read_error = |e: io::Error| match e.kind() {
             io::ErrorKind::UnexpectedEof => Refusal::Truncated,
             kind => Refusal::Unreadable(kind),
-        })?;
-        let mut input = data.as_slice();
+        };
+        let mut header = [0; HEADER_LEN];
+        reader.read_exact(&mut header).map_err(read_error)?;
+        let mut input = header.as_slice();
         let version = u32::from_le_bytes(take(&mut input)?);
         if version != FORMAT_VERSION {
             return Err(Refusal::VersionMismatch(version));
@@ -190,6 +199,12 @@ impl Checkpoint {
         let declared = u64::from_le_bytes(take(&mut input)?);
         let payload_len = u64::from_le_bytes(take(&mut input)?);
         let hash = take::<{ blake3::OUT_LEN }>(&mut input)?;
+        let mut data = Vec::new();
+        reader
+            .take(payload_len.saturating_add(1))
+            .read_to_end(&mut data)
+            .map_err(read_error)?;
+        let mut input = data.as_slice();
         match (input.len() as u64).cmp(&payload_len) {
             std::cmp::Ordering::Less => return Err(Refusal::Truncated),
             std::cmp::Ordering::Greater => return Err(Refusal::TrailingData),
@@ -379,12 +394,158 @@ mod tests {
         ] {
             let mut invalid = bytes.clone();
             invalid[byte] = value;
-            let hash_at = 4 + 8 + 8;
-            let payload_at = hash_at + blake3::OUT_LEN;
-            let hash = blake3::hash(&invalid[payload_at..]);
-            invalid[hash_at..payload_at].copy_from_slice(hash.as_bytes());
+            reframe(&mut invalid);
             assert_eq!(Checkpoint::read(invalid.as_slice(), &ck.identity), Err(why));
         }
+    }
+
+    // Reframe an edited payload so semantic tests reach the decoder past length and checksum.
+    fn reframe(bytes: &mut [u8]) {
+        let (header, payload) = bytes.split_at_mut(HEADER_LEN);
+        header[12..20].copy_from_slice(&(payload.len() as u64).to_le_bytes());
+        header[20..].copy_from_slice(blake3::hash(payload).as_bytes());
+    }
+
+    fn entries_offset() -> usize {
+        let mut ck = fixture();
+        ck.entries.clear();
+        ck.encode().unwrap().len()
+    }
+
+    #[test]
+    fn reads_only_the_header_or_declared_frame_and_one_extra_byte() {
+        let ck = fixture();
+        let mut bytes = ck.encode().unwrap();
+        let frame_len = bytes.len();
+        bytes.extend_from_slice(&[0; 100]);
+        let mut input = io::Cursor::new(&bytes);
+        assert_eq!(
+            Checkpoint::read(&mut input, &ck.identity),
+            Err(Refusal::TrailingData)
+        );
+        assert_eq!(input.position(), frame_len as u64 + 1);
+
+        bytes[..4].copy_from_slice(&2u32.to_le_bytes());
+        let mut input = io::Cursor::new(&bytes);
+        assert_eq!(
+            Checkpoint::read(&mut input, &ck.identity),
+            Err(Refusal::VersionMismatch(2))
+        );
+        assert_eq!(input.position(), HEADER_LEN as u64);
+    }
+
+    #[test]
+    fn rejects_a_short_entry_inside_a_complete_frame() {
+        let ck = fixture();
+        let mut bytes = ck.encode().unwrap();
+        bytes.pop();
+        reframe(&mut bytes);
+        assert_eq!(
+            Checkpoint::read(bytes.as_slice(), &ck.identity),
+            Err(Refusal::Truncated)
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_text_and_duplicate_winners_on_read() {
+        let mut ck = fixture();
+        ck.entries.truncate(1);
+        let mut bytes = ck.encode().unwrap();
+        let start = entries_offset();
+        let mut bad_text = bytes.clone();
+        bad_text[start + 1 + 8] = 0xff;
+        reframe(&mut bad_text);
+        assert_eq!(
+            Checkpoint::read(bad_text.as_slice(), &ck.identity),
+            Err(Refusal::InvalidUtf8)
+        );
+
+        bytes.extend_from_within(start..);
+        bytes[4..12].copy_from_slice(&2u64.to_le_bytes());
+        reframe(&mut bytes);
+        assert_eq!(
+            Checkpoint::read(bytes.as_slice(), &ck.identity),
+            Err(Refusal::DuplicateKey)
+        );
+    }
+
+    #[test]
+    fn digest_key_size_must_fit_the_proto_on_write_and_read() {
+        let mut ck = fixture();
+        ck.entries.remove(0);
+        let max = i64::MAX as u64;
+        ck.entries[0].key = StoreKey::Digest(DigestInfo::new([7; 32], max));
+        let mut bytes = ck.encode().unwrap();
+        assert_eq!(
+            Checkpoint::read(bytes.as_slice(), &ck.identity).unwrap(),
+            ck
+        );
+        ck.entries[0].key = StoreKey::Digest(DigestInfo::new([7; 32], max + 1));
+        assert_eq!(ck.encode(), Err(Refusal::InvalidKey));
+
+        let size_at = entries_offset() + 1 + 32;
+        bytes[size_at..size_at + 8].copy_from_slice(&(max + 1).to_le_bytes());
+        reframe(&mut bytes);
+        assert_eq!(
+            Checkpoint::read(bytes.as_slice(), &ck.identity),
+            Err(Refusal::InvalidKey)
+        );
+    }
+
+    #[test]
+    fn rejects_string_keys_in_digest_only_layouts_and_invalid_v1_names() {
+        let mut ck = fixture();
+        ck.entries.truncate(1);
+        let bytes = ck.encode().unwrap();
+        let length_at = entries_offset() + 1;
+        let name_at = length_at + 8;
+        let layout_at = name_at + "action".len();
+        for layout in [Version::Flat, Version::V2Sharded] {
+            let mut invalid = bytes.clone();
+            invalid[layout_at] = layout_tag(layout);
+            reframe(&mut invalid);
+            assert_eq!(
+                Checkpoint::read(invalid.as_slice(), &ck.identity),
+                Err(Refusal::InvalidKey)
+            );
+        }
+        for name in ["", ".", ".."] {
+            let mut invalid = bytes.clone();
+            invalid[length_at..name_at].copy_from_slice(&(name.len() as u64).to_le_bytes());
+            invalid.splice(name_at..layout_at, name.bytes());
+            reframe(&mut invalid);
+            assert_eq!(
+                Checkpoint::read(invalid.as_slice(), &ck.identity),
+                Err(Refusal::InvalidKey)
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_legacy_generations_and_a_zero_allocator() {
+        let mut ck = fixture();
+        ck.entries.remove(0);
+        let bytes = ck.encode().unwrap();
+        let start = entries_offset();
+        let layout_at = start + 1 + 32 + 8;
+        for layout in [Version::Flat, Version::V1] {
+            let mut invalid = bytes.clone();
+            invalid[layout_at] = layout_tag(layout);
+            reframe(&mut invalid);
+            assert_eq!(
+                Checkpoint::read(invalid.as_slice(), &ck.identity),
+                Err(Refusal::InvalidGeneration)
+            );
+        }
+        // An empty index isolates the allocator check from the winning-generation check.
+        ck.entries.clear();
+        let mut invalid = ck.encode().unwrap();
+        invalid[start - 8..start].fill(0);
+        reframe(&mut invalid);
+        assert_eq!(
+            Checkpoint::read(invalid.as_slice(), &ck.identity),
+            Err(Refusal::InvalidGeneration)
+        );
     }
 
     #[test]
