@@ -3282,6 +3282,62 @@ const SIMULTANEOUS_METADATA_READS: usize = 200;
 type FsEvictingMap<'a, Fe> =
     EvictingMap<StoreKeyBorrow, StoreKey<'a>, Arc<Fe>, SystemTime, RemoveCallbackHolder>;
 
+/// Reconcile directory entries before admitting any checkpoint entries to the map.
+fn reconcile_checkpoint_files(
+    checkpoint: &crate::filesystem_checkpoint::Checkpoint,
+) -> Result<(), crate::filesystem_checkpoint::Refusal> {
+    use crate::filesystem_checkpoint::{DIRECTORY, Refusal};
+    use std::collections::HashSet;
+    let content = &checkpoint.identity.content_path;
+    let root = Path::new(content);
+    let mut listed: HashSet<PathBuf> = checkpoint
+        .entries
+        .iter()
+        .map(|entry| {
+            to_full_path_from_key(content, &entry.key, entry.generation, entry.layout).into()
+        })
+        .collect();
+    let mut dirs = vec![root.to_owned()];
+    let mut strays = Vec::new();
+    let io_error = |err: std::io::Error| Refusal::Unreadable(err.kind());
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(&dir).map_err(io_error)? {
+            let entry = entry.map_err(io_error)?;
+            let path = entry.path();
+            let name = entry.file_name();
+            if dir == root && name == DIRECTORY {
+                continue;
+            }
+            let kind = entry.file_type().map_err(io_error)?;
+            if kind.is_dir() {
+                let version_folder = dir == root
+                    && [
+                        DIGEST_FOLDER_V2,
+                        STR_FOLDER_V2,
+                        DIGEST_FOLDER_V1,
+                        STR_FOLDER_V1,
+                    ]
+                    .iter()
+                    .any(|folder| name == *folder);
+                let shard = dir == root.join(DIGEST_FOLDER_V2)
+                    && name.to_str().is_some_and(is_digest_shard_name);
+                if version_folder || shard {
+                    dirs.push(path);
+                }
+            } else if !kind.is_file() || !listed.remove(&path) {
+                strays.push(path);
+            }
+        }
+    }
+    if !listed.is_empty() {
+        return Err(Refusal::MissingContent);
+    }
+    for path in strays {
+        std::fs::remove_file(path).map_err(io_error)?;
+    }
+    Ok(())
+}
+
 async fn add_files_to_cache<Fe: FileEntry>(
     evicting_map: &FsEvictingMap<'_, Fe>,
     anchor_time: &SystemTime,
@@ -4609,17 +4665,43 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
             .await
         }
 
-        let content = PathBuf::from(&spec.content_path);
-        fs::call_with_permit(move |_| {
-            crate::filesystem_checkpoint::invalidate_on_startup(&content).map_err(Error::from)
+        use crate::filesystem_checkpoint::{
+            Refusal, StoreIdentity, invalidate_on_startup, read_clean,
+        };
+        let identity = StoreIdentity {
+            content_path: spec.content_path.clone(),
+            digest_layout: Version::V2Sharded,
+        };
+        let candidate = fs::call_with_permit(move |_| {
+            let candidate = read_clean(&identity).and_then(|checkpoint| {
+                let anchor = SystemTime::UNIX_EPOCH
+                    .checked_add(Duration::from_secs(checkpoint.anchor_unix_seconds))
+                    .filter(|anchor| *anchor <= SystemTime::now())
+                    .ok_or(Refusal::InvalidAnchor)?;
+                Ok((anchor, checkpoint))
+            });
+            invalidate_on_startup(Path::new(&identity.content_path))?;
+            Ok(candidate.and_then(|(anchor, checkpoint)| {
+                reconcile_checkpoint_files(&checkpoint)?;
+                Ok((anchor, checkpoint))
+            }))
         })
         .await
         .err_tip(|| "Invalidating filesystem checkpoint")?;
-        let now = SystemTime::now();
+        let (anchor_time, checkpoint) = match candidate {
+            Ok((anchor, checkpoint)) => (anchor, Some(checkpoint)),
+            Err(reason) => {
+                tracing::info!(
+                    ?reason,
+                    "Scanning filesystem store after checkpoint refusal"
+                );
+                (SystemTime::now(), None)
+            }
+        };
 
         let empty_policy = nativelink_config::stores::EvictionPolicy::default();
         let eviction_policy = spec.eviction_policy.as_ref().unwrap_or(&empty_policy);
-        let evicting_map = Arc::new(EvictingMap::new(eviction_policy, now));
+        let evicting_map = Arc::new(EvictingMap::new(eviction_policy, anchor_time));
 
         // Create the generation-aware temp and content directories.
 
@@ -4685,15 +4767,37 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
         } else {
             spec.block_size
         };
-        let next_generation = add_files_to_cache(
-            evicting_map.as_ref(),
-            &now,
-            &shared_context,
-            block_size,
-            rename_fn,
-            migrate,
-        )
-        .await?;
+        let next_generation = if let Some(checkpoint) = checkpoint {
+            for entry in checkpoint.entries {
+                let path = EncodedFilePath {
+                    shared_context: shared_context.clone(),
+                    path_type: PathType::Content,
+                    key: entry.key.clone(),
+                    generation: entry.generation,
+                    version: entry.layout,
+                };
+                let file = Fe::create(
+                    entry.actual_length,
+                    block_size,
+                    entry.generation,
+                    RwLock::new(path),
+                );
+                evicting_map
+                    .insert_with_time(entry.key.into(), Arc::new(file), entry.seconds_since_anchor)
+                    .await;
+            }
+            checkpoint.next_generation
+        } else {
+            add_files_to_cache(
+                evicting_map.as_ref(),
+                &anchor_time,
+                &shared_context,
+                block_size,
+                rename_fn,
+                migrate,
+            )
+            .await?
+        };
         prune_temp_path(&shared_context.temp_path).await?;
 
         let read_buffer_size = if spec.read_buffer_size == 0 {

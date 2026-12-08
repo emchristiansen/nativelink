@@ -499,6 +499,127 @@ async fn checkpoint_matches_resident_index_and_cuts_open_upload() -> Result<(), 
     assert_eq!(saved.anchor_unix_seconds, anchor_unix_seconds);
     assert_eq!(saved.entries, entries);
     assert!(saved.next_generation > unused_generation);
+    let stray = Path::new(&spec.content_path)
+        .join(STR_FOLDER_V2)
+        .join("stray-900");
+    std::fs::write(&stray, b"unlisted")?;
+    let reopened = FilesystemStore::<FileEntryImpl>::new(&spec).await?;
+    assert!(!stray.exists());
+    reopened.checkpoint_on_shutdown().await?;
+    let restored =
+        Checkpoint::read(std::fs::File::open(directory.join("index"))?, &identity).unwrap();
+    assert_eq!(restored, saved);
+
+    // Concurrent inserts can produce a newer timestamp at the front of the eviction order.
+    let mut out_of_order = saved;
+    out_of_order.entries[0].seconds_since_anchor = -3;
+    out_of_order.entries[1].seconds_since_anchor = -19;
+    std::fs::write(directory.join("index"), out_of_order.encode().unwrap())?;
+    let reopened = FilesystemStore::<FileEntryImpl>::new(&spec).await?;
+    reopened.checkpoint_on_shutdown().await?;
+    let restored =
+        Checkpoint::read(std::fs::File::open(directory.join("index"))?, &identity).unwrap();
+    assert_eq!(restored, out_of_order);
+    Ok(())
+}
+
+#[nativelink_test]
+async fn checkpoint_refusals_scan_unlisted_files() -> Result<(), Error> {
+    use nativelink_store::filesystem_checkpoint::{Checkpoint, StoreIdentity};
+    use nativelink_store::filesystem_store::Version;
+
+    for case in [
+        "crash",
+        "index missing",
+        "bad marker",
+        "version",
+        "count",
+        "hash",
+        "identity",
+        "truncated",
+        "trailing",
+        "anchor",
+        "missing resident",
+        "invalid utf8",
+        "invalid key",
+        "invalid layout",
+        "invalid generation",
+        "duplicate key",
+    ] {
+        let spec = FilesystemSpec {
+            content_path: make_temp_path("refusal-content"),
+            temp_path: make_temp_path("refusal-temp"),
+            ..Default::default()
+        };
+        let store = FilesystemStore::<FileEntryImpl>::new(&spec).await?;
+        Store::new(store.clone())
+            .update_oneshot("old", Bytes::from_static(b"old"))
+            .await?;
+        store.checkpoint_on_shutdown().await?;
+        let root = Path::new(&spec.content_path);
+        let dir = root.join(".nativelink-index");
+        let index = dir.join("index");
+        let identity = StoreIdentity {
+            content_path: spec.content_path.clone(),
+            digest_layout: Version::V2Sharded,
+        };
+        let mut data = std::fs::read(&index)?;
+        let mut checkpoint = Checkpoint::read(data.as_slice(), &identity).unwrap();
+        match case {
+            "crash" => std::fs::remove_file(dir.join("clean"))?,
+            "index missing" => std::fs::remove_file(&index)?,
+            "bad marker" => std::fs::write(dir.join("clean"), b"invalid")?,
+            "missing resident" => std::fs::remove_file(
+                root.join(STR_FOLDER_V2)
+                    .join(format!("old-{}", checkpoint.entries[0].generation)),
+            )?,
+            _ => {
+                match case {
+                    "version" => data[0] ^= 1,
+                    "count" => data[4] ^= 1,
+                    "hash" => *data.last_mut().unwrap() ^= 1,
+                    "identity" => {
+                        checkpoint.identity.content_path.push('x');
+                        data = checkpoint.encode().unwrap();
+                    }
+                    "invalid utf8" | "invalid key" | "invalid layout" | "invalid generation"
+                    | "duplicate key" => {
+                        // Use the encoded empty index to locate the first string record.
+                        checkpoint.entries.clear();
+                        let record = checkpoint.encode().unwrap().len();
+                        let key = record + 1 + 8;
+                        let layout = key + "old".len();
+                        match case {
+                            "invalid utf8" => data[key] = 0xff,
+                            "invalid key" => data[key] = b'/',
+                            "invalid layout" => data[layout] = 0xff,
+                            "invalid generation" => data[layout + 1..layout + 9].fill(0xff),
+                            "duplicate key" => {
+                                data.extend_from_within(record..);
+                                data[4..12].copy_from_slice(&2_u64.to_le_bytes());
+                            }
+                            _ => unreachable!(),
+                        }
+                        let (header, payload) = data.split_at_mut(20 + blake3::OUT_LEN);
+                        header[12..20].copy_from_slice(&(payload.len() as u64).to_le_bytes());
+                        header[20..].copy_from_slice(blake3::hash(payload).as_bytes());
+                    }
+                    "truncated" => data.truncate(3),
+                    "trailing" => data.push(0),
+                    "anchor" => {
+                        checkpoint.anchor_unix_seconds = u64::MAX;
+                        data = checkpoint.encode().unwrap();
+                    }
+                    _ => unreachable!(),
+                }
+                std::fs::write(index, data)?;
+            }
+        }
+        std::fs::write(root.join(STR_FOLDER_V2).join("extra-901"), b"fallback")?;
+        let reopened = Store::new(FilesystemStore::<FileEntryImpl>::new(&spec).await?);
+        assert_eq!(reopened.has("extra").await?, Some(8), "{case}");
+        assert!(!dir.join("clean").exists(), "{case}");
+    }
     Ok(())
 }
 
