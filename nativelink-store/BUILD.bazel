@@ -133,7 +133,9 @@ rust_library(
         "@crates//:webpki-roots",
         "@crates//:wincode",
     ] + select({
-        "@platforms//os:macos": ["@crates//:libc"],
+        "@platforms//os:linux": ["@crates//:rustix"],
+        "@platforms//os:windows": ["@crates//:windows-sys"],
+        "@platforms//os:macos": ["@crates//:libc", "@crates//:rustix"],
         "//conditions:default": [],
     }),
 )

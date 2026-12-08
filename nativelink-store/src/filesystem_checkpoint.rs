@@ -26,6 +26,144 @@ use nativelink_util::store_trait::StoreKey;
 
 use crate::filesystem_store::{Generation, Version};
 
+pub(crate) const DIRECTORY: &str = ".nativelink-index";
+
+fn open_directory(path: &std::path::Path) -> io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // FlushFileBuffers requires write access to a directory handle.
+        options.write(true).custom_flags(0x0200_0000); // FILE_FLAG_BACKUP_SEMANTICS
+    }
+    options.open(path)
+}
+
+/// Complete the unlink durably even if an earlier startup already unlinked the marker.
+pub(crate) fn invalidate(content: &std::path::Path) -> io::Result<()> {
+    let directory = content.join(DIRECTORY);
+    match std::fs::symlink_metadata(&directory) {
+        Ok(metadata) if metadata.is_dir() => (),
+        Ok(_) => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Checkpoint metadata path must be a directory",
+            ));
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    }
+    let parent = open_directory(&directory)?;
+    match std::fs::remove_file(directory.join("clean")) {
+        Ok(()) => (),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+        Err(e) => return Err(e),
+    }
+    parent.sync_all()
+}
+
+/// A marker on an immutable content volume still describes its stored files.
+pub(crate) fn invalidate_on_startup(content: &std::path::Path) -> io::Result<()> {
+    invalidate(content).or_else(|err| {
+        if matches!(
+            err.kind(),
+            io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem
+        ) {
+            // Permission to unlink the marker can differ from permission to write the CAS.
+            #[cfg(unix)]
+            if rustix::fs::statvfs(content)?
+                .f_flag
+                .contains(rustix::fs::StatVfsMountFlags::RDONLY)
+            {
+                return Ok(());
+            }
+            #[cfg(windows)]
+            if volume_is_read_only(content)? {
+                return Ok(());
+            }
+            #[cfg(not(any(unix, windows)))]
+            if err.kind() == io::ErrorKind::ReadOnlyFilesystem {
+                return Ok(());
+            }
+        }
+        Err(err)
+    })
+}
+
+#[cfg(windows)]
+fn volume_is_read_only(content: &std::path::Path) -> io::Result<bool> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    use std::ptr::null_mut;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_BACKUP_SEMANTICS, GetVolumeInformationByHandleW,
+    };
+    use windows_sys::Win32::System::SystemServices::FILE_READ_ONLY_VOLUME;
+
+    let directory = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(content)?;
+    let mut flags = 0;
+    // The directory handle stays open and the only requested output points to flags.
+    let ok = unsafe {
+        GetVolumeInformationByHandleW(
+            directory.as_raw_handle(),
+            null_mut(),
+            0,
+            null_mut(),
+            null_mut(),
+            &mut flags,
+            null_mut(),
+            0,
+        )
+    };
+    if ok == 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(flags & FILE_READ_ONLY_VOLUME != 0)
+    }
+}
+
+pub(crate) fn publish(checkpoint: &Checkpoint) -> Result<(), nativelink_error::Error> {
+    use std::fs::{self, File};
+    use std::io::Write;
+    let content = std::path::Path::new(&checkpoint.identity.content_path);
+    let dir = content.join(DIRECTORY);
+    invalidate(content)?;
+    let bytes = checkpoint.encode().map_err(|why| {
+        nativelink_error::make_err!(
+            nativelink_error::Code::DataLoss,
+            "Invalid filesystem index: {why:?}"
+        )
+    })?;
+    fs::create_dir_all(&dir)?;
+    open_directory(content)?.sync_all()?;
+    let parent = open_directory(&dir)?;
+    let temp = dir.join("index.tmp");
+    // A crash can leave an unpublished temporary file behind.
+    match fs::remove_file(&temp) {
+        Ok(()) => (),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+        Err(e) => return Err(e.into()),
+    }
+    let mut file = File::create_new(&temp)?;
+    file.write_all(&bytes)?;
+    file.sync_all()?;
+    drop(file);
+    fs::rename(temp, dir.join("index"))?;
+    parent.sync_all()?;
+    let marker = dir.join("clean");
+    let clean = File::create_new(&marker)?;
+    if let Err(failed) = clean.sync_all().and_then(|()| parent.sync_all()) {
+        drop(clean);
+        invalidate(content)?;
+        return Err(failed.into());
+    }
+    Ok(())
+}
+
 const FORMAT_VERSION: u32 = 1;
 // Version, entry count, payload length, and payload hash on the wire.
 const HEADER_LEN: usize = 4 + 8 + 8 + blake3::OUT_LEN;

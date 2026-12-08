@@ -26,8 +26,6 @@ use nativelink_error::{Code, Error, ResultExt, make_err};
 use nativelink_util::common::fs::set_open_file_limit;
 use nativelink_util::digest_hasher::{DigestHasherFunc, set_default_digest_hasher_func};
 use nativelink_util::fs;
-#[cfg(any(target_family = "unix", windows))]
-use nativelink_util::shutdown_guard::Priority;
 use nativelink_util::shutdown_guard::ShutdownGuard;
 use nativelink_util::store_trait::{
     DEFAULT_DIGEST_SIZE_HEALTH_CHECK_CFG, set_default_digest_size_health_check,
@@ -39,7 +37,6 @@ use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::oneshot::Sender;
 use tokio::sync::{broadcast, oneshot};
 use tracing::trace_span;
-#[cfg(any(target_family = "unix", windows))]
 use tracing::warn;
 
 #[global_allocator]
@@ -75,11 +72,25 @@ async fn inner_main(
     cfg: CasConfig,
     shutdown_tx: broadcast::Sender<ShutdownGuard>,
     scheduler_shutdown_tx: Sender<()>,
-) -> Result<(), Error> {
-    let server = nativelink::build_server(cfg, shutdown_tx, scheduler_shutdown_tx).await?;
+    signal_rx: oneshot::Receiver<i32>,
+) -> Result<Option<i32>, Error> {
+    let server = nativelink::build_server(cfg, shutdown_tx.clone(), scheduler_shutdown_tx).await?;
 
+    let mut roots = try_join_all(server.root_futures);
     let result = select! {
-        result = try_join_all(server.root_futures) => result.map(|_| ()),
+        biased;
+        Ok(code) = signal_rx => {
+            server.store_manager.stop_filesystems();
+            drop(roots);
+            let _ = shutdown_tx.send(ShutdownGuard::default());
+            if let Err(error) = server.store_manager.checkpoint_filesystems().await {
+                warn!(?error, "Shutdown completed with filesystem checkpoint errors");
+            } else {
+                warn!("Successfully shut down nativelink.");
+            }
+            return Ok(Some(code));
+        }
+        result = &mut roots => result.map(|_| ()),
         result = server.single_use_complete_rx, if server.single_use_enabled => {
             result.map_err(|err| make_err!(Code::Internal, "Single-use worker completion channel closed: {err}"))
         },
@@ -88,7 +99,7 @@ async fn inner_main(
         panic!("{e:?}");
     }
 
-    Ok(())
+    Ok(None)
 }
 
 fn main() -> Result<(), Box<dyn core::error::Error>> {
@@ -159,20 +170,15 @@ fn main() -> Result<(), Box<dyn core::error::Error>> {
     ))?;
     set_default_digest_size_health_check(global_cfg.default_digest_size_health_check)?;
 
-    // Initiates the shutdown process by broadcasting the shutdown signal via the `oneshot::Sender` to all listeners.
-    // Each listener will perform its cleanup and then drop its `oneshot::Sender`, signaling completion.
-    // Once all `oneshot::Sender` instances are dropped, the worker knows it can safely terminate.
+    // Connected clients receive the shutdown broadcast as the serving tasks are dropped.
     let (shutdown_tx, _) = broadcast::channel::<ShutdownGuard>(BROADCAST_CAPACITY);
-    #[cfg(any(target_family = "unix", windows))]
-    let shutdown_tx_clone = shutdown_tx.clone();
-    #[cfg(any(target_family = "unix", windows))]
-    let mut shutdown_guard = ShutdownGuard::default();
 
-    let (scheduler_shutdown_tx, scheduler_shutdown_rx) = oneshot::channel();
+    let (scheduler_shutdown_tx, _scheduler_shutdown_rx) = oneshot::channel();
+    let (signal_tx, signal_rx) = oneshot::channel();
 
     // Not used on platforms without a signal handler
     #[cfg(not(any(target_family = "unix", windows)))]
-    drop(scheduler_shutdown_rx);
+    drop(signal_tx);
 
     // SIGINT takes the SIGTERM path: a worker stopped from a terminal
     // drains like one stopped by its supervisor. A second SIGINT during
@@ -191,13 +197,7 @@ fn main() -> Result<(), Box<dyn core::error::Error>> {
             eprintln!("User terminated process via second SIGINT");
             std::process::exit(130);
         });
-        drop(shutdown_tx_clone.send(shutdown_guard.clone()));
-        scheduler_shutdown_rx
-            .await
-            .expect("Failed to receive scheduler shutdown");
-        let () = shutdown_guard.wait_for(Priority::P0).await;
-        warn!("Successfully shut down nativelink.");
-        std::process::exit(exit_code);
+        let _ = signal_tx.send(exit_code);
     });
 
     // Keep shutdown_tx alive on Windows and drain cleanly on console/supervisor
@@ -223,22 +223,56 @@ fn main() -> Result<(), Box<dyn core::error::Error>> {
             eprintln!("User terminated process via second CTRL_C");
             std::process::exit(130);
         });
-        drop(shutdown_tx_clone.send(shutdown_guard.clone()));
-        scheduler_shutdown_rx
-            .await
-            .expect("Failed to receive scheduler shutdown");
-        let () = shutdown_guard.wait_for(Priority::P0).await;
-        warn!("Successfully shut down nativelink.");
-        std::process::exit(exit_code);
+        let _ = signal_tx.send(exit_code);
     });
 
     #[expect(clippy::disallowed_methods, reason = "waiting on everything to finish")]
-    runtime
+    let exit_code = runtime
         .block_on(async {
             trace_span!("main")
-                .in_scope(|| async { inner_main(cfg, shutdown_tx, scheduler_shutdown_tx).await })
+                .in_scope(|| async {
+                    inner_main(cfg, shutdown_tx, scheduler_shutdown_tx, signal_rx).await
+                })
                 .await
         })
         .err_tip(|| "main() function failed")?;
+    if let Some(code) = exit_code {
+        std::process::exit(code);
+    }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[nativelink_macro::nativelink_test]
+    async fn signal_checkpoints_both_tiers_before_returning_exit_code() -> Result<(), Error> {
+        let root = nativelink_util::common::make_temp_path("shutdown").replace('\\', "/");
+        let config = CasConfig::try_from_json5_str(&format!(
+            r#"{{
+            stores: [{{name: "cas", fast_slow: {{
+                fast: {{filesystem: {{content_path: "{root}/fast", temp_path: "{root}/fast-tmp"}}}},
+                slow: {{filesystem: {{content_path: "{root}/slow", temp_path: "{root}/slow-tmp"}}}}
+            }} }}], servers: []
+        }}"#
+        ))?;
+        let (shutdown, _) = broadcast::channel(1);
+        let (scheduler, _receiver) = oneshot::channel();
+        let (signal, received) = oneshot::channel();
+        signal.send(143).unwrap();
+        assert_eq!(
+            inner_main(config, shutdown, scheduler, received).await?,
+            Some(143)
+        );
+        for tier in ["fast", "slow"] {
+            assert!(
+                std::path::Path::new(&root)
+                    .join(tier)
+                    .join(".nativelink-index/clean")
+                    .is_file()
+            );
+        }
+        Ok(())
+    }
 }

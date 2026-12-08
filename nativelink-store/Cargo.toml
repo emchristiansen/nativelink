@@ -139,6 +139,12 @@ wincode = { version = "0.5.4", default-features = false, features = [
   "derive",
 ] }
 
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", default-features = false, features = ["Win32_Storage_FileSystem", "Win32_System_SystemServices"] }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["fs"] }
+
 [target.'cfg(target_os = "macos")'.dependencies]
 libc = { version = "0.2.177", default-features = false }
 

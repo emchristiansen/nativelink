@@ -57,6 +57,10 @@ that bytes still match their digest. That scan is what makes the cache survive
 restarts, and it is also why boot time grows with the number of cached
 objects.
 
+A clean shutdown writes the filesystem index under `.nativelink-index`.
+Startup still scans the content and removes the clean marker before changing any files.
+A read-only content mount can serve its existing blobs with the marker in place.
+
 The generation gives each upload its own file. Eviction of an older upload
 can finish after a replacement arrives without moving the replacement's file.
 If several generations survive a shutdown, startup keeps the newest generation

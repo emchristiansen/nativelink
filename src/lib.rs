@@ -193,6 +193,7 @@ const fn into_encoding(from: HttpCompressionAlgorithm) -> Option<CompressionEnco
 }
 
 pub struct Server {
+    pub store_manager: Arc<StoreManager>,
     #[allow(clippy::type_complexity)]
     pub root_futures: Vec<Pin<Box<dyn Future<Output = Result<(), Error>> + Send>>>,
     pub single_use_enabled: bool,
@@ -837,6 +838,7 @@ async fn construct_server(
             http.http2().max_header_list_size(value);
         }
         info!("Ready, listening on {socket_addr}",);
+        let connections_shutdown = shutdown_tx.clone();
         root_futures.push(Box::pin(async move {
             loop {
                 select! {
@@ -853,6 +855,7 @@ async fn construct_server(
                                 let (http, svc, maybe_tls_acceptor) =
                                     (http.clone(), svc.clone(), maybe_tls_acceptor.clone());
 
+                                let mut shutdown = connections_shutdown.subscribe();
                                 background_spawn!(
                                     name: "http_connection",
                                     fut: error_span!(
@@ -860,57 +863,73 @@ async fn construct_server(
                                         remote_addr = %remote_addr,
                                         socket_addr = %socket_addr,
                                     ).in_scope(|| async move {
-                                        let connected_at = std::time::Instant::now();
-                                        let serve_connection = if let Some(tls_acceptor) = maybe_tls_acceptor {
-                                            match tls_acceptor.accept(tcp_stream).await {
-                                                Ok(tls_stream) => Either::Left(http.serve_connection(
-                                                    TokioIo::new(tls_stream),
-                                                    TowerToHyperService::new(svc),
-                                                )),
-                                                Err(err) => {
-                                                    error!(?err, "Failed to accept tls stream");
-                                                    return;
+                                        let connection = async move {
+                                            let connected_at = std::time::Instant::now();
+                                            let serve_connection = if let Some(tls_acceptor) = maybe_tls_acceptor {
+                                                match tls_acceptor.accept(tcp_stream).await {
+                                                    Ok(tls_stream) => Either::Left(http.serve_connection(
+                                                        TokioIo::new(tls_stream),
+                                                        TowerToHyperService::new(svc),
+                                                    )),
+                                                    Err(err) => {
+                                                        error!(?err, "Failed to accept tls stream");
+                                                        return;
+                                                    }
                                                 }
-                                            }
-                                        } else {
-                                            Either::Right(http.serve_connection(
-                                                TokioIo::new(tcp_stream),
-                                                TowerToHyperService::new(svc),
-                                            ))
-                                        };
+                                            } else {
+                                                Either::Right(http.serve_connection(
+                                                    TokioIo::new(tcp_stream),
+                                                    TowerToHyperService::new(svc),
+                                                ))
+                                            };
 
-                                        if let Err(err) = serve_connection.await {
-                                            // The HTTP/2 layer closes a connection with
-                                            // ENHANCE_YOUR_CALM when one of its internal
-                                            // limits trips, taking every multiplexed
-                                            // stream with it. The connection's age tells
-                                            // a load-shaped limit (any age, during load)
-                                            // from a lifetime cap (old connections), which
-                                            // the GOAWAY's debug data alone cannot.
-                                            let local_err: &(dyn core::error::Error + 'static) = err.as_ref();
-                                            let enhance_your_calm = core::iter::successors(
-                                                Some(local_err),
-                                                |err| err.source(),
-                                            )
-                                            .filter_map(|err| err.downcast_ref::<h2::Error>())
-                                            .any(|err| {
-                                                err.is_go_away()
-                                                    && err.reason() == Some(h2::Reason::ENHANCE_YOUR_CALM)
-                                            });
-                                            if enhance_your_calm {
-                                                warn!(
+                                            if let Err(err) = serve_connection.await {
+                                                // The HTTP/2 layer closes a connection with
+                                                // ENHANCE_YOUR_CALM when one of its internal
+                                                // limits trips, taking every multiplexed
+                                                // stream with it. The connection's age tells
+                                                // a load-shaped limit (any age, during load)
+                                                // from a lifetime cap (old connections), which
+                                                // the GOAWAY's debug data alone cannot.
+                                                let local_err: &(dyn core::error::Error + 'static) = err.as_ref();
+                                                let enhance_your_calm = core::iter::successors(
+                                                    Some(local_err),
+                                                    |err| err.source(),
+                                                )
+                                                .filter_map(|err| err.downcast_ref::<h2::Error>())
+                                                .any(|err| {
+                                                    err.is_go_away()
+                                                        && err.reason() == Some(h2::Reason::ENHANCE_YOUR_CALM)
+                                                });
+                                                if enhance_your_calm {
+                                                    warn!(
+                                                        target: "nativelink::services",
+                                                        ?err,
+                                                        %remote_addr,
+                                                        connection_age_s = connected_at.elapsed().as_secs(),
+                                                        "Connection closed with an ENHANCE_YOUR_CALM GOAWAY"
+                                                    );
+                                                }
+                                                error!(
                                                     target: "nativelink::services",
                                                     ?err,
-                                                    %remote_addr,
-                                                    connection_age_s = connected_at.elapsed().as_secs(),
-                                                    "Connection closed with an ENHANCE_YOUR_CALM GOAWAY"
+                                                    "Failed running service"
                                                 );
                                             }
-                                            error!(
-                                                target: "nativelink::services",
-                                                ?err,
-                                                "Failed running service"
-                                            );
+                                        };
+                                        tokio::pin!(connection);
+                                        loop {
+                                            select! {
+                                                received = shutdown.recv() => match received {
+                                                    Ok(_) => break,
+                                                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                                                    Err(broadcast::error::RecvError::Closed) => {
+                                                        connection.await;
+                                                        break;
+                                                    }
+                                                },
+                                                () = &mut connection => break,
+                                            }
                                         }
                                     }),
                                     target: "nativelink::services",
@@ -1034,6 +1053,7 @@ async fn construct_server(
         Ok(())
     }));
     Ok(Server {
+        store_manager,
         root_futures,
         single_use_enabled,
         single_use_complete_rx,
