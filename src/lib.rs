@@ -917,7 +917,20 @@ async fn construct_server(
                                                 );
                                             }
                                         };
-                                        select! { _ = shutdown.recv() => (), () = connection => () }
+                                        tokio::pin!(connection);
+                                        loop {
+                                            select! {
+                                                received = shutdown.recv() => match received {
+                                                    Ok(_) => break,
+                                                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                                                    Err(broadcast::error::RecvError::Closed) => {
+                                                        connection.await;
+                                                        break;
+                                                    }
+                                                },
+                                                () = &mut connection => break,
+                                            }
+                                        }
                                     }),
                                     target: "nativelink::services",
                                     ?remote_addr,

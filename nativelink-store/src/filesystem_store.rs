@@ -2053,9 +2053,15 @@ pub struct AtimeTouchStats {
 /// keeps an evicted entry, or its file, alive.
 #[derive(Debug)]
 struct AtimeWriter<Fe> {
-    queue: parking_lot::Mutex<Option<tokio::sync::mpsc::Sender<Vec<Weak<Fe>>>>>,
+    queue: tokio::sync::mpsc::Sender<AtimeRequest<Fe>>,
     finished: tokio_util::sync::CancellationToken,
     stats: Arc<AtimeTouchStats>,
+}
+
+#[derive(Debug)]
+enum AtimeRequest<Fe> {
+    Touch(Vec<Weak<Fe>>),
+    Finish,
 }
 
 impl<Fe: FileEntry> AtimeWriter<Fe> {
@@ -2072,7 +2078,7 @@ impl<Fe: FileEntry> AtimeWriter<Fe> {
             run_atime_writer(receiver, worker_stats).await;
         });
         Self {
-            queue: parking_lot::Mutex::new(Some(queue)),
+            queue,
             stats,
             finished,
         }
@@ -2082,9 +2088,7 @@ impl<Fe: FileEntry> AtimeWriter<Fe> {
     /// is full.
     fn offer(&self, entries: Vec<Weak<Fe>>) {
         let count = entries.len() as u64;
-        let queue = self.queue.lock();
-        let Some(sender) = queue.as_ref() else { return };
-        if let Err(err) = sender.try_send(entries) {
+        if let Err(err) = self.queue.try_send(AtimeRequest::Touch(entries)) {
             self.stats.dropped.fetch_add(count, Ordering::Relaxed);
             debug!(
                 files = count,
@@ -2105,7 +2109,7 @@ impl<Fe: FileEntry> AtimeWriter<Fe> {
 /// access time needs the file's owner (or `CAP_FOWNER`), which holds while
 /// nativelink writes its own files.
 async fn run_atime_writer<Fe: FileEntry>(
-    mut receiver: tokio::sync::mpsc::Receiver<Vec<Weak<Fe>>>,
+    mut receiver: tokio::sync::mpsc::Receiver<AtimeRequest<Fe>>,
     stats: Arc<AtimeTouchStats>,
 ) {
     let mut batches = Vec::new();
@@ -2115,18 +2119,24 @@ async fn run_atime_writer<Fe: FileEntry>(
         > 0
     {
         let mut paths = Vec::new();
-        for entry in batches.drain(..).flatten() {
-            let Some(entry) = entry.upgrade() else {
+        for batch in batches.drain(..) {
+            let AtimeRequest::Touch(entries) = batch else {
+                receiver.close();
                 continue;
             };
-            paths.push(
-                entry
-                    .get_encoded_file_path()
-                    .read()
-                    .await
-                    .get_file_path()
-                    .into_owned(),
-            );
+            for entry in entries {
+                let Some(entry) = entry.upgrade() else {
+                    continue;
+                };
+                paths.push(
+                    entry
+                        .get_encoded_file_path()
+                        .read()
+                        .await
+                        .get_file_path()
+                        .into_owned(),
+                );
+            }
         }
         if paths.is_empty() {
             continue;
@@ -4601,7 +4611,7 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
 
         let content = PathBuf::from(&spec.content_path);
         fs::call_with_permit(move |_| {
-            crate::filesystem_checkpoint::invalidate(&content).map_err(Error::from)
+            crate::filesystem_checkpoint::invalidate_on_startup(&content).map_err(Error::from)
         })
         .await
         .err_tip(|| "Invalidating filesystem checkpoint")?;
@@ -4754,7 +4764,8 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
         use crate::filesystem_checkpoint::{Checkpoint, IndexEntry, StoreIdentity};
         self.stop_mutations();
         let _exclusive = self.disk_work.write().await;
-        self.atime_writer.queue.lock().take();
+        // Exclusive admission puts the finish request after every accepted batch.
+        drop(self.atime_writer.queue.send(AtimeRequest::Finish).await);
         self.atime_writer.finished.cancelled().await;
         self.retirement.wait_settled().await;
         if self.retirement.accounting().panicked_units_total != 0 {
@@ -5395,13 +5406,18 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
         trace: &Arc<WriteTrace>,
     ) -> Result<u64, Error> {
         trace.enter(WritePhase::Write);
+        let stopping = self.stopping.cancelled();
+        tokio::pin!(stopping);
         let mut data_size = 0;
         loop {
-            let mut data = tokio::select! { biased; () = self.stopping.cancelled() => return Err(make_err!(Code::Unavailable, "Upload interrupted by shutdown")), result = reader.recv() => result }
-                .err_tip(|| "Failed to receive data in filesystem store")?;
+            let mut data = tokio::select! {
+                biased;
+                () = &mut stopping => return Err(make_err!(Code::Unavailable, "Upload interrupted by shutdown")),
+                result = reader.recv() => result,
+            }.err_tip(|| "Failed to receive data in filesystem store")?;
             let data_len = data.len();
             if data_len == 0 {
-                break; // EOF.
+                break;
             }
             temp_file
                 .write_all_buf(&mut data)
@@ -5819,7 +5835,8 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
         trace: &Arc<WriteTrace>,
     ) -> Result<(), Error> {
         let temp_key = make_temp_key(&key);
-        // Reserve before the temp file takes an open-file permit.
+        // The whole payload is already here.
+        // Space is released by local retirement work or by cancellation of partial uploads.
         let reservation = self.retirement.reserve(data.len() as u64).await;
         let (entry, mut temp_file, temp_full_path) =
             self.make_temp_file_admitted(temp_key)
@@ -6108,6 +6125,8 @@ impl<Fe: FileEntry> StoreDriver for FilesystemStore<Fe> {
             }
         };
 
+        let stopping = self.stopping.cancelled();
+        tokio::pin!(stopping);
         loop {
             let mut buf = BytesMut::with_capacity(self.read_buffer_size);
             temp_file
@@ -6115,10 +6134,13 @@ impl<Fe: FileEntry> StoreDriver for FilesystemStore<Fe> {
                 .await
                 .err_tip(|| "Failed to read data in filesystem store")?;
             if buf.is_empty() {
-                break; // EOF.
+                break;
             }
-            tokio::select! { () = self.stopping.cancelled() => return Err(make_err!(Code::Unavailable, "Download interrupted by shutdown")), result = writer.send(buf.freeze()) => result }
-                .err_tip(|| "Failed to send chunk in filesystem store get_part")?;
+            tokio::select! {
+                biased;
+                () = &mut stopping => return Err(make_err!(Code::Unavailable, "Download interrupted by shutdown")),
+                result = writer.send(buf.freeze()) => result,
+            }.err_tip(|| "Failed to send chunk in filesystem store get_part")?;
         }
         if self.evict_page_cache {
             temp_file.get_ref().advise_dontneed();

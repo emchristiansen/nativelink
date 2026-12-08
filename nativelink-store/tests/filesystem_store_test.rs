@@ -6822,3 +6822,209 @@ async fn write_recreates_a_missing_shard() -> Result<(), Error> {
     );
     Ok(())
 }
+
+#[nativelink_test]
+async fn shutdown_cuts_upload_waiting_for_first_byte() -> Result<(), Error> {
+    let fs = FilesystemStore::<FileEntryImpl>::new(&FilesystemSpec {
+        content_path: make_temp_path("peek-content"),
+        temp_path: make_temp_path("peek-temp"),
+        ..Default::default()
+    })
+    .await?;
+    let store = Store::new(fs.clone());
+    let (_writer, reader) = make_buf_channel_pair();
+    let update = store.update("no-data", reader, UploadSizeInfo::ExactSize(1));
+    tokio::pin!(update);
+    assert!(poll!(&mut update).is_pending());
+    tokio::task::yield_now().await;
+    assert_eq!(fs.retirement_accounting().reserved_bytes, 0);
+    fs.checkpoint_on_shutdown().await?;
+    assert_eq!(
+        tokio::time::timeout(TASK_JOIN_LIMIT, update)
+            .await
+            .unwrap()
+            .unwrap_err()
+            .code,
+        Code::Unavailable
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[nativelink_test]
+async fn shutdown_cuts_upload_waiting_for_space() -> Result<(), Error> {
+    let fs = FilesystemStore::<FileEntryImpl>::new(&FilesystemSpec {
+        content_path: make_temp_path("reserve-content"),
+        temp_path: make_temp_path("reserve-temp"),
+        ..Default::default()
+    })
+    .await?;
+    let digest = DigestInfo::try_new(HASH1, VALUE1.len())?;
+    fs.update_oneshot(digest, VALUE1.into()).await?;
+    let hold = fs.hold_retirement_admission_for_test().await;
+    fs.update_oneshot(digest, VALUE2.into()).await?;
+    assert!(fs.retirement_accounting().queued_bytes > 0);
+    fs.set_retirement_reservation_cap(Some(1));
+    let store = Store::new(fs.clone());
+    let (mut other_tx, rx) = make_buf_channel_pair();
+    other_tx.send(Bytes::from_static(b"b")).await?;
+    let other = store.update("waiting", rx, UploadSizeInfo::ExactSize(1));
+    tokio::pin!(other);
+    assert!(poll!(&mut other).is_pending());
+    tokio::time::timeout(TASK_JOIN_LIMIT, async {
+        while fs.retirement_accounting().waiting_reservations != 1 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    // The first byte is in peek; fill both channel slots while reserve is blocked.
+    other_tx.send(Bytes::from_static(b"c")).await?;
+    other_tx.send(Bytes::from_static(b"d")).await?;
+    let stalled_send = other_tx.send(Bytes::from_static(b"e"));
+    tokio::pin!(stalled_send);
+    assert!(poll!(&mut stalled_send).is_pending());
+    let checkpoint = fs.checkpoint_on_shutdown();
+    tokio::pin!(checkpoint);
+    assert!(poll!(&mut checkpoint).is_pending());
+    assert_eq!(
+        tokio::time::timeout(TASK_JOIN_LIMIT, other)
+            .await
+            .unwrap()
+            .unwrap_err()
+            .code,
+        Code::Unavailable
+    );
+    assert!(
+        tokio::time::timeout(TASK_JOIN_LIMIT, stalled_send)
+            .await
+            .unwrap()
+            .is_err()
+    );
+    drop(hold);
+    tokio::time::timeout(TASK_JOIN_LIMIT, checkpoint)
+        .await
+        .unwrap()?;
+    assert_eq!(fs.retirement_accounting().reserved_bytes, 0);
+    assert_eq!(fs.retirement_accounting().waiting_reservations, 0);
+    Ok(())
+}
+
+#[nativelink_test]
+async fn shutdown_cuts_download_with_a_stalled_reader() -> Result<(), Error> {
+    let fs = FilesystemStore::<FileEntryImpl>::new(&FilesystemSpec {
+        content_path: make_temp_path("download-content"),
+        temp_path: make_temp_path("download-temp"),
+        read_buffer_size: 1,
+        ..Default::default()
+    })
+    .await?;
+    let store = Store::new(fs.clone());
+    store
+        .update_oneshot("slow", Bytes::from_static(b"abcdefgh"))
+        .await?;
+    let (mut writer, mut reader) = make_buf_channel_pair();
+    let download = store.get_part("slow", &mut writer, 0, None);
+    tokio::pin!(download);
+    tokio::select! {
+        chunk = reader.recv() => assert_eq!(chunk?, Bytes::from_static(b"a")),
+        result = &mut download => panic!("download finished before the slow reader: {result:?}"),
+    }
+    // The two-slot channel cannot hold the remaining seven chunks.
+    let (cut, checkpoint) = tokio::time::timeout(TASK_JOIN_LIMIT, async {
+        tokio::join!(download, fs.checkpoint_on_shutdown())
+    })
+    .await
+    .unwrap();
+    assert_eq!(cut.unwrap_err().code, Code::Unavailable);
+    checkpoint?;
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[ignore = "requires bubblewrap and user namespaces to mount a read-only content volume"]
+async fn checkpoint_on_read_only_mount_still_serves_existing_content() -> Result<(), Error> {
+    const CHILD_CONTENT: &str = "NATIVELINK_TEST_READ_ONLY_CHECKPOINT";
+    let digest = DigestInfo::try_new(HASH1, VALUE1.len())?;
+    if let Some(content) = std::env::var_os(CHILD_CONTENT) {
+        let content = std::path::PathBuf::from(content);
+        let marker = content.join(".nativelink-index/clean");
+        assert!(marker.is_file());
+        let fs = FilesystemStore::<FileEntryImpl>::new(&FilesystemSpec {
+            content_path: content.to_str().unwrap().to_owned(),
+            temp_path: make_temp_path("ro-read-temp"),
+            ..Default::default()
+        })
+        .await?;
+        assert_eq!(
+            fs.get_part_unchunked(digest, 0, None).await?,
+            VALUE1.as_bytes()
+        );
+        assert!(marker.is_file());
+        return Ok(());
+    }
+    let spec = FilesystemSpec {
+        content_path: make_temp_path("ro-checkpoint-content"),
+        temp_path: make_temp_path("ro-write-temp"),
+        ..Default::default()
+    };
+    let fs = FilesystemStore::<FileEntryImpl>::new(&spec).await?;
+    fs.update_oneshot(digest, VALUE1.into()).await?;
+    fs.checkpoint_on_shutdown().await?;
+    drop(fs);
+    let status = tokio::process::Command::new("bwrap")
+        .args([
+            "--bind",
+            "/",
+            "/",
+            "--dev-bind",
+            "/dev",
+            "/dev",
+            "--ro-bind",
+            &spec.content_path,
+            &spec.content_path,
+            "--",
+        ])
+        .arg(std::env::current_exe()?)
+        .args([
+            "--ignored",
+            "--exact",
+            "checkpoint_on_read_only_mount_still_serves_existing_content",
+        ])
+        .env(CHILD_CONTENT, &spec.content_path)
+        .status()
+        .await?;
+    assert!(
+        status.success(),
+        "read-only store process exited with {status}"
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[nativelink_test]
+async fn a_locked_checkpoint_directory_does_not_make_a_writable_store_read_only()
+-> Result<(), Error> {
+    use std::os::unix::fs::PermissionsExt;
+    drop_all_fs_read_caps()?;
+    let spec = FilesystemSpec {
+        content_path: make_temp_path("locked-index-content"),
+        temp_path: make_temp_path("locked-index-temp"),
+        ..Default::default()
+    };
+    let fs = FilesystemStore::<FileEntryImpl>::new(&spec).await?;
+    fs.checkpoint_on_shutdown().await?;
+    drop(fs);
+    let dir = Path::new(&spec.content_path).join(".nativelink-index");
+    let permissions = std::fs::metadata(&dir)?.permissions();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555))?;
+    let reopened = FilesystemStore::<FileEntryImpl>::new(&spec).await;
+    std::fs::set_permissions(&dir, permissions)?;
+    assert!(
+        reopened.is_err(),
+        "startup would leave a stale clean marker after the next write"
+    );
+    assert!(dir.join("clean").exists());
+    Ok(())
+}

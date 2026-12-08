@@ -3258,6 +3258,7 @@ dependencies = [
  "reqwest",
  "reqwest-middleware",
  "rlimit",
+ "rustix",
  "rustls",
  "rustls-pki-types",
  "serde",
@@ -3275,6 +3276,7 @@ dependencies = [
  "uuid",
  "webpki-roots",
  "wincode",
+ "windows-sys 0.61.2",
  "zip",
 ]
 

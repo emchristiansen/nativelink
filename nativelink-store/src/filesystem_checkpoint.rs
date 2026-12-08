@@ -63,6 +63,69 @@ pub(crate) fn invalidate(content: &std::path::Path) -> io::Result<()> {
     parent.sync_all()
 }
 
+/// A marker on an immutable content volume still describes its stored files.
+pub(crate) fn invalidate_on_startup(content: &std::path::Path) -> io::Result<()> {
+    invalidate(content).or_else(|err| {
+        if matches!(
+            err.kind(),
+            io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem
+        ) {
+            // Permission to unlink the marker can differ from permission to write the CAS.
+            #[cfg(unix)]
+            if rustix::fs::statvfs(content)?
+                .f_flag
+                .contains(rustix::fs::StatVfsMountFlags::RDONLY)
+            {
+                return Ok(());
+            }
+            #[cfg(windows)]
+            if volume_is_read_only(content)? {
+                return Ok(());
+            }
+            #[cfg(not(any(unix, windows)))]
+            if err.kind() == io::ErrorKind::ReadOnlyFilesystem {
+                return Ok(());
+            }
+        }
+        Err(err)
+    })
+}
+
+#[cfg(windows)]
+fn volume_is_read_only(content: &std::path::Path) -> io::Result<bool> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    use std::ptr::null_mut;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_BACKUP_SEMANTICS, GetVolumeInformationByHandleW,
+    };
+    use windows_sys::Win32::System::SystemServices::FILE_READ_ONLY_VOLUME;
+
+    let directory = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(content)?;
+    let mut flags = 0;
+    // The directory handle stays open and the only requested output points to flags.
+    let ok = unsafe {
+        GetVolumeInformationByHandleW(
+            directory.as_raw_handle(),
+            null_mut(),
+            0,
+            null_mut(),
+            null_mut(),
+            &mut flags,
+            null_mut(),
+            0,
+        )
+    };
+    if ok == 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(flags & FILE_READ_ONLY_VOLUME != 0)
+    }
+}
+
 pub(crate) fn publish(checkpoint: &Checkpoint) -> Result<(), nativelink_error::Error> {
     use std::fs::{self, File};
     use std::io::Write;
