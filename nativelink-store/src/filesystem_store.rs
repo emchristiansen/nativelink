@@ -2520,7 +2520,9 @@ impl FileEntry for FileEntryImpl {
                     job.directory.is_some() && Arc::ptr_eq(&job.context, &context)
                 });
                 if ready.clone().count() == READY_RETIREMENT_JOBS {
-                    let (index, _) = ready.min_by_key(|(_, job)| job.indices.len()).unwrap();
+                    let (index, _) = ready
+                        .min_by_key(|(_, job)| job.indices.len())
+                        .expect("the non-zero ready retirement job limit has been reached");
                     let job = &mut jobs[index];
                     job.extra_directories.extend(directory);
                     job.indices.extend(indices);
