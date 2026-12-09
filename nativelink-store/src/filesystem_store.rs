@@ -64,6 +64,7 @@ use crate::callback_utils::RemoveCallbackHolder;
 use crate::cas_utils::is_zero_digest;
 use crate::constants::{
     ATIME_TOUCH_QUEUE_CAPACITY, FILESYSTEM_ATIME_TOUCH_INTERVAL, FILESYSTEM_RETIREMENT_PARALLELISM,
+    READY_RETIREMENT_JOBS,
 };
 
 /// Once all input is available the store may finish its write without the client.
@@ -1227,11 +1228,9 @@ impl<Fe> RetirementState<Fe> {
 /// it for the retirement admission. Here the cleanup is queued instead, and
 /// one drain task per store runs it, in order: each cleanup's remove
 /// callbacks, then its unrefs, as [`InsertCleanup`] runs them. Consecutive
-/// unrefs run as one batch of up to `RETIREMENT_RENAME_BATCH`, split by lane
-/// with available lanes sharing one admitted operation and busy lanes waiting
-/// independently, each lane's renames in queue order; a batch never spans a remove callback, and
-/// the drain starts the next unit only once the whole batch has finished, so
-/// the order is kept.
+/// unrefs run in batches of up to `RETIREMENT_RENAME_BATCH`.
+/// Available lanes share up to `READY_RETIREMENT_JOBS` parallel operations per store and busy lanes wait independently.
+/// Each lane keeps its queue order, a batch ends before a remove callback, and the drain waits for the whole batch before starting the next unit.
 ///
 /// Contracts:
 /// - Enqueueing cannot fail and does not wait. An entry is out of the map
@@ -1302,9 +1301,7 @@ pub struct RetirementAccounting {
 /// nothing above debug.
 const RETIREMENT_REPORT_EVERY: Duration = Duration::from_secs(10);
 
-/// The most consecutive `Unref` units a retirement drain renames in one
-/// admitted retirement operation, that is one blocking-pool task (see
-/// [`FileEntry::try_unref_batch`]).
+/// The most consecutive `Unref` units a retirement drain passes to [`FileEntry::try_unref_batch`].
 ///
 /// One operation per unit made the drain pay a blocking-pool round trip per
 /// evicted file. On a busy worker (256 actions at once, all using the
@@ -2315,9 +2312,8 @@ pub trait FileEntry: LenEntry + Send + Sync + Debug + 'static {
     /// [`Self::try_unref`] for each of `entries`, all of one store, in order,
     /// returning one [`UnrefOutcome`] per entry. The retirement drain uses it
     /// for a batch of consecutive unrefs when [`Self::BATCHES_UNREFS`] is set.
-    /// The default runs them one after another; [`FileEntryImpl`] renames all
-    /// the entries it can lock in one admitted retirement operation per
-    /// retirement lane, the lanes in parallel.
+    /// The default runs them one after another.
+    /// [`FileEntryImpl`] retires the entries it can lock in parallel across lanes.
     fn try_unref_batch(entries: &[Arc<Self>]) -> impl Future<Output = Vec<UnrefOutcome>> + Send
     where
         Self: Sized,
@@ -2475,8 +2471,7 @@ impl FileEntry for FileEntryImpl {
         true
     }
 
-    /// Retires the files of all of `entries`, one admitted retirement
-    /// operation for the available lanes of each store and one per waiting lane.
+    /// Retires the files in parallel across available lanes, with a separate operation per waiting lane.
     /// An entry that nothing but the caller holds
     /// ([`RETIREMENT_DRAIN_REFERENCES`]) is deleted outright; any other is
     /// renamed, for its holders to read (see [`RetirementMethod`]).
@@ -2510,7 +2505,8 @@ impl FileEntry for FileEntryImpl {
                 None => lanes.push((lane, shared_context, vec![index])),
             }
         }
-        // Combine immediately available directories into one job per store.
+        // Place the largest directories first so the smallest job can absorb each remaining directory.
+        lanes.sort_unstable_by_key(|(_, _, indices)| cmp::Reverse(indices.len()));
         // Contended directories still wait independently, without holding any other permit.
         let mut jobs: Vec<RenameJob> = Vec::new();
         for (lane, context, indices) in lanes {
@@ -2519,14 +2515,17 @@ impl FileEntry for FileEntryImpl {
                 .clone()
                 .try_acquire_owned()
                 .ok();
-            if let Some(job) = jobs
-                .iter_mut()
-                .find(|job| job.directory.is_some() && Arc::ptr_eq(&job.context, &context))
-                && let Some(permit) = directory
-            {
-                job.extra_directories.push(permit);
-                job.indices.extend(indices);
-                continue;
+            if directory.is_some() {
+                let ready = jobs.iter().enumerate().filter(|(_, job)| {
+                    job.directory.is_some() && Arc::ptr_eq(&job.context, &context)
+                });
+                if ready.clone().count() == READY_RETIREMENT_JOBS {
+                    let (index, _) = ready.min_by_key(|(_, job)| job.indices.len()).unwrap();
+                    let job = &mut jobs[index];
+                    job.extra_directories.extend(directory);
+                    job.indices.extend(indices);
+                    continue;
+                }
             }
             jobs.push(RenameJob {
                 lane,

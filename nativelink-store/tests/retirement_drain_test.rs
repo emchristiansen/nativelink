@@ -24,6 +24,7 @@ use bytes::Bytes;
 use nativelink_config::stores::{EvictionPolicy, FilesystemSpec};
 use nativelink_error::Error;
 use nativelink_macro::nativelink_test;
+use nativelink_store::constants::READY_RETIREMENT_JOBS;
 use nativelink_store::filesystem_store::{
     DIGEST_FOLDER_V2, FileEntry, FileEntryImpl, FilesystemStore, SHARD_TEMP_PREFIX, digest_shard,
 };
@@ -2057,6 +2058,7 @@ async fn an_eviction_batch_is_renamed_in_few_retirement_operations() -> Result<(
     use core::sync::atomic::{AtomicUsize, Ordering};
     // Half the resident files fit in one drain batch, spread among real shard lanes.
     const N: usize = 256;
+    const UNLINK_DELAY: Duration = Duration::from_millis(40);
     let _serial = SERIAL.lock().await;
     let dirs = dirs();
     let store = open_store(&dirs, N * SIZE, N * SIZE / 2).await?;
@@ -2070,8 +2072,19 @@ async fn an_eviction_batch_is_renamed_in_few_retirement_operations() -> Result<(
     })));
 
     // This insertion crosses max_bytes and evicts about half of the store.
+    let unlinks = Arc::new(AtomicUsize::new(0));
+    store.set_after_retire_file_hook_for_test(Some(Arc::new({
+        let unlinks = unlinks.clone();
+        move || {
+            unlinks.fetch_add(1, Ordering::Relaxed);
+            std::thread::sleep(UNLINK_DELAY);
+        }
+    })));
+    let started = std::time::Instant::now();
     write(&store, N).await?;
     settle(&store).await;
+    let elapsed = started.elapsed();
+    store.set_after_retire_file_hook_for_test(None);
     store.set_before_retirement_operation_hook_for_test(None);
 
     let settled = store.retirement_accounting();
@@ -2087,9 +2100,16 @@ async fn an_eviction_batch_is_renamed_in_few_retirement_operations() -> Result<(
     assert_victims_retired(&store, &dirs, &digests, N).await?;
     let operations = operations.load(Ordering::SeqCst);
     let evicted = N - store.get_evicting_map().len_for_test();
-    eprintln!("{evicted} evicted files; {operations} admitted rename operations");
+    assert_eq!(unlinks.load(Ordering::Relaxed), evicted);
+    let waves = u32::try_from(evicted.div_ceil(READY_RETIREMENT_JOBS)).expect("small batch");
+    eprintln!("{evicted} evictions in {elapsed:?} across {operations} jobs");
+    // Allow for uneven shard sizes, scheduling and filesystem time.
     assert!(
-        operations > 0 && operations * 64 <= evicted,
+        elapsed < UNLINK_DELAY * waves * 3,
+        "{elapsed:?} for {waves} waves"
+    );
+    assert!(
+        (1..=READY_RETIREMENT_JOBS).contains(&operations),
         "{evicted} evictions took {operations} retirement operations"
     );
     Ok(())
