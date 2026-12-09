@@ -1619,7 +1619,7 @@ async fn a_waiter_admitted_after_selection_is_not_reported_waiting_on_itself() -
     // its file: two admitted operations. A digest without a variant would
     // take only the rename.
     for digest in &digests[N - 3..N - 1] {
-        store.get_executable_hardlink_source(digest).await?;
+        store.get_executable_source(digest).await.map(nativelink_store::filesystem_store::ExecutableSource::into_path)?;
     }
     let (entered, releases) = hold_retirement_operations(&store, 2);
     let remove = |digest: DigestInfo| {
@@ -1693,7 +1693,7 @@ async fn a_waiter_cancelled_after_selection_is_not_reported() -> Result<(), Erro
     // its file: two admitted operations. A digest without a variant would
     // take only the rename.
     for digest in &digests[N - 4..N - 1] {
-        store.get_executable_hardlink_source(digest).await?;
+        store.get_executable_source(digest).await.map(nativelink_store::filesystem_store::ExecutableSource::into_path)?;
     }
     let (entered, releases) = hold_retirement_operations(&store, 2);
     let remove = |digest: DigestInfo| {
@@ -2282,7 +2282,7 @@ async fn a_kept_variant_is_deleted_when_its_digest_is_later_evicted() -> Result<
     let digests = fill(&store, N - 1).await?;
     let digest = digests[0];
     let variant_path = format!("{}.exec/{DIGEST_FOLDER_V2}/{digest}", dirs.content);
-    store.get_executable_hardlink_source(&digest).await?;
+    store.get_executable_source(&digest).await.map(nativelink_store::filesystem_store::ExecutableSource::into_path)?;
     assert!(std::fs::metadata(&variant_path).is_ok(), "variant created");
 
     // The removal's variant cleanup waits for the admission while the digest

@@ -1,4 +1,33 @@
-// Copyright 2024 Trace Machina, Inc. All rights reserved.
+            move || -> Result<ExecutableSource, Error> {
+                use std::io::Seek;
+                use std::os::unix::fs::PermissionsExt;
+                let _lease = lease;
+                let mut src = std::fs::File::open(&src_path).map_err(|e| {
+                    make_err!(Code::Internal, "executable-variant copy failed: {e:?}")
+                })?;
+                // Decided before the variant is published, so it is only ever
+                // found in the folder that says how to materialize it. Read
+                // from the blob, which has the same bytes as the copy.
+                let main_executable = cfg!(target_os = "macos")
+                    && mach_o::is_main_executable(&mut src).map_err(|e| {
+                        make_err!(Code::Internal, "executable-variant header read: {e:?}")
+                    })?;
+                src.rewind().map_err(|e| {
+                    make_err!(Code::Internal, "executable-variant copy failed: {e:?}")
+                })?;
+                let source = if main_executable {
+                    ExecutableSource::Private(private_path)
+                } else {
+                    ExecutableSource::Shared(shared_path)
+                };
+                let (mut temp, mut f) =
+                    ExecutableVariantTemp::create(source.path())// Co    pub async fn get_executable_source(
+        &self,
+        digest: &DigestInfo,
+    ) -> Result<ExecutableSource, Error> {
+        let file_entry = self.get_file_entry_for_digest(digest).await?;
+        file_entry
+            .get_file_path_locked(|p| async move { Ok(ExecutableSource::Shared(p)) })yright 2024 Trace Machina, Inc. All rights reserved.
 //
 // Licensed under the Functional Source License, Version 1.1, Apache 2.0 Future License (the "License");
 // you may not use this file except in compliance with the License.
@@ -47,6 +76,8 @@ use nativelink_util::evicting_map::{
 use nativelink_util::fs::FileSlot;
 use nativelink_util::health_utils::{HealthRegistryBuilder, HealthStatus, HealthStatusIndicator};
 #[cfg(unix)]
+use nativelink_util::mach_o;
+#[cfg(unix)]
 use nativelink_util::store_trait::RemoveItemCallback;
 use nativelink_util::store_trait::{
     RemoveCallback, StoreDriver, StoreKey, StoreKeyBorrow, StoreOptimizations, UploadSizeInfo,
@@ -73,7 +104,8 @@ struct AcceptedWrite<'a, T: Send + 'static> {
 
 impl<T: Send + 'static> Drop for AcceptedWrite<'_, T> {
     fn drop(&mut self) {
-        if self.stopping.is_cancelled()
+        if self.stopping.is_cancelled        result
+    }
             && let Some(write) = self.operation.take()
         {
             background_spawn!("filesystem_shutdown_write", async move {
@@ -231,13 +263,71 @@ const fn content_version_for(key: &StoreKey<'_>) -> Version {
 
 /// Suffix for the sibling directory that holds per-digest read-only
 /// **executable** (0o555) variants of CAS blobs (see
-/// [`FilesystemStore::get_executable_hardlink_source`]). It is a sibling of
+/// [`FilesystemStore::get_executable_source`]). It is a sibling of
 /// `content_path` rather than a child so the normal content/temp scan and prune
 /// logic never touches it. Cleared on writable startup; entries are
 /// regenerable. If the wipe is blocked by a read-only filesystem, executable
 /// variants are disabled so surviving files are never trusted.
 #[cfg(unix)]
 const EXECUTABLE_DIR_SUFFIX: &str = ".exec";
+
+/// The folder of the executable directory that holds the variants of Mach-O
+/// main executables, beside [`DIGEST_FOLDER_V2`] for every other variant. The
+/// folder a variant is in says how callers materialize it (see
+/// [`ExecutableSource`]), so that knowledge is created, wiped and evicted with
+/// the file itself. Only used on macOS.
+#[cfg(unix)]
+const MAIN_EXECUTABLE_FOLDER: &str = "main";
+
+/// The folders of the executable directory a variant may be in, in the order
+/// they are searched: the shared folder for every digest, then, on macOS, the
+/// main-executable folder. A digest's variant is in one of them at most.
+#[cfg(unix)]
+fn executable_variant_folders() -> &'static [&'static str] {
+    if cfg!(target_os = "macos") {
+        &[DIGEST_FOLDER_V2, MAIN_EXECUTABLE_FOLDER]
+    } else {
+        &[DIGEST_FOLDER_V2]
+    }
+}
+
+/// Path of `digest`'s executable variant in `folder` of the executable
+/// directory.
+#[cfg(unix)]
+fn executable_variant_path(content_path: &str, folder: &str, digest: &DigestInfo) -> OsString {
+    format!("{content_path}{EXECUTABLE_DIR_SUFFIX}/{folder}/{digest}").into()
+}
+
+/// The executable variant to materialize an input from, and how.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ExecutableSource {
+    /// Hardlink it into the input tree; every action shares its inode.
+    Shared(OsString),
+    /// Clone it into the input tree, giving the action a private inode,
+    /// because it is a Mach-O main executable. dyld resolves `@executable_path`
+    /// from the name the kernel last associated with the executable's vnode,
+    /// not from the path that was exec'd, so through a shared inode a tool can
+    /// look for its libraries next to the variant, or in another action's tree,
+    /// which that action may already have deleted. Libraries are unaffected,
+    /// since dyld resolves `@loader_path` from the path it opened; and every
+    /// other input has to keep sharing its inode, because clang tells two paths
+    /// to one header apart by inode. Only macOS produces this.
+    Private(OsString),
+}
+
+impl ExecutableSource {
+    pub fn path(&self) -> &OsStr {
+        match self {
+            Self::Shared(path) | Self::Private(path) => path,
+        }
+    }
+
+    pub fn into_path(self) -> OsString {
+        match self {
+            Self::Shared(path) | Self::Private(path) => path,
+        }
+    }
+}
 
 const MAX_CONCURRENT_VARIANT_LOOKUPS: usize = 32;
 
@@ -2818,7 +2908,10 @@ async fn prepare_executable_dir(content_path: &str) -> Result<bool, Error> {
     }
 
     let executable_dir = format!("{content_path}{EXECUTABLE_DIR_SUFFIX}");
-    let executable_digest_dir = format!("{executable_dir}/{DIGEST_FOLDER_V2}");
+    let variant_dirs: Vec<String> = executable_variant_folders()
+        .iter()
+        .map(|folder| format!("{executable_dir}/{folder}"))
+        .collect();
     spawn_blocking!("filesystem_store_prepare_executable_dir", move || {
         match std::fs::remove_dir_all(&executable_dir) {
             Ok(()) => {}
@@ -2833,13 +2926,17 @@ async fn prepare_executable_dir(content_path: &str) -> Result<bool, Error> {
             }
         }
 
-        match std::fs::create_dir_all(&executable_digest_dir) {
-            Ok(()) => Ok(true),
-            Err(err) if is_non_writable_error(&err) => Ok(false),
-            Err(err) => Err(Error::from(err).append(format!(
-                "Failed to create executable dir {executable_digest_dir}"
-            ))),
+        for variant_dir in variant_dirs {
+            match std::fs::create_dir_all(&variant_dir) {
+                Ok(()) => {}
+                Err(err) if is_non_writable_error(&err) => return Ok(false),
+                Err(err) => {
+                    return Err(Error::from(err)
+                        .append(format!("Failed to create executable dir {variant_dir}")));
+                }
+            }
         }
+        Ok(true)
     })
     .await
     .err_tip(|| "Failed to join executable-dir preparation task")?
@@ -4283,7 +4380,7 @@ async fn publish_file<Fe: FileEntry>(
 }
 
 /// Deletes a digest's `.exec` variant (see
-/// [`FilesystemStore::get_executable_hardlink_source`]) when that digest is
+/// [`FilesystemStore::get_executable_source`]) when that digest is
 /// evicted or replaced in the primary CAS `evicting_map`. Without this, the
 /// `.exec` directory is invisible to `max_bytes` and is only ever cleared by
 /// the startup `remove_dir_all`, so it grows without bound at runtime (#2474).
@@ -4349,10 +4446,14 @@ impl<Fe: FileEntry> RemoveItemCallback for ExecutableVariantRemover<Fe> {
             let StoreKey::Digest(digest) = store_key else {
                 return;
             };
-            let variant_path = format!(
-                "{}{EXECUTABLE_DIR_SUFFIX}/{DIGEST_FOLDER_V2}/{digest}",
-                self.content_path
-            );
+            let variant_paths: Vec<OsString> = executable_variant_folders()
+                .iter()
+                .map(|folder| executable_variant_path(&self.content_path, folder, &digest))
+                .collect();
+            // The shared folder's path names the variant in logs and picks the
+            // lane. On macOS a main executable's variant is in its own folder,
+            // which shares that lane: such variants are few.
+            let variant_path = variant_paths[0].clone();
             retirement_detail("variant_lease");
             let lease = ExecutableVariantLease::acquire(&self.executable_locks, digest).await;
             let key = StoreKey::Digest(digest);
@@ -4360,11 +4461,10 @@ impl<Fe: FileEntry> RemoveItemCallback for ExecutableVariantRemover<Fe> {
             if map.as_ref().is_some_and(|map| !map.has_companion(&key)) {
                 return;
             }
-            let lane = self.shared_context.lane_of_file(OsStr::new(&variant_path));
+            let lane = self.shared_context.lane_of_file(&variant_path);
             let retired = self
                 .shared_context
                 .retire_blocking(RetirementKind::Variant, lane, {
-                    let variant_path = variant_path.clone();
                     move || {
                         // Released only once the unlink has really ended, even
                         // if this callback is cancelled meanwhile.
@@ -4372,13 +4472,18 @@ impl<Fe: FileEntry> RemoveItemCallback for ExecutableVariantRemover<Fe> {
                         if map.as_ref().is_some_and(|map| map.is_resident(&key)) {
                             return Ok(VariantRetirement::KeptForResidentGeneration);
                         }
-                        let retirement = match std::fs::remove_file(&variant_path) {
-                            Ok(()) => VariantRetirement::Deleted,
-                            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                                VariantRetirement::Absent
+                        // A digest's variant is in one folder at most.
+                        let mut retirement = VariantRetirement::Absent;
+                        for variant_path in &variant_paths {
+                            match std::fs::remove_file(variant_path) {
+                                Ok(()) => {
+                                    retirement = VariantRetirement::Deleted;
+                                    break;
+                                }
+                                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                                Err(err) => return Err(Error::from(err)),
                             }
-                            Err(err) => return Err(Error::from(err)),
-                        };
+                        }
                         // Still under the lease, after the unlink.
                         if let Some(map) = map {
                             // Removing a charge cannot displace another entry.
@@ -4724,7 +4829,7 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
 
         // Executable-variant directory: a sibling of `content_path` holding
         // per-digest 0o555 copies used as hardlink sources for executable
-        // inputs (see `get_executable_hardlink_source`). Cleared on writable
+        // inputs (see `get_executable_source`). Cleared on writable
         // startup — the variants are regenerable and we never want a stale one
         // to leak across runs. If a read-only filesystem prevents the wipe,
         // ordinary CAS reads remain enabled but executable variants do not.
@@ -4966,7 +5071,7 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
     /// Reserve a digest before it is populated so active action inputs cannot
     /// be evicted while they are being materialized. The lease does not make
     /// an absent digest resident: until it is populated, its executable
-    /// variant is not served (see [`Self::get_executable_hardlink_source`]).
+    /// variant is not served (see [`Self::get_executable_source`]).
     pub fn lease_digest(&self, digest: &DigestInfo) {
         let Ok(_work) = self.admit() else { return };
         let key: StoreKey<'static> = (*digest).into();
@@ -5136,14 +5241,11 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
             })
     }
 
-    /// Path of the read-only executable (0o555) variant for `digest`.
+    /// Path of the read-only executable (0o555) variant for `digest` in
+    /// `folder`.
     #[cfg(unix)]
-    fn executable_variant_path(&self, digest: &DigestInfo) -> OsString {
-        format!(
-            "{}{EXECUTABLE_DIR_SUFFIX}/{DIGEST_FOLDER_V2}/{digest}",
-            self.shared_context.content_path
-        )
-        .into()
+    fn variant_path(&self, folder: &str, digest: &DigestInfo) -> OsString {
+        executable_variant_path(&self.shared_context.content_path, folder, digest)
     }
 
     /// Resolves the executable variant for many digests at once, batching the
@@ -5165,16 +5267,16 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
     /// handed out: the caller then fills the fast store again, which puts the
     /// blob back in the index so its next eviction deletes the variant too.
     ///
-    /// Each result is otherwise what [`Self::get_executable_hardlink_source`]
+    /// Each result is otherwise what [`Self::get_executable_source`]
     /// returns for its digest, under the same lifetime precondition. That
     /// index check comes after the stat, so on its own it cannot exclude a
     /// variant whose deletion had started before the digest was indexed
     /// again; `materialized_variants` already counts only digests seen
     /// resident before their lease was seen free.
-    pub async fn get_executable_hardlink_sources(
+    pub async fn get_executable_sources(
         &self,
         digests: &[DigestInfo],
-    ) -> Vec<Result<OsString, Error>> {
+    ) -> Vec<Result<ExecutableSource, Error>> {
         let Ok(_work) = self.admit() else {
             return digests
                 .iter()
@@ -5210,8 +5312,8 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
                         Code::NotFound,
                         "{digest} has an executable variant on disk but no indexed blob; fill the fast store again"
                     )),
-                    Some(path) => Ok(path),
-                    None => self.get_executable_hardlink_source(&digest).await,
+                    Some(source) => Ok(source),
+                    None => self.get_executable_source(&digest).await,
                 }
             });
         }
@@ -5247,49 +5349,95 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
             .collect()
     }
 
-    /// Reports which digests already have an executable variant on disk, in one
-    /// batched existence check. A digest that is not resident or whose lease is
-    /// held counts as a miss, so it takes the per-digest path, which waits for
-    /// the lease and needs the blob resident.
+    /// Reports which digests already have an executable variant on disk, and
+    /// where, in one batched existence check per folder: the shared folder for
+    /// every digest, then, on macOS, the main-executable folder for the few
+    /// that missed. A digest that is not resident or whose lease is held
+    /// counts as a miss, so it takes the per-digest path, which waits for the
+    /// lease and needs the blob resident.
     #[cfg(unix)]
-    async fn materialized_variants(&self, digests: &[DigestInfo]) -> Vec<Option<OsString>> {
-        let paths: Vec<OsString> = digests
-            .iter()
-            .map(|digest| self.executable_variant_path(digest))
-            .collect();
-        let servable = self.variants_servable_without_lease(digests);
-
+    async fn materialized_variants(&self, digests: &[DigestInfo]) -> Vec<Option<ExecutableSource>> {
+        let mut found = vec![None; digests.len()];
         // Variants disabled and a failed batch are the same situation: nothing
         // is known to exist, so every digest takes the per-digest path, which
         // reports real errors per file.
-        let exists = if self.executable_variants_enabled {
-            fs::exists_many(paths.iter().map(Into::into).collect())
-                .await
-                .ok()
-        } else {
-            None
+        if !self.executable_variants_enabled {
+            return found;
         }
-        .unwrap_or_else(|| vec![false; paths.len()]);
+        let servable = self.variants_servable_without_lease(digests);
+        for folder in executable_variant_folders() {
+            let source = if *folder == MAIN_EXECUTABLE_FOLDER {
+                ExecutableSource::Private
+            } else {
+                ExecutableSource::Shared
+            };
+            self.find_variants(digests, &servable, &mut found, folder, source)
+                .await;
+        }
+        found
+    }
 
-        paths
-            .into_iter()
-            .zip(exists)
+    /// Fills in each servable digest `found` has no variant for whose variant
+    /// is in `folder`. A failed batch finds nothing.
+    #[cfg(unix)]
+    async fn find_variants(
+        &self,
+        digests: &[DigestInfo],
+        servable: &[bool],
+        found: &mut [Option<ExecutableSource>],
+        folder: &str,
+        source: fn(OsString) -> ExecutableSource,
+    ) {
+        let candidates: Vec<(usize, OsString)> = found
+            .iter()
+            .zip(digests)
             .zip(servable)
-            .map(|((path, hit), servable)| (hit && servable).then_some(path))
-            .collect()
+            .enumerate()
+            .filter(|(_, ((hit, _), servable))| hit.is_none() && **servable)
+            .map(|(index, ((_, digest), _))| (index, self.variant_path(folder, digest)))
+            .collect();
+        if candidates.is_empty() {
+            return;
+        }
+        let exists = fs::exists_many(candidates.iter().map(|(_, path)| path.into()).collect())
+            .await
+            .unwrap_or_default();
+        for ((index, path), hit) in candidates.into_iter().zip(exists) {
+            if hit {
+                found[index] = Some(source(path));
+            }
+        }
+    }
+
+    /// The executable variant for `digest` already on disk, in any folder,
+    /// regardless of residency or lease: for callers that hold the lease.
+    #[cfg(unix)]
+    async fn variant_on_disk(&self, digest: &DigestInfo) -> Option<ExecutableSource> {
+        for folder in executable_variant_folders() {
+            let path = self.variant_path(folder, digest);
+            if fs::metadata(&path).await.is_ok() {
+                return Some(if *folder == MAIN_EXECUTABLE_FOLDER {
+                    ExecutableSource::Private(path)
+                } else {
+                    ExecutableSource::Shared(path)
+                });
+            }
+        }
+        None
     }
 
     /// Non-unix never builds executable variants, so there is never one on disk
     /// to find and nothing to batch.
     #[cfg(not(unix))]
-    async fn materialized_variants(&self, digests: &[DigestInfo]) -> Vec<Option<OsString>> {
+    async fn materialized_variants(&self, digests: &[DigestInfo]) -> Vec<Option<ExecutableSource>> {
         vec![None; digests.len()]
     }
 
     /// Returns the path to a private, read-only **executable** (0o555) copy of
     /// the blob for `digest`, creating it at most once. Callers **hardlink**
     /// the returned path into action input trees instead of copying the
-    /// executable per action.
+    /// executable per action, or, for a Mach-O main executable on macOS, clone
+    /// it (see [`ExecutableSource::Private`]).
     ///
     /// Why this exists: a CAS blob is stored read-only **0o444** and shared
     /// across actions by hardlink, so it cannot carry the executable bit and
@@ -5317,10 +5465,10 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
     /// leased entry (such as dropping an entry whose file went missing), or
     /// deletion from outside the store.
     #[cfg(unix)]
-    pub async fn get_executable_hardlink_source(
+    pub async fn get_executable_source(
         &self,
         digest: &DigestInfo,
-    ) -> Result<OsString, Error> {
+    ) -> Result<ExecutableSource, Error> {
         let _work = self.admit()?;
         if !self.executable_variants_enabled {
             return Err(make_err!(
@@ -5328,16 +5476,16 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
                 "Executable hardlink sources are disabled because the startup wipe could not safely clear the read-only executable directory"
             ));
         }
-        let variant_path = self.executable_variant_path(digest);
-
-        // Fast path: the variant already exists, so the caller can hardlink it
+        // Fast path: the variant already exists, so the caller can link it
         // with no writable fd anywhere in sight. Unless the digest is not
         // resident or someone holds the lease: either may mean a removal is
         // about to delete the file.
-        if self.variants_servable_without_lease(core::slice::from_ref(digest))[0]
-            && fs::metadata(&variant_path).await.is_ok()
+        if let Some(Some(source)) = self
+            .materialized_variants(core::slice::from_ref(digest))
+            .await
+            .pop()
         {
-            return Ok(variant_path);
+            return Ok(source);
         }
 
         // Resolve the on-disk CAS blob (0o444) to copy from before taking the
@@ -5372,56 +5520,60 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
         };
 
         // Another caller may have published the variant while we waited.
-        if fs::metadata(&variant_path).await.is_ok() {
+        if let Some(source) = self.variant_on_disk(digest).await {
             record_variant();
-            return Ok(variant_path);
+            return Ok(source);
         }
 
         let result = self
-            .create_executable_variant(&file_entry, &variant_path, lease, record_variant)
+            .create_executable_variant(&file_entry, digest, lease, record_variant)
             .await;
 
         // Removal during a copy waits for the variant lease before unlinking.
         // A newer resident generation retains the same copy.
-        if result.is_ok() && self.evicting_map.get(&digest.into()).await.is_none() {
+        if let Ok(source) = &result
+            && self.evicting_map.get(&digest.into()).await.is_none()
+        {
             warn!(
                 %digest,
-                ?variant_path,
+                variant_path = ?source.path(),
                 "Digest removed while materializing its executable variant"
             );
         }
 
-        result.map(|()| variant_path)
+        result
     }
 
     /// Non-unix has no executable bit and no `ETXTBSY`, so just hardlink the
     /// CAS blob directly.
     #[cfg(not(unix))]
-    pub async fn get_executable_hardlink_source(
+    pub async fn get_executable_source(
         &self,
         digest: &DigestInfo,
-    ) -> Result<OsString, Error> {
+    ) -> Result<ExecutableSource, Error> {
         let file_entry = self.get_file_entry_for_digest(digest).await?;
         file_entry
-            .get_file_path_locked(|p| async move { Ok(p) })
+            .get_file_path_locked(|p| async move { Ok(ExecutableSource::Shared(p)) })
             .await
     }
 
     /// Materializes the 0o555 executable variant of `file_entry`'s blob, under
-    /// `lease`, which the blocking copy holds until it has finished.
+    /// `lease`, which the blocking copy holds until it has finished, in the
+    /// folder that says how callers materialize it.
     #[cfg(unix)]
     async fn create_executable_variant(
         &self,
         file_entry: &Fe,
-        variant_path: &OsStr,
+        digest: &DigestInfo,
         lease: ExecutableVariantLease,
         record_variant: impl FnOnce() + Send + 'static,
-    ) -> Result<(), Error> {
+    ) -> Result<ExecutableSource, Error> {
         let src_path = file_entry
             .get_file_path_locked(|p| async move { Ok(p) })
             .await?;
 
-        let variant_owned = variant_path.to_os_string();
+        let shared_path = self.variant_path(DIGEST_FOLDER_V2, digest);
+        let private_path = self.variant_path(MAIN_EXECUTABLE_FOLDER, digest);
         let rename_fn = self.rename_fn;
 
         // All of this is blocking std::fs; run it off the async runtime. The
@@ -5479,13 +5631,13 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
                 flush_result
                     .map_err(|e| make_err!(Code::Internal, "executable-variant fsync: {e:?}"))?;
                 drop(f);
-                rename_fn(&temp.path, &variant_owned).map_err(|e| {
+                rename_fn(&temp.path, source.path()).map_err(|e| {
                     make_err!(Code::Internal, "executable-variant rename failed: {e:?}")
                 })?;
                 temp.published = true;
                 // Keep publication and charging together even if the caller is cancelled.
                 record_variant();
-                Ok(())
+                Ok(source)
             }
         )
         .await
