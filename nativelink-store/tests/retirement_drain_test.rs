@@ -2540,7 +2540,7 @@ async fn retirement_unlinks_unheld_files_and_preserves_readers() -> Result<(), E
     for writer in writers {
         writer.await.expect("writer task")?;
     }
-    settle(&store).await;
+    store.retirement_settled_for_test().await;
 
     // The held entry was evicted, and both readers still read it.
     assert!(
