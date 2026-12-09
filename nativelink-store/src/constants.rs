@@ -69,6 +69,9 @@ pub const ATIME_TOUCH_QUEUE_CAPACITY: usize = 64;
 pub const FILESYSTEM_RETIREMENT_PARALLELISM: usize = 32;
 
 /// Maximum jobs sharing one store's immediately available directories in an eviction batch.
-/// At 10 ms per unlink, sixteen jobs can cover the observed peak of 842 evictions per second while leaving half the store's admissions available.
-/// Recheck backlog growth, unlink throughput and write latency under peak load before tuning.
+///
+/// The build master chose 16 on 2026-12-09, half the store's 32-job retirement capacity.
+/// Serial batches were estimated to delete 100 to 294 files per second, against about 842 deletions per second needed at the observed peak.
+/// A scratch ZFS probe measured 1,450, 14,703, and 40,426 file deletions per second with 1, 8, and 32 workers, respectively.
+/// Before changing this limit, remeasure the backlog peak, deletion rate, and write latency during a burst.
 pub const READY_RETIREMENT_JOBS: usize = 16;
