@@ -63,7 +63,8 @@ use tracing::{debug, error, info, trace, warn};
 use crate::callback_utils::RemoveCallbackHolder;
 use crate::cas_utils::is_zero_digest;
 use crate::constants::{
-    ATIME_TOUCH_QUEUE_CAPACITY, FILESYSTEM_ATIME_TOUCH_INTERVAL, FILESYSTEM_RETIREMENT_PARALLELISM,
+    ATIME_TOUCH_QUEUE_CAPACITY, FILESYSTEM_ATIME_TOUCH_INTERVAL, FILESYSTEM_RETIREMENT_BACKLOG_BYTES,
+    FILESYSTEM_RETIREMENT_PARALLELISM,
 };
 
 /// Once all input is available the store may finish its write without the client.
@@ -1164,8 +1165,11 @@ struct RetirementState<Fe> {
     /// Whether a [`RetirementDrain`] is running.
     draining: bool,
     /// Bytes (as the map counts them) of the `Unref` units queued or in
-    /// progress. Released when the unit's rename has finished or the unit has
-    /// been handed to a detached task (see [`RetirementDrain::run`]).
+    /// progress: evicted entries whose files are still on disk. Released when
+    /// the unit's retirement has finished (for an entry only the drain held,
+    /// its file is then deleted; see [`RetirementMethod`]) or the unit has
+    /// been handed to a detached task because a reader holds it (see
+    /// [`RetirementDrain::run`]).
     queued_bytes: u64,
     /// Bytes reserved by writes that have not yet published or failed.
     reserved_bytes: u64,
@@ -1174,6 +1178,10 @@ struct RetirementState<Fe> {
     /// `None` (the default): reservations are only counted, never waited
     /// for. `Some(cap)`: see [`RetirementQueue::reserve`].
     cap: Option<u64>,
+    /// The most `queued_bytes` a reservation proceeds over: above it, every
+    /// reservation waits. [`FILESYSTEM_RETIREMENT_BACKLOG_BYTES`] unless a
+    /// test sets it. See [`RetirementQueue::reserve`].
+    backlog_bound: u64,
     /// Unrefs handed to detached tasks that have not finished.
     detached_in_flight: u64,
     detached_total: u64,
@@ -1271,6 +1279,7 @@ impl<Fe> Debug for RetirementQueue<Fe> {
             .field("queued_bytes", &state.queued_bytes)
             .field("reserved_bytes", &state.reserved_bytes)
             .field("cap", &state.cap)
+            .field("backlog_bound", &state.backlog_bound)
             .field("detached_in_flight", &state.detached_in_flight)
             .finish()
     }
@@ -1329,6 +1338,7 @@ impl<Fe: FileEntry> RetirementQueue<Fe> {
                 reserved_bytes: 0,
                 peak_bytes: 0,
                 cap: None,
+                backlog_bound: FILESYSTEM_RETIREMENT_BACKLOG_BYTES,
                 detached_in_flight: 0,
                 detached_total: 0,
                 detached_started_total: 0,
@@ -1390,11 +1400,22 @@ impl<Fe: FileEntry> RetirementQueue<Fe> {
     /// must hold no open-file permit, write permit, entry of this store or
     /// executable-variant lease while it waits here.
     ///
-    /// Without a cap this never waits. With `Some(cap)`, it waits until the
-    /// reservation fits: `queued + reserved + bytes <= cap`, or nothing is
-    /// queued or reserved (so a write larger than `cap` waits for an empty
-    /// queue instead of forever). The check and the reservation happen under
-    /// one lock, so simultaneous writes cannot all pass the same check.
+    /// Every write waits here while the retirement backlog, the evicted bytes
+    /// whose files are still on disk (`queued`), is over the backlog bound
+    /// ([`FILESYSTEM_RETIREMENT_BACKLOG_BYTES`]), and goes on once retirement
+    /// has brought it to the bound or under. So retirement keeps pace with
+    /// eviction: writes, which cause the evictions, are slowed to the pace at
+    /// which the files they evicted are deleted, and the files on disk that
+    /// are not in the index stay within the bound, plus what the writes
+    /// already admitted evict, plus the files readers hold. A write of any
+    /// size passes a backlog at or under the bound, so none waits forever.
+    ///
+    /// Besides, without a cap a reservation is only counted. With
+    /// `Some(cap)`, it also waits until the reservation fits:
+    /// `queued + reserved + bytes <= cap`, or nothing is queued or reserved
+    /// (so a write larger than `cap` waits for an empty queue instead of
+    /// forever). The check and the reservation happen under one lock, so
+    /// simultaneous writes cannot all pass the same check.
     async fn reserve(self: &Arc<Self>, bytes: u64) -> SpaceReservation<Fe> {
         loop {
             let notified = self.space_freed.notified();
@@ -1405,10 +1426,12 @@ impl<Fe: FileEntry> RetirementQueue<Fe> {
             {
                 let mut state = self.state.lock();
                 let used = state.queued_bytes.saturating_add(state.reserved_bytes);
-                let fits = match state.cap {
-                    None => true,
-                    Some(cap) => used == 0 || used.saturating_add(bytes) <= cap,
-                };
+                let within_backlog = state.queued_bytes <= state.backlog_bound;
+                let fits = within_backlog
+                    && match state.cap {
+                        None => true,
+                        Some(cap) => used == 0 || used.saturating_add(bytes) <= cap,
+                    };
                 if fits {
                     state.reserved_bytes = state.reserved_bytes.saturating_add(bytes);
                     state.note_peak();
@@ -1892,6 +1915,11 @@ enum PathType {
     Content,
     Temp,
     Custom(OsString),
+    /// The file was deleted at its content path by the retirement of its
+    /// entry, which nothing else held (see [`RetirementMethod::Delete`]):
+    /// nothing of it is left on disk. Its path still resolves to that content
+    /// path, where nothing is.
+    Deleted,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -1949,7 +1977,7 @@ fn get_file_path_raw<'a>(
     version: Version,
 ) -> Cow<'a, OsStr> {
     let folder = match (path_type, version) {
-        (PathType::Content, _) => &shared_context.content_path,
+        (PathType::Content | PathType::Deleted, _) => &shared_context.content_path,
         // A temporary file of the sharded layout lives in its key's shard,
         // beside the content file it becomes; see [`SHARD_TEMP_PREFIX`].
         (PathType::Temp, Version::V2Sharded) => {
@@ -1969,7 +1997,7 @@ impl Drop for EncodedFilePath {
     fn drop(&mut self) {
         // `drop()` can be called during shutdown, so we use `path_type` flag to know if the
         // file actually needs to be deleted.
-        if self.path_type == PathType::Content {
+        if matches!(self.path_type, PathType::Content | PathType::Deleted) {
             return;
         }
 
@@ -2472,8 +2500,11 @@ impl FileEntry for FileEntryImpl {
         true
     }
 
-    /// Renames the files of all of `entries`, one admitted retirement
+    /// Retires the files of all of `entries`, one admitted retirement
     /// operation for the available lanes of each store and one per waiting lane.
+    /// An entry that nothing but the caller holds
+    /// ([`RETIREMENT_DRAIN_REFERENCES`]) is deleted outright; any other is
+    /// renamed, for its holders to read (see [`RetirementMethod`]).
     /// Each lane keeps its entries in their order in `entries`.
     /// An entry's path lock is taken inside its lane's operation, without
     /// waiting, just before its rename, and released as soon as the rename is
@@ -2538,9 +2569,20 @@ impl FileEntry for FileEntryImpl {
                  directory,
                  extra_directories,
              }| {
+                // Decided here, before the operation runs: an entry only the
+                // caller holds has left the map and can gain no new holder,
+                // so it is still deletable when its turn comes.
                 let locks: Vec<_> = indices
                     .iter()
-                    .map(|&index| entries[index].encoded_file_path.clone())
+                    .map(|&index| {
+                        let entry = &entries[index];
+                        let method = if Arc::strong_count(entry) == RETIREMENT_DRAIN_REFERENCES {
+                            RetirementMethod::Delete
+                        } else {
+                            RetirementMethod::Rename
+                        };
+                        (entry.encoded_file_path.clone(), method)
+                    })
                     .collect();
                 async move {
                     let progress = Arc::new(BatchProgress::default());
@@ -2953,7 +2995,7 @@ impl LenEntry for FileEntryImpl {
 /// file is; a later `unref()` finds it already `Temp`. Readers wait for the
 /// guard, so no reader resolves the path between the rename and its record.
 async fn unref_locked(encoded_file_path: async_lock::RwLockWriteGuardArc<EncodedFilePath>) {
-    if encoded_file_path.path_type == PathType::Temp {
+    if matches!(encoded_file_path.path_type, PathType::Temp | PathType::Deleted) {
         // Already retired: renamed by an earlier unref, possibly one whose
         // caller was cancelled after the rename, or the rename into the
         // content path failed.
@@ -2997,30 +3039,61 @@ struct BatchProgress {
     done: parking_lot::Mutex<Vec<UnrefOutcome>>,
 }
 
+/// How [`unref_batch_blocking`] retires an entry's file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RetirementMethod {
+    /// Delete the file at its content path ([`delete_and_record`]). Chosen
+    /// when the retirement drain holds the only references to the entry
+    /// ([`RETIREMENT_DRAIN_REFERENCES`]): the entry has left the map, so no
+    /// reader has it or can get it, and its file is never read again. The
+    /// file is gone when the operation ends, in one unlink.
+    Delete,
+    /// Rename the file to a temporary name and record it, deleting it once
+    /// the last holder drops the entry ([`rename_and_record`]). Chosen when
+    /// anything besides the drain holds the entry: a reader that has the
+    /// entry but has not opened its file yet still finds it, at its new
+    /// path. A reader that has already opened the file keeps reading it
+    /// either way, since an open file outlives its unlink.
+    Rename,
+}
+
+/// The references to an entry that a retirement drain holds while it runs a
+/// batch of unrefs ([`RetirementDrain::run`]): the unit it took off the queue,
+/// and the entries slice it hands to [`FileEntry::try_unref_batch`]. An entry
+/// with no more references than these has no other holder. Not a tunable: it
+/// is a count of the drain's own clones, and a drain holding more would only
+/// make every entry look held, so that it is renamed as before.
+const RETIREMENT_DRAIN_REFERENCES: usize = 2;
+
 /// The blocking body of [`FileEntryImpl::try_unref_batch`] for one retirement
-/// job, run under the admissions of all of its lanes: for each entry in order, takes its path
-/// lock without waiting (`Busy` if a reader holds it), and unless it is
-/// already a temp file renames its file and records the new path
-/// ([`rename_and_record`]), releasing the lock before the next entry. Each
+/// job, run under the admissions of all of its lanes: for each entry in order,
+/// takes its path lock without waiting (`Busy` if a reader holds it), and
+/// unless it is already retired deletes or renames its file as its
+/// [`RetirementMethod`] says and records that ([`delete_and_record`],
+/// [`rename_and_record`]), releasing the lock before the next entry. Each
 /// entry's start and outcome go into `progress` as it goes, so a panic
 /// part-way leaves a record of which entries were retired, which one
 /// panicked, and which were never touched.
 fn unref_batch_blocking(
-    locks: &[Arc<RwLock<EncodedFilePath>>],
+    locks: &[(Arc<RwLock<EncodedFilePath>>, RetirementMethod)],
     progress: &BatchProgress,
 ) -> Vec<UnrefOutcome> {
-    for lock in locks {
+    for (lock, method) in locks {
         progress.started.fetch_add(1, Ordering::AcqRel);
         let outcome = match lock.try_write_arc() {
             None => UnrefOutcome::Busy,
             Some(encoded_file_path) => {
-                if encoded_file_path.path_type == PathType::Temp {
-                    debug!(
+                match (&encoded_file_path.path_type, method) {
+                    (PathType::Temp | PathType::Deleted, _) => debug!(
                         key = ?encoded_file_path.key,
-                        "File is already a temp file",
-                    );
-                } else {
-                    rename_and_record(encoded_file_path);
+                        "File is already retired",
+                    ),
+                    (PathType::Content, RetirementMethod::Delete) => {
+                        delete_and_record(encoded_file_path);
+                    }
+                    (PathType::Content | PathType::Custom(_), _) => {
+                        rename_and_record(encoded_file_path);
+                    }
                 }
                 UnrefOutcome::Retired
             }
@@ -3028,6 +3101,36 @@ fn unref_batch_blocking(
         progress.done.lock().push(outcome);
     }
     progress.done.lock().clone()
+}
+
+/// Deletes the entry's content file and records that it is gone, under the
+/// entry's path write guard, for [`RetirementMethod::Delete`]. Runs on the
+/// blocking pool under the admission of its retirement lane, like
+/// [`rename_and_record`]; for a sharded file that lane is its own shard, the
+/// directory the unlink acts in.
+///
+/// A file already gone is recorded as deleted. Any other failure leaves the
+/// entry naming its content file, which is still there, and is logged, as a
+/// failed rename is.
+fn delete_and_record(mut encoded_file_path: async_lock::RwLockWriteGuardArc<EncodedFilePath>) {
+    let path = encoded_file_path.get_file_path().into_owned();
+    match std::fs::remove_file(&path) {
+        Ok(()) => {
+            debug!(key = ?encoded_file_path.key, ?path, "Deleted file (unref)");
+            encoded_file_path.path_type = PathType::Deleted;
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            debug!(
+                key = ?encoded_file_path.key,
+                ?path,
+                "File to delete was already gone (unref)"
+            );
+            encoded_file_path.path_type = PathType::Deleted;
+        }
+        Err(err) => {
+            warn!(key = ?encoded_file_path.key, ?path, ?err, "Failed to delete file");
+        }
+    }
 }
 
 /// Where [`rename_and_record`] renames the file of `encoded_file_path`: its
@@ -5197,6 +5300,14 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
         self.retirement.space_freed.notify_waiters();
     }
 
+    /// Sets the retirement backlog bound writes wait at (see
+    /// [`RetirementQueue::reserve`]), [`FILESYSTEM_RETIREMENT_BACKLOG_BYTES`]
+    /// by default, so a test can hold a small store to a small bound.
+    pub fn set_retirement_backlog_bound_for_test(&self, bound: u64) {
+        self.retirement.state.lock().backlog_bound = bound;
+        self.retirement.space_freed.notify_waiters();
+    }
+
     fn get_and_update_generation(&self) -> Result<Generation, Error> {
         self.next_generation
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |generation| {
@@ -6057,16 +6168,18 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
         };
 
         // Reserve before the temp file takes an open-file permit (see
-        // `RetirementQueue::reserve`). A write of unknown size reserves
-        // nothing: its size is known only once it has been written.
+        // `RetirementQueue::reserve`). A write of unknown size reserves no
+        // bytes, since its size is known only once it has been written, but
+        // still waits for the retirement backlog like every write.
         let work = self.admit()?;
-        let reservation = match upload_size {
-            UploadSizeInfo::ExactSize(size) => Some(tokio::select! {
-                () = self.stopping.cancelled() => return Err(make_err!(Code::Unavailable, "Upload interrupted by shutdown")),
-                reservation = self.retirement.reserve(size) => reservation,
-            }),
-            UploadSizeInfo::MaxSize(_) => None,
+        let reserved_size = match upload_size {
+            UploadSizeInfo::ExactSize(size) => size,
+            UploadSizeInfo::MaxSize(_) => 0,
         };
+        let reservation = Some(tokio::select! {
+            () = self.stopping.cancelled() => return Err(make_err!(Code::Unavailable, "Upload interrupted by shutdown")),
+            reservation = self.retirement.reserve(reserved_size) => reservation,
+        });
 
         trace.enter(WritePhase::CreateTemp);
         let (entry, temp_file, temp_full_path) = self.make_temp_file_admitted(temp_key).await?;
@@ -6333,9 +6446,13 @@ impl<Fe: FileEntry> StoreDriver for FilesystemStore<Fe> {
                 file.advise_dontneed();
             }
             drop(file);
+            // Like every write, wait for the retirement backlog before adding
+            // to the store, with the file closed (see `RetirementQueue::reserve`).
+            let reservation = store.retirement.reserve(file_size).await;
             store.emplace_file(key.into_owned(), Arc::new(entry), work)
                 .await
                 .err_tip(|| "Could not move file into store in upload_file_to_store, maybe dest is on different volume?")?;
+            drop(reservation);
             Ok((file_size, None))
         }).await
     }

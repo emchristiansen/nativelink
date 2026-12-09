@@ -29,7 +29,7 @@ use nativelink_store::filesystem_store::{
 };
 use nativelink_util::buf_channel::make_buf_channel_pair;
 use nativelink_util::common::{DigestInfo, fs, make_temp_path};
-use nativelink_util::store_trait::{StoreLike, UploadSizeInfo};
+use nativelink_util::store_trait::{StoreKey, StoreLike, UploadSizeInfo};
 use sha2::{Digest, Sha256};
 use tokio::time::{sleep, timeout};
 
@@ -671,7 +671,7 @@ async fn store_with_evicted_entry(
     }
     let (callbacks, mut entries) = store
         .get_evicting_map()
-        .release_keys_deferring_cleanup([nativelink_util::store_trait::StoreKey::Digest(
+        .release_keys_deferring_cleanup([StoreKey::Digest(
             digests[0],
         )])
         .into_parts();
@@ -1035,7 +1035,6 @@ fn reservation_asleep_before_drain_cancellation_restarts_it() -> Result<(), Erro
 // held, before that holder is released.
 #[nativelink_test]
 async fn a_stalled_drain_names_the_admission_holder() -> Result<(), Error> {
-    use nativelink_util::store_trait::StoreKey;
     const N: usize = 40;
     const INTERVAL: Duration = Duration::from_millis(100);
     let _serial = SERIAL.lock().await;
@@ -1141,7 +1140,7 @@ impl Default for BlocksFirstCall {
 impl nativelink_util::store_trait::RemoveItemCallback for BlocksFirstCall {
     fn callback<'a>(
         &'a self,
-        _store_key: nativelink_util::store_trait::StoreKey<'a>,
+        _store_key: StoreKey<'a>,
     ) -> core::pin::Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
         Box::pin(async move {
             if !self.called.swap(true, core::sync::atomic::Ordering::SeqCst) {
@@ -1161,7 +1160,7 @@ struct PanicsOnce {
 impl nativelink_util::store_trait::RemoveItemCallback for PanicsOnce {
     fn callback<'a>(
         &'a self,
-        _store_key: nativelink_util::store_trait::StoreKey<'a>,
+        _store_key: StoreKey<'a>,
     ) -> core::pin::Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
         use core::sync::atomic::Ordering;
         Box::pin(async move {
@@ -1334,7 +1333,6 @@ async fn a_reservation_waiting_behind_a_panicking_unit_gets_its_space() -> Resul
 // with the same operation id.
 #[nativelink_test]
 async fn a_long_admission_wait_is_reported_once_per_holder_with_its_release() -> Result<(), Error> {
-    use nativelink_util::store_trait::StoreKey;
     const N: usize = 40;
     const WAITING: &str =
         "Filesystem retirement admission is still waiting; holder is a point-in-time snapshot";
@@ -1604,7 +1602,6 @@ macro_rules! nth_waiting_holder {
 #[nativelink_test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_waiter_admitted_after_selection_is_not_reported_waiting_on_itself() -> Result<(), Error>
 {
-    use nativelink_util::store_trait::StoreKey;
     const N: usize = 40;
     let _serial = SERIAL.lock().await;
     let dirs = dirs();
@@ -1678,7 +1675,6 @@ async fn a_waiter_admitted_after_selection_is_not_reported_waiting_on_itself() -
 // the new holder is still reported.
 #[nativelink_test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_waiter_cancelled_after_selection_is_not_reported() -> Result<(), Error> {
-    use nativelink_util::store_trait::StoreKey;
     const N: usize = 40;
     let _serial = SERIAL.lock().await;
     let dirs = dirs();
@@ -1763,7 +1759,6 @@ async fn a_waiter_cancelled_after_selection_is_not_reported() -> Result<(), Erro
 #[nativelink_test]
 async fn a_long_admission_wait_is_reported_after_the_watch_runtime_shut_down() -> Result<(), Error>
 {
-    use nativelink_util::store_trait::StoreKey;
     const N: usize = 40;
     const RESTARTED: &str = "Filesystem retirement wait watch task had ended while the store stayed in use; restarted on the current runtime";
     let _serial = SERIAL.lock().await;
@@ -1878,7 +1873,6 @@ async fn a_long_admission_wait_is_reported_after_the_watch_runtime_shut_down() -
 #[nativelink_test]
 async fn waiting_retirements_are_reported_after_the_watch_runtime_shuts_down_under_them()
 -> Result<(), Error> {
-    use nativelink_util::store_trait::StoreKey;
     const N: usize = 40;
     const RESTARTED: &str = "Filesystem retirement wait watch task had ended while the store stayed in use; restarted on the current runtime";
     let _serial = SERIAL.lock().await;
@@ -2273,7 +2267,6 @@ async fn a_panic_mid_batch_is_counted_and_the_rest_retire() -> Result<(), Error>
 #[cfg(unix)]
 #[nativelink_test]
 async fn a_kept_variant_is_deleted_when_its_digest_is_later_evicted() -> Result<(), Error> {
-    use nativelink_util::store_trait::StoreKey;
     const N: usize = 40;
     let _serial = SERIAL.lock().await;
     let dirs = dirs();
@@ -2454,5 +2447,174 @@ async fn live_names_remain_bounded_under_continuous_writes() -> Result<(), Error
         peak > 0 && peak <= (LIMIT + WINDOW) * SIZE,
         "peak live bytes: {peak}"
     );
+    Ok(())
+}
+
+/// Files on disk in a store's content shards, sorted by whether the index
+/// knows them. Read with `is_resident`, which does not refresh an entry's
+/// recency, so sampling leaves the eviction order alone.
+#[derive(Debug, Default, Clone, Copy)]
+struct DiskSample {
+    /// Content files whose digest is not in the index: evicted, not yet
+    /// deleted (or published and not yet inserted).
+    orphans: usize,
+    /// Temporary files: writes in flight, and retired files readers hold.
+    temporary: usize,
+    /// Content files whose digest is in the index.
+    indexed: usize,
+}
+
+fn sample_disk(content: &str, store: &FilesystemStore) -> DiskSample {
+    let map = store.get_evicting_map();
+    let mut sample = DiskSample::default();
+    let shards = std::fs::read_dir(format!("{content}/{DIGEST_FOLDER_V2}")).expect("d2 folder");
+    for shard in shards {
+        let shard = shard.expect("shard entry");
+        if !shard.file_type().expect("shard type").is_dir() {
+            continue;
+        }
+        let Ok(files) = std::fs::read_dir(shard.path()) else {
+            continue;
+        };
+        for file in files {
+            let Ok(file) = file else { continue };
+            let name = file.file_name().into_string().expect("utf-8 file name");
+            if name.starts_with(SHARD_TEMP_PREFIX) {
+                sample.temporary += 1;
+                continue;
+            }
+            let (key, _generation) = name.rsplit_once('-').expect("generation suffix");
+            let (hash, size) = key.split_once('-').expect("digest name");
+            let digest = DigestInfo::try_new(hash, size.parse::<u64>().expect("digest size"))
+                .expect("digest");
+            if map.is_resident(&StoreKey::Digest(digest)) {
+                sample.indexed += 1;
+            } else {
+                sample.orphans += 1;
+            }
+        }
+    }
+    sample
+}
+
+/// Retirement keeps pace with eviction: thousands of writes into a small
+/// store evict continuously while retirement is slowed, and at every sample
+/// the files on disk that the index no longer knows stay within the backlog
+/// bound plus what the writes already admitted can evict; at the end none is
+/// left. A reader holding an evicted entry, and one with its file already
+/// open, still read it, and its file goes once they let go.
+#[nativelink_test]
+async fn retirement_keeps_the_unindexed_files_within_the_backlog_bound() -> Result<(), Error> {
+    const ENTRIES: usize = 64;
+    const EVICT: usize = 8;
+    const BOUND: usize = 16;
+    const WRITERS: usize = 8;
+    const WRITES: usize = 2_000;
+    // Admitted writes may each still publish and evict after the check, and
+    // an eviction removes a whole batch.
+    const SLACK: usize = BOUND + EVICT + 1 + WRITERS;
+    let _serial = SERIAL.lock().await;
+    let dirs = dirs();
+    let store = open_store(&dirs, ENTRIES * SIZE, EVICT * SIZE).await?;
+    store.set_retirement_backlog_bound_for_test((BOUND * SIZE) as u64);
+    // Slow every retirement operation so that writes outrun retirement
+    // unless they wait for it.
+    store.set_before_retirement_operation_hook_for_test(Some(Arc::new(|| {
+        std::thread::sleep(Duration::from_millis(25));
+    })));
+
+    // A reader holds an evicted entry, and another has its file open.
+    let held_digest = write(&store, 0).await?;
+    let held_data = blob(0).1;
+    let held = store.get_file_entry_for_digest(&held_digest).await?;
+    let mut open = held.read_file_part(0, SIZE as u64).await?;
+
+    let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let sampler = tokio::task::spawn_blocking({
+        let store = store.clone();
+        let content = dirs.content.clone();
+        let done = done.clone();
+        move || {
+            let mut samples = 0_usize;
+            let mut worst = DiskSample::default();
+            let mut worst_queued = 0_u64;
+            let mut waited = 0_u64;
+            while !done.load(std::sync::atomic::Ordering::Acquire) {
+                let accounting = store.retirement_accounting();
+                let sample = sample_disk(&content, &store);
+                assert!(
+                    sample.orphans <= SLACK,
+                    "{} unindexed files on disk, over the bound of {SLACK}: {sample:?}",
+                    sample.orphans
+                );
+                assert!(
+                    accounting.queued_bytes <= (SLACK * SIZE) as u64,
+                    "retirement backlog over the bound: {accounting:?}"
+                );
+                if sample.orphans > worst.orphans {
+                    worst = sample;
+                }
+                worst_queued = worst_queued.max(accounting.queued_bytes);
+                waited = waited.max(accounting.waiting_reservations);
+                samples += 1;
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            (samples, worst, worst_queued, waited)
+        }
+    });
+
+    let writers: Vec<_> = (0..WRITERS)
+        .map(|writer| {
+            let store = store.clone();
+            tokio::spawn(async move {
+                for index in (1..=WRITES).filter(|index| index % WRITERS == writer) {
+                    write(&store, index).await?;
+                }
+                Ok::<_, Error>(())
+            })
+        })
+        .collect();
+    for writer in writers {
+        writer.await.expect("writer task")?;
+    }
+    done.store(true, std::sync::atomic::Ordering::Release);
+    let (samples, worst, worst_queued, waited) = sampler.await.expect("sampler task");
+    eprintln!(
+        "samples {samples}, worst {worst:?}, worst queued bytes {worst_queued}, most writes waiting at once {waited}"
+    );
+    assert!(samples > 0, "the sampler took no sample");
+    settle(&store).await;
+
+    // The held entry was evicted, and both readers still read it.
+    assert!(
+        !store
+            .get_evicting_map()
+            .is_resident(&StoreKey::Digest(held_digest)),
+        "the held entry must have been evicted"
+    );
+    let mut read = Vec::new();
+    tokio::io::AsyncReadExt::read_to_end(&mut open, &mut read).await?;
+    assert_eq!(read, held_data, "the open file must still read");
+    let mut slot = held.read_file_part(0, SIZE as u64).await?;
+    let mut read = Vec::new();
+    tokio::io::AsyncReadExt::read_to_end(&mut slot, &mut read).await?;
+    assert_eq!(read, held_data, "the held entry must still read");
+    drop(slot);
+
+    // Settled: every file on disk is indexed, but for the held one.
+    let settled = sample_disk(&dirs.content, &store);
+    assert_eq!(settled.orphans, 0, "{settled:?}");
+    assert_eq!(settled.temporary, 1, "only the held file: {settled:?}");
+    assert_eq!(settled.indexed, store.get_evicting_map().len_for_test(), "{settled:?}");
+
+    // Once its readers let go, the held entry's file goes too.
+    drop(open);
+    drop(held);
+    let content = dirs.content.clone();
+    let store_for_check = store.clone();
+    eventually("the held entry's file to be deleted", move || {
+        sample_disk(&content, &store_for_check).temporary == 0
+    })
+    .await;
     Ok(())
 }
