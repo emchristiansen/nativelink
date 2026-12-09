@@ -29,7 +29,7 @@ use nativelink_store::filesystem_store::{
 };
 use nativelink_util::buf_channel::make_buf_channel_pair;
 use nativelink_util::common::{DigestInfo, fs, make_temp_path};
-use nativelink_util::store_trait::{StoreLike, UploadSizeInfo};
+use nativelink_util::store_trait::{StoreKey, StoreLike, UploadSizeInfo};
 use sha2::{Digest, Sha256};
 use tokio::time::{sleep, timeout};
 
@@ -671,9 +671,7 @@ async fn store_with_evicted_entry(
     }
     let (callbacks, mut entries) = store
         .get_evicting_map()
-        .release_keys_deferring_cleanup([nativelink_util::store_trait::StoreKey::Digest(
-            digests[0],
-        )])
+        .release_keys_deferring_cleanup([StoreKey::Digest(digests[0])])
         .into_parts();
     drop(callbacks);
     assert_eq!(entries.len(), 1, "exactly the released blob is evicted");
@@ -859,7 +857,7 @@ fn drain_cancelled_after_successful_rename_keeps_the_actual_destination() -> Res
 
     let entered = Arc::new(AtomicBool::new(false));
     let release = Arc::new(AtomicBool::new(false));
-    store.set_after_retire_rename_hook_for_test(Some(Arc::new({
+    store.set_after_retire_file_hook_for_test(Some(Arc::new({
         let (entered, release) = (entered.clone(), release.clone());
         move || {
             if !entered.swap(true, Ordering::SeqCst) {
@@ -899,7 +897,7 @@ fn drain_cancelled_after_successful_rename_keeps_the_actual_destination() -> Res
         "the unit was put back: {cancelled:?}"
     );
     release.store(true, Ordering::SeqCst);
-    store.set_after_retire_rename_hook_for_test(None);
+    store.set_after_retire_file_hook_for_test(None);
 
     run_on(&home, async {
         // The blocking rename finishes and records the path it chose.
@@ -1035,7 +1033,6 @@ fn reservation_asleep_before_drain_cancellation_restarts_it() -> Result<(), Erro
 // held, before that holder is released.
 #[nativelink_test]
 async fn a_stalled_drain_names_the_admission_holder() -> Result<(), Error> {
-    use nativelink_util::store_trait::StoreKey;
     const N: usize = 40;
     const INTERVAL: Duration = Duration::from_millis(100);
     let _serial = SERIAL.lock().await;
@@ -1050,7 +1047,7 @@ async fn a_stalled_drain_names_the_admission_holder() -> Result<(), Error> {
     let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
     let entered_tx = std::sync::Mutex::new(Some(entered_tx));
     let release_rx = std::sync::Mutex::new(Some(release_rx));
-    store.set_after_retire_rename_hook_for_test(Some(Arc::new(move || {
+    store.set_after_retire_file_hook_for_test(Some(Arc::new(move || {
         let entered = entered_tx.lock().unwrap().take();
         if let Some(tx) = entered {
             tx.send(()).unwrap();
@@ -1114,7 +1111,7 @@ async fn a_stalled_drain_names_the_admission_holder() -> Result<(), Error> {
             .expect("holder finished")
             .expect("join")
     );
-    store.set_after_retire_rename_hook_for_test(None);
+    store.set_after_retire_file_hook_for_test(None);
     settle(&store).await;
     let settled = store.retirement_accounting();
     assert_eq!((settled.queued_units, settled.queued_bytes), (0, 0));
@@ -1141,7 +1138,7 @@ impl Default for BlocksFirstCall {
 impl nativelink_util::store_trait::RemoveItemCallback for BlocksFirstCall {
     fn callback<'a>(
         &'a self,
-        _store_key: nativelink_util::store_trait::StoreKey<'a>,
+        _store_key: StoreKey<'a>,
     ) -> core::pin::Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
         Box::pin(async move {
             if !self.called.swap(true, core::sync::atomic::Ordering::SeqCst) {
@@ -1161,7 +1158,7 @@ struct PanicsOnce {
 impl nativelink_util::store_trait::RemoveItemCallback for PanicsOnce {
     fn callback<'a>(
         &'a self,
-        _store_key: nativelink_util::store_trait::StoreKey<'a>,
+        _store_key: StoreKey<'a>,
     ) -> core::pin::Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
         use core::sync::atomic::Ordering;
         Box::pin(async move {
@@ -1334,7 +1331,6 @@ async fn a_reservation_waiting_behind_a_panicking_unit_gets_its_space() -> Resul
 // with the same operation id.
 #[nativelink_test]
 async fn a_long_admission_wait_is_reported_once_per_holder_with_its_release() -> Result<(), Error> {
-    use nativelink_util::store_trait::StoreKey;
     const N: usize = 40;
     const WAITING: &str =
         "Filesystem retirement admission is still waiting; holder is a point-in-time snapshot";
@@ -1353,7 +1349,7 @@ async fn a_long_admission_wait_is_reported_once_per_holder_with_its_release() ->
     let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
     let entered_tx = std::sync::Mutex::new(Some(entered_tx));
     let release_rx = std::sync::Mutex::new(Some(release_rx));
-    store.set_after_retire_rename_hook_for_test(Some(Arc::new(move || {
+    store.set_after_retire_file_hook_for_test(Some(Arc::new(move || {
         let entered = entered_tx.lock().unwrap().take();
         if let Some(tx) = entered {
             tx.send(()).unwrap();
@@ -1455,7 +1451,7 @@ async fn a_long_admission_wait_is_reported_once_per_holder_with_its_release() ->
             other => Err(format!("warned and released holders differ: {other:?}")),
         }
     });
-    store.set_after_retire_rename_hook_for_test(None);
+    store.set_after_retire_file_hook_for_test(None);
     settle(&store).await;
     let settled = store.retirement_accounting();
     assert_eq!((settled.queued_units, settled.queued_bytes), (0, 0));
@@ -1604,7 +1600,6 @@ macro_rules! nth_waiting_holder {
 #[nativelink_test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_waiter_admitted_after_selection_is_not_reported_waiting_on_itself() -> Result<(), Error>
 {
-    use nativelink_util::store_trait::StoreKey;
     const N: usize = 40;
     let _serial = SERIAL.lock().await;
     let dirs = dirs();
@@ -1619,7 +1614,10 @@ async fn a_waiter_admitted_after_selection_is_not_reported_waiting_on_itself() -
     // its file: two admitted operations. A digest without a variant would
     // take only the rename.
     for digest in &digests[N - 3..N - 1] {
-        store.get_executable_source(digest).await.map(nativelink_store::filesystem_store::ExecutableSource::into_path)?;
+        store
+            .get_executable_source(digest)
+            .await
+            .map(nativelink_store::filesystem_store::ExecutableSource::into_path)?;
     }
     let (entered, releases) = hold_retirement_operations(&store, 2);
     let remove = |digest: DigestInfo| {
@@ -1678,7 +1676,6 @@ async fn a_waiter_admitted_after_selection_is_not_reported_waiting_on_itself() -
 // the new holder is still reported.
 #[nativelink_test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_waiter_cancelled_after_selection_is_not_reported() -> Result<(), Error> {
-    use nativelink_util::store_trait::StoreKey;
     const N: usize = 40;
     let _serial = SERIAL.lock().await;
     let dirs = dirs();
@@ -1693,7 +1690,10 @@ async fn a_waiter_cancelled_after_selection_is_not_reported() -> Result<(), Erro
     // its file: two admitted operations. A digest without a variant would
     // take only the rename.
     for digest in &digests[N - 4..N - 1] {
-        store.get_executable_source(digest).await.map(nativelink_store::filesystem_store::ExecutableSource::into_path)?;
+        store
+            .get_executable_source(digest)
+            .await
+            .map(nativelink_store::filesystem_store::ExecutableSource::into_path)?;
     }
     let (entered, releases) = hold_retirement_operations(&store, 2);
     let remove = |digest: DigestInfo| {
@@ -1763,7 +1763,6 @@ async fn a_waiter_cancelled_after_selection_is_not_reported() -> Result<(), Erro
 #[nativelink_test]
 async fn a_long_admission_wait_is_reported_after_the_watch_runtime_shut_down() -> Result<(), Error>
 {
-    use nativelink_util::store_trait::StoreKey;
     const N: usize = 40;
     const RESTARTED: &str = "Filesystem retirement wait watch task had ended while the store stayed in use; restarted on the current runtime";
     let _serial = SERIAL.lock().await;
@@ -1801,7 +1800,7 @@ async fn a_long_admission_wait_is_reported_after_the_watch_runtime_shut_down() -
     let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
     let entered_tx = std::sync::Mutex::new(Some(entered_tx));
     let release_rx = std::sync::Mutex::new(Some(release_rx));
-    store.set_after_retire_rename_hook_for_test(Some(Arc::new(move || {
+    store.set_after_retire_file_hook_for_test(Some(Arc::new(move || {
         let entered = entered_tx.lock().unwrap().take();
         if let Some(tx) = entered {
             tx.send(()).unwrap();
@@ -1860,7 +1859,7 @@ async fn a_long_admission_wait_is_reported_after_the_watch_runtime_shut_down() -
                 .expect("join")
         );
     }
-    store.set_after_retire_rename_hook_for_test(None);
+    store.set_after_retire_file_hook_for_test(None);
     settle(&store).await;
     let settled = store.retirement_accounting();
     assert_eq!((settled.queued_units, settled.queued_bytes), (0, 0));
@@ -1878,7 +1877,6 @@ async fn a_long_admission_wait_is_reported_after_the_watch_runtime_shut_down() -
 #[nativelink_test]
 async fn waiting_retirements_are_reported_after_the_watch_runtime_shuts_down_under_them()
 -> Result<(), Error> {
-    use nativelink_util::store_trait::StoreKey;
     const N: usize = 40;
     const RESTARTED: &str = "Filesystem retirement wait watch task had ended while the store stayed in use; restarted on the current runtime";
     let _serial = SERIAL.lock().await;
@@ -1917,7 +1915,7 @@ async fn waiting_retirements_are_reported_after_the_watch_runtime_shuts_down_und
     let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
     let entered_tx = std::sync::Mutex::new(Some(entered_tx));
     let release_rx = std::sync::Mutex::new(Some(release_rx));
-    store.set_after_retire_rename_hook_for_test(Some(Arc::new(move || {
+    store.set_after_retire_file_hook_for_test(Some(Arc::new(move || {
         let entered = entered_tx.lock().unwrap().take();
         if let Some(tx) = entered {
             tx.send(()).unwrap();
@@ -2001,7 +1999,7 @@ async fn waiting_retirements_are_reported_after_the_watch_runtime_shuts_down_und
         );
     }
     assert_eq!(store.waiting_retirements_for_test(), 0);
-    store.set_after_retire_rename_hook_for_test(None);
+    store.set_after_retire_file_hook_for_test(None);
     settle(&store).await;
     let settled = store.retirement_accounting();
     assert_eq!((settled.queued_units, settled.queued_bytes), (0, 0));
@@ -2198,8 +2196,8 @@ fn an_eviction_batch_drains_quickly_while_the_blocking_pool_is_busy() -> Result<
 }
 
 // RETIRE-BATCH-03 (review of PR 2): a panic part-way through a batch's
-// blocking closure (here from the after-rename test hook on the fifth
-// rename) is counted and logged with the entry it hit, whose bytes are
+// blocking closure (here from the after-retirement test hook on the fifth
+// retirement) is counted and logged with the entry it hit, whose bytes are
 // released once; the entries after it, never touched, go back to the queue
 // head with their bytes still owed, and the drain retires them. Before, the
 // remaining guards were dropped unrenamed, every entry of the batch was
@@ -2215,7 +2213,7 @@ async fn a_panic_mid_batch_is_counted_and_the_rest_retire() -> Result<(), Error>
     let store = open_one_lane(&dirs, N * SIZE, N * SIZE / 2).await?;
     let digests = fill(&store, N - 1).await?;
     let renames = Arc::new(AtomicUsize::new(0));
-    store.set_after_retire_rename_hook_for_test(Some(Arc::new({
+    store.set_after_retire_file_hook_for_test(Some(Arc::new({
         let renames = renames.clone();
         move || {
             assert_ne!(
@@ -2228,7 +2226,7 @@ async fn a_panic_mid_batch_is_counted_and_the_rest_retire() -> Result<(), Error>
 
     write(&store, N).await?;
     settle(&store).await;
-    store.set_after_retire_rename_hook_for_test(None);
+    store.set_after_retire_file_hook_for_test(None);
 
     let settled = store.retirement_accounting();
     assert_eq!(
@@ -2240,8 +2238,9 @@ async fn a_panic_mid_batch_is_counted_and_the_rest_retire() -> Result<(), Error>
         (0, 0, 1),
         "{settled:?}"
     );
-    // Every victim left the content directory: the panicked one was renamed
-    // before its hook ran, the rest by the batch or after their requeue.
+    // Every victim left the content directory: nothing but the drain held
+    // them, so each was deleted where it was, the panicked one before its
+    // hook ran, the rest by the batch or after their requeue.
     let held = content_digests(&dirs).await;
     for victim in &digests[..N / 2 - 1] {
         assert!(
@@ -2249,10 +2248,9 @@ async fn a_panic_mid_batch_is_counted_and_the_rest_retire() -> Result<(), Error>
             "{victim} still in content"
         );
     }
-    // Only the panicked entry's file is left in the temp directory (its new
-    // path was never recorded); the startup prune removes it.
+    // And none was renamed, so no temporary file is left either.
     eventually_async("deleted retired files", || async {
-        temp_files(&dirs).await.len() == 1
+        temp_files(&dirs).await.is_empty()
     })
     .await;
     let panicked = digests[PANIC_AT];
@@ -2273,7 +2271,6 @@ async fn a_panic_mid_batch_is_counted_and_the_rest_retire() -> Result<(), Error>
 #[cfg(unix)]
 #[nativelink_test]
 async fn a_kept_variant_is_deleted_when_its_digest_is_later_evicted() -> Result<(), Error> {
-    use nativelink_util::store_trait::StoreKey;
     const N: usize = 40;
     let _serial = SERIAL.lock().await;
     let dirs = dirs();
@@ -2282,7 +2279,10 @@ async fn a_kept_variant_is_deleted_when_its_digest_is_later_evicted() -> Result<
     let digests = fill(&store, N - 1).await?;
     let digest = digests[0];
     let variant_path = format!("{}.exec/{DIGEST_FOLDER_V2}/{digest}", dirs.content);
-    store.get_executable_source(&digest).await.map(nativelink_store::filesystem_store::ExecutableSource::into_path)?;
+    store
+        .get_executable_source(&digest)
+        .await
+        .map(nativelink_store::filesystem_store::ExecutableSource::into_path)?;
     assert!(std::fs::metadata(&variant_path).is_ok(), "variant created");
 
     // The removal's variant cleanup waits for the admission while the digest
@@ -2454,5 +2454,137 @@ async fn live_names_remain_bounded_under_continuous_writes() -> Result<(), Error
         peak > 0 && peak <= (LIMIT + WINDOW) * SIZE,
         "peak live bytes: {peak}"
     );
+    Ok(())
+}
+
+/// Files on disk in a store's content shards, sorted by whether the index
+/// knows them. Read with `is_resident`, which does not refresh an entry's
+/// recency, so sampling leaves the eviction order alone.
+#[derive(Debug, Default, Clone, Copy)]
+struct DiskSample {
+    /// Content files whose digest is not in the index: evicted, not yet
+    /// deleted (or published and not yet inserted).
+    orphans: usize,
+    /// Temporary files: writes in flight, and retired files readers hold.
+    temporary: usize,
+    /// Content files whose digest is in the index.
+    indexed: usize,
+}
+
+fn sample_disk(content: &str, store: &FilesystemStore) -> DiskSample {
+    let map = store.get_evicting_map();
+    let mut sample = DiskSample::default();
+    let shards = std::fs::read_dir(format!("{content}/{DIGEST_FOLDER_V2}")).expect("d2 folder");
+    for shard in shards {
+        let shard = shard.expect("shard entry");
+        if !shard.file_type().expect("shard type").is_dir() {
+            continue;
+        }
+        let Ok(files) = std::fs::read_dir(shard.path()) else {
+            continue;
+        };
+        for file in files {
+            let Ok(file) = file else { continue };
+            let name = file.file_name().into_string().expect("utf-8 file name");
+            if name.starts_with(SHARD_TEMP_PREFIX) {
+                sample.temporary += 1;
+                continue;
+            }
+            let (key, _generation) = name.rsplit_once('-').expect("generation suffix");
+            let (hash, size) = key.split_once('-').expect("digest name");
+            let digest = DigestInfo::try_new(hash, size.parse::<u64>().expect("digest size"))
+                .expect("digest");
+            if map.is_resident(&StoreKey::Digest(digest)) {
+                sample.indexed += 1;
+            } else {
+                sample.orphans += 1;
+            }
+        }
+    }
+    sample
+}
+
+/// After eviction settles only the file retained by a reader needs a temporary name.
+#[nativelink_test]
+async fn retirement_unlinks_unheld_files_and_preserves_readers() -> Result<(), Error> {
+    const ENTRIES: usize = 64;
+    const EVICT: usize = 8;
+    const WRITERS: usize = 8;
+    const WRITES: usize = 2_000;
+    let _serial = SERIAL.lock().await;
+    let dirs = dirs();
+    let store = open_store(&dirs, ENTRIES * SIZE, EVICT * SIZE).await?;
+
+    // A reader holds an evicted entry, and another has its file open.
+    let held_digest = write(&store, 0).await?;
+    let held_data = blob(0).1;
+    let held = store.get_file_entry_for_digest(&held_digest).await?;
+    let open_digest = write(&store, 1).await?;
+    let mut open = store
+        .get_file_entry_for_digest(&open_digest)
+        .await?
+        .read_file_part(0, SIZE as u64)
+        .await?;
+
+    let writers: Vec<_> = (0..WRITERS)
+        .map(|writer| {
+            let store = store.clone();
+            tokio::spawn(async move {
+                for index in (2..=WRITES).filter(|index| index % WRITERS == writer) {
+                    write(&store, index).await?;
+                }
+                Ok::<_, Error>(())
+            })
+        })
+        .collect();
+    for writer in writers {
+        writer.await.expect("writer task")?;
+    }
+    store.retirement_settled_for_test().await;
+
+    // The held entry was evicted, and both readers still read it.
+    assert!(
+        !store
+            .get_evicting_map()
+            .is_resident(&StoreKey::Digest(held_digest)),
+        "the held entry must have been evicted"
+    );
+    let mut read = Vec::new();
+    tokio::io::AsyncReadExt::read_to_end(&mut open, &mut read).await?;
+    assert!(
+        !store
+            .get_evicting_map()
+            .is_resident(&StoreKey::Digest(open_digest))
+    );
+    assert_eq!(
+        read,
+        blob(1).1,
+        "the open file must still read after unlink"
+    );
+    let mut slot = held.read_file_part(0, SIZE as u64).await?;
+    let mut read = Vec::new();
+    tokio::io::AsyncReadExt::read_to_end(&mut slot, &mut read).await?;
+    assert_eq!(read, held_data, "the held entry must still read");
+    drop(slot);
+
+    // Settled: every file on disk is indexed, but for the held one.
+    let settled = sample_disk(&dirs.content, &store);
+    assert_eq!(settled.orphans, 0, "{settled:?}");
+    assert_eq!(settled.temporary, 1, "only the held file: {settled:?}");
+    assert_eq!(
+        settled.indexed,
+        store.get_evicting_map().len_for_test(),
+        "{settled:?}"
+    );
+
+    // Once its readers let go, the held entry's file goes too.
+    drop(open);
+    drop(held);
+    let content = dirs.content.clone();
+    let store_for_check = store.clone();
+    eventually("the held entry's file to be deleted", move || {
+        sample_disk(&content, &store_for_check).temporary == 0
+    })
+    .await;
     Ok(())
 }

@@ -339,10 +339,10 @@ pub struct SharedContext {
     /// Retirements waiting for their lane's admission, and when the waiting
     /// warning is due. Diagnostic only: see [`RetirementWaiters`].
     retirement_waiters: Arc<RetirementWaiters>,
-    /// Test hook run on the blocking pool right after a retirement rename
-    /// has succeeded and before its new path is recorded. See
-    /// [`FilesystemStore::set_after_retire_rename_hook_for_test`].
-    after_retire_rename: RetireRenameHook,
+    /// Test hook run on the blocking pool right after a retirement rename or
+    /// deletion has succeeded and before it is recorded. See
+    /// [`FilesystemStore::set_after_retire_file_hook_for_test`].
+    after_retire_file: RetireRenameHook,
     /// Test hook run on the blocking pool by every admitted retirement
     /// operation, before it runs. See
     /// [`FilesystemStore::set_before_retirement_operation_hook_for_test`].
@@ -752,7 +752,7 @@ impl SharedContext {
             retirement_capacity: Arc::new(Semaphore::new(parallelism.max(1))),
             interrupted_deletions: AtomicBool::new(false),
             retirement_waiters: Arc::default(),
-            after_retire_rename: RetireRenameHook::default(),
+            after_retire_file: RetireRenameHook::default(),
             before_retirement_operation: RetireRenameHook::default(),
             retirement_operations: Arc::default(),
             file_deletions: Arc::default(),
@@ -769,8 +769,8 @@ impl SharedContext {
         }
     }
 
-    fn after_retire_rename(&self) {
-        let hook = self.after_retire_rename.0.lock().clone();
+    fn after_retire_file(&self) {
+        let hook = self.after_retire_file.0.lock().clone();
         if let Some(hook) = hook {
             hook();
         }
@@ -1164,8 +1164,11 @@ struct RetirementState<Fe> {
     /// Whether a [`RetirementDrain`] is running.
     draining: bool,
     /// Bytes (as the map counts them) of the `Unref` units queued or in
-    /// progress. Released when the unit's rename has finished or the unit has
-    /// been handed to a detached task (see [`RetirementDrain::run`]).
+    /// progress: evicted entries whose files are still on disk. Released when
+    /// the unit's retirement has finished (for an entry only the drain held,
+    /// its file is then deleted; see [`RetirementMethod`]) or the unit has
+    /// been handed to a detached task because a reader holds it (see
+    /// [`RetirementDrain::run`]).
     queued_bytes: u64,
     /// Bytes reserved by writes that have not yet published or failed.
     reserved_bytes: u64,
@@ -1386,15 +1389,10 @@ impl<Fe: FileEntry> RetirementQueue<Fe> {
         self.space_freed.notify_waiters();
     }
 
-    /// Reserves `bytes` for a write about to create its temp file. The caller
-    /// must hold no open-file permit, write permit, entry of this store or
-    /// executable-variant lease while it waits here.
-    ///
-    /// Without a cap this never waits. With `Some(cap)`, it waits until the
-    /// reservation fits: `queued + reserved + bytes <= cap`, or nothing is
-    /// queued or reserved (so a write larger than `cap` waits for an empty
-    /// queue instead of forever). The check and the reservation happen under
-    /// one lock, so simultaneous writes cannot all pass the same check.
+    /// Reserves bytes for an unpublished write.
+    /// While waiting, the caller must hold no open-file permit, write permit, indexed entry or executable-variant lease.
+    /// With no cap the reservation is only counted.
+    /// A capped reservation waits until it fits or the queue and all reservations are empty, so an oversized write can proceed alone.
     async fn reserve(self: &Arc<Self>, bytes: u64) -> SpaceReservation<Fe> {
         loop {
             let notified = self.space_freed.notified();
@@ -1892,6 +1890,11 @@ enum PathType {
     Content,
     Temp,
     Custom(OsString),
+    /// The file was deleted at its content path by the retirement of its
+    /// entry, which nothing else held (see [`RetirementMethod::Delete`]):
+    /// nothing of it is left on disk. Its path still resolves to that content
+    /// path, where nothing is.
+    Deleted,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -1949,7 +1952,7 @@ fn get_file_path_raw<'a>(
     version: Version,
 ) -> Cow<'a, OsStr> {
     let folder = match (path_type, version) {
-        (PathType::Content, _) => &shared_context.content_path,
+        (PathType::Content | PathType::Deleted, _) => &shared_context.content_path,
         // A temporary file of the sharded layout lives in its key's shard,
         // beside the content file it becomes; see [`SHARD_TEMP_PREFIX`].
         (PathType::Temp, Version::V2Sharded) => {
@@ -1969,7 +1972,7 @@ impl Drop for EncodedFilePath {
     fn drop(&mut self) {
         // `drop()` can be called during shutdown, so we use `path_type` flag to know if the
         // file actually needs to be deleted.
-        if self.path_type == PathType::Content {
+        if matches!(self.path_type, PathType::Content | PathType::Deleted) {
             return;
         }
 
@@ -2472,8 +2475,11 @@ impl FileEntry for FileEntryImpl {
         true
     }
 
-    /// Renames the files of all of `entries`, one admitted retirement
+    /// Retires the files of all of `entries`, one admitted retirement
     /// operation for the available lanes of each store and one per waiting lane.
+    /// An entry that nothing but the caller holds
+    /// ([`RETIREMENT_DRAIN_REFERENCES`]) is deleted outright; any other is
+    /// renamed, for its holders to read (see [`RetirementMethod`]).
     /// Each lane keeps its entries in their order in `entries`.
     /// An entry's path lock is taken inside its lane's operation, without
     /// waiting, just before its rename, and released as soon as the rename is
@@ -2538,9 +2544,19 @@ impl FileEntry for FileEntryImpl {
                  directory,
                  extra_directories,
              }| {
+                // Once the entry leaves the map, new readers cannot acquire it.
+                // The access-time writer may upgrade its weak reference, but only updates the timestamp and tolerates NotFound.
                 let locks: Vec<_> = indices
                     .iter()
-                    .map(|&index| entries[index].encoded_file_path.clone())
+                    .map(|&index| {
+                        let entry = &entries[index];
+                        let method = if Arc::strong_count(entry) == RETIREMENT_DRAIN_REFERENCES {
+                            RetirementMethod::Delete
+                        } else {
+                            RetirementMethod::Rename
+                        };
+                        (entry.encoded_file_path.clone(), method)
+                    })
                     .collect();
                 async move {
                     let progress = Arc::new(BatchProgress::default());
@@ -2953,7 +2969,10 @@ impl LenEntry for FileEntryImpl {
 /// file is; a later `unref()` finds it already `Temp`. Readers wait for the
 /// guard, so no reader resolves the path between the rename and its record.
 async fn unref_locked(encoded_file_path: async_lock::RwLockWriteGuardArc<EncodedFilePath>) {
-    if encoded_file_path.path_type == PathType::Temp {
+    if matches!(
+        encoded_file_path.path_type,
+        PathType::Temp | PathType::Deleted
+    ) {
         // Already retired: renamed by an earlier unref, possibly one whose
         // caller was cancelled after the rename, or the rename into the
         // content path failed.
@@ -2997,30 +3016,61 @@ struct BatchProgress {
     done: parking_lot::Mutex<Vec<UnrefOutcome>>,
 }
 
+/// How [`unref_batch_blocking`] retires an entry's file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RetirementMethod {
+    /// Delete the file at its content path ([`delete_and_record`]). Chosen
+    /// when the retirement drain holds the only references to the entry
+    /// ([`RETIREMENT_DRAIN_REFERENCES`]): the entry has left the map, so no
+    /// reader has it or can get it, and its file is never read again. The
+    /// file is gone when the operation ends, in one unlink.
+    Delete,
+    /// Rename the file to a temporary name and record it, deleting it once
+    /// the last holder drops the entry ([`rename_and_record`]). Chosen when
+    /// anything besides the drain holds the entry: a reader that has the
+    /// entry but has not opened its file yet still finds it, at its new
+    /// path. A reader that has already opened the file keeps reading it
+    /// either way, since an open file outlives its unlink.
+    Rename,
+}
+
+/// The references to an entry that a retirement drain holds while it runs a
+/// batch of unrefs ([`RetirementDrain::run`]): the unit it took off the queue,
+/// and the entries slice it hands to [`FileEntry::try_unref_batch`]. An entry
+/// with no more references than these has no other holder. Not a tunable: it
+/// is a count of the drain's own clones, and a drain holding more would only
+/// make every entry look held, so that it is renamed as before.
+const RETIREMENT_DRAIN_REFERENCES: usize = 2;
+
 /// The blocking body of [`FileEntryImpl::try_unref_batch`] for one retirement
-/// job, run under the admissions of all of its lanes: for each entry in order, takes its path
-/// lock without waiting (`Busy` if a reader holds it), and unless it is
-/// already a temp file renames its file and records the new path
-/// ([`rename_and_record`]), releasing the lock before the next entry. Each
+/// job, run under the admissions of all of its lanes: for each entry in order,
+/// takes its path lock without waiting (`Busy` if a reader holds it), and
+/// unless it is already retired deletes or renames its file as its
+/// [`RetirementMethod`] says and records that ([`delete_and_record`],
+/// [`rename_and_record`]), releasing the lock before the next entry. Each
 /// entry's start and outcome go into `progress` as it goes, so a panic
 /// part-way leaves a record of which entries were retired, which one
 /// panicked, and which were never touched.
 fn unref_batch_blocking(
-    locks: &[Arc<RwLock<EncodedFilePath>>],
+    locks: &[(Arc<RwLock<EncodedFilePath>>, RetirementMethod)],
     progress: &BatchProgress,
 ) -> Vec<UnrefOutcome> {
-    for lock in locks {
+    for (lock, method) in locks {
         progress.started.fetch_add(1, Ordering::AcqRel);
         let outcome = match lock.try_write_arc() {
             None => UnrefOutcome::Busy,
             Some(encoded_file_path) => {
-                if encoded_file_path.path_type == PathType::Temp {
-                    debug!(
+                match (&encoded_file_path.path_type, method) {
+                    (PathType::Temp | PathType::Deleted, _) => debug!(
                         key = ?encoded_file_path.key,
-                        "File is already a temp file",
-                    );
-                } else {
-                    rename_and_record(encoded_file_path);
+                        "File is already retired",
+                    ),
+                    (PathType::Content, RetirementMethod::Delete) => {
+                        delete_and_record(encoded_file_path);
+                    }
+                    (PathType::Content | PathType::Custom(_), _) => {
+                        rename_and_record(encoded_file_path);
+                    }
                 }
                 UnrefOutcome::Retired
             }
@@ -3028,6 +3078,37 @@ fn unref_batch_blocking(
         progress.done.lock().push(outcome);
     }
     progress.done.lock().clone()
+}
+
+/// Deletes the entry's content file and records that it is gone, under the
+/// entry's path write guard, for [`RetirementMethod::Delete`]. Runs on the
+/// blocking pool under the admission of its retirement lane, like
+/// [`rename_and_record`]; for a sharded file that lane is its own shard, the
+/// directory the unlink acts in.
+///
+/// A file already gone is recorded as deleted. Any other failure leaves the
+/// entry naming its content file, which is still there, and is logged, as a
+/// failed rename is.
+fn delete_and_record(mut encoded_file_path: async_lock::RwLockWriteGuardArc<EncodedFilePath>) {
+    let path = encoded_file_path.get_file_path().into_owned();
+    match std::fs::remove_file(&path) {
+        Ok(()) => {
+            encoded_file_path.shared_context.after_retire_file();
+            debug!(key = ?encoded_file_path.key, ?path, "Deleted file (unref)");
+            encoded_file_path.path_type = PathType::Deleted;
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            debug!(
+                key = ?encoded_file_path.key,
+                ?path,
+                "File to delete was already gone (unref)"
+            );
+            encoded_file_path.path_type = PathType::Deleted;
+        }
+        Err(err) => {
+            warn!(key = ?encoded_file_path.key, ?path, ?err, "Failed to delete file");
+        }
+    }
 }
 
 /// Where [`rename_and_record`] renames the file of `encoded_file_path`: its
@@ -3087,7 +3168,7 @@ fn rename_and_record(mut encoded_file_path: async_lock::RwLockWriteGuardArc<Enco
     let (new_key, retired_version, to_path) = retirement_target(&encoded_file_path);
     let renamed = std::fs::rename(&from_path, &to_path);
     if renamed.is_ok() {
-        encoded_file_path.shared_context.after_retire_rename();
+        encoded_file_path.shared_context.after_retire_file();
     }
     match renamed {
         Ok(()) => {
@@ -5089,8 +5170,8 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
     }
 
     /// Runs `hook` on the blocking pool after each successful retirement
-    /// rename of this store, before the entry records its new path, so a test
-    /// can stop a retirement at that point.
+    /// rename or deletion of this store's files, before the entry records it,
+    /// so a test can stop a retirement at that point.
     /// The counters of this store's access-time writes after a `has`.
     pub fn atime_touch_stats(&self) -> &AtimeTouchStats {
         &self.atime_touch_stats
@@ -5102,8 +5183,8 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
         *self.atime_touch_stats.before_write.0.lock() = hook;
     }
 
-    pub fn set_after_retire_rename_hook_for_test(&self, hook: Option<Arc<dyn Fn() + Send + Sync>>) {
-        *self.shared_context.after_retire_rename.0.lock() = hook;
+    pub fn set_after_retire_file_hook_for_test(&self, hook: Option<Arc<dyn Fn() + Send + Sync>>) {
+        *self.shared_context.after_retire_file.0.lock() = hook;
     }
 
     /// Hands `entry` to a detached `unref()`, as the drain does for an entry a
@@ -5665,7 +5746,7 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
         work: async_lock::RwLockReadGuardArc<()>,
         mut reader: DropCloserReadHalf,
         upload_size: UploadSizeInfo,
-        reservation: Option<SpaceReservation<Fe>>,
+        reservation: SpaceReservation<Fe>,
         trace: &Arc<WriteTrace>,
     ) -> Result<u64, Error> {
         trace.enter(WritePhase::Write);
@@ -5737,7 +5818,7 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
         data_size: u64,
         final_key: StoreKey<'static>,
         work: async_lock::RwLockReadGuardArc<()>,
-        reservation: Option<SpaceReservation<Fe>>,
+        reservation: SpaceReservation<Fe>,
         trace: &Arc<WriteTrace>,
     ) -> Result<(), Error> {
         let store = self
@@ -6056,16 +6137,16 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
             result = reader.peek() => result?,
         };
 
-        // Reserve before the temp file takes an open-file permit (see
-        // `RetirementQueue::reserve`). A write of unknown size reserves
-        // nothing: its size is known only once it has been written.
+        // Reserve before the temp file takes an open-file permit.
+        // An upload of unknown size reserves zero bytes.
         let work = self.admit()?;
-        let reservation = match upload_size {
-            UploadSizeInfo::ExactSize(size) => Some(tokio::select! {
-                () = self.stopping.cancelled() => return Err(make_err!(Code::Unavailable, "Upload interrupted by shutdown")),
-                reservation = self.retirement.reserve(size) => reservation,
-            }),
-            UploadSizeInfo::MaxSize(_) => None,
+        let reserved_size = match upload_size {
+            UploadSizeInfo::ExactSize(size) => size,
+            UploadSizeInfo::MaxSize(_) => 0,
+        };
+        let reservation = tokio::select! {
+            () = self.stopping.cancelled() => return Err(make_err!(Code::Unavailable, "Upload interrupted by shutdown")),
+            reservation = self.retirement.reserve(reserved_size) => reservation,
         };
 
         trace.enter(WritePhase::CreateTemp);
@@ -6121,7 +6202,7 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
             data.len() as u64,
             key.into_owned(),
             work,
-            Some(reservation),
+            reservation,
             trace,
         )
         .await
@@ -6333,9 +6414,12 @@ impl<Fe: FileEntry> StoreDriver for FilesystemStore<Fe> {
                 file.advise_dontneed();
             }
             drop(file);
+            // Reserve after closing the file so a capped reservation holds no open-file permit.
+            let reservation = store.retirement.reserve(file_size).await;
             store.emplace_file(key.into_owned(), Arc::new(entry), work)
                 .await
                 .err_tip(|| "Could not move file into store in upload_file_to_store, maybe dest is on different volume?")?;
+            drop(reservation);
             Ok((file_size, None))
         }).await
     }
