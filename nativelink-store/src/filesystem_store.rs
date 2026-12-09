@@ -63,7 +63,8 @@ use tracing::{debug, error, info, trace, warn};
 use crate::callback_utils::RemoveCallbackHolder;
 use crate::cas_utils::is_zero_digest;
 use crate::constants::{
-    ATIME_TOUCH_QUEUE_CAPACITY, FILESYSTEM_ATIME_TOUCH_INTERVAL, FILESYSTEM_RETIREMENT_PARALLELISM,
+    ATIME_TOUCH_QUEUE_CAPACITY, FILESYSTEM_ATIME_TOUCH_INTERVAL,
+    FILESYSTEM_RETIREMENT_BACKLOG_BYTES, FILESYSTEM_RETIREMENT_PARALLELISM,
 };
 
 /// Once all input is available the store may finish its write without the client.
@@ -1174,9 +1175,10 @@ struct RetirementState<Fe> {
     reserved_bytes: u64,
     /// Largest `queued_bytes + reserved_bytes` seen right after a change.
     peak_bytes: u64,
-    /// `None` (the default): reservations are only counted, never waited
-    /// for. `Some(cap)`: see [`RetirementQueue::reserve`].
+    /// Optional cap on queued plus reserved bytes, independent of the retirement backlog bound.
     cap: Option<u64>,
+    /// Writes wait while queued retirement bytes exceed this limit.
+    backlog_bound: u64,
     /// Unrefs handed to detached tasks that have not finished.
     detached_in_flight: u64,
     detached_total: u64,
@@ -1274,6 +1276,7 @@ impl<Fe> Debug for RetirementQueue<Fe> {
             .field("queued_bytes", &state.queued_bytes)
             .field("reserved_bytes", &state.reserved_bytes)
             .field("cap", &state.cap)
+            .field("backlog_bound", &state.backlog_bound)
             .field("detached_in_flight", &state.detached_in_flight)
             .finish()
     }
@@ -1332,6 +1335,7 @@ impl<Fe: FileEntry> RetirementQueue<Fe> {
                 reserved_bytes: 0,
                 peak_bytes: 0,
                 cap: None,
+                backlog_bound: FILESYSTEM_RETIREMENT_BACKLOG_BYTES,
                 detached_in_flight: 0,
                 detached_total: 0,
                 detached_started_total: 0,
@@ -1391,7 +1395,8 @@ impl<Fe: FileEntry> RetirementQueue<Fe> {
 
     /// Reserves bytes for an unpublished write.
     /// While waiting, the caller must hold no open-file permit, write permit, indexed entry or executable-variant lease.
-    /// With no cap the reservation is only counted.
+    /// Every write waits while queued retirement bytes exceed the backlog bound.
+    /// Once within the bound, an uncapped reservation proceeds immediately.
     /// A capped reservation waits until it fits or the queue and all reservations are empty, so an oversized write can proceed alone.
     async fn reserve(self: &Arc<Self>, bytes: u64) -> SpaceReservation<Fe> {
         loop {
@@ -1403,10 +1408,11 @@ impl<Fe: FileEntry> RetirementQueue<Fe> {
             {
                 let mut state = self.state.lock();
                 let used = state.queued_bytes.saturating_add(state.reserved_bytes);
-                let fits = match state.cap {
-                    None => true,
-                    Some(cap) => used == 0 || used.saturating_add(bytes) <= cap,
-                };
+                let fits = state.queued_bytes <= state.backlog_bound
+                    && match state.cap {
+                        None => true,
+                        Some(cap) => used == 0 || used.saturating_add(bytes) <= cap,
+                    };
                 if fits {
                     state.reserved_bytes = state.reserved_bytes.saturating_add(bytes);
                     state.note_peak();
@@ -5036,6 +5042,14 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
             .ok_or_else(|| make_err!(Code::Unavailable, "Filesystem store is shutting down"))
     }
 
+    async fn reserve_write(&self, bytes: u64) -> Result<SpaceReservation<Fe>, Error> {
+        tokio::select! {
+            biased;
+            () = self.stopping.cancelled() => Err(make_err!(Code::Unavailable, "Upload interrupted by shutdown")),
+            reservation = self.retirement.reserve(bytes) => Ok(reservation),
+        }
+    }
+
     pub(crate) fn stop_mutations(&self) {
         self.stopping.cancel();
     }
@@ -5269,12 +5283,16 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
         );
     }
 
-    /// Sets the cap on queued plus reserved bytes that writes wait for (see
-    /// [`RetirementQueue::reserve`]). `None`, the default, makes reservations
-    /// count only. No configuration sets it: enabling it is a separate
-    /// decision.
+    /// Sets the optional cap on queued plus reserved bytes (see [`RetirementQueue::reserve`]).
+    /// With the default of `None`, only the retirement backlog bound applies.
     pub fn set_retirement_reservation_cap(&self, cap: Option<u64>) {
         self.retirement.state.lock().cap = cap;
+        self.retirement.space_freed.notify_waiters();
+    }
+
+    /// Sets a test backlog bound in bytes and wakes writers to check it.
+    pub fn set_retirement_backlog_bound_for_test(&self, bytes: u64) {
+        self.retirement.state.lock().backlog_bound = bytes;
         self.retirement.space_freed.notify_waiters();
     }
 
@@ -6144,10 +6162,7 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
             UploadSizeInfo::ExactSize(size) => size,
             UploadSizeInfo::MaxSize(_) => 0,
         };
-        let reservation = tokio::select! {
-            () = self.stopping.cancelled() => return Err(make_err!(Code::Unavailable, "Upload interrupted by shutdown")),
-            reservation = self.retirement.reserve(reserved_size) => reservation,
-        };
+        let reservation = self.reserve_write(reserved_size).await?;
 
         trace.enter(WritePhase::CreateTemp);
         let (entry, temp_file, temp_full_path) = self.make_temp_file_admitted(temp_key).await?;
@@ -6181,7 +6196,7 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
         let temp_key = make_temp_key(&key);
         // The whole payload is already here.
         // Space is released by local retirement work or by cancellation of partial uploads.
-        let reservation = self.retirement.reserve(data.len() as u64).await;
+        let reservation = self.reserve_write(data.len() as u64).await?;
         let (entry, mut temp_file, temp_full_path) =
             self.make_temp_file_admitted(temp_key)
                 .await
@@ -6394,6 +6409,14 @@ impl<Fe: FileEntry> StoreDriver for FilesystemStore<Fe> {
                 // Empty CAS blobs are implicit; ordinary empty values still need a file.
                 return Ok((0, None));
             }
+            // Release the file permit before waiting for retirement.
+            // Take ownership of its path only after the reservation succeeds.
+            trace!(?file, "Closing whole-file upload before reserving space");
+            if store.evict_page_cache {
+                file.advise_dontneed();
+            }
+            drop(file);
+            let reservation = store.reserve_write(file_size).await?;
             let generation = store.get_and_update_generation()?;
             let entry = Fe::create(
                 file_size,
@@ -6407,15 +6430,7 @@ impl<Fe: FileEntry> StoreDriver for FilesystemStore<Fe> {
                     version: Version::V2,
                 }),
             );
-            // We are done with the file, if we hold a reference to the file here, it could
-            // result in a deadlock if `emplace_file()` also needs file descriptors.
-            trace!(?file, "Dropping file to to update_with_whole_file");
-            if store.evict_page_cache {
-                file.advise_dontneed();
-            }
-            drop(file);
-            // Reserve after closing the file so a capped reservation holds no open-file permit.
-            let reservation = store.retirement.reserve(file_size).await;
+
             store.emplace_file(key.into_owned(), Arc::new(entry), work)
                 .await
                 .err_tip(|| "Could not move file into store in upload_file_to_store, maybe dest is on different volume?")?;

@@ -2325,22 +2325,34 @@ async fn a_kept_variant_is_deleted_when_its_digest_is_later_evicted() -> Result<
 
 /// Measure live files while writers outrun retirement, before allowing the drain to catch up.
 #[nativelink_test]
-#[ignore = "Bounding live files with stalled retirement requires byte reservations (part b)."]
 async fn sustained_writes_bound_live_names_while_retirement_lags() -> Result<(), Error> {
     const LIMIT: usize = 64;
     const EVICT: usize = 16;
     const WRITERS: usize = 4;
     const WRITES: usize = 256;
+    const BOUND: usize = 16;
+    // One eviction batch crosses the bound, and already admitted writers may still publish.
+    const SLACK: usize = BOUND + EVICT + 1 + WRITERS;
     let _serial = SERIAL.lock().await;
     let dirs = dirs();
     let store = open_store(&dirs, LIMIT * SIZE, EVICT * SIZE).await?;
-    let admission = store.hold_retirement_admission_for_test().await;
+    store.set_retirement_backlog_bound_for_test((BOUND * SIZE) as u64);
+    for index in 0..LIMIT {
+        write(&store, index).await?;
+    }
+    store.retirement_settled_for_test().await;
+    // Dropping the only sender releases every hook, including if an assertion unwinds.
+    let (release, gate) = std::sync::mpsc::channel::<()>();
+    let gate = std::sync::Mutex::new(gate);
+    store.set_before_retirement_operation_hook_for_test(Some(Arc::new(move || {
+        let _ = gate.lock().unwrap().recv();
+    })));
     let writers: Vec<_> = (0..WRITERS)
         .map(|writer| {
             let store = store.clone();
             let incoming = std::path::Path::new(&dirs.temp).join(format!("incoming-{writer}"));
             tokio::spawn(async move {
-                for index in (writer..WRITES).step_by(WRITERS) {
+                for index in (LIMIT + writer..LIMIT + WRITES).step_by(WRITERS) {
                     let (digest, data) = blob(index);
                     match writer {
                         0 => store.update_oneshot(digest, data).await?,
@@ -2381,35 +2393,21 @@ async fn sustained_writes_bound_live_names_while_retirement_lags() -> Result<(),
             == WRITERS
     })
     .await;
-    let mut live_bytes = 0;
-    for byte in 0..=u8::MAX {
-        let shard = format!("{}/{DIGEST_FOLDER_V2}/{byte:02x}", dirs.content);
-        let mut files = tokio::fs::read_dir(shard).await?;
-        while let Some(file) = files.next_entry().await? {
-            if !file
-                .file_name()
-                .as_encoded_bytes()
-                .starts_with(SHARD_TEMP_PREFIX.as_bytes())
-            {
-                live_bytes += file.metadata().await?.len();
-            }
-        }
-    }
-    drop(admission);
+    let accounting = store.retirement_accounting();
+    let waited = accounting.waiting_reservations;
+    assert!(waited > 0, "no writers waited: {accounting:?}");
+    assert_eq!(waited, WRITERS as u64);
+    assert!(accounting.queued_bytes > (BOUND * SIZE) as u64);
+    assert!(accounting.queued_bytes <= (SLACK * SIZE) as u64);
+    let disk = sample_disk(&dirs.content, &store);
+    assert!(disk.orphans <= SLACK, "{disk:?}");
+
+    drop(release);
     for writer in writers {
-        timeout(WAIT, writer)
-            .await
-            .expect("writer resumed")
-            .expect("writer joined")?;
+        writer.await.expect("writer joined")?;
     }
-    settle(&store).await;
-    // Allow one eviction window of live backlog plus the writes already in flight.
-    let bound = ((LIMIT + EVICT + WRITERS) * SIZE) as u64;
-    eprintln!("live bytes at stalled retirement: {live_bytes}; allowed: {bound}; writes: {WRITES}");
-    assert!(
-        live_bytes <= bound,
-        "{live_bytes} live bytes exceeded {bound}"
-    );
+    store.retirement_settled_for_test().await;
+    assert_eq!(sample_disk(&dirs.content, &store).orphans, 0);
     Ok(())
 }
 
@@ -2586,5 +2584,64 @@ async fn retirement_unlinks_unheld_files_and_preserves_readers() -> Result<(), E
         sample_disk(&content, &store_for_check).temporary == 0
     })
     .await;
+    Ok(())
+}
+
+/// Shutdown interrupts both direct upload paths even while retirement remains blocked.
+#[nativelink_test]
+async fn shutdown_interrupts_whole_file_and_oneshot_retirement_waits() -> Result<(), Error> {
+    const LIMIT: usize = 8;
+    let _serial = SERIAL.lock().await;
+    let dirs = dirs();
+    let store = open_store(&dirs, LIMIT * SIZE, LIMIT * SIZE / 2).await?;
+    fill(&store, LIMIT - 1).await?;
+    let admission = store.hold_retirement_admission_for_test().await;
+    store.set_retirement_backlog_bound_for_test(0);
+    write(&store, LIMIT).await?;
+    assert!(store.retirement_accounting().queued_bytes > 0);
+
+    let oneshot = tokio::spawn({
+        let store = store.clone();
+        async move { write(&store, LIMIT + 1).await }
+    });
+    let (digest, data) = blob(LIMIT + 2);
+    let incoming = std::path::Path::new(&dirs.temp).join("incoming");
+    tokio::fs::write(&incoming, &data).await?;
+    let file = fs::open_file(&incoming, 0, 0).await?.into_inner();
+    let whole = tokio::spawn({
+        let store = store.clone();
+        let path = incoming.clone().into();
+        async move {
+            store
+                .update_with_whole_file(digest, path, file, UploadSizeInfo::ExactSize(SIZE as u64))
+                .await
+        }
+    });
+    eventually("both uploads to wait", || {
+        store.retirement_accounting().waiting_reservations == 2
+    })
+    .await;
+    let checkpoint = tokio::spawn({
+        let store = store.clone();
+        async move { store.checkpoint_on_shutdown().await }
+    });
+    let (oneshot, whole) = timeout(WAIT, async { tokio::join!(oneshot, whole) })
+        .await
+        .expect("uploads still waited for retirement after shutdown");
+    assert_eq!(
+        oneshot.expect("oneshot joined").unwrap_err().code,
+        nativelink_error::Code::Unavailable
+    );
+    assert_eq!(
+        whole
+            .expect("whole-file upload joined")
+            .err()
+            .expect("whole-file upload refused")
+            .code,
+        nativelink_error::Code::Unavailable
+    );
+    assert_eq!(tokio::fs::read(&incoming).await?, data.as_ref());
+    drop(admission);
+    checkpoint.await.expect("checkpoint joined")?;
     Ok(())
 }
