@@ -1320,6 +1320,127 @@ async fn dropping_a_follower_does_not_cancel_the_leader() -> Result<(), Error> {
     Ok(())
 }
 
+/// Followers of a fill whose key never lands in the fast store must be served
+/// from the slow store, not loop back into `get_part`.
+///
+/// The fast store here is a `MemoryStore` whose `max_bytes` is below the blob
+/// size, so the leader's fill succeeds but the key is not in the fast store
+/// afterwards (the same outcome as an insert evicted at once under pressure).
+/// Before the fix, the first woken follower re-entered `get_part`, found the
+/// already-initialized `OnceCell` still in `populating_digests` (the second
+/// follower held a clone, so the guard's drop left it there), completed every
+/// await synchronously and recursed without ever yielding: a stack overflow on
+/// any stack size. The test runs on a small-stack thread so that recursion
+/// aborts at once rather than after exhausting a worker-sized stack.
+#[test]
+fn followers_of_a_fill_missing_from_the_fast_store_do_not_recurse() {
+    /// Small enough that unbounded synchronous recursion through `get_part`
+    /// overflows within a few hundred frames; large enough for one ordinary
+    /// pass through `FastSlowStore::get_part` with a slow-store read. Chosen
+    /// for this reproducer by the build master on 2026-12-08, from the
+    /// stack-overflow read of the 2 MiB and 16 MiB worker aborts.
+    const SMALL_STACK_BYTES: usize = 256 * 1024;
+    /// Number of followers attached to the leader's fill. Two are needed:
+    /// the second keeps the initialized `OnceCell` alive in the map while the
+    /// first re-enters.
+    const FOLLOWERS: usize = 2;
+    const BLOB_BYTES: usize = 32;
+    /// Below `BLOB_BYTES`, so the fast store never keeps the blob.
+    const FAST_MAX_BYTES: usize = 16;
+
+    let handle = std::thread::Builder::new()
+        .name("small-stack-fast-slow-repro".into())
+        .stack_size(SMALL_STACK_BYTES)
+        .spawn(|| -> Result<(), Error> {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|e| make_err!(Code::Internal, "runtime build failed: {e:?}"))?;
+            runtime.block_on(async {
+                let original_data = make_random_data(BLOB_BYTES);
+                let digest = DigestInfo::try_new(VALID_HASH, original_data.len())?;
+                let (gate_tx, gate_rx) = tokio::sync::oneshot::channel();
+                let slow = Arc::new(InstrumentedSlowStore {
+                    digest,
+                    data: original_data.clone(),
+                    get_part_count: AtomicU64::new(0),
+                    gate: Mutex::new(Some(gate_rx)),
+                    has_gate: Mutex::new(None),
+                });
+                let fast_spec = MemorySpec {
+                    eviction_policy: Some(nativelink_config::stores::EvictionPolicy {
+                        max_bytes: FAST_MAX_BYTES,
+                        ..Default::default()
+                    }),
+                };
+                let fast = Store::new(MemoryStore::new(&fast_spec));
+                let fast_slow = Store::new(FastSlowStore::new(
+                    &FastSlowSpec {
+                        fast: StoreSpec::Memory(fast_spec),
+                        slow: StoreSpec::Memory(MemorySpec::default()),
+                        fast_direction: StoreDirection::default(),
+                        slow_direction: StoreDirection::default(),
+                        bypass_dedup_threshold_bytes: 0,
+                        has_slow_write_wait_timeout_s: 0,
+                        leader_inactivity_timeout_s: 0,
+                    },
+                    fast.clone(),
+                    Store::new(slow.clone()),
+                ));
+
+                let leader_store = fast_slow.clone();
+                let leader =
+                    tokio::spawn(
+                        async move { leader_store.get_part_unchunked(digest, 0, None).await },
+                    );
+                while slow.get_part_count.load(Ordering::Acquire) == 0 {
+                    tokio::task::yield_now().await;
+                }
+
+                let mut followers = Vec::with_capacity(FOLLOWERS);
+                for _ in 0..FOLLOWERS {
+                    let store = fast_slow.clone();
+                    followers.push(tokio::spawn(async move {
+                        store.get_part_unchunked(digest, 0, None).await
+                    }));
+                }
+                // Let every follower attach to the leader's OnceCell.
+                for _ in 0..16 {
+                    tokio::task::yield_now().await;
+                }
+
+                gate_tx
+                    .send(())
+                    .map_err(|()| make_err!(Code::Internal, "Failed to release slow-store gate"))?;
+
+                let leader_bytes = leader
+                    .await
+                    .map_err(|e| make_err!(Code::Internal, "leader join error: {e:?}"))??;
+                assert_eq!(leader_bytes.as_ref(), original_data.as_slice());
+                for follower in join_all(followers).await {
+                    let bytes = follower
+                        .map_err(|e| make_err!(Code::Internal, "follower join error: {e:?}"))??;
+                    assert_eq!(
+                        bytes.as_ref(),
+                        original_data.as_slice(),
+                        "Every follower must get the full payload from the slow store"
+                    );
+                }
+                assert_eq!(
+                    fast.has(digest).await?,
+                    None,
+                    "The fast store must not hold a blob above its max_bytes"
+                );
+                Ok(())
+            })
+        })
+        .expect("spawning the small-stack thread");
+    handle
+        .join()
+        .expect("the small-stack thread panicked")
+        .expect("the reads failed");
+}
+
 /// While one writer's slow-store write is in flight, a concurrent `has()`
 /// must report the blob as present so the second writer does not race and
 /// re-upload the same data.
