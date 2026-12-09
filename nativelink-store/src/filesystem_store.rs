@@ -2506,7 +2506,7 @@ impl FileEntry for FileEntryImpl {
             }
         }
         // Place the largest directories first so the smallest job can absorb each remaining directory.
-        lanes.sort_unstable_by_key(|(_, _, indices)| core::cmp::Reverse(indices.len()));
+        lanes.sort_unstable_by_key(|(_, _, indices)| cmp::Reverse(indices.len()));
         // Contended directories still wait independently, without holding any other permit.
         let mut jobs: Vec<RenameJob> = Vec::new();
         for (lane, context, indices) in lanes {
