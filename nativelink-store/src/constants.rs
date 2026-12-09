@@ -67,34 +67,3 @@ pub const ATIME_TOUCH_QUEUE_CAPACITY: usize = 64;
 /// Each shard queues separately so waiting for a directory does not consume another shard's capacity.
 /// Aggregate throughput on ZFS still needs measurement.
 pub const FILESYSTEM_RETIREMENT_PARALLELISM: usize = 32;
-
-/// The most bytes of evicted entries whose files a filesystem store may still
-/// have on disk, waiting for retirement, before its writes wait. See
-/// `RetirementQueue::reserve` in `filesystem_store.rs`.
-///
-/// Why it exists: on 2026-12-08 between 22:06 and 22:50 PST the workstation's
-/// CAS (3,000 GiB bound, ZFS, 256 shards) evicted up to about 16,000 entries a
-/// minute, about 0.8 MiB each, and retirement fell behind: the content
-/// directory grew 23.8 GiB beyond its bound, and a sweep found 376,974 files
-/// (299 GiB logical) no longer in the index. Nothing made a write wait for
-/// retirement, so nothing bounded that backlog. With this bound, a write that
-/// finds more than this many evicted bytes still on disk waits until
-/// retirement brings them under it, so the files on disk that are not in the
-/// index stay within this bound plus what the writes already admitted evict
-/// (at most one eviction batch, `evict_bytes`, per `evict_bytes` written) and
-/// the files readers still hold.
-///
-/// Why this value: chosen by the build master's worker on 2026-12-08, by
-/// reasoning, not measurement. It is eight of the CAS's eviction batches
-/// (`evict_bytes` 512 MiB) and four of the worker fast store's (1 GiB), so a
-/// single batch, or a few at once, never makes a write wait; and it is under
-/// one percent of the CAS bound, so the overshoot it allows is small against
-/// the 23.8 GiB seen that night. At the about 1,800 files a second one drain
-/// retired when measured (see `RETIREMENT_RENAME_BATCH`), about 1.4 GiB a
-/// second at 0.8 MiB a file, a full backlog drains in about three seconds.
-///
-/// Before changing it, re-measure: how often writes wait here (the
-/// `waiting_reservations` count of the store's retirement accounting), the
-/// store's eviction batch sizes, and the free space the volume keeps beyond
-/// the store's bound.
-pub const FILESYSTEM_RETIREMENT_BACKLOG_BYTES: u64 = 4 * 1024 * 1024 * 1024;

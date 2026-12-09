@@ -2504,77 +2504,33 @@ fn sample_disk(content: &str, store: &FilesystemStore) -> DiskSample {
     sample
 }
 
-/// Retirement keeps pace with eviction: thousands of writes into a small
-/// store evict continuously while retirement is slowed, and at every sample
-/// the files on disk that the index no longer knows stay within the backlog
-/// bound plus what the writes already admitted can evict; at the end none is
-/// left. A reader holding an evicted entry, and one with its file already
-/// open, still read it, and its file goes once they let go.
+/// After eviction settles only the file retained by a reader needs a temporary name.
 #[nativelink_test]
-async fn retirement_keeps_the_unindexed_files_within_the_backlog_bound() -> Result<(), Error> {
+async fn retirement_unlinks_unheld_files_and_preserves_readers() -> Result<(), Error> {
     const ENTRIES: usize = 64;
     const EVICT: usize = 8;
-    const BOUND: usize = 16;
     const WRITERS: usize = 8;
     const WRITES: usize = 2_000;
-    // Admitted writes may each still publish and evict after the check, and
-    // an eviction removes a whole batch.
-    const SLACK: usize = BOUND + EVICT + 1 + WRITERS;
     let _serial = SERIAL.lock().await;
     let dirs = dirs();
     let store = open_store(&dirs, ENTRIES * SIZE, EVICT * SIZE).await?;
-    store.set_retirement_backlog_bound_for_test((BOUND * SIZE) as u64);
-    // Slow every retirement operation so that writes outrun retirement
-    // unless they wait for it.
-    store.set_before_retirement_operation_hook_for_test(Some(Arc::new(|| {
-        std::thread::sleep(Duration::from_millis(25));
-    })));
 
     // A reader holds an evicted entry, and another has its file open.
     let held_digest = write(&store, 0).await?;
     let held_data = blob(0).1;
     let held = store.get_file_entry_for_digest(&held_digest).await?;
-    let mut open = held.read_file_part(0, SIZE as u64).await?;
-
-    let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let sampler = tokio::task::spawn_blocking({
-        let store = store.clone();
-        let content = dirs.content.clone();
-        let done = done.clone();
-        move || {
-            let mut samples = 0_usize;
-            let mut worst = DiskSample::default();
-            let mut worst_queued = 0_u64;
-            let mut waited = 0_u64;
-            while !done.load(std::sync::atomic::Ordering::Acquire) {
-                let accounting = store.retirement_accounting();
-                let sample = sample_disk(&content, &store);
-                assert!(
-                    sample.orphans <= SLACK,
-                    "{} unindexed files on disk, over the bound of {SLACK}: {sample:?}",
-                    sample.orphans
-                );
-                assert!(
-                    accounting.queued_bytes <= (SLACK * SIZE) as u64,
-                    "retirement backlog over the bound: {accounting:?}"
-                );
-                if sample.orphans > worst.orphans {
-                    worst = sample;
-                }
-                worst_queued = worst_queued.max(accounting.queued_bytes);
-                waited = waited.max(accounting.waiting_reservations);
-                samples += 1;
-                std::thread::sleep(Duration::from_millis(1));
-            }
-            (samples, worst, worst_queued, waited)
-        }
-    });
+    let open_digest = write(&store, 1).await?;
+    let mut open = store
+        .get_file_entry_for_digest(&open_digest)
+        .await?
+        .read_file_part(0, SIZE as u64)
+        .await?;
 
     let writers: Vec<_> = (0..WRITERS)
         .map(|writer| {
             let store = store.clone();
             tokio::spawn(async move {
-                for index in (1..=WRITES).filter(|index| index % WRITERS == writer) {
+                for index in (2..=WRITES).filter(|index| index % WRITERS == writer) {
                     write(&store, index).await?;
                 }
                 Ok::<_, Error>(())
@@ -2584,12 +2540,6 @@ async fn retirement_keeps_the_unindexed_files_within_the_backlog_bound() -> Resu
     for writer in writers {
         writer.await.expect("writer task")?;
     }
-    done.store(true, std::sync::atomic::Ordering::Release);
-    let (samples, worst, worst_queued, waited) = sampler.await.expect("sampler task");
-    eprintln!(
-        "samples {samples}, worst {worst:?}, worst queued bytes {worst_queued}, most writes waiting at once {waited}"
-    );
-    assert!(samples > 0, "the sampler took no sample");
     settle(&store).await;
 
     // The held entry was evicted, and both readers still read it.
@@ -2601,7 +2551,16 @@ async fn retirement_keeps_the_unindexed_files_within_the_backlog_bound() -> Resu
     );
     let mut read = Vec::new();
     tokio::io::AsyncReadExt::read_to_end(&mut open, &mut read).await?;
-    assert_eq!(read, held_data, "the open file must still read");
+    assert!(
+        !store
+            .get_evicting_map()
+            .is_resident(&StoreKey::Digest(open_digest))
+    );
+    assert_eq!(
+        read,
+        blob(1).1,
+        "the open file must still read after unlink"
+    );
     let mut slot = held.read_file_part(0, SIZE as u64).await?;
     let mut read = Vec::new();
     tokio::io::AsyncReadExt::read_to_end(&mut slot, &mut read).await?;
