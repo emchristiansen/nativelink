@@ -144,6 +144,16 @@ struct FillActivity {
     transfer_complete: AtomicBool,
 }
 
+/// What one read of the fast tier did for a `get_part` request.
+enum FastTierRead {
+    /// The fast tier served the whole request.
+    Served,
+    /// The fast tier did not serve the rest of the request; it is to be read
+    /// from `offset` for `length`, which move past any bytes a digest's short
+    /// read already sent.
+    Missed { offset: u64, length: Option<u64> },
+}
+
 // This guard ensures that the populating_digests is cleared even if the future
 // is dropped, it is cancel safe.
 struct LoaderGuard<'a> {
@@ -457,6 +467,80 @@ impl FastSlowStore {
         self.weak_self.upgrade()
     }
 
+    /// Reads the request from the fast tier, which `has()` reported holding
+    /// the key.
+    ///
+    /// `has()` can report a stale map entry whose file is gone, so the read
+    /// may still return `NotFound`; that is a miss. With bytes already
+    /// streamed to the caller it is a resume: a digest names an immutable
+    /// blob, so what the fast tier sent is a correct prefix and the rest is
+    /// read from the next byte (a Redis tier evicting the key under a read is
+    /// the live case). Any other key could hold different content in each
+    /// tier, so a short read there stays an error.
+    async fn read_fast_tier(
+        &self,
+        key: &StoreKey<'_>,
+        writer: &mut DropCloserWriteHalf,
+        offset: u64,
+        length: Option<u64>,
+    ) -> Result<FastTierRead, Error> {
+        let bytes_before = writer.get_bytes_written();
+        match self
+            .fast_store
+            .get_part(key.borrow(), writer.borrow_mut(), offset, length)
+            .await
+        {
+            Ok(()) => {
+                self.metrics
+                    .fast_store_hit_count
+                    .fetch_add(1, Ordering::Acquire);
+                self.metrics
+                    .fast_store_downloaded_bytes
+                    .fetch_add(writer.get_bytes_written(), Ordering::Acquire);
+                record_store_tier_read("fast", "hit");
+                record_store_tier_io("fast", "read", writer.get_bytes_written());
+                self.touch_slow_store([key.borrow()]);
+                Ok(FastTierRead::Served)
+            }
+            Err(e) if e.code == Code::NotFound && writer.get_bytes_written() == bytes_before => {
+                self.metrics
+                    .fast_store_stale_map_falls_through
+                    .fetch_add(1, Ordering::Acquire);
+                record_store_tier_read("fast", "stale");
+                warn!(%key, ?e, "Stale fast-store map entry; falling through to slow store");
+                Ok(FastTierRead::Missed { offset, length })
+            }
+            Err(e) if e.code == Code::NotFound && matches!(key, StoreKey::Digest(_)) => {
+                let sent = writer.get_bytes_written() - bytes_before;
+                let length = match length {
+                    Some(wanted) => {
+                        let rest = wanted.saturating_sub(sent);
+                        if rest == 0 {
+                            return Ok(FastTierRead::Served);
+                        }
+                        Some(rest)
+                    }
+                    None => None,
+                };
+                self.metrics
+                    .fast_store_short_reads_resumed
+                    .fetch_add(1, Ordering::Acquire);
+                record_store_tier_read("fast", "short");
+                warn!(
+                    %key,
+                    sent,
+                    ?e,
+                    "Fast store ended short; resuming from the slow store"
+                );
+                Ok(FastTierRead::Missed {
+                    offset: offset + sent,
+                    length,
+                })
+            }
+            Err(e) => Err(e),
+        }
+    }
+
     fn get_loader<'a>(&self, key: StoreKey<'a>) -> LoaderGuard<'a> {
         // Get a single loader instance that's used to populate the fast store
         // for this digest.  If another request comes in then it's de-duplicated.
@@ -466,8 +550,23 @@ impl FastSlowStore {
             .lock()
             .entry(key.borrow().into_owned())
         {
-            std::collections::hash_map::Entry::Occupied(occupied_entry) => {
-                occupied_entry.get().clone()
+            std::collections::hash_map::Entry::Occupied(mut occupied_entry) => {
+                if occupied_entry.get().initialized() {
+                    // A finished fill's cell stays in the map while any of its
+                    // earlier holders still has a clone. Handing it out would
+                    // make this caller a follower of a fill that has already
+                    // ended, whose key the fast store may no longer hold, and
+                    // its wait would complete at once. Start a fresh fill
+                    // instead: the earlier holders' guards remove only their
+                    // own cell (`remove_map_entry_if_own` compares by
+                    // identity), so they leave this one alone.
+                    is_leader = true;
+                    let fresh = Arc::new(OnceCell::new());
+                    occupied_entry.insert(fresh.clone());
+                    fresh
+                } else {
+                    occupied_entry.get().clone()
+                }
             }
             std::collections::hash_map::Entry::Vacant(vacant_entry) => {
                 is_leader = true;
@@ -1263,14 +1362,8 @@ impl StoreDriver for FastSlowStore {
         offset: u64,
         length: Option<u64>,
     ) -> Result<(), Error> {
-        // `has()` can report a stale map entry whose file is gone, so
-        // get_part may still return NotFound; fall through to the slow
-        // store. With bytes already streamed to the caller that is a resume:
-        // a digest names an immutable blob, so what the fast tier sent is a
-        // correct prefix and the slow store serves the rest from there (a
-        // Redis tier evicting the key under a read is the live case). Any
-        // other key could hold different content in each tier, so a short
-        // read there stays an error.
+        // A stale or short fast-tier read falls through to the slow store
+        // (see `read_fast_tier`).
         // One existence check, reused: this is the hot read path and `has()`
         // on a filesystem fast store is a syscall.
         let mut offset = offset;
@@ -1280,57 +1373,16 @@ impl StoreDriver for FastSlowStore {
             record_store_tier_read("fast", "miss");
         }
         if in_fast_store {
-            let bytes_before = writer.get_bytes_written();
-            match self
-                .fast_store
-                .get_part(key.borrow(), writer.borrow_mut(), offset, length)
-                .await
-            {
-                Ok(()) => {
-                    self.metrics
-                        .fast_store_hit_count
-                        .fetch_add(1, Ordering::Acquire);
-                    self.metrics
-                        .fast_store_downloaded_bytes
-                        .fetch_add(writer.get_bytes_written(), Ordering::Acquire);
-                    record_store_tier_read("fast", "hit");
-                    record_store_tier_io("fast", "read", writer.get_bytes_written());
-                    self.touch_slow_store([key.borrow()]);
-                    return Ok(());
-                }
-                Err(e)
-                    if e.code == Code::NotFound && writer.get_bytes_written() == bytes_before =>
-                {
-                    self.metrics
-                        .fast_store_stale_map_falls_through
-                        .fetch_add(1, Ordering::Acquire);
-                    record_store_tier_read("fast", "stale");
-                    warn!(%key, ?e, "Stale fast-store map entry; falling through to slow store");
-                    // fall through to populate path
-                }
-                Err(e) if e.code == Code::NotFound && matches!(key, StoreKey::Digest(_)) => {
-                    let sent = writer.get_bytes_written() - bytes_before;
-                    if let Some(wanted) = length {
-                        let rest = wanted.saturating_sub(sent);
-                        if rest == 0 {
-                            return Ok(());
-                        }
-                        length = Some(rest);
-                    }
-                    offset += sent;
-                    self.metrics
-                        .fast_store_short_reads_resumed
-                        .fetch_add(1, Ordering::Acquire);
-                    record_store_tier_read("fast", "short");
-                    warn!(
-                        %key,
-                        sent,
-                        ?e,
-                        "Fast store ended short; resuming from the slow store"
-                    );
+            match self.read_fast_tier(&key, writer, offset, length).await? {
+                FastTierRead::Served => return Ok(()),
+                FastTierRead::Missed {
+                    offset: rest_offset,
+                    length: rest_length,
+                } => {
                     // fall through to populate path, from the next byte
+                    offset = rest_offset;
+                    length = rest_length;
                 }
-                Err(e) => return Err(e),
             }
         }
 
@@ -1447,17 +1499,52 @@ impl StoreDriver for FastSlowStore {
                 );
         }
 
-        // If we didn't stream then re-enter which will stream from the fast
-        // store, or retry the download.  We should not get in a loop here
-        // because OnceCell has the good sense to retry for all callers so in
-        // order to get here the fast store will have been populated.  There's
-        // an outside chance it was evicted, but that's slim.
-        if let Some(writer) = writer.take() {
-            self.get_part(key, writer, offset, length).await
-        } else {
+        let Some(writer) = writer.take() else {
             // This was the thread that did the streaming already, lucky duck.
-            Ok(())
+            return Ok(());
+        };
+
+        // A follower's fill finished. Read the fast store once; if the key is
+        // not there (the fast store evicted it at once under pressure, or
+        // never kept it), serve this request from the slow store. Never
+        // re-enter `get_part` or the fill here: the fill has ended, so a
+        // re-entry can find nothing new, and when every await on that path
+        // completes at once it recurses without yielding until the stack
+        // overflows.
+        if self.fast_store.has(key.borrow()).await?.is_some() {
+            match self
+                .read_fast_tier(&key, &mut *writer, offset, length)
+                .await?
+            {
+                FastTierRead::Served => return Ok(()),
+                FastTierRead::Missed {
+                    offset: rest_offset,
+                    length: rest_length,
+                } => {
+                    offset = rest_offset;
+                    length = rest_length;
+                }
+            }
         }
+        self.metrics
+            .fast_store_missing_after_fill
+            .fetch_add(1, Ordering::Acquire);
+        debug!(%key, "Fast store lacks the key after a completed fill; reading the slow store");
+        self.metrics
+            .slow_store_hit_count
+            .fetch_add(1, Ordering::Acquire);
+        let bytes_before = writer.get_bytes_written();
+        self.slow_store
+            .get_part(key, &mut *writer, offset, length)
+            .await
+            .err_tip(|| "In FastSlowStore::get_part slow_store read after a fill the fast store did not keep")?;
+        let slow_bytes = writer.get_bytes_written() - bytes_before;
+        self.metrics
+            .slow_store_downloaded_bytes
+            .fetch_add(slow_bytes, Ordering::Acquire);
+        record_store_tier_read("slow", "hit");
+        record_store_tier_io("slow", "read", slow_bytes);
+        Ok(())
     }
 
     fn inner_store(&self, _key: Option<StoreKey>) -> &dyn StoreDriver {
@@ -1509,6 +1596,10 @@ struct FastSlowStoreMetrics {
         help = "Reads of a digest the fast store ended short, resumed from the slow store at the byte it stopped"
     )]
     fast_store_short_reads_resumed: AtomicU64,
+    #[metric(
+        help = "Follower reads whose fill completed but whose key the fast store did not hold afterwards (evicted at once or never kept), served from the slow store"
+    )]
+    fast_store_missing_after_fill: AtomicU64,
     #[metric(
         help = "Keys a fast-tier hit marked as used in the slow store, at most once per key per SLOW_TOUCH_INTERVAL"
     )]
