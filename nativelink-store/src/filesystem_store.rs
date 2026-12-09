@@ -1,33 +1,4 @@
-            move || -> Result<ExecutableSource, Error> {
-                use std::io::Seek;
-                use std::os::unix::fs::PermissionsExt;
-                let _lease = lease;
-                let mut src = std::fs::File::open(&src_path).map_err(|e| {
-                    make_err!(Code::Internal, "executable-variant copy failed: {e:?}")
-                })?;
-                // Decided before the variant is published, so it is only ever
-                // found in the folder that says how to materialize it. Read
-                // from the blob, which has the same bytes as the copy.
-                let main_executable = cfg!(target_os = "macos")
-                    && mach_o::is_main_executable(&mut src).map_err(|e| {
-                        make_err!(Code::Internal, "executable-variant header read: {e:?}")
-                    })?;
-                src.rewind().map_err(|e| {
-                    make_err!(Code::Internal, "executable-variant copy failed: {e:?}")
-                })?;
-                let source = if main_executable {
-                    ExecutableSource::Private(private_path)
-                } else {
-                    ExecutableSource::Shared(shared_path)
-                };
-                let (mut temp, mut f) =
-                    ExecutableVariantTemp::create(source.path())// Co    pub async fn get_executable_source(
-        &self,
-        digest: &DigestInfo,
-    ) -> Result<ExecutableSource, Error> {
-        let file_entry = self.get_file_entry_for_digest(digest).await?;
-        file_entry
-            .get_file_path_locked(|p| async move { Ok(ExecutableSource::Shared(p)) })yright 2024 Trace Machina, Inc. All rights reserved.
+// Copyright 2024 Trace Machina, Inc. All rights reserved.
 //
 // Licensed under the Functional Source License, Version 1.1, Apache 2.0 Future License (the "License");
 // you may not use this file except in compliance with the License.
@@ -104,8 +75,7 @@ struct AcceptedWrite<'a, T: Send + 'static> {
 
 impl<T: Send + 'static> Drop for AcceptedWrite<'_, T> {
     fn drop(&mut self) {
-        if self.stopping.is_cancelled        result
-    }
+        if self.stopping.is_cancelled()
             && let Some(write) = self.operation.take()
         {
             background_spawn!("filesystem_shutdown_write", async move {
@@ -5476,6 +5446,7 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
                 "Executable hardlink sources are disabled because the startup wipe could not safely clear the read-only executable directory"
             ));
         }
+
         // Fast path: the variant already exists, so the caller can link it
         // with no writable fd anywhere in sight. Unless the digest is not
         // resident or someone holds the lease: either may mean a removal is
@@ -5583,14 +5554,30 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
         // temporary file: both are released when the copy has really ended.
         spawn_blocking!(
             "filesystem_store_executable_variant",
-            move || -> Result<(), Error> {
+            move || -> Result<ExecutableSource, Error> {
+                use std::io::Seek;
                 use std::os::unix::fs::PermissionsExt;
                 let _lease = lease;
                 let mut src = std::fs::File::open(&src_path).map_err(|e| {
                     make_err!(Code::Internal, "executable-variant copy failed: {e:?}")
                 })?;
+                // Decided before the variant is published, so it is only ever
+                // found in the folder that says how to materialize it. Read
+                // from the blob, which has the same bytes as the copy.
+                let main_executable = cfg!(target_os = "macos")
+                    && mach_o::is_main_executable(&mut src).map_err(|e| {
+                        make_err!(Code::Internal, "executable-variant header read: {e:?}")
+                    })?;
+                src.rewind().map_err(|e| {
+                    make_err!(Code::Internal, "executable-variant copy failed: {e:?}")
+                })?;
+                let source = if main_executable {
+                    ExecutableSource::Private(private_path)
+                } else {
+                    ExecutableSource::Shared(shared_path)
+                };
                 let (mut temp, mut f) =
-                    ExecutableVariantTemp::create(&variant_owned).map_err(|e| {
+                    ExecutableVariantTemp::create(source.path()).map_err(|e| {
                         make_err!(Code::Internal, "executable-variant copy failed: {e:?}")
                     })?;
                 std::io::copy(&mut src, &mut f).map_err(|e| {
