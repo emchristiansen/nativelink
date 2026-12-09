@@ -63,8 +63,8 @@ use tracing::{debug, error, info, trace, warn};
 use crate::callback_utils::RemoveCallbackHolder;
 use crate::cas_utils::is_zero_digest;
 use crate::constants::{
-    ATIME_TOUCH_QUEUE_CAPACITY, FILESYSTEM_ATIME_TOUCH_INTERVAL, FILESYSTEM_RETIREMENT_BACKLOG_BYTES,
-    FILESYSTEM_RETIREMENT_PARALLELISM,
+    ATIME_TOUCH_QUEUE_CAPACITY, FILESYSTEM_ATIME_TOUCH_INTERVAL,
+    FILESYSTEM_RETIREMENT_BACKLOG_BYTES, FILESYSTEM_RETIREMENT_PARALLELISM,
 };
 
 /// Once all input is available the store may finish its write without the client.
@@ -340,10 +340,10 @@ pub struct SharedContext {
     /// Retirements waiting for their lane's admission, and when the waiting
     /// warning is due. Diagnostic only: see [`RetirementWaiters`].
     retirement_waiters: Arc<RetirementWaiters>,
-    /// Test hook run on the blocking pool right after a retirement rename
-    /// has succeeded and before its new path is recorded. See
-    /// [`FilesystemStore::set_after_retire_rename_hook_for_test`].
-    after_retire_rename: RetireRenameHook,
+    /// Test hook run on the blocking pool right after a retirement rename or
+    /// deletion has succeeded and before it is recorded. See
+    /// [`FilesystemStore::set_after_retire_file_hook_for_test`].
+    after_retire_file: RetireRenameHook,
     /// Test hook run on the blocking pool by every admitted retirement
     /// operation, before it runs. See
     /// [`FilesystemStore::set_before_retirement_operation_hook_for_test`].
@@ -753,7 +753,7 @@ impl SharedContext {
             retirement_capacity: Arc::new(Semaphore::new(parallelism.max(1))),
             interrupted_deletions: AtomicBool::new(false),
             retirement_waiters: Arc::default(),
-            after_retire_rename: RetireRenameHook::default(),
+            after_retire_file: RetireRenameHook::default(),
             before_retirement_operation: RetireRenameHook::default(),
             retirement_operations: Arc::default(),
             file_deletions: Arc::default(),
@@ -770,8 +770,8 @@ impl SharedContext {
         }
     }
 
-    fn after_retire_rename(&self) {
-        let hook = self.after_retire_rename.0.lock().clone();
+    fn after_retire_file(&self) {
+        let hook = self.after_retire_file.0.lock().clone();
         if let Some(hook) = hook {
             hook();
         }
@@ -2995,7 +2995,10 @@ impl LenEntry for FileEntryImpl {
 /// file is; a later `unref()` finds it already `Temp`. Readers wait for the
 /// guard, so no reader resolves the path between the rename and its record.
 async fn unref_locked(encoded_file_path: async_lock::RwLockWriteGuardArc<EncodedFilePath>) {
-    if matches!(encoded_file_path.path_type, PathType::Temp | PathType::Deleted) {
+    if matches!(
+        encoded_file_path.path_type,
+        PathType::Temp | PathType::Deleted
+    ) {
         // Already retired: renamed by an earlier unref, possibly one whose
         // caller was cancelled after the rename, or the rename into the
         // content path failed.
@@ -3116,6 +3119,7 @@ fn delete_and_record(mut encoded_file_path: async_lock::RwLockWriteGuardArc<Enco
     let path = encoded_file_path.get_file_path().into_owned();
     match std::fs::remove_file(&path) {
         Ok(()) => {
+            encoded_file_path.shared_context.after_retire_file();
             debug!(key = ?encoded_file_path.key, ?path, "Deleted file (unref)");
             encoded_file_path.path_type = PathType::Deleted;
         }
@@ -3190,7 +3194,7 @@ fn rename_and_record(mut encoded_file_path: async_lock::RwLockWriteGuardArc<Enco
     let (new_key, retired_version, to_path) = retirement_target(&encoded_file_path);
     let renamed = std::fs::rename(&from_path, &to_path);
     if renamed.is_ok() {
-        encoded_file_path.shared_context.after_retire_rename();
+        encoded_file_path.shared_context.after_retire_file();
     }
     match renamed {
         Ok(()) => {
@@ -5192,8 +5196,8 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
     }
 
     /// Runs `hook` on the blocking pool after each successful retirement
-    /// rename of this store, before the entry records its new path, so a test
-    /// can stop a retirement at that point.
+    /// rename or deletion of this store's files, before the entry records it,
+    /// so a test can stop a retirement at that point.
     /// The counters of this store's access-time writes after a `has`.
     pub fn atime_touch_stats(&self) -> &AtimeTouchStats {
         &self.atime_touch_stats
@@ -5205,8 +5209,8 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
         *self.atime_touch_stats.before_write.0.lock() = hook;
     }
 
-    pub fn set_after_retire_rename_hook_for_test(&self, hook: Option<Arc<dyn Fn() + Send + Sync>>) {
-        *self.shared_context.after_retire_rename.0.lock() = hook;
+    pub fn set_after_retire_file_hook_for_test(&self, hook: Option<Arc<dyn Fn() + Send + Sync>>) {
+        *self.shared_context.after_retire_file.0.lock() = hook;
     }
 
     /// Hands `entry` to a detached `unref()`, as the drain does for an entry a

@@ -671,9 +671,7 @@ async fn store_with_evicted_entry(
     }
     let (callbacks, mut entries) = store
         .get_evicting_map()
-        .release_keys_deferring_cleanup([StoreKey::Digest(
-            digests[0],
-        )])
+        .release_keys_deferring_cleanup([StoreKey::Digest(digests[0])])
         .into_parts();
     drop(callbacks);
     assert_eq!(entries.len(), 1, "exactly the released blob is evicted");
@@ -859,7 +857,7 @@ fn drain_cancelled_after_successful_rename_keeps_the_actual_destination() -> Res
 
     let entered = Arc::new(AtomicBool::new(false));
     let release = Arc::new(AtomicBool::new(false));
-    store.set_after_retire_rename_hook_for_test(Some(Arc::new({
+    store.set_after_retire_file_hook_for_test(Some(Arc::new({
         let (entered, release) = (entered.clone(), release.clone());
         move || {
             if !entered.swap(true, Ordering::SeqCst) {
@@ -899,7 +897,7 @@ fn drain_cancelled_after_successful_rename_keeps_the_actual_destination() -> Res
         "the unit was put back: {cancelled:?}"
     );
     release.store(true, Ordering::SeqCst);
-    store.set_after_retire_rename_hook_for_test(None);
+    store.set_after_retire_file_hook_for_test(None);
 
     run_on(&home, async {
         // The blocking rename finishes and records the path it chose.
@@ -1049,7 +1047,7 @@ async fn a_stalled_drain_names_the_admission_holder() -> Result<(), Error> {
     let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
     let entered_tx = std::sync::Mutex::new(Some(entered_tx));
     let release_rx = std::sync::Mutex::new(Some(release_rx));
-    store.set_after_retire_rename_hook_for_test(Some(Arc::new(move || {
+    store.set_after_retire_file_hook_for_test(Some(Arc::new(move || {
         let entered = entered_tx.lock().unwrap().take();
         if let Some(tx) = entered {
             tx.send(()).unwrap();
@@ -1113,7 +1111,7 @@ async fn a_stalled_drain_names_the_admission_holder() -> Result<(), Error> {
             .expect("holder finished")
             .expect("join")
     );
-    store.set_after_retire_rename_hook_for_test(None);
+    store.set_after_retire_file_hook_for_test(None);
     settle(&store).await;
     let settled = store.retirement_accounting();
     assert_eq!((settled.queued_units, settled.queued_bytes), (0, 0));
@@ -1351,7 +1349,7 @@ async fn a_long_admission_wait_is_reported_once_per_holder_with_its_release() ->
     let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
     let entered_tx = std::sync::Mutex::new(Some(entered_tx));
     let release_rx = std::sync::Mutex::new(Some(release_rx));
-    store.set_after_retire_rename_hook_for_test(Some(Arc::new(move || {
+    store.set_after_retire_file_hook_for_test(Some(Arc::new(move || {
         let entered = entered_tx.lock().unwrap().take();
         if let Some(tx) = entered {
             tx.send(()).unwrap();
@@ -1453,7 +1451,7 @@ async fn a_long_admission_wait_is_reported_once_per_holder_with_its_release() ->
             other => Err(format!("warned and released holders differ: {other:?}")),
         }
     });
-    store.set_after_retire_rename_hook_for_test(None);
+    store.set_after_retire_file_hook_for_test(None);
     settle(&store).await;
     let settled = store.retirement_accounting();
     assert_eq!((settled.queued_units, settled.queued_bytes), (0, 0));
@@ -1616,7 +1614,10 @@ async fn a_waiter_admitted_after_selection_is_not_reported_waiting_on_itself() -
     // its file: two admitted operations. A digest without a variant would
     // take only the rename.
     for digest in &digests[N - 3..N - 1] {
-        store.get_executable_source(digest).await.map(nativelink_store::filesystem_store::ExecutableSource::into_path)?;
+        store
+            .get_executable_source(digest)
+            .await
+            .map(nativelink_store::filesystem_store::ExecutableSource::into_path)?;
     }
     let (entered, releases) = hold_retirement_operations(&store, 2);
     let remove = |digest: DigestInfo| {
@@ -1689,7 +1690,10 @@ async fn a_waiter_cancelled_after_selection_is_not_reported() -> Result<(), Erro
     // its file: two admitted operations. A digest without a variant would
     // take only the rename.
     for digest in &digests[N - 4..N - 1] {
-        store.get_executable_source(digest).await.map(nativelink_store::filesystem_store::ExecutableSource::into_path)?;
+        store
+            .get_executable_source(digest)
+            .await
+            .map(nativelink_store::filesystem_store::ExecutableSource::into_path)?;
     }
     let (entered, releases) = hold_retirement_operations(&store, 2);
     let remove = |digest: DigestInfo| {
@@ -1796,7 +1800,7 @@ async fn a_long_admission_wait_is_reported_after_the_watch_runtime_shut_down() -
     let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
     let entered_tx = std::sync::Mutex::new(Some(entered_tx));
     let release_rx = std::sync::Mutex::new(Some(release_rx));
-    store.set_after_retire_rename_hook_for_test(Some(Arc::new(move || {
+    store.set_after_retire_file_hook_for_test(Some(Arc::new(move || {
         let entered = entered_tx.lock().unwrap().take();
         if let Some(tx) = entered {
             tx.send(()).unwrap();
@@ -1855,7 +1859,7 @@ async fn a_long_admission_wait_is_reported_after_the_watch_runtime_shut_down() -
                 .expect("join")
         );
     }
-    store.set_after_retire_rename_hook_for_test(None);
+    store.set_after_retire_file_hook_for_test(None);
     settle(&store).await;
     let settled = store.retirement_accounting();
     assert_eq!((settled.queued_units, settled.queued_bytes), (0, 0));
@@ -1911,7 +1915,7 @@ async fn waiting_retirements_are_reported_after_the_watch_runtime_shuts_down_und
     let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
     let entered_tx = std::sync::Mutex::new(Some(entered_tx));
     let release_rx = std::sync::Mutex::new(Some(release_rx));
-    store.set_after_retire_rename_hook_for_test(Some(Arc::new(move || {
+    store.set_after_retire_file_hook_for_test(Some(Arc::new(move || {
         let entered = entered_tx.lock().unwrap().take();
         if let Some(tx) = entered {
             tx.send(()).unwrap();
@@ -1995,7 +1999,7 @@ async fn waiting_retirements_are_reported_after_the_watch_runtime_shuts_down_und
         );
     }
     assert_eq!(store.waiting_retirements_for_test(), 0);
-    store.set_after_retire_rename_hook_for_test(None);
+    store.set_after_retire_file_hook_for_test(None);
     settle(&store).await;
     let settled = store.retirement_accounting();
     assert_eq!((settled.queued_units, settled.queued_bytes), (0, 0));
@@ -2192,8 +2196,8 @@ fn an_eviction_batch_drains_quickly_while_the_blocking_pool_is_busy() -> Result<
 }
 
 // RETIRE-BATCH-03 (review of PR 2): a panic part-way through a batch's
-// blocking closure (here from the after-rename test hook on the fifth
-// rename) is counted and logged with the entry it hit, whose bytes are
+// blocking closure (here from the after-retirement test hook on the fifth
+// retirement) is counted and logged with the entry it hit, whose bytes are
 // released once; the entries after it, never touched, go back to the queue
 // head with their bytes still owed, and the drain retires them. Before, the
 // remaining guards were dropped unrenamed, every entry of the batch was
@@ -2209,7 +2213,7 @@ async fn a_panic_mid_batch_is_counted_and_the_rest_retire() -> Result<(), Error>
     let store = open_one_lane(&dirs, N * SIZE, N * SIZE / 2).await?;
     let digests = fill(&store, N - 1).await?;
     let renames = Arc::new(AtomicUsize::new(0));
-    store.set_after_retire_rename_hook_for_test(Some(Arc::new({
+    store.set_after_retire_file_hook_for_test(Some(Arc::new({
         let renames = renames.clone();
         move || {
             assert_ne!(
@@ -2222,7 +2226,7 @@ async fn a_panic_mid_batch_is_counted_and_the_rest_retire() -> Result<(), Error>
 
     write(&store, N).await?;
     settle(&store).await;
-    store.set_after_retire_rename_hook_for_test(None);
+    store.set_after_retire_file_hook_for_test(None);
 
     let settled = store.retirement_accounting();
     assert_eq!(
@@ -2234,8 +2238,9 @@ async fn a_panic_mid_batch_is_counted_and_the_rest_retire() -> Result<(), Error>
         (0, 0, 1),
         "{settled:?}"
     );
-    // Every victim left the content directory: the panicked one was renamed
-    // before its hook ran, the rest by the batch or after their requeue.
+    // Every victim left the content directory: nothing but the drain held
+    // them, so each was deleted where it was, the panicked one before its
+    // hook ran, the rest by the batch or after their requeue.
     let held = content_digests(&dirs).await;
     for victim in &digests[..N / 2 - 1] {
         assert!(
@@ -2243,10 +2248,9 @@ async fn a_panic_mid_batch_is_counted_and_the_rest_retire() -> Result<(), Error>
             "{victim} still in content"
         );
     }
-    // Only the panicked entry's file is left in the temp directory (its new
-    // path was never recorded); the startup prune removes it.
+    // And none was renamed, so no temporary file is left either.
     eventually_async("deleted retired files", || async {
-        temp_files(&dirs).await.len() == 1
+        temp_files(&dirs).await.is_empty()
     })
     .await;
     let panicked = digests[PANIC_AT];
@@ -2275,7 +2279,10 @@ async fn a_kept_variant_is_deleted_when_its_digest_is_later_evicted() -> Result<
     let digests = fill(&store, N - 1).await?;
     let digest = digests[0];
     let variant_path = format!("{}.exec/{DIGEST_FOLDER_V2}/{digest}", dirs.content);
-    store.get_executable_source(&digest).await.map(nativelink_store::filesystem_store::ExecutableSource::into_path)?;
+    store
+        .get_executable_source(&digest)
+        .await
+        .map(nativelink_store::filesystem_store::ExecutableSource::into_path)?;
     assert!(std::fs::metadata(&variant_path).is_ok(), "variant created");
 
     // The removal's variant cleanup waits for the admission while the digest
@@ -2605,7 +2612,11 @@ async fn retirement_keeps_the_unindexed_files_within_the_backlog_bound() -> Resu
     let settled = sample_disk(&dirs.content, &store);
     assert_eq!(settled.orphans, 0, "{settled:?}");
     assert_eq!(settled.temporary, 1, "only the held file: {settled:?}");
-    assert_eq!(settled.indexed, store.get_evicting_map().len_for_test(), "{settled:?}");
+    assert_eq!(
+        settled.indexed,
+        store.get_evicting_map().len_for_test(),
+        "{settled:?}"
+    );
 
     // Once its readers let go, the held entry's file goes too.
     drop(open);

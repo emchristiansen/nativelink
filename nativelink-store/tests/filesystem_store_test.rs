@@ -7029,8 +7029,9 @@ async fn publish_renames_within_one_directory() -> Result<(), Error> {
     Ok(())
 }
 
-/// An evicted sharded file is retired to a temporary name in its own shard,
-/// never into the temp directory.
+/// An evicted sharded file that a reader still holds is retired to a
+/// temporary name in its own shard, never into the temp directory. (One that
+/// nothing holds is deleted where it is; see `retirement_drain_test.rs`.)
 #[nativelink_test]
 async fn eviction_retires_within_the_shard() -> Result<(), Error> {
     let content_path = make_temp_path("content_path");
@@ -7047,7 +7048,7 @@ async fn eviction_retires_within_the_shard() -> Result<(), Error> {
     })
     .await?;
     let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
-    store.set_after_retire_rename_hook_for_test(Some(Arc::new({
+    store.set_after_retire_file_hook_for_test(Some(Arc::new({
         let (seen, content_path, temp_path) =
             (seen.clone(), content_path.clone(), temp_path.clone());
         move || {
@@ -7059,6 +7060,7 @@ async fn eviction_retires_within_the_shard() -> Result<(), Error> {
     })));
     let evicted = digest_in_shard(0xd1, VALUE1);
     store.update_oneshot(evicted, VALUE1.into()).await?;
+    let held = store.get_file_entry_for_digest(&evicted).await?;
     store
         .update_oneshot(digest_in_shard(0xd2, VALUE2), VALUE2.into())
         .await?;
@@ -7069,6 +7071,7 @@ async fn eviction_retires_within_the_shard() -> Result<(), Error> {
         vec![(1, 0)],
         "the retired file was in its shard, and nothing went to the temp dir"
     );
+    drop(held);
     Ok(())
 }
 
