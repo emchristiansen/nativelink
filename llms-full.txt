@@ -4564,8 +4564,6 @@ and invokes `siso ninja`:
 autoninja -C out/Default chrome
 ```
 
-The repository's own Chromium example does the same thing from a script:
-<SourceLink file="deploy/chromium-example/build_chromium_tests.sh" symbol="deploy/chromium-example/build_chromium_tests.sh" />.
 Chromium's Siso config also expects a `backend.star` that names the
 platform properties (`OSFamily`, `container-image`) your workers must
 advertise; see [Chromium](/getting-started/connect-your-build/chromium#worker-requirements).
@@ -4648,10 +4646,7 @@ export RBE_tls_ca_cert=/etc/nativelink/tls/ca.crt
 ```
 
 `SISO_REAPI_INSTANCE` must match an `instance_name` your NativeLink
-server exposes. The repository's own Chromium example uses the default
-empty instance name (`SISO_REAPI_INSTANCE=''`) and also sets
-`SISO_REAPI_CAS_ADDRESS` to the same endpoint:
-<SourceLink file="deploy/chromium-example/build_chromium_tests.sh" symbol="deploy/chromium-example/build_chromium_tests.sh" />.
+server exposes.
 
 For local development against a non-TLS NativeLink:
 
@@ -10235,10 +10230,18 @@ that bytes still match their digest. That scan is what makes the cache survive
 restarts, and it is also why boot time grows with the number of cached
 objects.
 
+A clean shutdown writes the filesystem index under `.nativelink-index`.
+Startup still scans the content and removes the clean marker before changing any files.
+A read-only content mount can serve its existing blobs with the marker in place.
+
 The generation gives each upload its own file. Eviction of an older upload
 can finish after a replacement arrives without moving the replacement's file.
 If several generations survive a shutdown, startup keeps the newest generation
 for each key, subject to the eviction policy.
+
+Digest files are retired inside their own shard directory.
+Within a store, retirement renames and deletions share the same admission for that directory.
+Work in separate shards can proceed concurrently, up to the store's fixed retirement limit.
 
 Startup migrates the earlier `d/` and `s/` layout, and the older flat digest
 layout, into the new directories. A file that cannot be moved remains readable
@@ -10414,6 +10417,9 @@ tier over a durable slow tier keeps boot cheap without giving up capacity.
 </Accordion>
 
 <Accordion title="Everything is slower than expected under load" id="everything-is-slower-than-expected-under-load">
+
+Eviction drains ready content directories in up to sixteen parallel jobs per batch, with one job at a time per directory.
+Writes can finish while evicted files are being removed.
 
 Check `max_concurrent_writes`. Unlimited means the store will happily issue
 more concurrent `sync_all()` calls than the device can retire, at which point
@@ -16944,6 +16950,10 @@ it means any publicly-trusted certificate for that hostname is accepted.
 
 ## The sandbox is not a security boundary [#the-sandbox-is-not-a-security-boundary]
 
+Ordinary staged hardlinks share their source inode with the worker cache.
+Inputs that need a custom mode or timestamp get a private copy before the worker applies those attributes.
+<SourceLink file="nativelink-worker/src/running_actions_manager.rs" symbol="materialize_inline_nodes" />
+
 For isolation from state left by an earlier action, development builds offer
 the opt-in [`single_use` lifecycle](/reference/nativelink-config/main#localworkerconfig).
 It requires a launcher that replaces the container and its writable volumes
@@ -19745,6 +19755,9 @@ the merge rule, the ordering rule and the retry rule.
 
 A worker fetches the action's inputs from the CAS, materialises them into a
 directory, runs the command, uploads the outputs, and reports back.
+During input staging, the worker pins each batch's source blobs in the fast filesystem store until the hardlinks exist.
+<SourceLink file="nativelink-worker/src/running_actions_manager.rs" symbol="download_to_directory_with_mounts" />
+
 Linux workers can optionally share cached input directories between actions
 through [read-only mounts](/reference/nativelink-config/main#localworkerconfig),
 avoiding repeated directory creation.
@@ -23976,7 +23989,6 @@ are introspecting structure or graphing a number. See
 
 | Directory | What it is |
 | --- | --- |
-| `deploy/` | Chromium checkout helper (`chromium-example/build_chromium_tests.sh`) |
 | `deployment-examples/` | Reference deployments you copy and adapt: `docker-compose`, `metrics`, `persistent-workers`, `rhel` |
 | `integration_tests/` | Shell-driven end-to-end suites plus BuildStream, Buck2 and Mongo harnesses |
 | `local-remote-execution/` | The Nix-based LRE toolchain generation; see [LRE](/explanations/lre) |
@@ -23984,12 +23996,6 @@ are introspecting structure or graphing a number. See
 | `tools/` | Nix modules, pre-commit hooks, toolchain definitions, CI helpers |
 | `web/` | The docs and marketing sites: pnpm workspace, **not** part of the Bazel build |
 | `assets/` | The logo SVGs |
-
-<Callout type="info" title="`deploy/` and `deployment-examples/` are two different things">
-  They are not alternative spellings of each other. `deploy/` checks out
-  Chromium for a local build. `deployment-examples/` is the copyable
-  manifests.
-</Callout>
 
 ## Conventions you will notice immediately [#conventions-you-will-notice-immediately]
 

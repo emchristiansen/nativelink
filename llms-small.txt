@@ -3507,11 +3507,8 @@ provider).
 
 ## The sandbox is not a security boundary
 
-For isolation from state left by an earlier action, development builds offer
-the opt-in [`single_use` lifecycle](/reference/nativelink-config/main#localworkerconfig).
-It requires a launcher that replaces the container and its writable volumes
-after every action. This prevents reuse of local files, background processes,
-and worker caches.
+Ordinary staged hardlinks share their source inode with the worker cache.
+Inputs that need a custom mode or timestamp get a private copy before the worker applies those attributes.
 
 ## What to do, in order
 
@@ -3987,9 +3984,7 @@ same commit wait on one execution rather than two.
 
 A worker fetches the action's inputs from the CAS, materialises them into a
 directory, runs the command, uploads the outputs, and reports back.
-Linux workers can optionally share cached input directories between actions
-through [read-only mounts](/reference/nativelink-config/main#localworkerconfig),
-avoiding repeated directory creation.
+During input staging, the worker pins each batch's source blobs in the fast filesystem store until the hardlinks exist.
 
 ## One build, twice
 
@@ -5250,10 +5245,6 @@ the shape is worth memorising because it tells you what a change can reach.
 Six of these, and each one has cost somebody an afternoon.
 
 ## Directories that are not crates
-
-They are not alternative spellings of each other. `deploy/` checks out
-  Chromium for a local build. `deployment-examples/` is the copyable
-  manifests.
 
 ## Conventions you will notice immediately
 
