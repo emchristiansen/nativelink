@@ -67,3 +67,8 @@ pub const ATIME_TOUCH_QUEUE_CAPACITY: usize = 64;
 /// Each shard queues separately so waiting for a directory does not consume another shard's capacity.
 /// Aggregate throughput on ZFS still needs measurement.
 pub const FILESYSTEM_RETIREMENT_PARALLELISM: usize = 32;
+
+/// Maximum jobs sharing one store's immediately available directories in an eviction batch.
+/// At 10 ms per unlink, sixteen jobs can cover the observed peak of 842 evictions per second while leaving half the store's admissions available.
+/// Recheck backlog growth, unlink throughput and write latency under peak load before tuning.
+pub const READY_RETIREMENT_JOBS: usize = 16;

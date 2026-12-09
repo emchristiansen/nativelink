@@ -245,6 +245,9 @@ tier over a durable slow tier keeps boot cheap without giving up capacity.
 
 <Accordion title="Everything is slower than expected under load" id="everything-is-slower-than-expected-under-load">
 
+Eviction drains ready content directories in up to sixteen parallel jobs per batch, with one job at a time per directory.
+Writes can finish while evicted files are being removed.
+
 Check `max_concurrent_writes`. Unlimited means the store will happily issue
 more concurrent `sync_all()` calls than the device can retire, at which point
 disk I/O becomes the bottleneck for every request including reads.
