@@ -2431,7 +2431,7 @@ async fn executable_variant_retry_succeeds_after_failed_publish() -> Result<(), 
     assert_eq!(blob_meta.mode() & 0o777, 0o444);
 
     // The worker resolves executable inputs through the batch entry point.
-    let mut first = store.get_executable_sources(&[digest]).await.into_iter().map(|r| r.map(nativelink_store::filesystem_store::ExecutableSource::into_path)).collect::<Vec<_>>();
+    let mut first = store.get_executable_sources(&[digest]).await.into_iter().map(|r| r.map(ExecutableSource::into_path)).collect::<Vec<_>>();
     let first_err = first.pop().unwrap().expect_err("injected rename failure");
     assert!(
         format!("{first_err:?}").contains("executable-variant rename failed"),
@@ -2443,7 +2443,7 @@ async fn executable_variant_retry_succeeds_after_failed_publish() -> Result<(), 
         .get_executable_sources(&[digest])
         .await
         .into_iter()
-        .map(|r| r.map(nativelink_store::filesystem_store::ExecutableSource::into_path))
+        .map(|r| r.map(ExecutableSource::into_path))
         .collect::<Vec<_>>()
         .pop()
         .unwrap()
@@ -2468,7 +2468,7 @@ async fn executable_variant_retry_succeeds_after_failed_publish() -> Result<(), 
     assert_eq!(ran.stdout, b"executable-variant-ran\n");
 
     // Warm reuse: the same inode, with no further materialization.
-    let warm = store.get_executable_source(&digest).await.map(nativelink_store::filesystem_store::ExecutableSource::into_path)?;
+    let warm = store.get_executable_source(&digest).await.map(ExecutableSource::into_path)?;
     assert_eq!(warm, retry);
     assert_eq!(fs::metadata(&warm).await?.ino(), variant_meta.ino());
     assert_eq!(GATE.entered(), 2);
@@ -2512,7 +2512,7 @@ async fn cancelled_executable_variant_caller_keeps_single_writer() -> Result<(),
     // there. Awaiting the aborted task proves its future has been dropped.
     let first = background_spawn!("cancelled_variant_first", {
         let store = store.clone();
-        async move { store.get_executable_source(&digest).await.map(nativelink_store::filesystem_store::ExecutableSource::into_path) }
+        async move { store.get_executable_source(&digest).await.map(ExecutableSource::into_path) }
     });
     GATE.wait_entered(1).await?;
     first.abort();
@@ -2525,7 +2525,7 @@ async fn cancelled_executable_variant_caller_keeps_single_writer() -> Result<(),
     // for it instead of starting a second writer.
     let mut second = background_spawn!("cancelled_variant_second", {
         let store = store.clone();
-        async move { store.get_executable_source(&digest).await.map(nativelink_store::filesystem_store::ExecutableSource::into_path) }
+        async move { store.get_executable_source(&digest).await.map(ExecutableSource::into_path) }
     });
     if let Ok(early) = tokio::time::timeout(Duration::from_secs(2), &mut second).await {
         panic!("second caller finished while the first writer was unfinished: {early:?}");
@@ -2581,7 +2581,7 @@ async fn executable_variant_waiters_and_newcomers_share_one_writer() -> Result<(
     let spawn_lookup = || {
         let store = store.clone();
         background_spawn!("variant_lookup", async move {
-            store.get_executable_source(&digest).await.map(nativelink_store::filesystem_store::ExecutableSource::into_path)
+            store.get_executable_source(&digest).await.map(ExecutableSource::into_path)
         })
     };
 
@@ -2770,11 +2770,11 @@ async fn publishing_an_executable_variant_evicts_for_its_allocated_bytes() -> Re
     store.update_oneshot(older, VALUE1.into()).await?;
     store.update_oneshot(tool, VALUE2.into()).await?;
     store.lease_digest(&tool);
-    let executable = store.get_executable_source(&tool).await.map(nativelink_store::filesystem_store::ExecutableSource::into_path)?;
+    let executable = store.get_executable_source(&tool).await.map(ExecutableSource::into_path)?;
     assert_eq!(store.has(older).await?, None);
     assert_eq!(store.has(tool).await?, Some(VALUE2.len() as u64));
     assert_eq!(
-        store.get_executable_source(&tool).await.map(nativelink_store::filesystem_store::ExecutableSource::into_path)?,
+        store.get_executable_source(&tool).await.map(ExecutableSource::into_path)?,
         executable
     );
     store.release_digests(&[tool]).await;
@@ -2949,7 +2949,7 @@ async fn check_delayed_old_removal_keeps_new_generations_variant(
     let digest = DigestInfo::try_new(HASH1, VALUE1.len())?;
     store.update_oneshot(digest, VALUE1.into()).await?;
     if old_generation_had_variant {
-        store.get_executable_source(&digest).await.map(nativelink_store::filesystem_store::ExecutableSource::into_path)?;
+        store.get_executable_source(&digest).await.map(ExecutableSource::into_path)?;
     }
     let (admission, removal) = start_delayed_removal(&store, digest).await?;
 
@@ -2957,7 +2957,7 @@ async fn check_delayed_old_removal_keeps_new_generations_variant(
     store.update_oneshot(digest, VALUE1.into()).await?;
     let resolve = background_spawn!("resolve_new_generations_variant", {
         let store = store.clone();
-        async move { store.get_executable_source(&digest).await.map(nativelink_store::filesystem_store::ExecutableSource::into_path) }
+        async move { store.get_executable_source(&digest).await.map(ExecutableSource::into_path) }
     });
     // Admit the old cleanup only once the worker has resolved its variant, or
     // is queued for the variant lease behind someone holding it (the old
@@ -3011,7 +3011,7 @@ async fn delayed_removal_deletes_variant_of_digest_not_resident() -> Result<(), 
     .await?;
     let digest = DigestInfo::try_new(HASH1, VALUE1.len())?;
     store.update_oneshot(digest, VALUE1.into()).await?;
-    let variant = store.get_executable_source(&digest).await.map(nativelink_store::filesystem_store::ExecutableSource::into_path)?;
+    let variant = store.get_executable_source(&digest).await.map(ExecutableSource::into_path)?;
     let (admission, removal) = start_delayed_removal(&store, digest).await?;
     drop(admission);
     assert!(join_bounded(removal).await);
@@ -3038,7 +3038,7 @@ async fn cancelled_delayed_removal_leaves_variant_lease_free() -> Result<(), Err
     .await?;
     let digest = DigestInfo::try_new(HASH1, VALUE1.len())?;
     store.update_oneshot(digest, VALUE1.into()).await?;
-    let variant = store.get_executable_source(&digest).await.map(nativelink_store::filesystem_store::ExecutableSource::into_path)?;
+    let variant = store.get_executable_source(&digest).await.map(ExecutableSource::into_path)?;
     let (admission, removal) = start_delayed_removal(&store, digest).await?;
     removal.abort();
     let cancelled = tokio::time::timeout(TASK_JOIN_LIMIT, removal)
@@ -3050,7 +3050,7 @@ async fn cancelled_delayed_removal_leaves_variant_lease_free() -> Result<(), Err
     store.update_oneshot(digest, VALUE1.into()).await?;
     let resolved = tokio::time::timeout(
         Duration::from_secs(2),
-        async { store.get_executable_source(&digest).await.map(nativelink_store::filesystem_store::ExecutableSource::into_path) },
+        async { store.get_executable_source(&digest).await.map(ExecutableSource::into_path) },
     )
     .await
     .expect("the cancelled cleanup must not leave the variant lease held")?;
@@ -3117,11 +3117,11 @@ async fn lookup_executable(
             .get_executable_sources(&[digest])
             .await
             .into_iter()
-            .map(|r| r.map(nativelink_store::filesystem_store::ExecutableSource::into_path))
+            .map(|r| r.map(ExecutableSource::into_path))
             .collect::<Vec<_>>()
             .pop()
             .expect("one result per digest"),
-        ExecutableLookup::Single => store.get_executable_source(&digest).await.map(nativelink_store::filesystem_store::ExecutableSource::into_path),
+        ExecutableLookup::Single => store.get_executable_source(&digest).await.map(ExecutableSource::into_path),
     }
 }
 
@@ -3144,7 +3144,7 @@ async fn resolve_executable_like_worker(
     let source = store
         .get_executable_source(&digest)
         .await
-        .map(nativelink_store::filesystem_store::ExecutableSource::into_path)
+        .map(ExecutableSource::into_path)
         .err_tip(|| "Resolving executable variant after populating")?;
     Ok((source, false))
 }
@@ -3215,7 +3215,7 @@ async fn check_old_cleanup_before_variant_lease(
 
     store.update_oneshot(earlier, EARLIER.into()).await?;
     store.update_oneshot(digest, EXECUTABLE.into()).await?;
-    let variant = store.get_executable_source(&digest).await.map(nativelink_store::filesystem_store::ExecutableSource::into_path)?;
+    let variant = store.get_executable_source(&digest).await.map(ExecutableSource::into_path)?;
     assert!(Path::new(&variant).exists());
 
     assert!(
@@ -3333,12 +3333,12 @@ async fn lookup_of_reserved_absent_digest_waits_for_cleanup_holding_variant_leas
     .await?;
     let digest = DigestInfo::try_new(HASH1, VALUE1.len())?;
     store.update_oneshot(digest, VALUE1.into()).await?;
-    let variant = store.get_executable_source(&digest).await.map(nativelink_store::filesystem_store::ExecutableSource::into_path)?;
+    let variant = store.get_executable_source(&digest).await.map(ExecutableSource::into_path)?;
     let (admission, removal) = start_delayed_removal(&store, digest).await?;
     assert_eq!(store.executable_variant_lease_claims_for_test(&digest), 1);
 
     store.lease_digest(&digest);
-    let first = store.get_executable_sources(&[digest]).await.into_iter().map(|r| r.map(nativelink_store::filesystem_store::ExecutableSource::into_path)).collect::<Vec<_>>();
+    let first = store.get_executable_sources(&[digest]).await.into_iter().map(|r| r.map(ExecutableSource::into_path)).collect::<Vec<_>>();
     assert!(
         first[0].is_err(),
         "a digest whose variant lease is held is not a warm hit: {first:?}"
@@ -3346,7 +3346,7 @@ async fn lookup_of_reserved_absent_digest_waits_for_cleanup_holding_variant_leas
     store.update_oneshot(digest, VALUE1.into()).await?;
     let resolve = background_spawn!("resolve_after_populate", {
         let store = store.clone();
-        async move { store.get_executable_source(&digest).await.map(nativelink_store::filesystem_store::ExecutableSource::into_path) }
+        async move { store.get_executable_source(&digest).await.map(ExecutableSource::into_path) }
     });
     drop(admission);
     assert!(join_bounded(removal).await);
@@ -5657,7 +5657,7 @@ fn check_overlapping_retirements(
                 let StoreKey::Digest(digest) = key else {
                     unreachable!("keys are digests");
                 };
-                variants.push(store.get_executable_source(digest).await.map(nativelink_store::filesystem_store::ExecutableSource::into_path)?);
+                variants.push(store.get_executable_source(digest).await.map(ExecutableSource::into_path)?);
             }
         }
         let evicting_map = store.get_evicting_map();
