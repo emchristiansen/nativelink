@@ -123,12 +123,8 @@ pub enum WorkerIdChosenBy {
 pub struct PendingActionInfoData {
     #[metric]
     pub action_info: ActionInfoWithProps,
-    /// When the worker was told to kill this operation, recorded as the
-    /// worker's last-seen timestamp at send time; keepalives keep that
-    /// within the worker timeout of now, so a deadline computed from it
-    /// fires at most one worker timeout late, never early. `None` until a
-    /// kill is sent. The operation's later report then only settles the
-    /// worker's own bookkeeping.
+    /// The last worker timestamp observed when the scheduler sent the kill.
+    /// Running-operation reports use this as the reference for their grace period.
     #[metric(help = "When the worker was asked to kill this operation.")]
     pub kill_requested_at: Option<WorkerTimestamp>,
     /// The worker's last-seen timestamp when the dispatch was sent.
@@ -410,6 +406,7 @@ impl Worker {
                 // Set before the send so a racing update_action cannot slip
                 // through in between.
                 pending_action_info.kill_requested_at = Some(last_seen);
+                pending_action_info.missed_reports = 0;
                 self.metrics.kill_operation.inc();
                 send_msg_to_worker(
                     &self.tx,
@@ -487,18 +484,28 @@ impl Worker {
 
     /// Takes a keepalive's report of what the worker is running and returns
     /// the acknowledged operations it has left out of
-    /// [`LOST_AFTER_MISSED_REPORTS`] reports in a row. An operation the
-    /// worker was told to kill is on its way off and not counted; one it has
-    /// not acknowledged may still be in transit, which the acknowledgement
-    /// sweep covers.
-    pub fn unreported_operations(&mut self, reported: &HashSet<OperationId>) -> Vec<OperationId> {
+    /// [`LOST_AFTER_MISSED_REPORTS`] reports in a row.
+    /// A pending kill stays reserved until its result arrives or consecutive reports
+    /// omit it after the grace period.
+    pub fn unreported_operations(
+        &mut self,
+        reported: &HashSet<OperationId>,
+        kill_timeout_s: u64,
+    ) -> Vec<OperationId> {
         let mut lost = Vec::new();
         for (operation_id, pending) in &mut self.running_action_infos {
             if reported.contains(operation_id) {
                 pending.missed_reports = 0;
                 continue;
             }
-            if !pending.accepted || pending.kill_requested_at.is_some() {
+            if !pending.accepted {
+                continue;
+            }
+            if pending
+                .kill_requested_at
+                .is_some_and(|at| self.last_update_timestamp.saturating_sub(at) <= kill_timeout_s)
+            {
+                pending.missed_reports = 0;
                 continue;
             }
             pending.missed_reports += 1;

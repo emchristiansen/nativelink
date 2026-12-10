@@ -15,6 +15,7 @@ rust_library(
         "src/awaited_action_db/awaited_action.rs",
         "src/awaited_action_db/mod.rs",
         "src/cache_lookup_scheduler.rs",
+        "src/constants.rs",
         "src/default_scheduler_factory.rs",
         "src/grpc_scheduler.rs",
         "src/historical_resource_scheduler.rs",

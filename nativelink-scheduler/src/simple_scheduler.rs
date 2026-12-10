@@ -109,10 +109,6 @@ const fn unsatisfiable_fail_cap(last_backlog: usize) -> usize {
     }
 }
 
-/// Default timeout for a sent kill to be acknowledged in seconds.
-/// If this changes, remember to change the documentation in the config.
-const DEFAULT_UNACKNOWLEDGED_KILL_TIMEOUT_S: u64 = 60;
-
 /// Mark operations as completed with error if no client has updated them
 /// within this duration.
 /// If this changes, remember to change the documentation in the config.
@@ -1486,7 +1482,7 @@ impl SimpleScheduler {
 
         let mut unacknowledged_kill_timeout_s = spec.unacknowledged_kill_timeout_s;
         if unacknowledged_kill_timeout_s == 0 {
-            unacknowledged_kill_timeout_s = DEFAULT_UNACKNOWLEDGED_KILL_TIMEOUT_S;
+            unacknowledged_kill_timeout_s = crate::constants::DEFAULT_UNACKNOWLEDGED_KILL_TIMEOUT_S;
         }
 
         let worker_change_notify = Arc::new(Notify::new());

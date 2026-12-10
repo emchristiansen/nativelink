@@ -208,12 +208,9 @@ pub struct SimpleSpec {
     )]
     pub executing_sweep_interval_s: i64,
 
-    /// Evict a worker that has not reported back on an operation it was
-    /// told to kill within this many seconds. A healthy worker
-    /// acknowledges a kill in moments; one that cannot is wedged, and its
-    /// keepalives would otherwise keep `worker_timeout_s` from ever firing
-    /// while the dead operation holds its slot. Eviction requeues the
-    /// worker's other operations.
+    /// Grace period before running-operation reports may retire a cancelled operation
+    /// whose final result did not reach the scheduler.
+    /// A delayed result alone does not disconnect the worker or release its reservation.
     /// Default: 60 seconds
     #[serde(default, deserialize_with = "convert_duration_with_shellexpand")]
     pub unacknowledged_kill_timeout_s: u64,

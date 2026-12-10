@@ -3157,18 +3157,27 @@ impl ApiWorkerSchedulerImpl {
         &mut self,
         worker_id: &WorkerId,
         reported: &HashSet<OperationId>,
+        kill_timeout_s: u64,
     ) {
         let Some(worker) = self.workers.0.peek_mut(worker_id) else {
             return;
         };
-        let lost = worker.unreported_operations(reported);
+        let lost = worker.unreported_operations(reported, kill_timeout_s);
         for operation_id in lost {
-            warn!(
-                ?worker_id,
-                %operation_id,
-                "Worker no longer reports an operation it acknowledged and sent no result for; requeuing"
-            );
-            record_dispatch_requeue("unreported");
+            if self
+                .workers
+                .peek(worker_id)
+                .is_some_and(|worker| worker.is_kill_requested(&operation_id))
+            {
+                debug!(?worker_id, %operation_id, "Worker stopped reporting the cancelled operation");
+            } else {
+                warn!(
+                    ?worker_id,
+                    %operation_id,
+                    "Worker no longer reports an operation it acknowledged and sent no result for; requeuing"
+                );
+                record_dispatch_requeue("unreported");
+            }
             if let Err(err) = self
                 .update_action(
                     worker_id,
@@ -3180,7 +3189,7 @@ impl ApiWorkerSchedulerImpl {
                 )
                 .await
             {
-                warn!(?worker_id, %operation_id, ?err, "Could not requeue an operation the worker dropped");
+                warn!(?worker_id, %operation_id, ?err, "Could not reconcile an operation the worker dropped");
             }
         }
     }
@@ -3361,7 +3370,7 @@ pub struct ApiWorkerScheduler {
     )]
     worker_timeout_s: u64,
     #[metric(
-        help = "How long a sent kill may go unacknowledged before the worker is evicted, in seconds."
+        help = "Minimum age of a kill request before missing operation reports can release its reservation, in seconds."
     )]
     unacknowledged_kill_timeout_s: u64,
     #[metric(
@@ -4249,7 +4258,7 @@ impl WorkerScheduler for ApiWorkerScheduler {
         let reported: HashSet<OperationId> = operation_ids.into_iter().collect();
         let mut inner = self.inner.lock().await;
         inner
-            .running_operations_reported(worker_id, &reported)
+            .running_operations_reported(worker_id, &reported, self.unacknowledged_kill_timeout_s)
             .await;
         Ok(())
     }
@@ -4386,44 +4395,18 @@ impl WorkerScheduler for ApiWorkerScheduler {
             .renew_leases(&self.scheduler_id, timeout, now)
             .await;
 
-        let workers_to_check: Vec<(WorkerId, bool, bool)> = {
+        let workers_to_check: Vec<WorkerId> = {
             let inner = self.inner.lock().await;
             inner
                 .workers
                 .iter()
-                .map(|(worker_id, worker)| {
-                    let local_alive = worker.last_update_timestamp > timeout_threshold;
-                    let kill_overdue = worker.running_action_infos.values().any(|info| {
-                        info.kill_requested_at.is_some_and(|at| {
-                            now_timestamp.saturating_sub(at) > self.unacknowledged_kill_timeout_s
-                        })
-                    });
-                    (worker_id.clone(), local_alive, kill_overdue)
-                })
+                .filter(|(_, worker)| worker.last_update_timestamp <= timeout_threshold)
+                .map(|(worker_id, _)| worker_id.clone())
                 .collect()
         };
 
         let mut worker_ids_to_remove = Vec::new();
-        for (worker_id, local_alive, kill_overdue) in workers_to_check {
-            // A healthy worker acknowledges a kill in moments; one that
-            // cannot is wedged, and its keepalives keep the liveness checks
-            // below from ever firing while the dead operation holds its
-            // slot (the nativelink#2672 symptom). Evicting requeues its
-            // other operations.
-            if kill_overdue {
-                warn!(
-                    ?worker_id,
-                    unacknowledged_kill_timeout_s = self.unacknowledged_kill_timeout_s,
-                    "Worker did not acknowledge a kill in time, removing from pool"
-                );
-                worker_ids_to_remove.push((worker_id, true));
-                continue;
-            }
-
-            if local_alive {
-                continue;
-            }
-
+        for worker_id in workers_to_check {
             let registry_alive = self
                 .worker_registry
                 .is_worker_alive(&worker_id, timeout, now)
@@ -4432,12 +4415,11 @@ impl WorkerScheduler for ApiWorkerScheduler {
             if !registry_alive {
                 trace!(
                     ?worker_id,
-                    local_alive,
                     registry_alive,
                     timeout_threshold,
                     "Worker timed out - neither local nor registry shows alive"
                 );
-                worker_ids_to_remove.push((worker_id, false));
+                worker_ids_to_remove.push(worker_id);
             }
         }
 
@@ -4448,28 +4430,15 @@ impl WorkerScheduler for ApiWorkerScheduler {
         let mut inner = self.inner.lock().await;
         let mut result = Ok(());
 
-        for (worker_id, kill_overdue) in &worker_ids_to_remove {
-            let err = if *kill_overdue {
-                make_err!(
-                    Code::Internal,
-                    "Worker {worker_id} did not acknowledge a kill within {}s, removing from pool",
-                    self.unacknowledged_kill_timeout_s
-                )
-            } else {
-                warn!(?worker_id, "Worker timed out, removing from pool");
-                make_err!(
-                    Code::Internal,
-                    "Worker {worker_id} timed out, removing from pool"
-                )
-            };
-            let reason = if *kill_overdue {
-                WorkerDisconnectReason::KillUnacknowledged
-            } else {
-                WorkerDisconnectReason::Timeout
-            };
+        for worker_id in &worker_ids_to_remove {
+            warn!(?worker_id, "Worker timed out, removing from pool");
+            let err = make_err!(
+                Code::Internal,
+                "Worker {worker_id} timed out, removing from pool"
+            );
             result = result.merge(
                 inner
-                    .immediate_evict_worker(worker_id, err, false, reason)
+                    .immediate_evict_worker(worker_id, err, false, WorkerDisconnectReason::Timeout)
                     .await,
             );
         }
@@ -4528,13 +4497,7 @@ impl WorkerScheduler for ApiWorkerScheduler {
                     worker
                         .running_action_infos
                         .iter()
-                        // An operation already told to die is never swept
-                        // again; the kill itself is not re-sent. A worker
-                        // that received the kill but never reports back is
-                        // evicted by remove_timedout_workers once the kill
-                        // has gone unacknowledged longer than
-                        // `unacknowledged_kill_timeout_s`; a dead worker by
-                        // the ordinary keepalive timeout.
+                        // A pending kill is reconciled by the result or running-operation reports.
                         .filter(|(_, pending_action_info)| {
                             pending_action_info.kill_requested_at.is_none()
                         })
