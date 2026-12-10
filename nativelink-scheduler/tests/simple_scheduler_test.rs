@@ -4349,6 +4349,7 @@ async fn failed_final_update_does_not_leak_worker_capacity() -> Result<(), Error
 /// still holds it. Returns the scheduler, the worker's channel and the
 /// operation id the worker was given.
 async fn setup_worker_holding_a_finished_operation(
+    cpu_count: u64,
     origin_event_tx: Option<mpsc::Sender<OriginEvent>>,
 ) -> Result<
     (
@@ -4388,7 +4389,7 @@ async fn setup_worker_holding_a_finished_operation(
         worker_id.clone(),
         PlatformProperties::new(HashMap::from([(
             "cpu_count".to_string(),
-            PlatformPropertyValue::Minimum(1),
+            PlatformPropertyValue::Minimum(cpu_count),
         )])),
     )
     .await?;
@@ -4436,7 +4437,7 @@ async fn setup_worker_holding_a_finished_operation(
 async fn revoked_operation_is_killed_once_and_its_report_frees_the_slot() -> Result<(), Error> {
     let worker_id = WorkerId("worker_id".to_string());
     let (scheduler, mut rx_from_worker, operation_id, action1_listener) =
-        setup_worker_holding_a_finished_operation(None).await?;
+        setup_worker_holding_a_finished_operation(1, None).await?;
     assert!(logs_contain(
         "Operation timed out having no more clients listening"
     ));
@@ -4512,7 +4513,7 @@ async fn revoked_operation_is_killed_once_and_its_report_frees_the_slot() -> Res
 #[nativelink_test]
 async fn unreachable_worker_is_evicted_when_kill_cannot_be_sent() -> Result<(), Error> {
     let (scheduler, rx_from_worker, _operation_id, _action1_listener) =
-        setup_worker_holding_a_finished_operation(None).await?;
+        setup_worker_holding_a_finished_operation(1, None).await?;
 
     // The worker's connection is gone, so the kill cannot be delivered.
     drop(rx_from_worker);
@@ -4526,24 +4527,19 @@ async fn unreachable_worker_is_evicted_when_kill_cannot_be_sent() -> Result<(), 
     Ok(())
 }
 
-// An operation the worker was told to kill was already given up on: evicting
-// the worker for not acknowledging the kill reports no lost attempt.
+// A worker disconnect after a requested kill reports no lost attempt for that action.
 #[nativelink_test]
 async fn evicting_a_worker_reports_no_attempt_for_an_operation_it_was_told_to_kill()
 -> Result<(), Error> {
-    let worker_id = WorkerId("worker_id".to_string());
     let (origin_event_tx, mut origin_event_rx) = mpsc::channel(16);
     let (scheduler, mut rx_from_worker, _operation_id, _action1_listener) =
-        setup_worker_holding_a_finished_operation(Some(origin_event_tx)).await?;
+        setup_worker_holding_a_finished_operation(1, Some(origin_event_tx)).await?;
     scheduler.kill_revoked_operations().await?;
     match rx_from_worker.try_recv().unwrap().update {
         Some(update_for_worker::Update::KillOperationRequest(_)) => {}
         v => panic!("Expected KillOperationRequest, got : {v:?}"),
     }
-    scheduler
-        .worker_keep_alive_received(&worker_id, NOW_TIME + 61, None)
-        .await?;
-    drop(scheduler.remove_timedout_workers(NOW_TIME + 61).await);
+    drop(scheduler.remove_timedout_workers(NOW_TIME + 1_000).await);
     assert!(logs_contain("Evicting worker from pool"));
     while let Ok(event) = origin_event_rx.try_recv() {
         if let Some(event::Event::Response(response)) = event.event.and_then(|e| e.event) {
@@ -4566,7 +4562,7 @@ async fn evicting_a_worker_reports_no_attempt_for_an_operation_that_ended_elsewh
 -> Result<(), Error> {
     let (origin_event_tx, mut origin_event_rx) = mpsc::channel(16);
     let (scheduler, _rx_from_worker, _operation_id, _action1_listener) =
-        setup_worker_holding_a_finished_operation(Some(origin_event_tx)).await?;
+        setup_worker_holding_a_finished_operation(1, Some(origin_event_tx)).await?;
     drop(scheduler.remove_timedout_workers(NOW_TIME + 1_000).await);
     assert!(logs_contain("Evicting worker from pool"));
     while let Ok(event) = origin_event_rx.try_recv() {
@@ -4584,37 +4580,58 @@ async fn evicting_a_worker_reports_no_attempt_for_an_operation_that_ended_elsewh
 }
 
 #[nativelink_test]
-async fn live_worker_that_never_acknowledges_a_kill_is_evicted() -> Result<(), Error> {
+async fn a_delayed_kill_result_keeps_the_worker_and_its_other_capacity() -> Result<(), Error> {
     let worker_id = WorkerId("worker_id".to_string());
-    let (scheduler, mut rx_from_worker, _operation_id, _action1_listener) =
-        setup_worker_holding_a_finished_operation(None).await?;
-
-    // The kill is delivered, but the worker is wedged (nativelink#2672): it
-    // keeps its keepalives up and never reports the operation.
-    scheduler.kill_revoked_operations().await?;
-    match rx_from_worker.try_recv().unwrap().update {
-        Some(update_for_worker::Update::KillOperationRequest(_)) => {}
-        v => panic!("Expected KillOperationRequest, got : {v:?}"),
-    }
-
-    // Inside the acknowledgement window the fresh keepalives shield it from
-    // the ordinary worker timeout and nothing is evicted.
+    let (scheduler, mut rx, operation_id, _first) =
+        setup_worker_holding_a_finished_operation(2, None).await?;
     scheduler
-        .worker_keep_alive_received(&worker_id, NOW_TIME + 30, None)
+        .worker_dispatch_accepted(&worker_id, &operation_id)
         .await?;
-    scheduler.remove_timedout_workers(NOW_TIME + 30).await?;
-    assert!(!logs_contain("Evicting worker from pool"));
-
-    // Past the window the worker is evicted despite looking alive; its
-    // keepalives are exactly what would otherwise let the dead operation
-    // hold the slot forever.
+    scheduler.kill_revoked_operations().await?;
+    assert!(matches!(
+        rx.try_recv().expect("kill delivered").update,
+        Some(update_for_worker::Update::KillOperationRequest(_))
+    ));
     scheduler
         .worker_keep_alive_received(&worker_id, NOW_TIME + 61, None)
         .await?;
-    drop(scheduler.remove_timedout_workers(NOW_TIME + 61).await);
-    assert!(logs_contain("did not acknowledge a kill in time"));
-    assert!(logs_contain("Evicting worker from pool"));
+    scheduler.remove_timedout_workers(NOW_TIME + 61).await?;
 
+    // The first operation is still stopping and holds one of the two CPUs.
+    scheduler
+        .worker_running_operations_reported(&worker_id, vec![operation_id.clone()])
+        .await?;
+    let _second = setup_action(
+        &scheduler,
+        DigestInfo::new([2u8; 32], 512),
+        HashMap::from([("cpu_count".to_string(), "1".to_string())]),
+        make_system_time(2),
+    )
+    .await?;
+    scheduler.do_try_match_for_test().await?;
+    let (second_id, _) = start_execute_digest(rx.try_recv().expect("second action dispatched"));
+    let _third = setup_action(
+        &scheduler,
+        DigestInfo::new([3u8; 32], 512),
+        HashMap::from([("cpu_count".to_string(), "1".to_string())]),
+        make_system_time(3),
+    )
+    .await?;
+    assert_eq!(rx.try_recv(), Err(mpsc::error::TryRecvError::Empty));
+
+    // A single missing inventory entry cannot free the first CPU.
+    let reported = vec![OperationId::from(second_id)];
+    scheduler
+        .worker_running_operations_reported(&worker_id, reported.clone())
+        .await?;
+    scheduler.do_try_match_for_test().await?;
+    assert_eq!(rx.try_recv(), Err(mpsc::error::TryRecvError::Empty));
+    scheduler
+        .worker_running_operations_reported(&worker_id, reported)
+        .await?;
+    scheduler.do_try_match_for_test().await?;
+    let (_, digest) = start_execute_digest(rx.try_recv().expect("third action dispatched"));
+    assert_eq!(digest, DigestInfo::new([3u8; 32], 512));
     Ok(())
 }
 
