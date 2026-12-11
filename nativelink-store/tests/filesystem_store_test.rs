@@ -1370,6 +1370,9 @@ struct ScriptedProbe {
     groups: Mutex<Option<TransactionGroups>>,
     /// Readings taken of each length, in order.
     readings: Mutex<HashMap<u64, u32>>,
+    /// How long a re-reading (any reading after the first) of a length
+    /// takes, as a slow stat in a long pass does.
+    reread_delays: Mutex<HashMap<u64, Duration>>,
 }
 
 impl ScriptedProbe {
@@ -1379,7 +1382,12 @@ impl ScriptedProbe {
             answers: Mutex::new(HashMap::new()),
             groups: Mutex::new(None),
             readings: Mutex::new(HashMap::new()),
+            reread_delays: Mutex::new(HashMap::new()),
         })
+    }
+
+    fn delay_rereadings(&self, length: u64, delay: Duration) {
+        self.reread_delays.lock().insert(length, delay);
     }
 
     /// Counts each file at its length, as a filesystem that allocates at
@@ -1411,7 +1419,16 @@ impl DiskProbe for ScriptedProbe {
 
     fn allocated_bytes(&self, _path: &Path, metadata: &std::fs::Metadata) -> u64 {
         let length = metadata.len();
-        *self.readings.lock().entry(length).or_insert(0) += 1;
+        let reading = {
+            let mut readings = self.readings.lock();
+            let count = readings.entry(length).or_insert(0);
+            *count += 1;
+            *count
+        };
+        let delay = self.reread_delays.lock().get(&length).copied();
+        if let Some(delay) = delay.filter(|_| reading > 1) {
+            std::thread::sleep(delay);
+        }
         let mut answers = self.answers.lock();
         match answers.get_mut(&length) {
             Some(script) if script.len() > 1 => script.pop_front().unwrap(),
@@ -1500,6 +1517,10 @@ async fn has_reports_content_length_while_eviction_counts_disk_bytes() -> Result
     Ok(())
 }
 
+/// A pass time that leaves a re-reading due: an interval after a pass, and a
+/// second more for the time each re-reading takes into its pass.
+const REREAD_AFTER: Duration = SETTLE_REREAD_INTERVAL.saturating_add(Duration::from_secs(1));
+
 /// The transaction groups of the scripted pool: `open` open, the one before
 /// it synced.
 const fn groups(open: u64) -> Option<TransactionGroups> {
@@ -1554,7 +1575,7 @@ async fn settle_pass_corrects_each_file_once_its_group_syncs() -> Result<(), Err
     store.settle_pass_for_test(now).await?;
     assert_eq!(probe.readings_of(40_000), 2);
     store
-        .settle_pass_for_test(now + SETTLE_REREAD_INTERVAL)
+        .settle_pass_for_test(now + REREAD_AFTER)
         .await?;
     assert_eq!(probe.readings_of(40_000), 3);
     assert_eq!(store.settle_accounting().rereading_files, 0);
@@ -1621,25 +1642,25 @@ async fn settle_pass_falls_back_to_time_and_follows_a_slow_sync() -> Result<(), 
     // The sync lands: the next re-reading corrects it, and the one after
     // agrees and ends its settling.
     store
-        .settle_pass_for_test(due + SETTLE_REREAD_INTERVAL)
+        .settle_pass_for_test(due + REREAD_AFTER)
         .await?;
     assert_eq!(probe.readings_of(SLOW), 3);
     assert_eq!(entry.len(), SETTLED);
     store
-        .settle_pass_for_test(due + 2 * SETTLE_REREAD_INTERVAL)
+        .settle_pass_for_test(due + 2 * REREAD_AFTER)
         .await?;
     assert_eq!(probe.readings_of(SLOW), 4);
     assert_eq!(entry.len(), SETTLED);
 
     // The restless file has been re-read three times; the fourth is its last.
     store
-        .settle_pass_for_test(due + 3 * SETTLE_REREAD_INTERVAL)
+        .settle_pass_for_test(due + 3 * REREAD_AFTER)
         .await?;
     assert_eq!(probe.readings_of(RESTLESS), 1 + SETTLE_MAX_READS);
     assert_eq!(store.settle_accounting().rereading_files, 0);
     assert_eq!(store.settle_accounting().ended_at_max_reads, 1);
     store
-        .settle_pass_for_test(due + 10 * SETTLE_REREAD_INTERVAL)
+        .settle_pass_for_test(due + 10 * REREAD_AFTER)
         .await?;
     assert_eq!(probe.readings_of(SLOW), 4, "a settled file is not re-read");
     assert_eq!(
@@ -1652,6 +1673,66 @@ async fn settle_pass_falls_back_to_time_and_follows_a_slow_sync() -> Result<(), 
         SETTLED + 3 * MIN_FILE_DISK_BYTES,
         "the last re-reading stands"
     );
+    Ok(())
+}
+
+/// A long pass: a file re-read late in a pass is due again an interval
+/// after its own stat, not after the pass began, so a pass that runs long
+/// never brings a re-reading due again seconds after the one before.
+#[nativelink_test]
+async fn a_rereading_late_in_a_long_pass_is_due_an_interval_after_its_stat() -> Result<(), Error> {
+    const SLOW: u64 = 20_000;
+    const LATE: u64 = 21_000;
+    const STAT_TIME: Duration = Duration::from_secs(2);
+    let probe = ScriptedProbe::new(AllocationTiming::AtGroupSync);
+    probe.set_groups(groups(70));
+    // Never settled, so each file keeps being re-read.
+    probe.script(SLOW, &[1024]);
+    probe.script(LATE, &[1024]);
+    // The first file's re-readings take a while, so the second is re-read
+    // that much later in the same pass.
+    probe.delay_rereadings(SLOW, STAT_TIME);
+    let store = FilesystemStore::<FileEntryImpl>::new_with_disk_probe_for_test(
+        &store_spec(None),
+        probe.clone(),
+    )
+    .await?;
+    store
+        .update_oneshot(
+            DigestInfo::try_new(HASH1, usize::try_from(SLOW).unwrap())?,
+            "s".repeat(usize::try_from(SLOW).unwrap()).into(),
+        )
+        .await?;
+    store
+        .update_oneshot(
+            DigestInfo::try_new(HASH2, usize::try_from(LATE).unwrap())?,
+            "l".repeat(usize::try_from(LATE).unwrap()).into(),
+        )
+        .await?;
+
+    probe.set_groups(groups(71));
+    let pass = Instant::now();
+    store.settle_pass_for_test(pass).await?;
+    assert_eq!((probe.readings_of(SLOW), probe.readings_of(LATE)), (2, 2));
+
+    // Half a stat after an interval from the pass's start: the first file,
+    // stat'ed at its start, is due; the second, stat'ed `STAT_TIME` later,
+    // is not yet.
+    store
+        .settle_pass_for_test(pass + SETTLE_REREAD_INTERVAL + STAT_TIME / 2)
+        .await?;
+    assert_eq!(probe.readings_of(SLOW), 3);
+    assert_eq!(
+        probe.readings_of(LATE),
+        2,
+        "a re-reading taken late in a pass is not due an interval after the pass began"
+    );
+
+    // An interval after its own stat, it is.
+    store
+        .settle_pass_for_test(pass + SETTLE_REREAD_INTERVAL + STAT_TIME + STAT_TIME)
+        .await?;
+    assert_eq!(probe.readings_of(LATE), 3);
     Ok(())
 }
 

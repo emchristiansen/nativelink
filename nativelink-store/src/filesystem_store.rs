@@ -2854,8 +2854,13 @@ impl<Fe: FileEntry> SettleQueue<Fe> {
             .map_or(SettleSignal::Time, |groups| SettleSignal::GroupSynced {
                 synced: groups.synced,
             });
+        // A pass can run for minutes (a start re-reads every scanned file),
+        // so each re-reading is timed by the clock at its stat: `now` plus
+        // the time the pass has run, which keeps `now` an injected clock.
+        let started = Instant::now();
         for file in self.take_due(signal, now, &shared_context.content_path) {
             let path = Self::path_of(&file.target, shared_context);
+            let read_at = now + started.elapsed();
             let rereading = match std::fs::metadata(&path) {
                 Ok(metadata) => {
                     Rereading::Read(counted_disk_size(probe.allocated_bytes(Path::new(&path), &metadata)))
@@ -2863,16 +2868,18 @@ impl<Fe: FileEntry> SettleQueue<Fe> {
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => Rereading::NotFound,
                 Err(err) => Rereading::Failed(err),
             };
-            self.apply(file, rereading, now, &shared_context.content_path, evicting_map, retirement);
+            self.apply(file, rereading, read_at, &shared_context.content_path, evicting_map, retirement);
         }
     }
 
-    /// Applies one re-reading of `file` and requeues it if it is not settled.
+    /// Applies one re-reading of `file`, taken at `read_at`, and requeues it
+    /// if it is not settled: its next re-reading is due an interval after
+    /// this one.
     fn apply(
         &self,
         mut file: UnsettledFile<Fe>,
         rereading: Rereading,
-        now: Instant,
+        read_at: Instant,
         content_path: &str,
         evicting_map: &FsEvictingMap<'static, Fe>,
         retirement: &Arc<RetirementQueue<Fe>>,
@@ -2938,7 +2945,7 @@ impl<Fe: FileEntry> SettleQueue<Fe> {
         file.progress = SettleProgress::Rereading {
             reads,
             last: reading,
-            next_due: now + SETTLE_REREAD_INTERVAL,
+            next_due: read_at + SETTLE_REREAD_INTERVAL,
         };
         self.state.lock().rereading.push_back(file);
     }
