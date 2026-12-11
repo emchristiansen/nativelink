@@ -4855,7 +4855,7 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
             migrate,
         )
         .await?;
-        tracing::info!(
+        tracing::warn!(
             content_path = %spec.content_path,
             elapsed_ms = u64::try_from(scan_started.elapsed().as_millis()).unwrap_or(u64::MAX),
             "Finished scanning filesystem store"
