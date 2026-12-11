@@ -26,7 +26,7 @@ use nativelink_metric::MetricsComponent;
 use nativelink_util::action_messages::{
     ActionInfo, ActionStage, ActionUniqueKey, ActionUniqueQualifier, OperationId,
 };
-use nativelink_util::evicting_map::{EvictingMap, LenEntry};
+use nativelink_util::evicting_map::{EvictingMap, LenEntry, Residence, UnlinkReport};
 use nativelink_util::instant_wrapper::InstantWrapper;
 use nativelink_util::metrics::{
     EXECUTION_METRICS, ExecutionResult, ExecutionStage, make_execution_attributes,
@@ -54,6 +54,10 @@ pub(crate) struct ClientAwaitedAction {
 
     /// The sender to notify of this struct being dropped.
     event_tx: mpsc::UnboundedSender<ActionEvent>,
+
+    /// Its cell in the client map. It holds nothing outside memory, so
+    /// dropping it after it is retired is its unlink.
+    residence: Residence,
 }
 
 impl ClientAwaitedAction {
@@ -64,6 +68,7 @@ impl ClientAwaitedAction {
         Self {
             operation_id,
             event_tx,
+            residence: Residence::new(UnlinkReport::AtDrop),
         }
     }
 
@@ -88,6 +93,10 @@ impl LenEntry for ClientAwaitedAction {
     #[inline]
     fn len(&self) -> u64 {
         0
+    }
+
+    fn residence(&self) -> &Residence {
+        &self.residence
     }
 
     #[inline]

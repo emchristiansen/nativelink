@@ -31,7 +31,7 @@ use mock_instant::thread_local::MockClock;
 use nativelink_config::stores::EvictionPolicy;
 use nativelink_macro::nativelink_test;
 use nativelink_util::common::DigestInfo;
-use nativelink_util::evicting_map::{EvictingMap, LenEntry};
+use nativelink_util::evicting_map::{EvictingMap, LenEntry, Residence, UnlinkReport};
 use nativelink_util::instant_wrapper::MockInstantWrapped;
 use opentelemetry::{KeyValue, global};
 use opentelemetry_otlp::{MetricExporter, Protocol, WithExportConfig};
@@ -46,12 +46,16 @@ use tokio_stream::wrappers::TcpListenerStream;
 use tonic::body::Body;
 use tower::Service;
 
-#[derive(Clone, PartialEq, Eq, Debug)]
-struct BytesWrapper(Bytes);
+#[derive(Clone, Debug)]
+struct BytesWrapper(Bytes, Arc<Residence>);
 
 impl LenEntry for BytesWrapper {
     fn len(&self) -> u64 {
         Bytes::len(&self.0) as u64
+    }
+
+    fn residence(&self) -> &Residence {
+        &self.1
     }
 
     fn is_empty(&self) -> bool {
@@ -60,7 +64,10 @@ impl LenEntry for BytesWrapper {
 }
 
 fn blob(len: usize) -> BytesWrapper {
-    BytesWrapper(Bytes::from(vec![0u8; len]))
+    BytesWrapper(
+        Bytes::from(vec![0u8; len]),
+        Arc::new(Residence::new(UnlinkReport::AtDrop)),
+    )
 }
 
 const HASH1: &str = "0123456789abcdef000000000000000000000000000000000123456789abcdef";
