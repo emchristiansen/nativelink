@@ -34,6 +34,7 @@ use bytes::{Bytes, BytesMut};
 use futures::stream::{StreamExt, TryStreamExt};
 use futures::{Future, FutureExt, TryFutureExt};
 use jiff::Timestamp;
+use opentelemetry::KeyValue;
 use nativelink_config::stores::FilesystemSpec;
 use nativelink_error::{Code, Error, ResultExt, make_err};
 use nativelink_metric::MetricsComponent;
@@ -46,6 +47,7 @@ use nativelink_util::evicting_map::{
 };
 use nativelink_util::fs::FileSlot;
 use nativelink_util::health_utils::{HealthRegistryBuilder, HealthStatus, HealthStatusIndicator};
+use nativelink_util::metrics::{CACHE_METRICS, CACHE_RETIREMENT_LANE};
 #[cfg(unix)]
 use nativelink_util::mach_o;
 #[cfg(unix)]
@@ -63,7 +65,9 @@ use tracing::{debug, error, info, trace, warn};
 use crate::callback_utils::RemoveCallbackHolder;
 use crate::cas_utils::is_zero_digest;
 use crate::constants::{
-    ATIME_TOUCH_QUEUE_CAPACITY, FILESYSTEM_ATIME_TOUCH_INTERVAL, FILESYSTEM_RETIREMENT_PARALLELISM,
+    ATIME_TOUCH_QUEUE_CAPACITY, FILESYSTEM_ATIME_TOUCH_INTERVAL, FILESYSTEM_CONTENT_CENSUS_EVERY,
+    FILESYSTEM_CONTENT_CENSUS_LOOKUP_BATCH, FILESYSTEM_CONTENT_CENSUS_SAMPLE,
+    FILESYSTEM_RETIREMENT_BACKLOG_SAMPLE_EVERY, FILESYSTEM_RETIREMENT_PARALLELISM,
     READY_RETIREMENT_JOBS,
 };
 
@@ -720,7 +724,11 @@ impl Debug for RetireRenameHook {
 /// drain task is deleting them.
 #[derive(Debug, Default)]
 struct RetiredFiles {
-    paths: VecDeque<OsString>,
+    /// Each file, with the bytes its entry counted in the map when it was
+    /// retired (0 for a temporary upload file, whose length is not tracked).
+    paths: VecDeque<(OsString, u64)>,
+    /// The sum of the bytes in `paths`.
+    bytes: u64,
     draining: bool,
 }
 
@@ -1014,13 +1022,13 @@ impl SharedContext {
     /// store and the worker), while deleting no faster than one thread does.
     /// The lanes delete in parallel, so a store holds at most
     /// [`FILESYSTEM_RETIREMENT_PARALLELISM`] threads deleting.
-    fn retire_file(self: &Arc<Self>, file_path: OsString) {
+    fn retire_file(self: &Arc<Self>, file_path: OsString, bytes: u64) {
         let lane = self.lane_of_file(&file_path);
-        self.lanes[lane]
-            .retired_files
-            .lock()
-            .paths
-            .push_back(file_path);
+        {
+            let mut retired_files = self.lanes[lane].retired_files.lock();
+            retired_files.paths.push_back((file_path, bytes));
+            retired_files.bytes = retired_files.bytes.saturating_add(bytes);
+        }
         if self.interrupted_deletions.swap(false, Ordering::AcqRel) {
             // The old runtime may have dropped a drain for a different shard.
             for lane in 0..self.lanes.len() {
@@ -1085,11 +1093,12 @@ impl RetiredFileDrain {
         for _ in 0..RETIREMENT_RENAME_BATCH {
             let file_path = {
                 let mut retired_files = self.shared_context.lanes[self.lane].retired_files.lock();
-                let Some(file_path) = retired_files.paths.pop_front() else {
+                let Some((file_path, bytes)) = retired_files.paths.pop_front() else {
                     retired_files.draining = false;
                     self.finished = true;
                     return;
                 };
+                retired_files.bytes = retired_files.bytes.saturating_sub(bytes);
                 file_path
             };
             let before_deletion = self.shared_context.before_file_deletion.0.lock().clone();
@@ -1925,6 +1934,10 @@ pub struct EncodedFilePath {
     key: StoreKey<'static>,
     generation: Generation,
     version: Version,
+    /// The bytes its entry counted in the map, recorded when a retirement
+    /// renamed its file to a temporary name; 0 until then. The deletion
+    /// queue counts the file as this many bytes (see [`RetiredFiles`]).
+    retired_bytes: u64,
 }
 
 impl EncodedFilePath {
@@ -1985,7 +1998,8 @@ impl Drop for EncodedFilePath {
             ?file_path,
             "Spawned a filesystem_delete_file"
         );
-        self.shared_context.retire_file(file_path);
+        self.shared_context
+            .retire_file(file_path, self.retired_bytes);
     }
 }
 
@@ -2467,7 +2481,7 @@ impl FileEntry for FileEntryImpl {
         let Some(encoded_file_path) = self.encoded_file_path.try_write_arc() else {
             return false;
         };
-        unref_locked(encoded_file_path).await;
+        unref_locked(encoded_file_path, self.len()).await;
         true
     }
 
@@ -2554,7 +2568,7 @@ impl FileEntry for FileEntryImpl {
                         } else {
                             RetirementMethod::Rename
                         };
-                        (entry.encoded_file_path.clone(), method)
+                        (entry.encoded_file_path.clone(), method, entry.len())
                     })
                     .collect();
                 async move {
@@ -2951,7 +2965,7 @@ impl LenEntry for FileEntryImpl {
     async fn unref(&self) {
         retirement_detail("entry_path_lock");
         let encoded_file_path = self.encoded_file_path.write_arc().await;
-        unref_locked(encoded_file_path).await;
+        unref_locked(encoded_file_path, self.len()).await;
     }
 }
 
@@ -2967,7 +2981,12 @@ impl LenEntry for FileEntryImpl {
 /// closure runs, it finishes, renamed or not, and the entry names wherever the
 /// file is; a later `unref()` finds it already `Temp`. Readers wait for the
 /// guard, so no reader resolves the path between the rename and its record.
-async fn unref_locked(encoded_file_path: async_lock::RwLockWriteGuardArc<EncodedFilePath>) {
+/// `bytes` is what the entry counted in the map, recorded with a renamed file
+/// for the deletion queue (see [`EncodedFilePath::retired_bytes`]).
+async fn unref_locked(
+    encoded_file_path: async_lock::RwLockWriteGuardArc<EncodedFilePath>,
+    bytes: u64,
+) {
     if matches!(
         encoded_file_path.path_type,
         PathType::Temp | PathType::Deleted
@@ -2985,7 +3004,7 @@ async fn unref_locked(encoded_file_path: async_lock::RwLockWriteGuardArc<Encoded
     let lane = retirement_lane(&encoded_file_path);
     let renamed = shared_context
         .retire_blocking(RetirementKind::Rename, lane, move || {
-            rename_and_record(encoded_file_path);
+            rename_and_record(encoded_file_path, bytes);
         })
         .await;
     retirement_detail("entry_after_rename");
@@ -3051,10 +3070,10 @@ const RETIREMENT_DRAIN_REFERENCES: usize = 2;
 /// part-way leaves a record of which entries were retired, which one
 /// panicked, and which were never touched.
 fn unref_batch_blocking(
-    locks: &[(Arc<RwLock<EncodedFilePath>>, RetirementMethod)],
+    locks: &[(Arc<RwLock<EncodedFilePath>>, RetirementMethod, u64)],
     progress: &BatchProgress,
 ) -> Vec<UnrefOutcome> {
-    for (lock, method) in locks {
+    for (lock, method, bytes) in locks {
         progress.started.fetch_add(1, Ordering::AcqRel);
         let outcome = match lock.try_write_arc() {
             None => UnrefOutcome::Busy,
@@ -3068,7 +3087,7 @@ fn unref_batch_blocking(
                         delete_and_record(encoded_file_path);
                     }
                     (PathType::Content | PathType::Custom(_), _) => {
-                        rename_and_record(encoded_file_path);
+                        rename_and_record(encoded_file_path, *bytes);
                     }
                 }
                 UnrefOutcome::Retired
@@ -3162,7 +3181,11 @@ fn retirement_lane(encoded_file_path: &EncodedFilePath) -> usize {
 /// outcome in the entry, under the entry's path write guard. Runs on the
 /// blocking pool under the admission of its retirement lane
 /// ([`retirement_lane`]).
-fn rename_and_record(mut encoded_file_path: async_lock::RwLockWriteGuardArc<EncodedFilePath>) {
+/// `bytes` is recorded as the renamed file's [`EncodedFilePath::retired_bytes`].
+fn rename_and_record(
+    mut encoded_file_path: async_lock::RwLockWriteGuardArc<EncodedFilePath>,
+    bytes: u64,
+) {
     let from_path = encoded_file_path.get_file_path().into_owned();
     let (new_key, retired_version, to_path) = retirement_target(&encoded_file_path);
     let renamed = std::fs::rename(&from_path, &to_path);
@@ -3178,6 +3201,7 @@ fn rename_and_record(mut encoded_file_path: async_lock::RwLockWriteGuardArc<Enco
                 "Renamed file (unref)",
             );
             encoded_file_path.path_type = PathType::Temp;
+            encoded_file_path.retired_bytes = bytes;
             encoded_file_path.key = new_key;
             encoded_file_path.version = retired_version;
         }
@@ -3526,6 +3550,7 @@ async fn add_files_to_cache<Fe: FileEntry>(
                 key: key.borrow().into_owned(),
                 generation,
                 version,
+                retired_bytes: 0,
             }),
         ));
         if retire {
@@ -4578,6 +4603,231 @@ impl<Fe: FileEntry> Drop for DigestPins<'_, Fe> {
     }
 }
 
+/// Why a content census counts a file in the content directories as one the
+/// store's map does not index.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExtraContentReason {
+    /// The map has no entry for the file's key.
+    NoEntry,
+    /// The map's entry for the file's key is another generation.
+    OtherGeneration { resident: Generation },
+    /// The file's name is no key of the folder it is in.
+    UnparsableName,
+}
+
+/// One file a content census found that the store's map does not index.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExtraContentFile {
+    pub path: PathBuf,
+    pub reason: ExtraContentReason,
+}
+
+/// The files in a filesystem store's content directories, counted against
+/// the entries of its map, by [`FilesystemStore::content_census`].
+///
+/// The count is a measurement, not a repair: it changes nothing on disk or in
+/// the map. Files move while it runs, so a few files in flight are expected
+/// on either side: a published file is renamed into place just before its
+/// entry is inserted, and an evicted entry leaves the map before its
+/// retirement renames or deletes its file, so every entry waiting in the
+/// retirement queue still has its content file and counts as
+/// [`ExtraContentReason::NoEntry`] until it is retired.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ContentCensus {
+    /// Regular files in the content folders, temporary files excluded.
+    pub files: u64,
+    /// Temporary files ([`SHARD_TEMP_PREFIX`]) in the content folders:
+    /// uploads in progress, and retired files waiting to be deleted.
+    pub temp_files: u64,
+    /// Files counted in `files` whose key has no entry in the map, or whose
+    /// name is no key at all.
+    pub unindexed_files: u64,
+    /// Files counted in `files` whose key's entry in the map is another
+    /// generation.
+    pub superseded_files: u64,
+    /// Entries in the map when the census finished.
+    pub entries: u64,
+    /// Up to [`FILESYSTEM_CONTENT_CENSUS_SAMPLE`] of the files counted in
+    /// `unindexed_files` and `superseded_files`, in the order found.
+    pub sample: Vec<ExtraContentFile>,
+}
+
+/// The deletion backlog of one retirement lane: retired files waiting to be
+/// deleted.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DeletionLaneBacklog {
+    pub files: usize,
+    /// The bytes their entries counted in the map (0 for a temporary upload
+    /// file, whose length is not tracked).
+    pub bytes: u64,
+}
+
+/// What a filesystem store has taken out of its map but not yet removed from
+/// disk, by [`FilesystemStore::retirement_backlog`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RetirementBacklog {
+    /// Units waiting in the retirement queue; the units a drain has taken
+    /// and is running are not counted.
+    pub queued_units: usize,
+    /// Bytes of the entries waiting in the queue or being retired by a
+    /// drain, as the map counted them.
+    pub queued_bytes: u64,
+    /// Retirements handed to a task that waits for a reader to release the
+    /// entry.
+    pub detached_in_flight: u64,
+    /// The deletion queue of each retirement lane, by lane index.
+    pub deletion_lanes: Vec<DeletionLaneBacklog>,
+}
+
+impl RetirementBacklog {
+    /// Files waiting in every lane's deletion queue.
+    pub fn deletion_files(&self) -> usize {
+        self.deletion_lanes.iter().map(|lane| lane.files).sum()
+    }
+
+    /// Bytes waiting in every lane's deletion queue.
+    pub fn deletion_bytes(&self) -> u64 {
+        self.deletion_lanes
+            .iter()
+            .fold(0, |sum, lane| sum.saturating_add(lane.bytes))
+    }
+}
+
+/// The content folders a census reads: every folder the startup scan loads
+/// from (see [`add_files_to_cache`]), with the key type and layout of its
+/// file names.
+fn census_folders(content_path: &str) -> Vec<(PathBuf, FileType, Version)> {
+    let root = Path::new(content_path);
+    [
+        (root.to_path_buf(), FileType::Digest, Version::Flat),
+        (root.join(DIGEST_FOLDER_V1), FileType::Digest, Version::V1),
+        (root.join(STR_FOLDER_V1), FileType::String, Version::V1),
+        (root.join(DIGEST_FOLDER_V2), FileType::Digest, Version::V2),
+        (root.join(STR_FOLDER_V2), FileType::String, Version::V2),
+    ]
+    .into_iter()
+    .chain(all_digest_shards().map(|shard| {
+        (
+            root.join(DIGEST_FOLDER_V2).join(shard),
+            FileType::Digest,
+            Version::V2Sharded,
+        )
+    }))
+    .collect()
+}
+
+/// The key and generation a content file's name stands for in `version`.
+fn census_key(
+    file_name: &str,
+    file_type: FileType,
+    version: Version,
+) -> Option<(StoreKey<'static>, Generation)> {
+    let (key, generation) = match version {
+        Version::Flat | Version::V1 => (
+            key_from_file_v1(file_name, file_type).ok()?,
+            Generation::new(0),
+        ),
+        Version::V2 | Version::V2Sharded => {
+            key_and_generation_from_file_v2(file_name, file_type).ok()?
+        }
+    };
+    Some((key.into_owned(), generation))
+}
+
+impl ContentCensus {
+    fn note_extra(&mut self, path: PathBuf, reason: ExtraContentReason) {
+        match reason {
+            ExtraContentReason::OtherGeneration { .. } => self.superseded_files += 1,
+            ExtraContentReason::NoEntry | ExtraContentReason::UnparsableName => {
+                self.unindexed_files += 1;
+            }
+        }
+        if self.sample.len() < FILESYSTEM_CONTENT_CENSUS_SAMPLE {
+            self.sample.push(ExtraContentFile { path, reason });
+        }
+    }
+
+    /// Looks the files of `batch` up in `evicting_map`, without changing it,
+    /// and counts each one it does not index.
+    fn look_up<Fe: FileEntry>(
+        &mut self,
+        evicting_map: &FsEvictingMap<'static, Fe>,
+        batch: &mut Vec<(PathBuf, StoreKey<'static>, Generation)>,
+    ) {
+        // Only each entry's generation is copied out: the census holds no
+        // reference to an entry, which would make a retirement racing with it
+        // rename the entry's file instead of deleting it.
+        let found = evicting_map.peek_projections(
+            batch.iter().map(|(_, key, _)| key),
+            |entry| entry.generation(),
+        );
+        for ((path, _, generation), resident) in batch.drain(..).zip(found) {
+            match resident {
+                None => self.note_extra(path, ExtraContentReason::NoEntry),
+                Some(resident) if resident != generation => {
+                    self.note_extra(path, ExtraContentReason::OtherGeneration { resident });
+                }
+                Some(_) => {}
+            }
+        }
+    }
+
+    /// Reads the folders of a store's content path and counts its files
+    /// against `evicting_map`. Blocking: it reads directories and takes the
+    /// map's lock once per [`FILESYSTEM_CONTENT_CENSUS_LOOKUP_BATCH`] files.
+    /// Only directory entries are read, never a file's metadata, so a census
+    /// costs about what listing the folders does.
+    fn take<Fe: FileEntry>(
+        content_path: &str,
+        evicting_map: &FsEvictingMap<'static, Fe>,
+    ) -> Result<Self, Error> {
+        let mut census = Self::default();
+        let mut batch = Vec::with_capacity(FILESYSTEM_CONTENT_CENSUS_LOOKUP_BATCH);
+        for (folder, file_type, version) in census_folders(content_path) {
+            let entries = match std::fs::read_dir(&folder) {
+                Ok(entries) => entries,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(err) => {
+                    return Err(Error::from(err).append(format!(
+                        "Content census could not read {}",
+                        folder.display()
+                    )));
+                }
+            };
+            for entry in entries {
+                let entry = entry.map_err(Error::from)?;
+                if !entry.file_type().map_err(Error::from)?.is_file() {
+                    continue;
+                }
+                let file_name = entry.file_name();
+                let path = entry.path();
+                let Some(file_name) = file_name.to_str() else {
+                    census.files += 1;
+                    census.note_extra(path, ExtraContentReason::UnparsableName);
+                    continue;
+                };
+                if file_name.starts_with(SHARD_TEMP_PREFIX) {
+                    census.temp_files += 1;
+                    continue;
+                }
+                census.files += 1;
+                match census_key(file_name, file_type, version) {
+                    None => census.note_extra(path, ExtraContentReason::UnparsableName),
+                    Some((key, generation)) => {
+                        batch.push((path, key, generation));
+                        if batch.len() == FILESYSTEM_CONTENT_CENSUS_LOOKUP_BATCH {
+                            census.look_up(evicting_map, &mut batch);
+                        }
+                    }
+                }
+            }
+        }
+        census.look_up(evicting_map, &mut batch);
+        census.entries = u64::try_from(evicting_map.entry_count()).unwrap_or(u64::MAX);
+        Ok(census)
+    }
+}
+
 #[derive(Debug, MetricsComponent)]
 pub struct FilesystemStore<Fe: FileEntry = FileEntryImpl> {
     #[metric]
@@ -4935,6 +5185,7 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
                     key: entry.key.clone(),
                     generation: entry.generation,
                     version: entry.layout,
+                    retired_bytes: 0,
                 };
                 let file = Fe::create(
                     entry.actual_length,
@@ -5166,6 +5417,154 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
     /// The store's retirement accounting. See [`RetirementQueue`].
     pub fn retirement_accounting(&self) -> RetirementAccounting {
         self.retirement.accounting()
+    }
+
+    /// What this store has taken out of its map but not yet removed from
+    /// disk: its retirement queue and each lane's deletion queue.
+    pub fn retirement_backlog(&self) -> RetirementBacklog {
+        let accounting = self.retirement.accounting();
+        RetirementBacklog {
+            queued_units: accounting.queued_units,
+            queued_bytes: accounting.queued_bytes,
+            detached_in_flight: accounting.detached_in_flight,
+            deletion_lanes: self
+                .shared_context
+                .lanes
+                .iter()
+                .map(|lane| {
+                    let retired_files = lane.retired_files.lock();
+                    DeletionLaneBacklog {
+                        files: retired_files.paths.len(),
+                        bytes: retired_files.bytes,
+                    }
+                })
+                .collect(),
+        }
+    }
+
+    /// Counts the files in this store's content folders against the entries
+    /// of its map (see [`ContentCensus`]), on the blocking pool, changing
+    /// neither.
+    pub async fn content_census(&self) -> Result<ContentCensus, Error> {
+        let content_path = self.shared_context.content_path.clone();
+        let evicting_map = self.evicting_map.clone();
+        fs::call_with_permit(move |_permit| ContentCensus::take(&content_path, &evicting_map))
+            .await
+    }
+
+    /// Records `backlog` as the `cache.retirement.*` and `cache.deletion.*`
+    /// gauges under `attrs`, each lane's deletion figures under its
+    /// [`CACHE_RETIREMENT_LANE`].
+    fn record_retirement_backlog(backlog: &RetirementBacklog, attrs: &[KeyValue]) {
+        let metrics = &*CACHE_METRICS;
+        metrics
+            .retirement_queued
+            .record(u64::try_from(backlog.queued_units).unwrap_or(u64::MAX), attrs);
+        metrics
+            .retirement_queued_size
+            .record(backlog.queued_bytes, attrs);
+        metrics
+            .retirement_detached
+            .record(backlog.detached_in_flight, attrs);
+        let mut lane_attrs = attrs.to_vec();
+        lane_attrs.push(KeyValue::new(CACHE_RETIREMENT_LANE, 0_i64));
+        let lane_attr = lane_attrs.len() - 1;
+        for (lane, deletion) in backlog.deletion_lanes.iter().enumerate() {
+            lane_attrs[lane_attr] = KeyValue::new(
+                CACHE_RETIREMENT_LANE,
+                i64::try_from(lane).unwrap_or(i64::MAX),
+            );
+            metrics.deletion_queued.record(
+                u64::try_from(deletion.files).unwrap_or(u64::MAX),
+                &lane_attrs,
+            );
+            metrics
+                .deletion_queued_size
+                .record(deletion.bytes, &lane_attrs);
+        }
+    }
+
+    /// Records `census` as the `cache.content.*` gauges under `attrs`, and
+    /// logs a sample of the files the map does not index, if there are any,
+    /// beside the retirement backlog of the same moment (files whose entries
+    /// wait for retirement are among them; see [`ContentCensus`]).
+    fn report_content_census(&self, census: &ContentCensus, attrs: &[KeyValue]) {
+        let metrics = &*CACHE_METRICS;
+        metrics.content_files.record(census.files, attrs);
+        metrics.content_temp_files.record(census.temp_files, attrs);
+        metrics
+            .content_unindexed_files
+            .record(census.unindexed_files, attrs);
+        metrics
+            .content_superseded_files
+            .record(census.superseded_files, attrs);
+        metrics.content_entries.record(census.entries, attrs);
+        let backlog = self.retirement_backlog();
+        if census.unindexed_files == 0 && census.superseded_files == 0 {
+            info!(
+                store = %self.shared_context.content_path,
+                files = census.files,
+                temp_files = census.temp_files,
+                entries = census.entries,
+                "Filesystem store content census"
+            );
+            return;
+        }
+        warn!(
+            store = %self.shared_context.content_path,
+            files = census.files,
+            temp_files = census.temp_files,
+            unindexed_files = census.unindexed_files,
+            superseded_files = census.superseded_files,
+            entries = census.entries,
+            retirement_queued_units = backlog.queued_units,
+            retirement_detached = backlog.detached_in_flight,
+            deletion_queued_files = backlog.deletion_files(),
+            sample = ?census.sample,
+            "Filesystem store content census found files its map does not index"
+        );
+    }
+
+    /// Starts the census and backlog reports of this store under `attrs`, on
+    /// the current runtime. Each task holds the store only while it reports,
+    /// and ends once the store is dropped. Outside a runtime it starts
+    /// nothing.
+    fn start_disk_reports(&self, attrs: Vec<KeyValue>) {
+        if tokio::runtime::Handle::try_current().is_err() {
+            return;
+        }
+        let census_store = self.weak_self.clone();
+        let census_attrs = attrs.clone();
+        background_spawn!("filesystem_store_content_census", async move {
+            let mut every = tokio::time::interval(FILESYSTEM_CONTENT_CENSUS_EVERY);
+            every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                every.tick().await;
+                let Some(store) = census_store.upgrade() else {
+                    return;
+                };
+                match store.content_census().await {
+                    Ok(census) => store.report_content_census(&census, &census_attrs),
+                    Err(err) => warn!(
+                        store = %store.shared_context.content_path,
+                        ?err,
+                        "Filesystem store content census failed"
+                    ),
+                }
+            }
+        });
+        let backlog_store = self.weak_self.clone();
+        background_spawn!("filesystem_store_retirement_backlog", async move {
+            let mut every = tokio::time::interval(FILESYSTEM_RETIREMENT_BACKLOG_SAMPLE_EVERY);
+            every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                every.tick().await;
+                let Some(store) = backlog_store.upgrade() else {
+                    return;
+                };
+                Self::record_retirement_backlog(&store.retirement_backlog(), &attrs);
+            }
+        });
     }
 
     /// Runs `hook` on the blocking pool after each successful retirement
@@ -6234,6 +6633,7 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
                 // Written in the shard its content file will be renamed into
                 // (see [`SHARD_TEMP_PREFIX`]).
                 version: Version::V2Sharded,
+                retired_bytes: 0,
             },
         )
         .await
@@ -6404,6 +6804,7 @@ impl<Fe: FileEntry> StoreDriver for FilesystemStore<Fe> {
                     key: key.borrow().into_owned(),
                     generation,
                     version: Version::V2,
+                    retired_bytes: 0,
                 }),
             );
             // We are done with the file, if we hold a reference to the file here, it could
@@ -6514,8 +6915,9 @@ impl<Fe: FileEntry> StoreDriver for FilesystemStore<Fe> {
         registry.register_indicator(self);
     }
 
-    fn enable_cache_size_metrics(&self, attrs: &[opentelemetry::KeyValue]) -> bool {
+    fn enable_cache_size_metrics(&self, attrs: &[KeyValue]) -> bool {
         self.evicting_map.enable_cache_size_metrics(attrs.to_vec());
+        self.start_disk_reports(attrs.to_vec());
         true
     }
 
