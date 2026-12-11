@@ -51,7 +51,7 @@
             content_path: "/tmp/nativelink-ci/data/content-worker-pr",
             temp_path: "/tmp/nativelink-ci/data/tmp-worker-pr",
             eviction_policy: {
-              max_bytes: 2000000000,
+              max_disk_bytes: 2000000000,
             },
           },
         },

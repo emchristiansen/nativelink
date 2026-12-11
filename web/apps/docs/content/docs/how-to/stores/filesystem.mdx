@@ -30,8 +30,8 @@ stores: [
       content_path: "/var/lib/nativelink/cas/content",
       temp_path: "/var/lib/nativelink/cas/tmp",
       eviction_policy: {
-        max_bytes: "50gb",
-        evict_bytes: "5gb",
+        max_disk_bytes: "50gb",
+        evict_disk_bytes: "5gb",
       },
     },
   },
@@ -41,7 +41,7 @@ stores: [
       content_path: "/var/lib/nativelink/ac/content",
       temp_path: "/var/lib/nativelink/ac/tmp",
       eviction_policy: {
-        max_bytes: "5gb",
+        max_disk_bytes: "5gb",
       },
     },
   },
@@ -101,24 +101,27 @@ should ever be written there by hand.
 it, nothing is ever removed and the store grows until the disk is full.
 
 Eviction is LRU: touching an entry refreshes its timestamp, and inserts run the
-policy until the store fits again. Four independent limits are available, all
-defaulting to `0`, which means "don't evict on this axis":
+policy until the store fits again. A filesystem store is bounded in bytes on
+disk, with two fields, both defaulting to `0`, which means "don't evict":
 
 | Field | Meaning |
 | --- | --- |
-| `max_bytes` | Total size on disk before eviction starts |
-| `evict_bytes` | Keep evicting until `max_bytes - evict_bytes` is reached |
-| `max_seconds` | Age since last access before an entry is evicted |
-| `max_count` | Number of entries before eviction starts |
+| `max_disk_bytes` | Bytes on disk of the stored files before eviction starts |
+| `evict_disk_bytes` | Keep evicting until `max_disk_bytes - evict_disk_bytes` is reached |
 
-Set `evict_bytes` to something like 10% of `max_bytes`. Without it, the store
-sits exactly at the limit and every single insert triggers an eviction;
-a low watermark turns that thrash into one bulk pass per 10%.
+Set `evict_disk_bytes` to something like 10% of `max_disk_bytes`. Without it,
+the store sits exactly at the limit and every single insert triggers an
+eviction; a low watermark turns that thrash into one bulk pass per 10%.
 
-Size accounting uses `block_size` (default 4 KiB), not the byte length of the
-file, because a one-byte object still consumes a whole block. If your
-filesystem uses a different block size, set it, or your `max_bytes` will be a
-significant underestimate of real disk use.
+Each file counts the space it takes on disk: its allocated blocks
+(`st_blocks` × 512), at least 4 KiB, not its byte length. On a compressing
+filesystem that is the compressed size, so the limit holds the disk use it
+names whatever the compression ratio. ZFS allocates a file's blocks only when
+the transaction group holding its writes syncs, so the store counts a new
+file's first reading at once and re-reads it once its group has synced.
+Files being written, and files out of the store but not yet unlinked, are not
+evicted against: disk use can exceed the limit by them, and the store exports
+both.
 
 ## Tuning that matters on real hardware [#tuning-that-matters-on-real-hardware]
 
@@ -165,7 +168,7 @@ store's `content_path`, for the same reason. See
 <li>
 
 **Add the store** with both paths under one parent and an `eviction_policy`
-whose `max_bytes` leaves headroom on the device.
+whose `max_disk_bytes` leaves headroom on the device.
 
 </li>
 
@@ -189,7 +192,7 @@ a cache hit.
 - Files appear under `content_path/d2/` named `<hash>-<size>-<generation>` while a build
   runs.
 - `temp_path` is empty when no upload is in flight, and empty after a restart.
-- `du -sh` on `content_path` stabilises near `max_bytes` rather than growing
+- `du -sh` on `content_path` stabilises near `max_disk_bytes` rather than growing
   past it.
 - A build re-run after a restart of NativeLink is a cache hit, not a rebuild.
 
@@ -216,7 +219,7 @@ being removed outside the store. Check for external cleanup of `content_path`.
 
 <Accordion title="The disk filled up" id="the-disk-filled-up">
 
-The store has no `eviction_policy`, or has one with `max_bytes: 0`. Both mean
+The store has no `eviction_policy`, or has one with `max_disk_bytes: 0`. Both mean
 "never evict". Add a real limit and restart; the boot scan will bring the
 store back under the limit.
 
@@ -258,7 +261,7 @@ disk I/O becomes the bottleneck for every request including reads.
 
 The boot scan only deletes files whose names it cannot parse as a store key;
 everything else is re-added, and the eviction policy then runs against the
-whole set, so a store over `max_bytes` or `max_count` is trimmed at startup.
+whole set, so a store over `max_disk_bytes` is trimmed at startup.
 Separately, switching the digest function between `sha256` and `blake3`
 (`default_digest_hash_function` on the server, `--digest_function` on the
 client) does not delete anything, but every lookup misses because clients now

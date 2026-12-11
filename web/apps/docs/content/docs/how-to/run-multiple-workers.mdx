@@ -83,7 +83,7 @@ general; this is its most load-bearing use.
           filesystem: {
             content_path: "/root/.cache/nativelink/content_path-cas",
             temp_path: "/root/.cache/nativelink/tmp_path-cas",
-            eviction_policy: { max_bytes: 10000000000 },
+            eviction_policy: { max_disk_bytes: 10000000000 },
           },
         },
         slow: { ref_store: { name: "GRPC_CAS" } },

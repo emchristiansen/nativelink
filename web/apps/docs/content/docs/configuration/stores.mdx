@@ -56,7 +56,7 @@ stores: [
     filesystem: {
       content_path: "/var/lib/nativelink/cas",
       temp_path: "/var/lib/nativelink/tmp",
-      eviction_policy: { max_bytes: 50000000000 }, // 50 GB
+      eviction_policy: { max_disk_bytes: 50000000000 }, // 50 GB
     },
   },
   {
@@ -64,7 +64,7 @@ stores: [
     filesystem: {
       content_path: "/var/lib/nativelink/ac",
       temp_path: "/var/lib/nativelink/tmp",
-      eviction_policy: { max_bytes: 500000000 }, // 500 MB
+      eviction_policy: { max_disk_bytes: 500000000 }, // 500 MB
     },
   },
 ],
@@ -109,7 +109,7 @@ store they wrap is written inline, as a full store spec:
       filesystem: {
         content_path: "/var/lib/nativelink/cas",
         temp_path: "/var/lib/nativelink/tmp",
-        eviction_policy: { max_bytes: 100000000000 }, // 100 GB
+        eviction_policy: { max_disk_bytes: 100000000000 }, // 100 GB
       },
     },
   },
@@ -144,7 +144,7 @@ stores: [
     filesystem: {
       content_path: "/var/lib/nativelink/content",
       temp_path: "/var/lib/nativelink/tmp",
-      eviction_policy: { max_bytes: 2000000000 },
+      eviction_policy: { max_disk_bytes: 2000000000 },
     },
   },
   {

@@ -68,7 +68,8 @@ impl ClientAwaitedAction {
         Self {
             operation_id,
             event_tx,
-            residence: Residence::new(UnlinkReport::AtDrop),
+            // Its length is 0: the map bounds it by time only.
+            residence: Residence::new(UnlinkReport::AtDrop, 0),
         }
     }
 

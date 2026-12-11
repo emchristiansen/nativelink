@@ -73,7 +73,7 @@ action results, each with its own eviction budget:
             eviction_policy: {
               // 10gb. This is a cache: size it to your working set,
               // not to your total build output.
-              max_bytes: 10000000000,
+              max_disk_bytes: 10000000000,
             },
           },
         },
@@ -87,7 +87,7 @@ action results, each with its own eviction budget:
         eviction_policy: {
           // 500mb. The AC is tiny next to the CAS; it stores
           // result metadata, not outputs.
-          max_bytes: 500000000,
+          max_disk_bytes: 500000000,
         },
       },
     },
@@ -135,7 +135,7 @@ the local disk as the fast tier:
       filesystem: {
         content_path: "/var/lib/nativelink/content_path-cas",
         temp_path: "/var/lib/nativelink/tmp_path-cas",
-        eviction_policy: { max_bytes: 100000000000 },
+        eviction_policy: { max_disk_bytes: 100000000000 },
       },
     },
     slow: {
@@ -281,7 +281,7 @@ needs no inbound port at all. It dials out to the scheduler and the CAS.
           filesystem: {
             content_path: "/var/lib/nativelink/worker/content_path-cas",
             temp_path: "/var/lib/nativelink/worker/tmp_path-cas",
-            eviction_policy: { max_bytes: 10000000000 },
+            eviction_policy: { max_disk_bytes: 10000000000 },
           },
         },
         // "get" means the local disk serves reads but is not written

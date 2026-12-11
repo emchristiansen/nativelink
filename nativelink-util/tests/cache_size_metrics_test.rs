@@ -66,7 +66,7 @@ impl LenEntry for BytesWrapper {
 fn blob(len: usize) -> BytesWrapper {
     BytesWrapper(
         Bytes::from(vec![0u8; len]),
-        Arc::new(Residence::new(UnlinkReport::AtDrop)),
+        Arc::new(Residence::new(UnlinkReport::AtDrop, len as u64)),
     )
 }
 
@@ -290,12 +290,15 @@ async fn cache_size_metrics_follow_inserts_replacements_evictions_and_removals()
     evicting_map.enable_cache_size_metrics(attrs);
 
     evicting_map.insert(key3, blob(5)).await; // 35 bytes, 3 entries
-    evicting_map.insert(key2, blob(7)).await; // replace 20 with 7: 22 bytes, 3 entries
+    let replacement = blob(7);
+    evicting_map.insert(key2, replacement.clone()).await; // replace 20 with 7: 22 bytes, 3 entries
     // key1 then goes unread for 30 seconds.
     MockClock::advance(Duration::from_secs(30));
     evicting_map.insert(key4, blob(1)).await; // over max_count, evicts key1: 13 bytes, 3 entries
     // An explicit removal is a delete, not an eviction.
     assert!(evicting_map.remove(&key3).await); // 8 bytes, 2 entries
+    // A correction of key2's counted size moves `cache.size` with the sum.
+    assert!(evicting_map.correct_size(&key2, &replacement, 12).is_empty()); // 13 bytes, 2 entries
 
     // A second map, whose entry outlives its `max_seconds` and is reaped by
     // the read that finds it expired.
@@ -319,7 +322,7 @@ async fn cache_size_metrics_follow_inserts_replacements_evictions_and_removals()
 
     assert_eq!(
         last_sum_value(&requests, "cache.size", "test_cache"),
-        Some(8)
+        Some(13)
     );
     assert_eq!(
         last_sum_value(&requests, "cache.entries", "test_cache"),

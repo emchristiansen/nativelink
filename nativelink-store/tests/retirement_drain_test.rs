@@ -18,15 +18,17 @@
 
 use core::future::Future;
 use core::time::Duration;
+use std::path::Path;
 use std::sync::Arc;
 
 use bytes::Bytes;
-use nativelink_config::stores::{EvictionPolicy, FilesystemSpec};
+use nativelink_config::stores::{FilesystemEvictionPolicy, FilesystemSpec};
 use nativelink_error::Error;
 use nativelink_macro::nativelink_test;
-use nativelink_store::constants::READY_RETIREMENT_JOBS;
+use nativelink_store::constants::{MIN_FILE_DISK_BYTES, READY_RETIREMENT_JOBS};
 use nativelink_store::filesystem_store::{
-    DIGEST_FOLDER_V2, FileEntry, FileEntryImpl, FilesystemStore, SHARD_TEMP_PREFIX, digest_shard,
+    AllocationTiming, DIGEST_FOLDER_V2, DiskProbe, FileEntry, FileEntryImpl, FilesystemStore,
+    SHARD_TEMP_PREFIX, TransactionGroups, digest_shard,
 };
 use nativelink_util::buf_channel::make_buf_channel_pair;
 use nativelink_util::common::{DigestInfo, fs, make_temp_path};
@@ -39,7 +41,27 @@ use tokio::time::{sleep, timeout};
 /// disturb them.
 static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-const SIZE: usize = 1024;
+/// Above the floor, so that each blob counts its length ([`LengthProbe`]).
+const SIZE: usize = 2 * MIN_FILE_DISK_BYTES as usize;
+
+/// Counts each file at its length, at write: the byte arithmetic of these
+/// tests is then the same on whatever filesystem they run on.
+#[derive(Debug)]
+struct LengthProbe;
+
+impl DiskProbe for LengthProbe {
+    fn allocation_timing(&self) -> AllocationTiming {
+        AllocationTiming::AtWrite
+    }
+
+    fn allocated_bytes(&self, _path: &Path, metadata: &std::fs::Metadata) -> u64 {
+        metadata.len()
+    }
+
+    fn transaction_groups(&self) -> Option<TransactionGroups> {
+        None
+    }
+}
 const WAIT: Duration = Duration::from_secs(10);
 
 fn blob(index: usize) -> (DigestInfo, Bytes) {
@@ -65,12 +87,10 @@ fn store_spec(dirs: &Dirs, max_bytes: usize, evict_bytes: usize) -> FilesystemSp
     FilesystemSpec {
         content_path: dirs.content.clone(),
         temp_path: dirs.temp.clone(),
-        eviction_policy: Some(EvictionPolicy {
-            max_bytes,
-            evict_bytes,
-            ..Default::default()
+        eviction_policy: Some(FilesystemEvictionPolicy {
+            max_disk_bytes: max_bytes as u64,
+            evict_disk_bytes: evict_bytes as u64,
         }),
-        block_size: 1,
         ..Default::default()
     }
 }
@@ -80,7 +100,11 @@ async fn open_store(
     max_bytes: usize,
     evict_bytes: usize,
 ) -> Result<Arc<FilesystemStore>, Error> {
-    FilesystemStore::<FileEntryImpl>::new(&store_spec(dirs, max_bytes, evict_bytes)).await
+    FilesystemStore::<FileEntryImpl>::new_with_disk_probe_for_test(
+        &store_spec(dirs, max_bytes, evict_bytes),
+        Arc::new(LengthProbe),
+    )
+    .await
 }
 
 // These fixtures exercise contention or batching within one directory lane.
@@ -92,6 +116,7 @@ async fn open_one_lane(
     FilesystemStore::<FileEntryImpl>::new_with_retirement_lanes_for_test(
         &store_spec(dirs, max_bytes, evict_bytes),
         1,
+        Arc::new(LengthProbe),
     )
     .await
 }
@@ -2358,7 +2383,7 @@ async fn sustained_writes_bound_live_names_while_retirement_lags() -> Result<(),
     let writers: Vec<_> = (0..WRITERS)
         .map(|writer| {
             let store = store.clone();
-            let incoming = std::path::Path::new(&dirs.temp).join(format!("incoming-{writer}"));
+            let incoming = Path::new(&dirs.temp).join(format!("incoming-{writer}"));
             tokio::spawn(async move {
                 for index in (writer..WRITES).step_by(WRITERS) {
                     let (digest, data) = blob(index);

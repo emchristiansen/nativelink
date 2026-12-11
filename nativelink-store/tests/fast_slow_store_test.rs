@@ -116,7 +116,6 @@ async fn filesystem_fast_tier_recovers_missing_files_on_upload_and_read() -> Res
     let filesystem_spec = FilesystemSpec {
         content_path: make_temp_path("content_path"),
         temp_path: make_temp_path("temp_path"),
-        block_size: 1,
         ..Default::default()
     };
     let filesystem = FilesystemStore::<FileEntryImpl>::new(&filesystem_spec).await?;
@@ -2985,7 +2984,6 @@ async fn incomplete_upload_preserves_memory_and_filesystem_values() -> Result<()
     let filesystem = FilesystemStore::<FileEntryImpl>::new(&FilesystemSpec {
         content_path: make_temp_path("upload_integrity_content"),
         temp_path: make_temp_path("upload_integrity_temp"),
-        block_size: 1,
         ..Default::default()
     })
     .await?;
@@ -3034,7 +3032,6 @@ async fn incomplete_slow_read_never_populates_memory_or_filesystem() -> Result<(
         let filesystem = FilesystemStore::<FileEntryImpl>::new(&FilesystemSpec {
             content_path: make_temp_path("short_read_content"),
             temp_path: make_temp_path("short_read_temp"),
-            block_size: 1,
             ..Default::default()
         })
         .await?;
@@ -3823,7 +3820,6 @@ async fn local_whole_file_upload_publishes_complete_bytes_in_both_tiers() -> Res
     let tier_spec = |name: &str| FilesystemSpec {
         content_path: root.path().join(name).join("content").display().to_string(),
         temp_path: root.path().join(name).join("tmp").display().to_string(),
-        block_size: 1,
         ..Default::default()
     };
     let fast_spec = tier_spec("fast");

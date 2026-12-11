@@ -27,7 +27,7 @@ stores: [
     filesystem: {
       content_path: "/var/lib/nativelink/cas",
       temp_path: "/var/lib/nativelink/tmp",
-      eviction_policy: { max_bytes: "50gb" },
+      eviction_policy: { max_disk_bytes: "50gb" },
     },
   },
 ],
@@ -81,7 +81,7 @@ tier:
       filesystem: {
         content_path: "/var/lib/nativelink/cas",
         temp_path: "/var/lib/nativelink/tmp",
-        eviction_policy: { max_bytes: "50gb" },
+        eviction_policy: { max_disk_bytes: "50gb" },
       },
     },
     slow: {
