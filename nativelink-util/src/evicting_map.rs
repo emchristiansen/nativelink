@@ -112,6 +112,13 @@ pub enum UnlinkReport {
     ByStore,
     /// The entry holds nothing outside its own memory: the drop of the last
     /// holder of its cell is its unlink, and reports it.
+    ///
+    /// The report takes the map's lock, which is not reentrant, so the
+    /// invariant every map path keeps is: the last copy of an `AtDrop` value
+    /// never drops while its map's lock is held. A path that takes such a
+    /// value out of the map under the lock hands a copy out of the lock for
+    /// its cleanup (see `State::remove`) or lets the value drop after the
+    /// lock is released.
     AtDrop,
 }
 
@@ -207,11 +214,32 @@ impl Residence {
         drop(self.ledger.set(ledger.clone()));
     }
 
+    /// Whether a map may make this entry resident. An entry without a file
+    /// may come back after it left (the scheduler re-inserts a client entry
+    /// on a keep-alive). An entry with a file never does once it is retiring
+    /// or unlinked: its file may already be renamed, queued for deletion or
+    /// gone, and its unlink report would no longer reach the retiring sums.
+    fn may_enter(&self) -> bool {
+        match (self.unlink_report, self.state()) {
+            (
+                UnlinkReport::ByStore,
+                ResidenceState::Retiring | ResidenceState::Unlinked,
+            ) => false,
+            (UnlinkReport::ByStore | UnlinkReport::AtDrop, _) => true,
+        }
+    }
+
     /// Under the map's lock: the entry enters the map, counted at `size`.
-    /// Returns the stored size it was retiring at, if it was retiring (the
-    /// same entry inserted again), for the caller to take out of the retiring
-    /// sums.
+    /// Returns the stored size it was retiring at, if it was retiring (an
+    /// entry without a file inserted again), for the caller to take out of
+    /// the retiring sums. A cell that may not enter ([`Self::may_enter`]) is
+    /// left unchanged: the map refuses such an entry before inserting it, so
+    /// reaching here with one is a defect.
     fn enter(&self, size: u64, ledger: &Weak<dyn RetiringLedger>) -> Option<u64> {
+        if !self.may_enter() {
+            debug_assert!(false, "a retired file entry must never become resident again");
+            return None;
+        }
         self.attach(ledger);
         let was_retiring = (self.state() == ResidenceState::Retiring).then(|| self.stored_size());
         self.stored_size.store(size, Ordering::Release);
@@ -598,6 +626,12 @@ impl<
 
     /// Removes an item from the cache and returns the data for deferred cleanup.
     /// The caller is responsible for calling `unref()` on the returned data outside of the lock.
+    ///
+    /// The returned copy is also what keeps the invariant of
+    /// [`UnlinkReport::AtDrop`]: the last copy of such a value never drops
+    /// while this map's lock is held, since its drop reports its unlink under
+    /// that lock. `eviction_item`, which the caller drops under the lock, is
+    /// never the last copy while the returned one lives.
     #[must_use]
     fn remove(
         &mut self,
@@ -704,6 +738,22 @@ impl<
     fn remove_retiring(&mut self, stored: u64) {
         self.retiring_files -= 1;
         self.retiring_bytes -= stored;
+    }
+
+    /// Whether `data` may be inserted for `key`. A retired file entry
+    /// ([`Residence::may_enter`]) may not; nor may a file entry that is already
+    /// the resident value of `key`, since replacing it by itself would retire
+    /// it and so forbid it to enter again.
+    fn admits(&self, key: &Q, data: &T) -> bool {
+        let residence = data.residence();
+        if !residence.may_enter() {
+            return false;
+        }
+        residence.unlink_report == UnlinkReport::AtDrop
+            || self
+                .lru
+                .peek(key)
+                .is_none_or(|item| !core::ptr::eq(item.data.residence(), residence))
     }
 
     /// Marks the entry just inserted for `key` resident, counted at its
@@ -1435,6 +1485,11 @@ where
             let mut state = self.state.lock();
 
             state.touch_evictable(key.borrow());
+            if !state.admits(key.borrow(), &data) {
+                // Already retiring, or already this key's resident value: the
+                // map neither counts it again nor makes it resident.
+                return (false, InsertCleanup::default());
+            }
             if let Some(old_entry) = state.lru.get(key.borrow())
                 && !cond(&old_entry.data, &data)
             {
@@ -1568,6 +1623,14 @@ where
         let mut replaced_items = Vec::new();
         let mut removal_futures = Vec::new();
         for (key, data) in inserts {
+            if !state.admits(key.borrow(), &data) {
+                // Refused, and counted as it already is. Only a file entry is
+                // refused here, and a file entry's drop takes no map lock, so
+                // dropping it under the lock keeps the `AtDrop` invariant.
+                debug!(?key, "Refusing a retired or already resident file entry");
+                drop(data);
+                continue;
+            }
             let new_item_size = state.resident_size(key.borrow(), &data);
             let eviction_item = EvictionItem {
                 seconds_since_anchor,

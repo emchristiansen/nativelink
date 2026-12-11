@@ -1799,11 +1799,37 @@ async fn evicted_and_expired_entries_are_retiring() -> Result<(), Error> {
     Ok(())
 }
 
-/// The same value put back while it is retiring is resident again and
-/// leaves the retiring count (a client's entry the scheduler re-inserts on a
-/// keep-alive).
+/// An entry without a file put back while it is retiring is resident again
+/// and leaves the retiring count (a client's entry the scheduler re-inserts
+/// on a keep-alive).
 #[nativelink_test]
-async fn a_retiring_entry_inserted_again_leaves_the_retiring_count() -> Result<(), Error> {
+async fn a_retiring_entry_without_a_file_inserted_again_is_resident() -> Result<(), Error> {
+    let map = EvictingMap::<DigestInfo, DigestInfo, BytesWrapper, MockInstantWrapped>::new(
+        &EvictionPolicy::default(),
+        MockInstantWrapped::default(),
+    );
+    let key = DigestInfo::try_new(HASH1, 0)?;
+    let entry = BytesWrapper::from(Bytes::from_static(b"0123456789"));
+    map.insert(key, entry.clone()).await;
+    assert!(map.remove(&key).await);
+    assert_eq!(map.retiring(), retiring(1, 10));
+    map.insert(key, entry.clone()).await;
+    assert_eq!(entry.1.state(), ResidenceState::Resident);
+    assert_eq!(map.retiring(), retiring(0, 0));
+    // Replaced by itself: it ends resident, counted once.
+    map.insert(key, entry.clone()).await;
+    assert_eq!(entry.1.state(), ResidenceState::Resident);
+    assert_eq!(map.retiring(), retiring(0, 0));
+    assert_eq!(map.entry_count(), 1);
+    Ok(())
+}
+
+/// A file entry never becomes resident again once it has left the map: its
+/// file may already be renamed or queued for deletion. Inserting it again, by
+/// `insert` or `insert_if`, is refused and leaves it retiring and counted
+/// once; inserting it over itself while it is resident changes nothing.
+#[nativelink_test]
+async fn a_retired_file_entry_is_never_resident_again() -> Result<(), Error> {
     let map = EvictingMap::<DigestInfo, DigestInfo, FileLike, MockInstantWrapped>::new(
         &EvictionPolicy::default(),
         MockInstantWrapped::default(),
@@ -1811,25 +1837,35 @@ async fn a_retiring_entry_inserted_again_leaves_the_retiring_count() -> Result<(
     let key = DigestInfo::try_new(HASH1, 0)?;
     let entry = FileLike::new(10);
     map.insert(key, entry.clone()).await;
+    map.insert(key, entry.clone()).await;
+    assert_eq!(entry.residence.state(), ResidenceState::Resident);
+    assert_eq!((map.entry_count(), map.retiring()), (1, retiring(0, 0)));
+
     assert!(map.remove(&key).await);
     assert_eq!(map.retiring(), retiring(1, 10));
-    map.insert(key, entry.clone()).await;
-    assert_eq!(entry.residence.state(), ResidenceState::Resident);
-    assert_eq!(map.retiring(), retiring(0, 0));
-    // Replaced by itself: it ends resident, counted once.
-    map.insert(key, entry.clone()).await;
-    assert_eq!(entry.residence.state(), ResidenceState::Resident);
-    assert_eq!(map.retiring(), retiring(0, 0));
+    assert!(map.insert(key, entry.clone()).await.is_none());
+    let (inserted, _) = map.insert_if(key, entry.clone(), |_, _| true).await;
+    assert!(!inserted);
+    assert_eq!(entry.residence.state(), ResidenceState::Retiring);
+    assert_eq!((map.entry_count(), map.retiring()), (0, retiring(1, 10)));
+
+    entry.residence.report_unlinked();
+    assert!(map.insert(key, entry.clone()).await.is_none());
+    assert_eq!(entry.residence.state(), ResidenceState::Unlinked);
+    assert_eq!((map.entry_count(), map.retiring()), (0, retiring(0, 0)));
     Ok(())
 }
 
-/// A store whose entries hold no file (design R1, point 4): an entry's drop
-/// is its unlink, so the retiring count returns to zero once the removed,
-/// replaced, evicted and refused entries have dropped. Each report takes the
-/// map's lock; a removed entry leaves the map's lock before it drops, so no
-/// report waits on a lock its caller holds. The map is driven on its own
-/// thread, so a report that did wait on its caller's lock fails this test
-/// at the deadline instead of hanging it.
+/// A store whose entries hold no file (design R1, point 4), and the
+/// invariant of `UnlinkReport::AtDrop`: the last copy of such a value never
+/// drops while its map's lock is held, because its drop reports its unlink
+/// under that lock. The values here are driven out of the map by every path
+/// that removes one (replacement, `remove`, `remove_if`, a refused insert,
+/// eviction for space, the expiry reaps of `get` and of a size query) and the
+/// retiring count must return to zero once they have dropped. The map is
+/// driven on its own thread: if any path broke the invariant, that thread
+/// would deadlock on the map's lock and this test fails at the deadline
+/// instead of hanging.
 #[nativelink_test]
 async fn entries_without_files_release_their_retiring_count_when_dropped() -> Result<(), Error> {
     /// Long enough for a few map operations on a loaded test machine; a
@@ -1845,6 +1881,7 @@ async fn entries_without_files_release_their_retiring_count_when_dropped() -> Re
                 EvictingMap::<DigestInfo, DigestInfo, BytesWrapper, MockInstantWrapped>::new(
                     &EvictionPolicy {
                         max_bytes: 25,
+                        max_seconds: 100,
                         ..Default::default()
                     },
                     MockInstantWrapped::default(),
@@ -1852,34 +1889,53 @@ async fn entries_without_files_release_their_retiring_count_when_dropped() -> Re
             let keys = [HASH1, HASH2, HASH3, HASH4]
                 .map(|hash| DigestInfo::try_new(hash, 0).expect("a digest"));
             let value = |text: &'static str| BytesWrapper::from(Bytes::from_static(text.as_bytes()));
+            let mut steps = Vec::new();
             map.insert(keys[0], value("0123456789")).await;
             map.insert(keys[1], value("0123456789")).await;
             // Replaced.
             map.insert(keys[1], value("abcdefghij")).await;
+            steps.push(("replace", map.retiring()));
             // Removed.
             assert!(map.remove(&keys[1]).await);
+            steps.push(("remove", map.retiring()));
+            // Removed on a condition.
+            assert!(map.remove_if(&keys[0], |_| true).await);
+            steps.push(("remove_if", map.retiring()));
             // Refused.
+            map.insert(keys[0], value("0123456789")).await;
             let (inserted, _) = map
                 .insert_if(keys[0], value("klmnopqrst"), |_, _| false)
                 .await;
             assert!(!inserted);
+            steps.push(("refused insert", map.retiring()));
             // Evicted for space: 10 + 10 + 10 is over 25.
+            map.insert(keys[1], value("0123456789")).await;
             map.insert(keys[2], value("0123456789")).await;
-            map.insert(keys[3], value("0123456789")).await;
-            let evicted_and_held = map.get(&keys[2]).await.expect("resident");
-            map.insert(keys[0], value("uvwxyzabcd")).await;
-            map.insert(keys[1], value("efghijklmn")).await;
-            let held = map.retiring();
-            drop(evicted_and_held);
-            (held, map.retiring(), map.entry_count())
+            steps.push(("eviction", map.retiring()));
+            // A removed value still held elsewhere is retiring until it drops.
+            let held = map.get(&keys[2]).await.expect("resident");
+            assert!(map.remove(&keys[2]).await);
+            let while_held = map.retiring();
+            drop(held);
+            steps.push(("held copy dropped", map.retiring()));
+            // The expiry reaps of a `get` and of a size query.
+            map.insert(keys[2], value("0123456789")).await;
+            MockClock::advance(Duration::from_secs(101));
+            assert!(map.get(&keys[1]).await.is_none());
+            steps.push(("get reap", map.retiring()));
+            assert_eq!(map.size_for_key(&keys[2]).await, None);
+            steps.push(("size query reap", map.retiring()));
+            (steps, while_held, map.entry_count())
         });
         done_tx.send(outcome).expect("the test waits for the outcome");
     });
-    let (held, released, entries) = done_rx
+    let (steps, while_held, entries) = done_rx
         .recv_timeout(DEADLINE)
         .expect("the map's operations finished: no unlink report waited on its caller's lock");
-    assert_eq!(held, retiring(1, 10), "a removed entry still held is retiring");
-    assert_eq!(released, retiring(0, 0));
-    assert_eq!(entries, 2);
+    for (step, count) in steps {
+        assert_eq!(count, retiring(0, 0), "after {step}");
+    }
+    assert_eq!(while_held, retiring(1, 10), "a removed value still held is retiring");
+    assert_eq!(entries, 0);
     Ok(())
 }
