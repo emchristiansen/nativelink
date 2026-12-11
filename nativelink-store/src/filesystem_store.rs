@@ -4754,16 +4754,19 @@ impl ContentCensus {
         evicting_map: &FsEvictingMap<'static, Fe>,
         batch: &mut Vec<(PathBuf, StoreKey<'static>, Generation)>,
     ) {
-        let found = evicting_map.peek_values(batch.iter().map(|(_, key, _)| key));
-        for ((path, _, generation), entry) in batch.drain(..).zip(found) {
-            match entry {
+        // Only each entry's generation is copied out: the census holds no
+        // reference to an entry, which would make a retirement racing with it
+        // rename the entry's file instead of deleting it.
+        let found = evicting_map.peek_projections(
+            batch.iter().map(|(_, key, _)| key),
+            |entry| entry.generation(),
+        );
+        for ((path, _, generation), resident) in batch.drain(..).zip(found) {
+            match resident {
                 None => self.note_extra(path, ExtraContentReason::NoEntry),
-                Some(entry) if entry.generation() != generation => self.note_extra(
-                    path,
-                    ExtraContentReason::OtherGeneration {
-                        resident: entry.generation(),
-                    },
-                ),
+                Some(resident) if resident != generation => {
+                    self.note_extra(path, ExtraContentReason::OtherGeneration { resident });
+                }
                 Some(_) => {}
             }
         }

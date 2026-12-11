@@ -993,18 +993,27 @@ where
         self.state.lock().lru.peek(key).is_some()
     }
 
-    /// The value of each of `keys`, expired or not, as [`Self::is_resident`]
-    /// finds it: without promoting, refreshing or reaping anything, under one
-    /// hold of the map's lock for the whole batch. For measurements that must
-    /// not change the eviction order they observe.
-    pub fn peek_values<'b, It>(&self, keys: It) -> Vec<Option<T>>
+    /// `project` of the value of each of `keys`, expired or not, as
+    /// [`Self::is_resident`] finds it: without promoting, refreshing or
+    /// reaping anything, under one hold of the map's lock for the whole batch.
+    /// For measurements that must not change the eviction order they observe.
+    ///
+    /// `project` runs under the lock and returns what the caller needs copied
+    /// out of the value. No value is cloned, so a measurement holds no
+    /// reference to an entry: an `Arc` value's strong count, which retirement
+    /// reads to choose between deleting and renaming, is unchanged.
+    pub fn peek_projections<'b, It, R>(
+        &self,
+        keys: It,
+        mut project: impl FnMut(&T) -> R,
+    ) -> Vec<Option<R>>
     where
         It: IntoIterator<Item = &'b Q>,
         Q: 'b,
     {
         let state = self.state.lock();
         keys.into_iter()
-            .map(|key| state.lru.peek(key).map(|item| item.data.clone()))
+            .map(|key| state.lru.peek(key).map(|item| project(&item.data)))
             .collect()
     }
 

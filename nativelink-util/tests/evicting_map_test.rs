@@ -1590,3 +1590,27 @@ async fn is_resident_does_not_reap_expired_entry() -> Result<(), Error> {
     assert!(!evicting_map.is_resident(&key));
     Ok(())
 }
+
+/// A projected peek copies out only what its projection returns: no value is
+/// cloned, so an `Arc` value's strong count, which a filesystem store's
+/// retirement reads to choose between deleting and renaming a file, is the
+/// same while the peek runs as before and after it.
+#[nativelink_test]
+async fn peek_projections_hold_no_reference_to_a_value() -> Result<(), Error> {
+    let evicting_map =
+        EvictingMap::<DigestInfo, DigestInfo, Arc<BytesWrapper>, MockInstantWrapped>::new(
+            &EvictionPolicy::default(),
+            MockInstantWrapped::default(),
+        );
+    let resident = DigestInfo::try_new(HASH1, 0)?;
+    let absent = DigestInfo::try_new(HASH2, 0)?;
+    let value = Arc::new(BytesWrapper(Bytes::from_static(b"data")));
+    evicting_map.insert(resident, value.clone()).await;
+    // The map's reference and this test's.
+    assert_eq!(Arc::strong_count(&value), 2);
+
+    let counts = evicting_map.peek_projections([&resident, &absent], Arc::strong_count);
+    assert_eq!(counts, vec![Some(2), None]);
+    assert_eq!(Arc::strong_count(&value), 2);
+    Ok(())
+}
