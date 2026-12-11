@@ -26,7 +26,7 @@ use nativelink_error::{Code, Error, ResultExt, error_if};
 use nativelink_metric::MetricsComponent;
 use nativelink_util::buf_channel::{DropCloserReadHalf, DropCloserWriteHalf};
 use nativelink_util::common::DigestInfo;
-use nativelink_util::evicting_map::{EvictingMap, LenEntry};
+use nativelink_util::evicting_map::{EvictingMap, LenEntry, Residence, UnlinkReport};
 use nativelink_util::health_utils::{HealthStatus, HealthStatusIndicator};
 use nativelink_util::instant_wrapper::InstantWrapper;
 use nativelink_util::store_trait::{
@@ -35,13 +35,26 @@ use nativelink_util::store_trait::{
 use parking_lot::Mutex;
 use tracing::{debug, trace};
 
+/// A size known to exist in the inner store, with its cell in the cache's
+/// map. It holds nothing outside memory, so dropping its last copy after it
+/// is retired is its unlink (see [`UnlinkReport::AtDrop`]).
 #[derive(Clone, Debug)]
-struct ExistenceItem(u64);
+struct ExistenceItem(u64, Arc<Residence>);
+
+impl ExistenceItem {
+    fn new(size: u64) -> Self {
+        Self(size, Arc::new(Residence::new(UnlinkReport::AtDrop)))
+    }
+}
 
 impl LenEntry for ExistenceItem {
     #[inline]
     fn len(&self) -> u64 {
         self.0
+    }
+
+    fn residence(&self) -> &Residence {
+        &self.1
     }
 
     #[inline]
@@ -197,7 +210,7 @@ impl<I: InstantWrapper> ExistenceCacheStore<I> {
                 .iter()
                 .zip(inner_results.iter())
                 .filter_map(|(key, result)| {
-                    result.map(|size| (key.borrow().into_digest(), ExistenceItem(size)))
+                    result.map(|size| (key.borrow().into_digest(), ExistenceItem::new(size)))
                 })
                 .collect::<Vec<_>>();
             drop(self.existence_cache.insert_many(inserts).await);
@@ -272,10 +285,11 @@ impl<I: InstantWrapper> StoreDriver for ExistenceCacheStore<I> {
         let result = self.inner_store.update(digest, reader, size_info).await;
         if let Ok(size) = &result {
             trace!(?digest, "Inserting into existence cache");
-            let _ = self
-                .existence_cache
-                .insert(digest, ExistenceItem(*size))
-                .await;
+            drop(
+                self.existence_cache
+                    .insert(digest, ExistenceItem::new(*size))
+                    .await,
+            );
         }
         {
             let maybe_keys = self.pause_remove_callbacks.lock().take();
@@ -346,10 +360,11 @@ impl<I: InstantWrapper> StoreDriver for ExistenceCacheStore<I> {
         match &result {
             Ok(()) => {
                 if self.removal_epoch.load(Ordering::SeqCst) == epoch {
-                    let _ = self
-                        .existence_cache
-                        .insert(digest, ExistenceItem(digest.size_bytes()))
-                        .await;
+                    drop(
+                        self.existence_cache
+                            .insert(digest, ExistenceItem::new(digest.size_bytes()))
+                            .await,
+                    );
                 }
             }
             // The store below no longer holds a blob we may be vouching

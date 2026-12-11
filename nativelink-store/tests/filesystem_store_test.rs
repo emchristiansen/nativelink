@@ -42,7 +42,7 @@ use nativelink_store::filesystem_store::{
 };
 use nativelink_util::buf_channel::make_buf_channel_pair;
 use nativelink_util::common::{DigestInfo, fs, make_temp_path};
-use nativelink_util::evicting_map::LenEntry;
+use nativelink_util::evicting_map::{LenEntry, Residence};
 use nativelink_util::health_utils::{HealthStatus, HealthStatusIndicator};
 use nativelink_util::store_trait::{
     RemoveItemCallback, Store, StoreDriver, StoreKey, StoreLike, UploadSizeInfo,
@@ -203,6 +203,10 @@ impl<Hooks: FileEntryHooks + 'static + Sync + Send> FileEntry for TestFileEntry<
 impl<Hooks: FileEntryHooks + 'static + Sync + Send> LenEntry for TestFileEntry<Hooks> {
     fn len(&self) -> u64 {
         self.inner.as_ref().unwrap().len()
+    }
+
+    fn residence(&self) -> &Residence {
+        self.inner.as_ref().unwrap().residence()
     }
 
     fn content_len(&self) -> u64 {
@@ -5959,16 +5963,17 @@ async fn a_panicking_unref_unit_is_released_once_and_the_drain_continues() -> Re
         "{settled:?}"
     );
 
-    // The panicked unit's file is still in the content directory; every
-    // other original blob was retired by one batch or the other.
-    assert!(
-        Path::new(&panicked_path).exists(),
-        "the panicked unit's file stays at {panicked_path:?}"
-    );
+    // The panicked unit's entry was retiring when the drain abandoned and
+    // dropped it, so its drop deleted the file (`cas-disk-bound/design.md`,
+    // R3); every other original blob was retired by one batch or the other.
+    eventually("the panicked unit's file to be deleted at its drop", || {
+        !Path::new(&panicked_path).exists()
+    })
+    .await;
     for digest in &digests {
         assert_eq!(
             content_files_of(&content_path, *digest).await,
-            usize::from(is_panicked(digest)),
+            0,
             "content files left of original blob {digest}"
         );
     }
@@ -7155,5 +7160,468 @@ async fn retirement_backlog_counts_queued_retirements_and_deletions() -> Result<
     .expect("the retired file was not deleted");
     assert_eq!(store.retirement_backlog().deletion_bytes(), 0);
     assert_eq!(store.content_census().await?.temp_files, 0);
+    Ok(())
+}
+
+// The retired state (`cas-disk-bound/design.md`, R3, and its tests "The
+// leak", "The unlink report" and "Generation-unique names"): every entry that
+// leaves the map, or is refused entry, is retiring until its file is
+// unlinked, so the names in the content folders are always the resident
+// entries plus the retiring ones, and a retirement abandoned on any path ends
+// with the file deleted when the entry's last reference drops.
+
+/// How long the retired-state tests wait for background retirement and
+/// deletion. Generous: they finish in milliseconds unless something is wrong.
+const RETIRED_STATE_WAIT: Duration = Duration::from_secs(60);
+
+/// A blob of `size` bytes whose content names the test, and its digest.
+fn retired_state_blob(name: &str, size: usize) -> (DigestInfo, Bytes) {
+    let mut data = format!("retired-state-{name}-").into_bytes();
+    data.resize(size, b'x');
+    let hash: [u8; 32] = Sha256::digest(&data).into();
+    (DigestInfo::new(hash, size as u64), Bytes::from(data))
+}
+
+/// Every name in a store's content folders: the flat `d2` and `s2` folders
+/// and each shard of `d2`, shard directories themselves excepted. Content
+/// files, retired files renamed to temporary names, and anything planted in a
+/// file's place all count.
+fn content_names(content_path: &str) -> Result<u64, Error> {
+    let mut count = 0;
+    let mut folders = vec![
+        Path::new(content_path).join(DIGEST_FOLDER_V2),
+        Path::new(content_path).join(STR_FOLDER_V2),
+    ];
+    let mut index = 0;
+    while let Some(folder) = folders.get(index).cloned() {
+        index += 1;
+        let entries = match std::fs::read_dir(&folder) {
+            Ok(entries) => entries,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(Error::from(err)),
+        };
+        let is_shard_root = folder == Path::new(content_path).join(DIGEST_FOLDER_V2);
+        for entry in entries {
+            let entry = entry?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let is_shard = is_shard_root
+                && entry.file_type()?.is_dir()
+                && name.len() == 2
+                && name.bytes().all(|byte| byte.is_ascii_hexdigit());
+            if is_shard {
+                folders.push(entry.path());
+            } else {
+                count += 1;
+            }
+        }
+    }
+    Ok(count)
+}
+
+/// Names in the content folders starting with `digest`, at any generation.
+fn names_of(content_path: &str, digest: &DigestInfo) -> Result<Vec<String>, Error> {
+    let prefix = format!("{digest}-");
+    let mut names = Vec::new();
+    for entry in std::fs::read_dir(digest_content_dir(content_path, digest))? {
+        let name = entry?.file_name().to_string_lossy().into_owned();
+        if name.starts_with(&prefix) {
+            names.push(name);
+        }
+    }
+    names.sort();
+    Ok(names)
+}
+
+/// The design's invariant: the names on disk are the resident entries plus
+/// the retiring ones.
+fn assert_disk_is_resident_plus_retiring<Fe: FileEntry>(
+    store: &FilesystemStore<Fe>,
+    content_path: &str,
+    when: &str,
+) -> Result<(), Error> {
+    let map = store.get_evicting_map();
+    let resident = map.entry_count() as u64;
+    let retiring = map.retiring();
+    assert_eq!(
+        content_names(content_path)?,
+        resident + retiring.files,
+        "{when}: names on disk against {resident} resident and {retiring:?} retiring"
+    );
+    Ok(())
+}
+
+async fn eventually(what: &str, mut condition: impl FnMut() -> Result<bool, Error>) -> Result<(), Error> {
+    let deadline = tokio::time::Instant::now() + RETIRED_STATE_WAIT;
+    while !condition()? {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for {what}"
+        );
+        sleep(Duration::from_millis(5)).await;
+    }
+    Ok(())
+}
+
+/// A rename that fails (its destination directory is gone) leaves the entry
+/// at its content name, retiring and counted; the file is deleted when the
+/// last reference drops.
+#[nativelink_test]
+async fn retired_state_a_failed_rename_is_deleted_at_the_last_drop() -> Result<(), Error> {
+    let digest = DigestInfo::try_new(HASH1, VALUE1.len())?;
+    let content_path = make_temp_path("content_path");
+    let temp_path = make_temp_path("temp_path");
+    // Only a file of the flat layout is retired through the temp directory.
+    let flat_dir = format!("{content_path}/{DIGEST_FOLDER_V2}");
+    std::fs::create_dir_all(&flat_dir)?;
+    std::fs::write(format!("{flat_dir}/{digest}-1"), VALUE1)?;
+    let store = FilesystemStore::<FileEntryImpl>::new(&FilesystemSpec {
+        content_path: content_path.clone(),
+        temp_path: temp_path.clone(),
+        eviction_policy: None,
+        block_size: 1,
+        ..Default::default()
+    })
+    .await?;
+    let held = store.get_file_entry_for_digest(&digest).await?;
+    fs::remove_dir_all(format!("{temp_path}/{DIGEST_FOLDER_V2}")).await?;
+
+    assert!(
+        store
+            .get_evicting_map()
+            .remove(&StoreKey::Digest(digest))
+            .await
+    );
+    assert!(logs_contain("Failed to rename file"));
+    let retiring = store.get_evicting_map().retiring();
+    assert_eq!((retiring.files, retiring.bytes), (1, VALUE1.len() as u64));
+    assert_disk_is_resident_plus_retiring(&store, &content_path, "after the failed rename")?;
+    assert!(content_file_exists(&content_path, &StoreKey::Digest(digest)).await?);
+
+    drop(held);
+    // The unlink is reported just after it returns.
+    eventually("the file to be deleted and its unlink reported", || {
+        Ok(content_names(&content_path)? == 0
+            && store.get_evicting_map().retiring().files == 0)
+    })
+    .await?;
+    let backlog = store.retirement_backlog();
+    assert_eq!((backlog.retiring.files, backlog.retiring.bytes), (0, 0));
+    assert_eq!(backlog.unlink_failures, 0);
+    Ok(())
+}
+
+/// A delete that fails (a directory sits at the file's name) keeps the
+/// entry retiring and its bytes counted, is counted as a failed unlink, and
+/// is tried again when the last reference drops.
+#[nativelink_test]
+async fn retired_state_a_failed_delete_stays_retiring_and_counted() -> Result<(), Error> {
+    const SIZE: usize = 64;
+    let content_path = make_temp_path("content_path");
+    let store = FilesystemStore::<FileEntryImpl>::new(&FilesystemSpec {
+        content_path: content_path.clone(),
+        temp_path: make_temp_path("temp_path"),
+        eviction_policy: Some(EvictionPolicy {
+            max_bytes: 2 * SIZE,
+            ..Default::default()
+        }),
+        block_size: 1,
+        ..Default::default()
+    })
+    .await?;
+    let (evicted, evicted_data) = retired_state_blob("failed-delete-evicted", SIZE);
+    let (kept, kept_data) = retired_state_blob("failed-delete-kept", SIZE);
+    store.update_oneshot(evicted, evicted_data).await?;
+    let evicted_path = content_file_path(&content_path, &StoreKey::Digest(evicted)).await?;
+    std::fs::remove_file(&evicted_path)?;
+    std::fs::create_dir(&evicted_path)?;
+
+    // Fills the store, evicting the first blob.
+    store.update_oneshot(kept, kept_data).await?;
+    tokio::time::timeout(RETIRED_STATE_WAIT, store.retirement_settled_for_test())
+        .await
+        .expect("retirement settles");
+    // The drain's delete failed, then the last reference's drop tried again.
+    eventually("both unlinks to fail", || {
+        Ok(store.retirement_backlog().unlink_failures == 2)
+    })
+    .await?;
+    let backlog = store.retirement_backlog();
+    assert_eq!(
+        (backlog.retiring.files, backlog.retiring.bytes),
+        (1, SIZE as u64),
+        "a failed unlink keeps its bytes retiring"
+    );
+    assert_disk_is_resident_plus_retiring(&store, &content_path, "after the failed deletes")?;
+    std::fs::remove_dir(&evicted_path)?;
+    Ok(())
+}
+
+/// A retirement unit that panics is abandoned by the drain, which drops its
+/// entry at its content name; the drop deletes the file.
+#[nativelink_test]
+async fn retired_state_a_panicked_unit_is_deleted_when_dropped() -> Result<(), Error> {
+    const SIZE: usize = 64;
+    static PANICKED: AtomicBool = AtomicBool::new(false);
+    struct PanicsOnce;
+    impl FileEntryHooks for PanicsOnce {
+        async fn on_unref_async<Fe: FileEntry>(_entry: &Fe) {
+            assert!(
+                PANICKED.swap(true, Ordering::SeqCst),
+                "the retired-state test's unref panics once"
+            );
+        }
+    }
+    let content_path = make_temp_path("content_path");
+    let store = FilesystemStore::<TestFileEntry<PanicsOnce>>::new(&FilesystemSpec {
+        content_path: content_path.clone(),
+        temp_path: make_temp_path("temp_path"),
+        eviction_policy: Some(EvictionPolicy {
+            max_bytes: 2 * SIZE,
+            ..Default::default()
+        }),
+        block_size: 1,
+        ..Default::default()
+    })
+    .await?;
+    let (evicted, evicted_data) = retired_state_blob("panicked-unit-evicted", SIZE);
+    let (kept, kept_data) = retired_state_blob("panicked-unit-kept", SIZE);
+    store.update_oneshot(evicted, evicted_data).await?;
+    store.update_oneshot(kept, kept_data).await?;
+    tokio::time::timeout(RETIRED_STATE_WAIT, store.retirement_settled_for_test())
+        .await
+        .expect("retirement settles");
+    assert!(PANICKED.load(Ordering::SeqCst));
+    assert_eq!(store.retirement_accounting().panicked_units_total, 1);
+    eventually("the abandoned file to be deleted and its unlink reported", || {
+        Ok(names_of(&content_path, &evicted)?.is_empty()
+            && store.get_evicting_map().retiring().files == 0)
+    })
+    .await?;
+    let retiring = store.get_evicting_map().retiring();
+    assert_eq!((retiring.files, retiring.bytes), (0, 0));
+    assert_disk_is_resident_plus_retiring(&store, &content_path, "after the drop")?;
+    assert_eq!(names_of(&content_path, &kept)?.len(), 1);
+    Ok(())
+}
+
+/// A `remove_if` cancelled after it took the entry out of the map but before
+/// its unref ran drops the entry at its content name (the drop that deleted
+/// nothing before, `fs.rs:1969-1973` at 30528c31); the drop deletes it.
+#[nativelink_test]
+async fn retired_state_a_cancelled_remove_if_deletes_at_the_drop() -> Result<(), Error> {
+    const SIZE: usize = 64;
+    struct UnrefNeverFinishes;
+    impl FileEntryHooks for UnrefNeverFinishes {
+        async fn on_unref_async<Fe: FileEntry>(_entry: &Fe) {
+            core::future::pending::<()>().await;
+        }
+    }
+    let content_path = make_temp_path("content_path");
+    let store = FilesystemStore::<TestFileEntry<UnrefNeverFinishes>>::new(&FilesystemSpec {
+        content_path: content_path.clone(),
+        temp_path: make_temp_path("temp_path"),
+        eviction_policy: None,
+        block_size: 1,
+        ..Default::default()
+    })
+    .await?;
+    let (digest, data) = retired_state_blob("cancelled-remove-if", SIZE);
+    store.update_oneshot(digest, data).await?;
+    let map = store.get_evicting_map();
+    let key = StoreKey::Digest(digest);
+    let mut removal = Box::pin(map.remove_if(&key, |_| true));
+    assert_eq!(poll!(&mut removal), Poll::Pending);
+    assert_eq!(map.entry_count(), 0);
+    let retiring = map.retiring();
+    assert_eq!((retiring.files, retiring.bytes), (1, SIZE as u64));
+    assert_disk_is_resident_plus_retiring(&store, &content_path, "while the unref waits")?;
+
+    drop(removal);
+    eventually("the file to be deleted and its unlink reported", || {
+        Ok(names_of(&content_path, &digest)?.is_empty() && map.retiring().files == 0)
+    })
+    .await?;
+    let retiring = map.retiring();
+    assert_eq!((retiring.files, retiring.bytes), (0, 0));
+    Ok(())
+}
+
+/// A publication that loses to a newer generation of its key is refused by
+/// the map, retiring from that step, and its file is deleted.
+#[nativelink_test]
+async fn retired_state_a_superseded_publication_is_retired() -> Result<(), Error> {
+    const SIZE: usize = 64;
+    static SUPERSEDED: LazyLock<DigestInfo> =
+        LazyLock::new(|| retired_state_blob("superseded-publication", SIZE).0);
+    static HELD: AtomicBool = AtomicBool::new(false);
+    static RELEASED: AtomicBool = AtomicBool::new(false);
+    /// Holds the first publication of the digest until the test releases it.
+    fn rename_fn(from: &OsStr, to: &OsStr) -> Result<(), std::io::Error> {
+        let publishes_digest = to
+            .to_string_lossy()
+            .contains(&format!("/{}-", *SUPERSEDED));
+        if publishes_digest && !HELD.swap(true, Ordering::SeqCst) {
+            while !RELEASED.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+        std::fs::rename(from, to)
+    }
+    let content_path = make_temp_path("content_path");
+    let store = FilesystemStore::<FileEntryImpl>::new_with_timeout_and_rename_fn(
+        &FilesystemSpec {
+            content_path: content_path.clone(),
+            temp_path: make_temp_path("temp_path"),
+            eviction_policy: None,
+            block_size: 1,
+            ..Default::default()
+        },
+        rename_fn,
+    )
+    .await?;
+    let (digest, data) = retired_state_blob("superseded-publication", SIZE);
+    let older = {
+        let store = store.clone();
+        let data = data.clone();
+        tokio::spawn(async move { store.update_oneshot(digest, data).await })
+    };
+    eventually("the older publication to reach its rename", || {
+        Ok(HELD.load(Ordering::SeqCst))
+    })
+    .await?;
+    store.update_oneshot(digest, data).await?;
+    let newer = names_of(&content_path, &digest)?;
+    assert_eq!(newer.len(), 1, "{newer:?}");
+    RELEASED.store(true, Ordering::SeqCst);
+    older.await.expect("the older publication's task")?;
+    assert!(logs_contain("Newer generation already emplaced"));
+
+    tokio::time::timeout(RETIRED_STATE_WAIT, store.retirement_settled_for_test())
+        .await
+        .expect("retirement settles");
+    eventually("the superseded file to be deleted and its unlink reported", || {
+        Ok(names_of(&content_path, &digest)? == newer
+            && store.get_evicting_map().retiring().files == 0)
+    })
+    .await?;
+    let retiring = store.get_evicting_map().retiring();
+    assert_eq!((retiring.files, retiring.bytes), (0, 0));
+    assert_disk_is_resident_plus_retiring(&store, &content_path, "after the retirement")?;
+    Ok(())
+}
+
+/// A scanned file older than another generation of its key on disk is
+/// refused through the map at load, retiring, and deleted.
+#[nativelink_test]
+async fn retired_state_a_file_refused_at_load_is_retired() -> Result<(), Error> {
+    let digest = DigestInfo::try_new(HASH1, VALUE1.len())?;
+    let content_path = make_temp_path("content_path");
+    let shard_dir = digest_content_dir(&content_path, &digest);
+    std::fs::create_dir_all(&shard_dir)?;
+    std::fs::write(format!("{shard_dir}/{digest}-1"), VALUE1)?;
+    std::fs::write(format!("{shard_dir}/{digest}-2"), VALUE2)?;
+    let store = FilesystemStore::<FileEntryImpl>::new(&FilesystemSpec {
+        content_path: content_path.clone(),
+        temp_path: make_temp_path("temp_path"),
+        eviction_policy: None,
+        block_size: 1,
+        ..Default::default()
+    })
+    .await?;
+    assert_disk_is_resident_plus_retiring(&store, &content_path, "after the scan")?;
+    eventually("the older generation to be deleted and its unlink reported", || {
+        Ok(content_names(&content_path)? == 1
+            && store.get_evicting_map().retiring().files == 0)
+    })
+    .await?;
+    assert_eq!(names_of(&content_path, &digest)?, vec![format!("{digest}-2")]);
+    let retiring = store.get_evicting_map().retiring();
+    assert_eq!((retiring.files, retiring.bytes), (0, 0));
+    assert_eq!(
+        store.get_part_unchunked(digest, 0, None).await?,
+        Bytes::from(VALUE2)
+    );
+    Ok(())
+}
+
+/// Generation-unique names (design R3): a replaced entry whose retirement is
+/// abandoned is dropped at its content name after a newer generation of its
+/// key is published; the drop deletes the old generation's file and leaves
+/// the newer one in place.
+#[nativelink_test]
+async fn retired_state_a_retired_drop_leaves_the_newer_generation() -> Result<(), Error> {
+    static PANICKED: AtomicBool = AtomicBool::new(false);
+    struct PanicsOnce;
+    impl FileEntryHooks for PanicsOnce {
+        async fn on_unref_async<Fe: FileEntry>(_entry: &Fe) {
+            assert!(
+                PANICKED.swap(true, Ordering::SeqCst),
+                "the retired-state test's unref panics once"
+            );
+        }
+    }
+    let digest = DigestInfo::try_new(HASH2, VALUE1.len())?;
+    let content_path = make_temp_path("content_path");
+    let store = FilesystemStore::<TestFileEntry<PanicsOnce>>::new(&FilesystemSpec {
+        content_path: content_path.clone(),
+        temp_path: make_temp_path("temp_path"),
+        eviction_policy: None,
+        block_size: 1,
+        ..Default::default()
+    })
+    .await?;
+    store.update_oneshot(digest, VALUE1.into()).await?;
+    let older = names_of(&content_path, &digest)?;
+    store.update_oneshot(digest, VALUE2.into()).await?;
+    tokio::time::timeout(RETIRED_STATE_WAIT, store.retirement_settled_for_test())
+        .await
+        .expect("retirement settles");
+    assert!(PANICKED.load(Ordering::SeqCst));
+    eventually("the older generation to be deleted and its unlink reported", || {
+        Ok(names_of(&content_path, &digest)?.len() == 1
+            && store.get_evicting_map().retiring().files == 0)
+    })
+    .await?;
+    let remaining = names_of(&content_path, &digest)?;
+    assert_ne!(remaining, older, "the newer generation is the one kept");
+    assert_eq!(
+        store.get_part_unchunked(digest, 0, None).await?,
+        Bytes::from(VALUE2)
+    );
+    let retiring = store.get_evicting_map().retiring();
+    assert_eq!((retiring.files, retiring.bytes), (0, 0));
+    Ok(())
+}
+
+/// The unlink report (design R1, point 1): a failed publication's temporary
+/// file was never an entry, so its unlink lowers nothing and the retiring
+/// count stays at zero.
+#[nativelink_test]
+async fn retired_state_a_failed_publication_reports_nothing() -> Result<(), Error> {
+    fn rename_fn(_from: &OsStr, _to: &OsStr) -> Result<(), std::io::Error> {
+        Err(std::io::Error::other("publication refused by test"))
+    }
+    let content_path = make_temp_path("content_path");
+    let store = FilesystemStore::<FileEntryImpl>::new_with_timeout_and_rename_fn(
+        &FilesystemSpec {
+            content_path: content_path.clone(),
+            temp_path: make_temp_path("temp_path"),
+            eviction_policy: None,
+            block_size: 1,
+            ..Default::default()
+        },
+        rename_fn,
+    )
+    .await?;
+    let (digest, data) = retired_state_blob("failed-publication", 64);
+    assert!(store.update_oneshot(digest, data).await.is_err());
+    eventually("the temporary file to be deleted", || {
+        Ok(shard_temp_files(&content_path)?.is_empty())
+    })
+    .await?;
+    let backlog = store.retirement_backlog();
+    assert_eq!((backlog.retiring.files, backlog.retiring.bytes), (0, 0));
+    assert_eq!(backlog.unlink_failures, 0);
+    assert_eq!(content_names(&content_path)?, 0);
     Ok(())
 }
