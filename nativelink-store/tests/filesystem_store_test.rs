@@ -445,289 +445,6 @@ async fn evict_page_cache_defaults_off_and_round_trips_when_on() -> Result<(), E
 }
 
 #[nativelink_test]
-async fn checkpoint_matches_resident_index_and_cuts_open_upload() -> Result<(), Error> {
-    use nativelink_store::filesystem_checkpoint::{Checkpoint, IndexEntry, StoreIdentity};
-    use nativelink_store::filesystem_store::Version;
-
-    let spec = FilesystemSpec {
-        content_path: make_temp_path("checkpoint-content"),
-        temp_path: make_temp_path("checkpoint-temp"),
-        ..Default::default()
-    };
-    let fs_store = FilesystemStore::<FileEntryImpl>::new(&spec).await?;
-    let store = Store::new(fs_store.clone());
-    for key in ["z", "a"] {
-        store
-            .update_oneshot(key, Bytes::from_static(b"payload"))
-            .await?;
-    }
-    let (unused, file, _) = fs_store
-        .make_temp_file(make_temp_key(&StoreKey::from("unused")))
-        .await?;
-    let unused_generation = unused.generation();
-    drop(file);
-    drop(unused);
-    let (mut writer, reader) = make_buf_channel_pair();
-    writer.send(Bytes::from_static(b"partial")).await?;
-    let partial = store.update("open", reader, UploadSizeInfo::ExactSize(100));
-    tokio::pin!(partial);
-    assert!(poll!(&mut partial).is_pending());
-    tokio::time::timeout(TASK_JOIN_LIMIT, async {
-        while fs_store.retirement_accounting().reserved_bytes == 0 {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
-    let (anchor_unix_seconds, resident) = fs_store.get_evicting_map().checkpoint_entries();
-    let entries = resident
-        .into_iter()
-        .map(|(key, file, seconds_since_anchor)| IndexEntry {
-            key: key.into(),
-            layout: Version::V2,
-            generation: file.generation(),
-            actual_length: file.data_size(),
-            seconds_since_anchor,
-        })
-        .collect::<Vec<_>>();
-    assert_eq!(entries[0].key, StoreKey::from("z"));
-    tokio::time::timeout(TASK_JOIN_LIMIT, fs_store.checkpoint_on_shutdown())
-        .await
-        .unwrap()?;
-    assert_eq!(partial.await.unwrap_err().code, Code::Unavailable);
-    assert!(store.update_oneshot("late", Bytes::new()).await.is_err());
-    let directory = Path::new(&spec.content_path).join(".nativelink-index");
-    assert!(directory.join("clean").is_file());
-    let identity = StoreIdentity {
-        content_path: spec.content_path.clone(),
-        digest_layout: Version::V2Sharded,
-    };
-    let saved = Checkpoint::read(std::fs::File::open(directory.join("index"))?, &identity).unwrap();
-    assert_eq!(saved.anchor_unix_seconds, anchor_unix_seconds);
-    assert_eq!(saved.entries, entries);
-    assert!(saved.next_generation > unused_generation);
-    let stray = Path::new(&spec.content_path)
-        .join(STR_FOLDER_V2)
-        .join("stray-900");
-    std::fs::write(&stray, b"unlisted")?;
-    let reopened = FilesystemStore::<FileEntryImpl>::new(&spec).await?;
-    assert!(!stray.exists());
-    let restore_fields = format!(
-        "Restored filesystem store index from checkpoint content_path={} entry_count=2 total_bytes_restored=14 unlisted_files_removed=1 elapsed_ms=",
-        spec.content_path
-    );
-    assert!(logs_contain(&restore_fields));
-    reopened.checkpoint_on_shutdown().await?;
-    let restored =
-        Checkpoint::read(std::fs::File::open(directory.join("index"))?, &identity).unwrap();
-    assert_eq!(restored, saved);
-
-    // Concurrent inserts can produce a newer timestamp at the front of the eviction order.
-    let mut out_of_order = saved;
-    out_of_order.entries[0].seconds_since_anchor = -3;
-    out_of_order.entries[1].seconds_since_anchor = -19;
-    std::fs::write(directory.join("index"), out_of_order.encode().unwrap())?;
-    let reopened = FilesystemStore::<FileEntryImpl>::new(&spec).await?;
-    reopened.checkpoint_on_shutdown().await?;
-    let restored =
-        Checkpoint::read(std::fs::File::open(directory.join("index"))?, &identity).unwrap();
-    assert_eq!(restored, out_of_order);
-    Ok(())
-}
-
-#[nativelink_test]
-async fn checkpoint_refusals_scan_unlisted_files() -> Result<(), Error> {
-    use nativelink_store::filesystem_checkpoint::{Checkpoint, StoreIdentity};
-    use nativelink_store::filesystem_store::Version;
-
-    for case in [
-        "crash",
-        "index missing",
-        "bad marker",
-        "version",
-        "count",
-        "hash",
-        "identity",
-        "truncated",
-        "trailing",
-        "anchor",
-        "missing resident",
-        "invalid utf8",
-        "invalid key",
-        "invalid layout",
-        "invalid generation",
-        "duplicate key",
-    ] {
-        let spec = FilesystemSpec {
-            content_path: make_temp_path("refusal-content"),
-            temp_path: make_temp_path("refusal-temp"),
-            ..Default::default()
-        };
-        let store = FilesystemStore::<FileEntryImpl>::new(&spec).await?;
-        Store::new(store.clone())
-            .update_oneshot("old", Bytes::from_static(b"old"))
-            .await?;
-        store.checkpoint_on_shutdown().await?;
-        let root = Path::new(&spec.content_path);
-        let dir = root.join(".nativelink-index");
-        let index = dir.join("index");
-        let identity = StoreIdentity {
-            content_path: spec.content_path.clone(),
-            digest_layout: Version::V2Sharded,
-        };
-        let mut data = std::fs::read(&index)?;
-        let mut checkpoint = Checkpoint::read(data.as_slice(), &identity).unwrap();
-        match case {
-            "crash" => std::fs::remove_file(dir.join("clean"))?,
-            "index missing" => std::fs::remove_file(&index)?,
-            "bad marker" => std::fs::write(dir.join("clean"), b"invalid")?,
-            "missing resident" => std::fs::remove_file(
-                root.join(STR_FOLDER_V2)
-                    .join(format!("old-{}", checkpoint.entries[0].generation)),
-            )?,
-            _ => {
-                match case {
-                    "version" => data[0] ^= 1,
-                    "count" => data[4] ^= 1,
-                    "hash" => *data.last_mut().unwrap() ^= 1,
-                    "identity" => {
-                        checkpoint.identity.content_path.push('x');
-                        data = checkpoint.encode().unwrap();
-                    }
-                    "invalid utf8" | "invalid key" | "invalid layout" | "invalid generation"
-                    | "duplicate key" => {
-                        // Use the encoded empty index to locate the first string record.
-                        checkpoint.entries.clear();
-                        let record = checkpoint.encode().unwrap().len();
-                        let key = record + 1 + 8;
-                        let layout = key + "old".len();
-                        match case {
-                            "invalid utf8" => data[key] = 0xff,
-                            "invalid key" => data[key] = b'/',
-                            "invalid layout" => data[layout] = 0xff,
-                            "invalid generation" => data[layout + 1..layout + 9].fill(0xff),
-                            "duplicate key" => {
-                                data.extend_from_within(record..);
-                                data[4..12].copy_from_slice(&2_u64.to_le_bytes());
-                            }
-                            _ => unreachable!(),
-                        }
-                        let (header, payload) = data.split_at_mut(20 + blake3::OUT_LEN);
-                        header[12..20].copy_from_slice(&(payload.len() as u64).to_le_bytes());
-                        header[20..].copy_from_slice(blake3::hash(payload).as_bytes());
-                    }
-                    "truncated" => data.truncate(3),
-                    "trailing" => data.push(0),
-                    "anchor" => {
-                        checkpoint.anchor_unix_seconds = u64::MAX;
-                        data = checkpoint.encode().unwrap();
-                    }
-                    _ => unreachable!(),
-                }
-                std::fs::write(index, data)?;
-            }
-        }
-        std::fs::write(root.join(STR_FOLDER_V2).join("extra-901"), b"fallback")?;
-        let reopened = Store::new(FilesystemStore::<FileEntryImpl>::new(&spec).await?);
-        assert_eq!(reopened.has("extra").await?, Some(8), "{case}");
-        assert!(!dir.join("clean").exists(), "{case}");
-        let scan_fields = format!(
-            "Finished scanning filesystem store content_path={} elapsed_ms=",
-            spec.content_path
-        );
-        logs_assert(|lines: &[&str]| {
-            let scans = lines
-                .iter()
-                .filter(|line| line.contains(&scan_fields))
-                .count();
-            if scans == 2 {
-                Ok(())
-            } else {
-                Err(format!("{case}: expected two scans, found {scans}"))
-            }
-        });
-    }
-    Ok(())
-}
-
-#[cfg(unix)]
-#[nativelink_test(flavor = "multi_thread", worker_threads = 4)]
-async fn checkpoint_drains_an_accepted_write_when_its_caller_drops() -> Result<(), Error> {
-    use nativelink_store::filesystem_checkpoint::{Checkpoint, StoreIdentity};
-    use nativelink_store::filesystem_store::Version;
-    static GATE: RenameGate = RenameGate::new(GatedRenames::ContentPublishes, 0, 0, 2);
-    fn rename(from: &OsStr, to: &OsStr) -> std::io::Result<()> {
-        GATE.rename(from, to)
-    }
-    let _release = ReleaseAllOnDrop(&GATE);
-    let spec = FilesystemSpec {
-        content_path: make_temp_path("accepted-content"),
-        temp_path: make_temp_path("accepted-temp"),
-        max_concurrent_writes: 1,
-        ..Default::default()
-    };
-    let store =
-        FilesystemStore::<FileEntryImpl>::new_with_timeout_and_rename_fn(&spec, rename).await?;
-    let first = background_spawn!("first_accepted_write", {
-        let store = store.clone();
-        async move { store.update_oneshot("one", Bytes::from_static(b"1")).await }
-    });
-    GATE.wait_entered(1).await?;
-    let mut second = Box::pin(store.update_oneshot("two", Bytes::from_static(b"2")));
-    assert!(poll!(&mut second).is_pending());
-    let mut checkpoint = Box::pin(store.checkpoint_on_shutdown());
-    assert!(poll!(&mut checkpoint).is_pending());
-    drop(second);
-    GATE.release(2);
-    join_bounded(first).await?;
-    tokio::time::timeout(TASK_JOIN_LIMIT, checkpoint)
-        .await
-        .unwrap()?;
-    let identity = StoreIdentity {
-        content_path: spec.content_path.clone(),
-        digest_layout: Version::V2Sharded,
-    };
-    let index = std::fs::File::open(Path::new(&spec.content_path).join(".nativelink-index/index"))?;
-    let saved = Checkpoint::read(index, &identity).unwrap();
-    assert_eq!(saved.entries.len(), 2);
-    assert_eq!(saved.entries[1].key, StoreKey::from("two"));
-    Ok(())
-}
-
-#[nativelink_test]
-async fn checkpoint_invalidated_before_startup_directory_creation() -> Result<(), Error> {
-    let mut spec = FilesystemSpec {
-        content_path: make_temp_path("invalidated-content"),
-        temp_path: make_temp_path("invalidated-temp"),
-        ..Default::default()
-    };
-    let fs_store = FilesystemStore::<FileEntryImpl>::new(&spec).await?;
-    fs_store.checkpoint_on_shutdown().await?;
-    drop(fs_store);
-    let directory = Path::new(&spec.content_path).join(".nativelink-index");
-    assert!(directory.join("clean").is_file());
-    spec.temp_path = directory.join("index").to_str().unwrap().to_owned();
-    assert!(FilesystemStore::<FileEntryImpl>::new(&spec).await.is_err());
-    assert!(!directory.join("clean").exists());
-    Ok(())
-}
-
-#[nativelink_test]
-async fn failed_checkpoint_rename_leaves_no_clean_marker() -> Result<(), Error> {
-    let spec = FilesystemSpec {
-        content_path: make_temp_path("failed-content"),
-        temp_path: make_temp_path("failed-temp"),
-        ..Default::default()
-    };
-    let store = FilesystemStore::<FileEntryImpl>::new(&spec).await?;
-    let directory = Path::new(&spec.content_path).join(".nativelink-index");
-    std::fs::create_dir_all(directory.join("index"))?;
-    assert!(store.checkpoint_on_shutdown().await.is_err());
-    assert!(!directory.join("clean").exists());
-    Ok(())
-}
-
-#[nativelink_test]
 async fn valid_results_after_shutdown_test() -> Result<(), Error> {
     let digest = DigestInfo::try_new(HASH1, VALUE1.len())?;
     let content_path = make_temp_path("content_path");
@@ -4779,10 +4496,16 @@ async fn replacing_unmigrated_entry_retires_legacy_file() -> Result<(), Error> {
         store.get_part_unchunked("key", 0, None).await?,
         VALUE2.as_bytes()
     );
-    assert!(
-        !Path::new(&legacy_file).exists(),
-        "retired legacy content must not reappear after restart"
-    );
+    // The displaced entry is retired after the write returns (see
+    // `displacing_write_returns_while_retirement_is_held`), so its file goes
+    // shortly after, not at once.
+    tokio::time::timeout(Duration::from_secs(60), async {
+        while Path::new(&legacy_file).exists() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("retired legacy content must not reappear after restart");
     Ok(())
 }
 
@@ -7158,7 +6881,7 @@ async fn shutdown_cuts_upload_waiting_for_first_byte() -> Result<(), Error> {
     assert!(poll!(&mut update).is_pending());
     tokio::task::yield_now().await;
     assert_eq!(fs.retirement_accounting().reserved_bytes, 0);
-    fs.checkpoint_on_shutdown().await?;
+    fs.stop_mutations();
     assert_eq!(
         tokio::time::timeout(TASK_JOIN_LIMIT, update)
             .await
@@ -7204,9 +6927,9 @@ async fn shutdown_cuts_upload_waiting_for_space() -> Result<(), Error> {
     let stalled_send = other_tx.send(Bytes::from_static(b"e"));
     tokio::pin!(stalled_send);
     assert!(poll!(&mut stalled_send).is_pending());
-    let checkpoint = fs.checkpoint_on_shutdown();
-    tokio::pin!(checkpoint);
-    assert!(poll!(&mut checkpoint).is_pending());
+    // The stop waits for nothing: not for the held retirement, nor for the
+    // waiting upload.
+    fs.stop_mutations();
     assert_eq!(
         tokio::time::timeout(TASK_JOIN_LIMIT, other)
             .await
@@ -7222,9 +6945,6 @@ async fn shutdown_cuts_upload_waiting_for_space() -> Result<(), Error> {
             .is_err()
     );
     drop(hold);
-    tokio::time::timeout(TASK_JOIN_LIMIT, checkpoint)
-        .await
-        .unwrap()?;
     assert_eq!(fs.retirement_accounting().reserved_bytes, 0);
     assert_eq!(fs.retirement_accounting().waiting_reservations, 0);
     Ok(())
@@ -7251,101 +6971,47 @@ async fn shutdown_cuts_download_with_a_stalled_reader() -> Result<(), Error> {
         result = &mut download => panic!("download finished before the slow reader: {result:?}"),
     }
     // The two-slot channel cannot hold the remaining seven chunks.
-    let (cut, checkpoint) = tokio::time::timeout(TASK_JOIN_LIMIT, async {
-        tokio::join!(download, fs.checkpoint_on_shutdown())
-    })
-    .await
-    .unwrap();
+    fs.stop_mutations();
+    let cut = tokio::time::timeout(TASK_JOIN_LIMIT, download).await.unwrap();
     assert_eq!(cut.unwrap_err().code, Code::Unavailable);
-    checkpoint?;
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
-#[tokio::test]
-#[ignore = "requires bubblewrap and user namespaces to mount a read-only content volume"]
-async fn checkpoint_on_read_only_mount_still_serves_existing_content() -> Result<(), Error> {
-    const CHILD_CONTENT: &str = "NATIVELINK_TEST_READ_ONLY_CHECKPOINT";
-    let digest = DigestInfo::try_new(HASH1, VALUE1.len())?;
-    if let Some(content) = std::env::var_os(CHILD_CONTENT) {
-        let content = std::path::PathBuf::from(content);
-        let marker = content.join(".nativelink-index/clean");
-        assert!(marker.is_file());
-        let fs = FilesystemStore::<FileEntryImpl>::new(&FilesystemSpec {
-            content_path: content.to_str().unwrap().to_owned(),
-            temp_path: make_temp_path("ro-read-temp"),
-            ..Default::default()
-        })
-        .await?;
-        assert_eq!(
-            fs.get_part_unchunked(digest, 0, None).await?,
-            VALUE1.as_bytes()
-        );
-        assert!(marker.is_file());
-        return Ok(());
-    }
-    let spec = FilesystemSpec {
-        content_path: make_temp_path("ro-checkpoint-content"),
-        temp_path: make_temp_path("ro-write-temp"),
-        ..Default::default()
-    };
-    let fs = FilesystemStore::<FileEntryImpl>::new(&spec).await?;
-    fs.update_oneshot(digest, VALUE1.into()).await?;
-    fs.checkpoint_on_shutdown().await?;
-    drop(fs);
-    let status = tokio::process::Command::new("bwrap")
-        .args([
-            "--bind",
-            "/",
-            "/",
-            "--dev-bind",
-            "/dev",
-            "/dev",
-            "--ro-bind",
-            &spec.content_path,
-            &spec.content_path,
-            "--",
-        ])
-        .arg(std::env::current_exe()?)
-        .args([
-            "--ignored",
-            "--exact",
-            "checkpoint_on_read_only_mount_still_serves_existing_content",
-        ])
-        .env(CHILD_CONTENT, &spec.content_path)
-        .status()
-        .await?;
-    assert!(
-        status.success(),
-        "read-only store process exited with {status}"
-    );
-    Ok(())
-}
 
-#[cfg(unix)]
+/// Every start scans: a store reopened over a content path finds every blob
+/// the last process published, with no index written at its stop, and
+/// removes the index checkpoint an earlier build left there. It prints the
+/// scan's duration for a store of a known size, the cost a start pays.
 #[nativelink_test]
-async fn a_locked_checkpoint_directory_does_not_make_a_writable_store_read_only()
--> Result<(), Error> {
-    use std::os::unix::fs::PermissionsExt;
-    drop_all_fs_read_caps()?;
+async fn every_start_scans_and_removes_a_leftover_checkpoint() -> Result<(), Error> {
+    const BLOBS: usize = 20_000;
     let spec = FilesystemSpec {
-        content_path: make_temp_path("locked-index-content"),
-        temp_path: make_temp_path("locked-index-temp"),
+        content_path: make_temp_path("scan-content"),
+        temp_path: make_temp_path("scan-temp"),
         ..Default::default()
     };
-    let fs = FilesystemStore::<FileEntryImpl>::new(&spec).await?;
-    fs.checkpoint_on_shutdown().await?;
-    drop(fs);
-    let dir = Path::new(&spec.content_path).join(".nativelink-index");
-    let permissions = std::fs::metadata(&dir)?.permissions();
-    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555))?;
-    let reopened = FilesystemStore::<FileEntryImpl>::new(&spec).await;
-    std::fs::set_permissions(&dir, permissions)?;
-    assert!(
-        reopened.is_err(),
-        "startup would leave a stale clean marker after the next write"
-    );
-    assert!(dir.join("clean").exists());
+    let store = FilesystemStore::<FileEntryImpl>::new(&spec).await?;
+    let mut digests = Vec::with_capacity(BLOBS);
+    for index in 0..BLOBS {
+        let data = Bytes::from(format!("blob {index}"));
+        let digest = DigestInfo::new(Sha256::digest(&data).into(), data.len() as u64);
+        store.update_oneshot(digest, data).await?;
+        digests.push(digest);
+    }
+    drop(store);
+    let leftover = Path::new(&spec.content_path).join(".nativelink-index");
+    std::fs::create_dir_all(&leftover)?;
+    std::fs::write(leftover.join("clean"), b"")?;
+
+    let started = std::time::Instant::now();
+    let reopened = FilesystemStore::<FileEntryImpl>::new(&spec).await?;
+    let elapsed = started.elapsed();
+    println!("start-up scan of {BLOBS} blobs took {elapsed:?}");
+    assert!(!leftover.exists());
+    let keys: Vec<StoreKey<'_>> = digests.iter().map(|digest| (*digest).into()).collect();
+    let found = Store::new(reopened.clone()).has_many(&keys).await?;
+    assert_eq!(found.len(), BLOBS);
+    assert!(found.iter().all(Option::is_some));
     Ok(())
 }
 
