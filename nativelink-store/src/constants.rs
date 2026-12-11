@@ -72,3 +72,48 @@ pub const FILESYSTEM_RETIREMENT_PARALLELISM: usize = 32;
 /// At 10 ms per unlink, sixteen jobs can cover the observed peak of 842 evictions per second while leaving half the store's admissions available.
 /// Recheck backlog growth, unlink throughput and write latency under peak load before tuning.
 pub const READY_RETIREMENT_JOBS: usize = 16;
+
+/// How often a filesystem store that reports cache metrics counts the files in
+/// its content directories against the entries of its map (see
+/// [`crate::filesystem_store::ContentCensus`]).
+///
+/// Provenance: chosen by the build master on 2026-12-10, for the CAS disk-bound
+/// investigation (`cas-disk-bound/design.md`, "The fork reading"). Listing the
+/// 256 shards of the workstation's CAS (2,574,188 names) with `ls -f` took
+/// about 4 s that evening, so a census every five minutes costs about 1% of one
+/// blocking thread. The store held 390 GiB apparent of files it did not track
+/// after about eight hours, growing about 100 GiB an hour, so a gap shows
+/// within one or two censuses of its start. Reconsider if a census takes much
+/// longer than that measurement, or if a gap needs finer timing.
+pub const FILESYSTEM_CONTENT_CENSUS_EVERY: Duration = Duration::from_mins(5);
+
+/// The most files a content census names in its log line when the store holds
+/// files its map does not (see [`crate::filesystem_store::ContentCensus`]).
+///
+/// Provenance: chosen by the build master on 2026-12-10. The names are for a
+/// person telling the classes of extra file apart (no entry for the key, or
+/// another generation of it), not for a full list; 32 names keep one log line
+/// readable and bound it at a few kilobytes however large the gap is.
+pub const FILESYSTEM_CONTENT_CENSUS_SAMPLE: usize = 32;
+
+/// The most file names a content census looks up in the store's map under one
+/// hold of the map's lock.
+///
+/// Provenance: chosen by the build master on 2026-12-10. A lookup that does
+/// not promote is a hash probe of well under a microsecond, so 1,024 of them
+/// hold the lock for well under a millisecond, while a census of the
+/// workstation's 2.6 million files takes about 2,500 holds. Reconsider if the
+/// map's lock shows contention during a census.
+pub const FILESYSTEM_CONTENT_CENSUS_LOOKUP_BATCH: usize = 1024;
+
+/// How often a filesystem store that reports cache metrics records its
+/// retirement and deletion backlogs (see
+/// [`crate::filesystem_store::RetirementBacklog`]).
+///
+/// Provenance: chosen by the build master on 2026-12-10, equal to the
+/// retirement drain's own backlog report interval (10 s). Each sample reads
+/// one counter set under the retirement queue's lock and one under each
+/// lane's lock (258 lanes on a sharded store), so it costs microseconds. The
+/// retirement admission holds measured that day lasted 6.6 to 119 s, so a
+/// backlog of that kind spans several samples.
+pub const FILESYSTEM_RETIREMENT_BACKLOG_SAMPLE_EVERY: Duration = Duration::from_secs(10);
