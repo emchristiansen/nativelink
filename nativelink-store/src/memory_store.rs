@@ -26,7 +26,9 @@ use nativelink_config::stores::MemorySpec;
 use nativelink_error::{Code, Error, ResultExt};
 use nativelink_metric::MetricsComponent;
 use nativelink_util::buf_channel::{DropCloserReadHalf, DropCloserWriteHalf};
-use nativelink_util::evicting_map::{EvictingMap, LenEntry};
+use nativelink_util::evicting_map::{
+    EvictingMap, LenEntry, Residence, RetiringCount, UnlinkReport,
+};
 use nativelink_util::health_utils::{
     HealthRegistryBuilder, HealthStatusIndicator, default_health_status_indicator,
 };
@@ -38,8 +40,16 @@ use tracing::warn;
 use crate::callback_utils::RemoveCallbackHolder;
 use crate::cas_utils::is_zero_digest;
 
+/// A blob held in memory, with its cell in the store's map. Dropping the
+/// last copy of a retired blob is its unlink (see [`UnlinkReport::AtDrop`]).
 #[derive(Clone)]
-pub struct BytesWrapper(Bytes);
+pub struct BytesWrapper(Bytes, Arc<Residence>);
+
+impl BytesWrapper {
+    fn new(bytes: Bytes) -> Self {
+        Self(bytes, Arc::new(Residence::new(UnlinkReport::AtDrop)))
+    }
+}
 
 impl Debug for BytesWrapper {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -51,6 +61,10 @@ impl LenEntry for BytesWrapper {
     #[inline]
     fn len(&self) -> u64 {
         Bytes::len(&self.0) as u64
+    }
+
+    fn residence(&self) -> &Residence {
+        &self.1
     }
 
     #[inline]
@@ -90,6 +104,12 @@ impl MemoryStore {
     /// Function is not for production code paths.
     pub fn len_for_test(&self) -> usize {
         self.evicting_map.len_for_test()
+    }
+
+    /// The entries out of the map whose last copy has not yet dropped. Function
+    /// is not for production code paths.
+    pub fn retiring_for_test(&self) -> RetiringCount {
+        self.evicting_map.retiring()
     }
 
     pub async fn remove_entry(&self, key: StoreKey<'_>) -> bool {
@@ -210,7 +230,7 @@ impl StoreDriver for MemoryStore {
         let len = final_buffer.len().try_into().unwrap_or(0);
         size_info.validate_size(len)?;
         self.evicting_map
-            .insert(key.into_owned().into(), BytesWrapper(final_buffer))
+            .insert(key.into_owned().into(), BytesWrapper::new(final_buffer))
             .await;
         Ok(len)
     }
@@ -231,7 +251,7 @@ impl StoreDriver for MemoryStore {
         };
 
         self.evicting_map
-            .insert(key.into_owned().into(), BytesWrapper(final_buffer))
+            .insert(key.into_owned().into(), BytesWrapper::new(final_buffer))
             .await;
         Ok(())
     }

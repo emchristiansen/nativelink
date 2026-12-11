@@ -603,6 +603,30 @@ pub static CACHE_METRICS: LazyLock<CacheMetrics> = LazyLock::new(|| {
             )
             .with_unit("By")
             .build(),
+
+        retiring_files: meter
+            .u64_gauge("cache.retiring.files")
+            .with_description(
+                "Entries out of a store's map, or refused entry, whose unlink has not been reported: for a filesystem store, files still on disk outside its resident bound",
+            )
+            .with_unit("{entry}")
+            .build(),
+
+        retiring_size: meter
+            .u64_gauge("cache.retiring.size")
+            .with_description(
+                "Bytes of the entries counted by cache.retiring.files, as the store's map counted them",
+            )
+            .with_unit("By")
+            .build(),
+
+        deletion_failures: meter
+            .u64_counter("cache.deletion.failures")
+            .with_description(
+                "Unlinks of a filesystem store's retired files that failed, other than a file already gone; each one's bytes stay in cache.retiring.size",
+            )
+            .with_unit("{file}")
+            .build(),
     }
 });
 
@@ -643,6 +667,12 @@ pub struct CacheMetrics {
     pub deletion_queued: metrics::Gauge<u64>,
     /// Bytes of retired files waiting to be deleted, by lane.
     pub deletion_queued_size: metrics::Gauge<u64>,
+    /// Entries out of a store's map whose unlink has not been reported.
+    pub retiring_files: metrics::Gauge<u64>,
+    /// Bytes of the entries counted by `retiring_files`.
+    pub retiring_size: metrics::Gauge<u64>,
+    /// Failed unlinks of a filesystem store's retired files.
+    pub deletion_failures: metrics::Counter<u64>,
 }
 
 /// One entry an evicting map removed for space or age.

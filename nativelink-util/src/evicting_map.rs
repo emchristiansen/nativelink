@@ -20,8 +20,9 @@ use core::hash::Hash;
 use core::marker::PhantomData;
 use core::ops::RangeBounds;
 use core::pin::Pin;
+use core::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::collections::{BTreeSet, HashMap};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, Weak};
 
 use lru::LruCache;
 use nativelink_config::stores::EvictionPolicy;
@@ -74,9 +75,210 @@ struct EvictionItem<T: LenEntry + Debug> {
     data: T,
 }
 
+/// Where an entry stands in its map's counts. Written only under the map's
+/// lock; read without it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum ResidenceState {
+    /// Not yet offered to a map, or offered and not yet decided: counted in
+    /// none of the map's sums.
+    InFlight = 0,
+    /// In the map, counted in its resident sum.
+    Resident = 1,
+    /// Out of the map, or refused entry, and not yet unlinked: counted in the
+    /// map's retiring sums.
+    Retiring = 2,
+    /// Its unlink has been reported: counted nowhere, and never again.
+    Unlinked = 3,
+}
+
+impl ResidenceState {
+    const fn from_u8(value: u8) -> Self {
+        match value {
+            0 => Self::InFlight,
+            1 => Self::Resident,
+            2 => Self::Retiring,
+            _ => Self::Unlinked,
+        }
+    }
+}
+
+/// Who reports that an entry's retiring bytes are gone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnlinkReport {
+    /// The entry holds a file. Its store reports the file's unlink with
+    /// [`Residence::report_unlinked`] where the unlink returns; dropping the
+    /// entry reports nothing, since its file may still be on disk.
+    ByStore,
+    /// The entry holds nothing outside its own memory: the drop of the last
+    /// holder of its cell is its unlink, and reports it.
+    AtDrop,
+}
+
+/// The counts an entry's unlink report changes: its map's retiring sums,
+/// under the map's lock. Each map hands a weak handle of itself to the cells
+/// of the entries it inserts or refuses.
+trait RetiringLedger: Send + Sync {
+    /// Moves `residence` from retiring to unlinked and lowers the retiring
+    /// sums by its stored size, in one step under the map's lock; changes
+    /// nothing if `residence` is not retiring.
+    fn report_unlinked(&self, residence: &Residence);
+}
+
+/// An entry's state and counted size in its map (the design's `Residence`
+/// cell, `cas-disk-bound/design.md`, R1 and R3).
+///
+/// The state and the stored size are written only under the map's
+/// synchronous lock, by the map, so a step that takes an entry out of the map
+/// (or refuses it entry) marks it retiring in that same step, and the retiring
+/// sums are lowered only by the stored size and only once, in the step from
+/// retiring to unlinked. A filesystem entry shares its cell with its path, so
+/// the path's `Drop` can tell a retired entry from a resident one without the
+/// path's own lock.
+pub struct Residence {
+    state: AtomicU8,
+    /// The size the map counted for the entry when it was inserted or
+    /// refused: what its retiring sums are lowered by at its unlink.
+    stored_size: AtomicU64,
+    unlink_report: UnlinkReport,
+    /// The map whose counts this cell is in, set when the map first inserts
+    /// or refuses the entry. Weak: the map holds its entries, not the other
+    /// way round.
+    ledger: OnceLock<Weak<dyn RetiringLedger>>,
+}
+
+impl Debug for Residence {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Residence")
+            .field("state", &self.state())
+            .field("stored_size", &self.stored_size())
+            .field("unlink_report", &self.unlink_report)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Residence {
+    /// A cell in flight: counted nowhere until a map inserts or refuses its
+    /// entry.
+    pub const fn new(unlink_report: UnlinkReport) -> Self {
+        Self {
+            state: AtomicU8::new(ResidenceState::InFlight as u8),
+            stored_size: AtomicU64::new(0),
+            unlink_report,
+            ledger: OnceLock::new(),
+        }
+    }
+
+    pub fn state(&self) -> ResidenceState {
+        ResidenceState::from_u8(self.state.load(Ordering::Acquire))
+    }
+
+    /// Whether the entry has left its map (or was refused entry) and its
+    /// unlink has not been reported.
+    pub fn is_retiring(&self) -> bool {
+        self.state() == ResidenceState::Retiring
+    }
+
+    /// The size the map counted for the entry; 0 while in flight.
+    pub fn stored_size(&self) -> u64 {
+        self.stored_size.load(Ordering::Acquire)
+    }
+
+    /// Reports that the entry's file is gone (unlinked, or found already
+    /// gone). Only a retiring cell changes: it becomes unlinked and its map's
+    /// retiring sums fall by its stored size. A second report, or a report for
+    /// a cell that was never an entry of a map (a temporary file of a failed
+    /// publication), changes nothing.
+    pub fn report_unlinked(&self) {
+        if self.state() != ResidenceState::Retiring {
+            return;
+        }
+        if let Some(ledger) = self.ledger.get().and_then(Weak::upgrade) {
+            ledger.report_unlinked(self);
+        }
+    }
+
+    fn set_state(&self, state: ResidenceState) {
+        self.state.store(state as u8, Ordering::Release);
+    }
+
+    fn attach(&self, ledger: &Weak<dyn RetiringLedger>) {
+        // A cell belongs to one map: the first map to count it keeps it.
+        drop(self.ledger.set(ledger.clone()));
+    }
+
+    /// Under the map's lock: the entry enters the map, counted at `size`.
+    /// Returns the stored size it was retiring at, if it was retiring (the
+    /// same entry inserted again), for the caller to take out of the retiring
+    /// sums.
+    fn enter(&self, size: u64, ledger: &Weak<dyn RetiringLedger>) -> Option<u64> {
+        self.attach(ledger);
+        let was_retiring = (self.state() == ResidenceState::Retiring).then(|| self.stored_size());
+        self.stored_size.store(size, Ordering::Release);
+        self.set_state(ResidenceState::Resident);
+        was_retiring
+    }
+
+    /// Under the map's lock: the entry leaves the map. Returns its stored
+    /// size, for the caller to add to the retiring sums, if it was resident.
+    fn leave(&self) -> Option<u64> {
+        if self.state() != ResidenceState::Resident {
+            return None;
+        }
+        self.set_state(ResidenceState::Retiring);
+        Some(self.stored_size())
+    }
+
+    /// Under the map's lock: the entry is refused entry, counted at `size`.
+    /// Returns its stored size, for the caller to add to the retiring sums, if
+    /// it was in flight.
+    fn refuse(&self, size: u64, ledger: &Weak<dyn RetiringLedger>) -> Option<u64> {
+        if self.state() != ResidenceState::InFlight {
+            return None;
+        }
+        self.attach(ledger);
+        self.stored_size.store(size, Ordering::Release);
+        self.set_state(ResidenceState::Retiring);
+        Some(size)
+    }
+
+    /// Under the map's lock: the entry's unlink is reported. Returns its
+    /// stored size, for the caller to take out of the retiring sums, if it was
+    /// retiring.
+    fn unlink(&self) -> Option<u64> {
+        if self.state() != ResidenceState::Retiring {
+            return None;
+        }
+        self.set_state(ResidenceState::Unlinked);
+        Some(self.stored_size())
+    }
+}
+
+impl Drop for Residence {
+    fn drop(&mut self) {
+        if self.unlink_report == UnlinkReport::AtDrop {
+            self.report_unlinked();
+        }
+    }
+}
+
+/// A map's retiring sums: the entries out of the map, or refused entry, whose
+/// unlink has not been reported, and their stored sizes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RetiringCount {
+    pub files: u64,
+    pub bytes: u64,
+}
+
 pub trait LenEntry: 'static {
     /// Length of referenced data.
     fn len(&self) -> u64;
+
+    /// The entry's cell in its map's counts. It has no default body: every
+    /// entry type states its own cell, so that the map's mark reaches the cell
+    /// its store reads (with a default, a wrapped entry would show the map a
+    /// cell nobody else reads, and a retired entry would look resident).
+    fn residence(&self) -> &Residence;
 
     /// Length of the content a read of the entry returns. This, not `len()`,
     /// is the size `sizes_for_keys` reports, since callers size reads by it.
@@ -111,6 +313,11 @@ impl<T: LenEntry + Send + Sync> LenEntry for Arc<T> {
     #[inline]
     fn len(&self) -> u64 {
         T::len(self.as_ref())
+    }
+
+    #[inline]
+    fn residence(&self) -> &Residence {
+        T::residence(self.as_ref())
     }
 
     #[inline]
@@ -172,6 +379,17 @@ struct State<
     replaced_items: CounterWithTime,
     #[metric(help = "Number of bytes inserted into the store since it was created")]
     lifetime_inserted_bytes: Counter,
+    #[metric(
+        help = "Number of entries out of the store, or refused entry, whose unlink has not been reported"
+    )]
+    retiring_files: u64,
+    #[metric(
+        help = "Bytes of the entries out of the store, or refused entry, whose unlink has not been reported, as the store counted them"
+    )]
+    retiring_bytes: u64,
+    /// This state's own lock, handed to the cells of the entries it counts so
+    /// that their unlink reports reach these sums (see [`Residence`]).
+    ledger: Weak<dyn RetiringLedger>,
 
     _key_type: PhantomData<Q>,
     remove_callbacks: Vec<C>,
@@ -400,6 +618,12 @@ impl<
             self.leased_bytes -= bytes;
         }
         self.sum_store_size -= bytes;
+        // The entry leaves the resident sum and enters the retiring sums in
+        // this one step, under this lock: whatever happens to its cleanup
+        // afterwards, it is counted until its unlink is reported.
+        if let Some(stored) = eviction_item.data.residence().leave() {
+            self.add_retiring(stored);
+        }
         self.pending_size_delta -= saturating_i64(bytes);
         self.pending_entries_delta -= 1;
         match removal {
@@ -471,6 +695,54 @@ impl<
     fn add_remove_callback(&mut self, callback: C) {
         self.remove_callbacks.push(callback);
     }
+
+    fn add_retiring(&mut self, stored: u64) {
+        self.retiring_files += 1;
+        self.retiring_bytes += stored;
+    }
+
+    fn remove_retiring(&mut self, stored: u64) {
+        self.retiring_files -= 1;
+        self.retiring_bytes -= stored;
+    }
+
+    /// Marks the entry just inserted for `key` resident, counted at its
+    /// `len()`. An entry inserted again while retiring (the same value put
+    /// back) leaves the retiring sums.
+    fn enter(&mut self, key: &Q) {
+        let retiring = self.lru.peek(key).and_then(|item| {
+            item.data
+                .residence()
+                .enter(item.data.len(), &self.ledger)
+        });
+        if let Some(retiring) = retiring {
+            self.remove_retiring(retiring);
+        }
+    }
+
+    /// Marks an entry the map refused retiring, counted at its `len()`.
+    fn refuse(&mut self, data: &T) {
+        if let Some(stored) = data.residence().refuse(data.len(), &self.ledger) {
+            self.add_retiring(stored);
+        }
+    }
+}
+
+impl<
+    K: Ord + Hash + Eq + Clone + Debug + Send + Sync + Borrow<Q>,
+    Q: Ord + Hash + Eq + Debug + Sync,
+    T: LenEntry + Debug + Sync + Send,
+    C: RemoveItemCallback<Q>,
+> RetiringLedger for Mutex<State<K, Q, T, C>>
+where
+    State<K, Q, T, C>: Send,
+{
+    fn report_unlinked(&self, residence: &Residence) {
+        let mut state = self.lock();
+        if let Some(stored) = residence.unlink() {
+            state.remove_retiring(stored);
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -491,7 +763,7 @@ pub struct EvictingMap<
     C: RemoveItemCallback<Q> = NoopRemove,
 > {
     #[metric]
-    state: Mutex<State<K, Q, T, C>>,
+    state: Arc<Mutex<State<K, Q, T, C>>>,
     anchor_time: I,
     #[metric(help = "Maximum size of the store in bytes")]
     max_bytes: u64,
@@ -558,11 +830,16 @@ where
     I: InstantWrapper,
     C: RemoveItemCallback<Q>,
 {
-    pub fn new(config: &EvictionPolicy, anchor_time: I) -> Self {
+    pub fn new(config: &EvictionPolicy, anchor_time: I) -> Self
+    where
+        K: 'static,
+        Q: Send + 'static,
+        C: 'static,
+    {
         Self {
             // We use unbounded because if we use the bounded version we can't call the delete
             // function on the LenEntry properly.
-            state: Mutex::new(State {
+            state: Arc::new_cyclic(|ledger: &Weak<Mutex<State<K, Q, T, C>>>| Mutex::new(State {
                 lru: LruCache::unbounded(),
                 btree: None,
                 evictable_lru: LruCache::unbounded(),
@@ -576,13 +853,16 @@ where
                 replaced_bytes: Counter::default(),
                 replaced_items: CounterWithTime::default(),
                 lifetime_inserted_bytes: Counter::default(),
+                retiring_files: 0,
+                retiring_bytes: 0,
+                ledger: ledger.clone(),
                 _key_type: PhantomData,
                 remove_callbacks: Vec::new(),
                 pending_size_delta: 0,
                 pending_entries_delta: 0,
                 pending_evictions: Vec::new(),
                 eviction_metrics_enabled: false,
-            }),
+            })),
             anchor_time,
             max_bytes: config.max_bytes as u64,
             evict_bytes: config.evict_bytes as u64,
@@ -1022,6 +1302,25 @@ where
         self.state.lock().lru.len()
     }
 
+    /// The entries out of the map, or refused entry, whose unlink has not
+    /// been reported, and their stored sizes.
+    pub fn retiring(&self) -> RetiringCount {
+        let state = self.state.lock();
+        RetiringCount {
+            files: state.retiring_files,
+            bytes: state.retiring_bytes,
+        }
+    }
+
+    /// Refuses `data` entry without offering it to the map: it is marked
+    /// retiring and counted in the retiring sums, under the map's lock, as an
+    /// insert whose condition refuses it is. For a store that decides on its
+    /// own not to insert an entry it has made (a file older than another
+    /// generation of its key on disk).
+    pub fn refuse(&self, data: &T) {
+        self.state.lock().refuse(data);
+    }
+
     /// Returns the value for `key` if present and not expired, refreshing
     /// its LRU/atime position. If the entry is present but TTL- or
     /// count-expired, it is reaped and `None` is returned.
@@ -1151,6 +1450,9 @@ where
             if let Some(old_entry) = state.lru.get(key.borrow())
                 && !cond(&old_entry.data, &data)
             {
+                // Refused entry: retiring from this step, as an entry that
+                // leaves the map is. `data` drops after the lock is released.
+                state.refuse(&data);
                 return (false, InsertCleanup::default());
             }
 
@@ -1289,6 +1591,9 @@ where
                 debug!(?key, "Evicting old item");
                 replaced_items.push(old_item);
             }
+            // Marked after `put`, which retires the value it replaces: if
+            // that is this same value, it ends resident.
+            state.enter(key.borrow());
             state.sum_store_size += new_item_size;
             state.lifetime_inserted_bytes.add(new_item_size);
             state.pending_size_delta += saturating_i64(new_item_size);
@@ -1401,15 +1706,34 @@ mod tests {
     use nativelink_macro::nativelink_test;
     use pretty_assertions::assert_eq;
 
-    use super::{EvictingMap, EvictionItem, LenEntry};
+    use std::sync::Arc;
+
+    use super::{EvictingMap, EvictionItem, LenEntry, Residence, UnlinkReport};
     use crate::instant_wrapper::MockInstantWrapped;
 
-    #[derive(Clone, Debug, PartialEq, Eq)]
-    struct TestEntry(u64);
+    #[derive(Clone, Debug)]
+    struct TestEntry(u64, Arc<Residence>);
+
+    impl TestEntry {
+        fn new(size: u64) -> Self {
+            Self(size, Arc::new(Residence::new(UnlinkReport::AtDrop)))
+        }
+    }
+
+    impl PartialEq for TestEntry {
+        fn eq(&self, other: &Self) -> bool {
+            self.0 == other.0
+        }
+    }
+
+    impl Eq for TestEntry {}
 
     impl LenEntry for TestEntry {
         fn len(&self) -> u64 {
             self.0
+        }
+        fn residence(&self) -> &Residence {
+            &self.1
         }
         fn is_empty(&self) -> bool {
             self.0 == 0
@@ -1421,7 +1745,7 @@ mod tests {
         let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
         let (stage_tx, mut stage_rx) = tokio::sync::mpsc::unbounded_channel();
         let cleanup = super::InsertCleanup {
-            items_to_unref: vec![TestEntry(3), TestEntry(4)],
+            items_to_unref: vec![TestEntry::new(3), TestEntry::new(4)],
             removal_futures: vec![Box::pin(async move {
                 release_rx.await.unwrap();
             })],
@@ -1459,7 +1783,7 @@ mod tests {
                 .await
                 .unwrap()
                 .unwrap(),
-            Some(TestEntry(3))
+            Some(TestEntry::new(3))
         );
     }
 
@@ -1490,9 +1814,9 @@ mod tests {
             MockInstantWrapped::default(),
         );
 
-        map.insert("k1".to_string(), TestEntry(10)).await;
-        map.insert("k2".to_string(), TestEntry(20)).await;
-        map.insert("k3".to_string(), TestEntry(30)).await;
+        map.insert("k1".to_string(), TestEntry::new(10)).await;
+        map.insert("k2".to_string(), TestEntry::new(20)).await;
+        map.insert("k3".to_string(), TestEntry::new(30)).await;
 
         // Pin the map one over `max_count` with a leased entry, bypassing the
         // insert-time eviction pass exactly as an already-held lease does.
@@ -1503,7 +1827,7 @@ mod tests {
                 &"pinned".to_string(),
                 EvictionItem {
                     seconds_since_anchor: 0,
-                    data: TestEntry(1),
+                    data: TestEntry::new(1),
                 },
             );
             assert!(replaced.is_none());

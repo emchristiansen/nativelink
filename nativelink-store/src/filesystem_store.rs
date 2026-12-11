@@ -43,7 +43,8 @@ use nativelink_util::buf_channel::{
 };
 use nativelink_util::common::{DigestInfo, fs};
 use nativelink_util::evicting_map::{
-    EvictingMap, EvictionSnapshot, InsertCleanup, LenEntry, RemoveFuture,
+    EvictingMap, EvictionSnapshot, InsertCleanup, LenEntry, RemoveFuture, Residence, RetiringCount,
+    UnlinkReport,
 };
 use nativelink_util::fs::FileSlot;
 use nativelink_util::health_utils::{HealthRegistryBuilder, HealthStatus, HealthStatusIndicator};
@@ -326,6 +327,11 @@ pub struct SharedContext {
     pub active_drop_spawns: AtomicU64,
     deletions_changed: tokio::sync::Notify,
     deletion_failed: AtomicBool,
+    /// Unlinks of retired files that failed, other than a file already gone.
+    /// Their entries stay retiring, so their bytes stay in the map's retiring
+    /// sums until a later unlink (their last reference's drop) or a restart.
+    #[metric(help = "Number of failed unlinks of retired files")]
+    unlink_failures: AtomicU64,
     #[metric(help = "Path to the configured temp path")]
     temp_path: String,
     #[metric(help = "Path to the configured content path")]
@@ -724,12 +730,22 @@ impl Debug for RetireRenameHook {
 /// drain task is deleting them.
 #[derive(Debug, Default)]
 struct RetiredFiles {
-    /// Each file, with the bytes its entry counted in the map when it was
-    /// retired (0 for a temporary upload file, whose length is not tracked).
-    paths: VecDeque<(OsString, u64)>,
+    paths: VecDeque<RetiredFile>,
     /// The sum of the bytes in `paths`.
     bytes: u64,
     draining: bool,
+}
+
+/// A file waiting in a lane's deletion queue.
+#[derive(Debug)]
+struct RetiredFile {
+    path: OsString,
+    /// The bytes its entry counted in the map when it was queued: its
+    /// cell's stored size, 0 for a temporary upload file, which was never
+    /// counted.
+    bytes: u64,
+    /// The cell of its entry, which its unlink is reported to.
+    residence: Arc<Residence>,
 }
 
 impl SharedContext {
@@ -754,6 +770,7 @@ impl SharedContext {
             active_drop_spawns: AtomicU64::new(0),
             deletions_changed: Default::default(),
             deletion_failed: AtomicBool::new(false),
+            unlink_failures: AtomicU64::new(0),
             temp_path,
             content_path,
             lanes: (0..lane_count).map(|_| RetirementLane::default()).collect(),
@@ -1022,11 +1039,18 @@ impl SharedContext {
     /// store and the worker), while deleting no faster than one thread does.
     /// The lanes delete in parallel, so a store holds at most
     /// [`FILESYSTEM_RETIREMENT_PARALLELISM`] threads deleting.
-    fn retire_file(self: &Arc<Self>, file_path: OsString, bytes: u64) {
+    /// Its unlink, or finding it already gone, is reported to `residence`,
+    /// which lowers the map's retiring sums if the entry was retiring.
+    fn retire_file(self: &Arc<Self>, file_path: OsString, residence: Arc<Residence>) {
         let lane = self.lane_of_file(&file_path);
+        let bytes = residence.stored_size();
         {
             let mut retired_files = self.lanes[lane].retired_files.lock();
-            retired_files.paths.push_back((file_path, bytes));
+            retired_files.paths.push_back(RetiredFile {
+                path: file_path,
+                bytes,
+                residence,
+            });
             retired_files.bytes = retired_files.bytes.saturating_add(bytes);
         }
         if self.interrupted_deletions.swap(false, Ordering::AcqRel) {
@@ -1091,15 +1115,19 @@ impl RetiredFileDrain {
 
     fn delete_batch(&mut self) {
         for _ in 0..RETIREMENT_RENAME_BATCH {
-            let file_path = {
+            let RetiredFile {
+                path: file_path,
+                residence,
+                ..
+            } = {
                 let mut retired_files = self.shared_context.lanes[self.lane].retired_files.lock();
-                let Some((file_path, bytes)) = retired_files.paths.pop_front() else {
+                let Some(retired_file) = retired_files.paths.pop_front() else {
                     retired_files.draining = false;
                     self.finished = true;
                     return;
                 };
-                retired_files.bytes = retired_files.bytes.saturating_sub(bytes);
-                file_path
+                retired_files.bytes = retired_files.bytes.saturating_sub(retired_file.bytes);
+                retired_file
             };
             let before_deletion = self.shared_context.before_file_deletion.0.lock().clone();
             if let Some(before_deletion) = before_deletion {
@@ -1109,17 +1137,26 @@ impl RetiredFileDrain {
             // it needs no open-file permit, and waiting for one here could
             // hold the drain behind the writers whose files it is deleting.
             match std::fs::remove_file(&file_path) {
-                Ok(()) => debug!(?file_path, "File deleted"),
+                Ok(()) => {
+                    debug!(?file_path, "File deleted");
+                    residence.report_unlinked();
+                }
                 // The file already being gone is the desired end state of a
                 // delete, not a failure — e.g. an entry marked Temp after an
                 // already-gone unref points at a path that was never created.
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
                     debug!(?file_path, "File already gone, nothing to delete");
+                    residence.report_unlinked();
                 }
+                // Nothing is reported: the entry stays retiring, its bytes
+                // counted, until a later unlink of the file.
                 Err(err) => {
                     self.shared_context
                         .deletion_failed
                         .store(true, Ordering::Release);
+                    self.shared_context
+                        .unlink_failures
+                        .fetch_add(1, Ordering::Relaxed);
                     error!(?file_path, ?err, "Failed to delete file");
                 }
             }
@@ -1253,10 +1290,11 @@ impl<Fe> RetirementState<Fe> {
 /// - A drain dropped unfinished (its task was cancelled, e.g. at runtime
 ///   shutdown) puts the unit it was running back at the head of the queue, so
 ///   no unit is silently lost; the next enqueue starts a new drain. Units
-///   still queued when the store is dropped are never run: their files stay
-///   at their content paths and are indexed again at the next startup, and
-///   files already renamed into the temp directory are deleted by the startup
-///   prune of that directory.
+///   still queued when the store is dropped are never run: their entries are
+///   retiring, so dropping them queues their files for deletion, and a file
+///   that deletion does not reach stays at its content path and is indexed
+///   again at the next startup; files already renamed into the temp
+///   directory are deleted by the startup prune of that directory.
 pub struct RetirementQueue<Fe> {
     state: parking_lot::Mutex<RetirementState<Fe>>,
     /// The store's content path, naming the store in backlog reports.
@@ -1808,8 +1846,10 @@ impl<Fe: FileEntry> RetirementDrain<Fe> {
     /// a later drain resumes), so the work it still owed (for the CAS, deleting
     /// an executable variant) is not done. An unref's file is not retired by
     /// this drain: the entry has already left the map, so its file stays where
-    /// the panic left it, in the content directory (which the store loads
-    /// again when it next starts) or in the temp directory (which it clears).
+    /// the panic left it, in the content directory or in the temp directory,
+    /// until the entry is dropped: the entry is retiring, so its drop deletes
+    /// the file either way, and its bytes stay in the map's retiring count
+    /// until then.
     /// Either way the unit is counted in
     /// [`RetirementAccounting::panicked_units_total`] and named in an error,
     /// and an unref's bytes are released so the queue does not count them as
@@ -1934,10 +1974,31 @@ pub struct EncodedFilePath {
     key: StoreKey<'static>,
     generation: Generation,
     version: Version,
-    /// The bytes its entry counted in the map, recorded when a retirement
-    /// renamed its file to a temporary name; 0 until then. The deletion
-    /// queue counts the file as this many bytes (see [`RetiredFiles`]).
-    retired_bytes: u64,
+    /// Its entry's cell in the store's map, shared with the entry (see
+    /// [`FileEntry::create`]). It says, without this path's lock, whether the
+    /// entry has left the map, which decides whether dropping the path deletes
+    /// a content file, and its file's unlink is reported to it.
+    residence: Arc<Residence>,
+}
+
+impl EncodedFilePath {
+    /// A path whose entry is in flight: not yet in the store's map.
+    fn new(
+        shared_context: Arc<SharedContext>,
+        path_type: PathType,
+        key: StoreKey<'static>,
+        generation: Generation,
+        version: Version,
+    ) -> Self {
+        Self {
+            shared_context,
+            path_type,
+            key,
+            generation,
+            version,
+            residence: Arc::new(Residence::new(UnlinkReport::ByStore)),
+        }
+    }
 }
 
 impl EncodedFilePath {
@@ -1980,10 +2041,18 @@ fn get_file_path_raw<'a>(
 
 impl Drop for EncodedFilePath {
     fn drop(&mut self) {
-        // `drop()` can be called during shutdown, so we use `path_type` flag to know if the
-        // file actually needs to be deleted.
-        if matches!(self.path_type, PathType::Content | PathType::Deleted) {
-            return;
+        // `drop()` can be called during shutdown, when every resident entry
+        // drops, so a content file is deleted only for an entry its map has
+        // retired (left the map, or refused entry) and whose file has not been
+        // unlinked. That mark is set under the map's lock in the step that
+        // takes the entry out, so a resident entry never deletes its file,
+        // whatever the order of drops; a retired one whose retirement was
+        // abandoned (a failed rename or delete, a panicked or cancelled
+        // unref, a queue dropped with the store) deletes it here.
+        match self.path_type {
+            PathType::Deleted => return,
+            PathType::Content if !self.residence.is_retiring() => return,
+            PathType::Content | PathType::Temp | PathType::Custom(_) => {}
         }
 
         let file_path = self.get_file_path().to_os_string();
@@ -1999,7 +2068,7 @@ impl Drop for EncodedFilePath {
             "Spawned a filesystem_delete_file"
         );
         self.shared_context
-            .retire_file(file_path, self.retired_bytes);
+            .retire_file(file_path, self.residence.clone());
     }
 }
 
@@ -2375,6 +2444,8 @@ pub struct FileEntryImpl {
     // Shared so that a retirement rename can own the write guard until it has
     // recorded the file's new path (see `unref_locked`).
     encoded_file_path: Arc<RwLock<EncodedFilePath>>,
+    /// Its cell in the store's map: the same cell as its path's.
+    residence: Arc<Residence>,
     generation: Generation,
     atime_touch: AtimeTouchRecord,
 }
@@ -2395,12 +2466,14 @@ impl FileEntry for FileEntryImpl {
         data_size: u64,
         block_size: u64,
         generation: Generation,
-        encoded_file_path: RwLock<EncodedFilePath>,
+        mut encoded_file_path: RwLock<EncodedFilePath>,
     ) -> Self {
+        let residence = encoded_file_path.get_mut().residence.clone();
         Self {
             data_size,
             block_size,
             encoded_file_path: Arc::new(encoded_file_path),
+            residence,
             generation,
             atime_touch: AtimeTouchRecord::default(),
         }
@@ -2481,7 +2554,7 @@ impl FileEntry for FileEntryImpl {
         let Some(encoded_file_path) = self.encoded_file_path.try_write_arc() else {
             return false;
         };
-        unref_locked(encoded_file_path, self.len()).await;
+        unref_locked(encoded_file_path).await;
         true
     }
 
@@ -2568,7 +2641,7 @@ impl FileEntry for FileEntryImpl {
                         } else {
                             RetirementMethod::Rename
                         };
-                        (entry.encoded_file_path.clone(), method, entry.len())
+                        (entry.encoded_file_path.clone(), method)
                     })
                     .collect();
                 async move {
@@ -2953,6 +3026,10 @@ impl LenEntry for FileEntryImpl {
         self.data_size
     }
 
+    fn residence(&self) -> &Residence {
+        &self.residence
+    }
+
     fn is_empty(&self) -> bool {
         self.data_size == 0
     }
@@ -2965,7 +3042,7 @@ impl LenEntry for FileEntryImpl {
     async fn unref(&self) {
         retirement_detail("entry_path_lock");
         let encoded_file_path = self.encoded_file_path.write_arc().await;
-        unref_locked(encoded_file_path, self.len()).await;
+        unref_locked(encoded_file_path).await;
     }
 }
 
@@ -2981,12 +3058,7 @@ impl LenEntry for FileEntryImpl {
 /// closure runs, it finishes, renamed or not, and the entry names wherever the
 /// file is; a later `unref()` finds it already `Temp`. Readers wait for the
 /// guard, so no reader resolves the path between the rename and its record.
-/// `bytes` is what the entry counted in the map, recorded with a renamed file
-/// for the deletion queue (see [`EncodedFilePath::retired_bytes`]).
-async fn unref_locked(
-    encoded_file_path: async_lock::RwLockWriteGuardArc<EncodedFilePath>,
-    bytes: u64,
-) {
+async fn unref_locked(encoded_file_path: async_lock::RwLockWriteGuardArc<EncodedFilePath>) {
     if matches!(
         encoded_file_path.path_type,
         PathType::Temp | PathType::Deleted
@@ -3004,7 +3076,7 @@ async fn unref_locked(
     let lane = retirement_lane(&encoded_file_path);
     let renamed = shared_context
         .retire_blocking(RetirementKind::Rename, lane, move || {
-            rename_and_record(encoded_file_path, bytes);
+            rename_and_record(encoded_file_path);
         })
         .await;
     retirement_detail("entry_after_rename");
@@ -3070,10 +3142,10 @@ const RETIREMENT_DRAIN_REFERENCES: usize = 2;
 /// part-way leaves a record of which entries were retired, which one
 /// panicked, and which were never touched.
 fn unref_batch_blocking(
-    locks: &[(Arc<RwLock<EncodedFilePath>>, RetirementMethod, u64)],
+    locks: &[(Arc<RwLock<EncodedFilePath>>, RetirementMethod)],
     progress: &BatchProgress,
 ) -> Vec<UnrefOutcome> {
-    for (lock, method, bytes) in locks {
+    for (lock, method) in locks {
         progress.started.fetch_add(1, Ordering::AcqRel);
         let outcome = match lock.try_write_arc() {
             None => UnrefOutcome::Busy,
@@ -3087,7 +3159,7 @@ fn unref_batch_blocking(
                         delete_and_record(encoded_file_path);
                     }
                     (PathType::Content | PathType::Custom(_), _) => {
-                        rename_and_record(encoded_file_path, *bytes);
+                        rename_and_record(encoded_file_path);
                     }
                 }
                 UnrefOutcome::Retired
@@ -3104,9 +3176,12 @@ fn unref_batch_blocking(
 /// [`rename_and_record`]; for a sharded file that lane is its own shard, the
 /// directory the unlink acts in.
 ///
-/// A file already gone is recorded as deleted. Any other failure leaves the
-/// entry naming its content file, which is still there, and is logged, as a
-/// failed rename is.
+/// A file already gone is recorded as deleted. Either way its unlink is
+/// reported to the entry's cell, which lowers the map's retiring sums. Any
+/// other failure leaves the entry naming its content file, which is still
+/// there, and retiring, so its bytes stay counted and the last reference's
+/// drop tries the unlink again; it is logged and counted in
+/// `unlink_failures`.
 fn delete_and_record(mut encoded_file_path: async_lock::RwLockWriteGuardArc<EncodedFilePath>) {
     let path = encoded_file_path.get_file_path().into_owned();
     match std::fs::remove_file(&path) {
@@ -3114,6 +3189,7 @@ fn delete_and_record(mut encoded_file_path: async_lock::RwLockWriteGuardArc<Enco
             encoded_file_path.shared_context.after_retire_file();
             debug!(key = ?encoded_file_path.key, ?path, "Deleted file (unref)");
             encoded_file_path.path_type = PathType::Deleted;
+            encoded_file_path.residence.report_unlinked();
         }
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             debug!(
@@ -3122,8 +3198,13 @@ fn delete_and_record(mut encoded_file_path: async_lock::RwLockWriteGuardArc<Enco
                 "File to delete was already gone (unref)"
             );
             encoded_file_path.path_type = PathType::Deleted;
+            encoded_file_path.residence.report_unlinked();
         }
         Err(err) => {
+            encoded_file_path
+                .shared_context
+                .unlink_failures
+                .fetch_add(1, Ordering::Relaxed);
             warn!(key = ?encoded_file_path.key, ?path, ?err, "Failed to delete file");
         }
     }
@@ -3181,11 +3262,7 @@ fn retirement_lane(encoded_file_path: &EncodedFilePath) -> usize {
 /// outcome in the entry, under the entry's path write guard. Runs on the
 /// blocking pool under the admission of its retirement lane
 /// ([`retirement_lane`]).
-/// `bytes` is recorded as the renamed file's [`EncodedFilePath::retired_bytes`].
-fn rename_and_record(
-    mut encoded_file_path: async_lock::RwLockWriteGuardArc<EncodedFilePath>,
-    bytes: u64,
-) {
+fn rename_and_record(mut encoded_file_path: async_lock::RwLockWriteGuardArc<EncodedFilePath>) {
     let from_path = encoded_file_path.get_file_path().into_owned();
     let (new_key, retired_version, to_path) = retirement_target(&encoded_file_path);
     let renamed = std::fs::rename(&from_path, &to_path);
@@ -3201,7 +3278,6 @@ fn rename_and_record(
                 "Renamed file (unref)",
             );
             encoded_file_path.path_type = PathType::Temp;
-            encoded_file_path.retired_bytes = bytes;
             encoded_file_path.key = new_key;
             encoded_file_path.version = retired_version;
         }
@@ -3234,7 +3310,8 @@ fn rename_and_record(
             } else {
                 // Either a non-ENOENT failure (EACCES, EXDEV, EBUSY, …) or
                 // ENOENT with the source still present (missing temp dir).
-                // The content file is intact; leave the entry as Content.
+                // The content file is intact; leave the entry as Content. It
+                // is retiring, so the last reference's drop deletes it.
                 warn!(
                     key = ?encoded_file_path.key,
                     ?from_path,
@@ -3544,19 +3621,21 @@ async fn add_files_to_cache<Fe: FileEntry>(
             data_size,
             block_size,
             generation,
-            RwLock::new(EncodedFilePath {
-                shared_context: shared_context.clone(),
-                path_type: PathType::Content,
-                key: key.borrow().into_owned(),
+            RwLock::new(EncodedFilePath::new(
+                shared_context.clone(),
+                PathType::Content,
+                key.borrow().into_owned(),
                 generation,
                 version,
-                retired_bytes: 0,
-            }),
+                )),
         ));
         if retire {
             // A newer generation of this key is on disk: drop this file
             // without letting it into the map, where it could only add
             // eviction pressure until that newer generation replaced it.
+            // Refused through the map, so it is retiring, and counted, until
+            // its file is unlinked.
+            evicting_map.refuse(&file_entry);
             file_entry.unref().await;
             return Ok(generation);
         }
@@ -3572,6 +3651,7 @@ async fn add_files_to_cache<Fe: FileEntry>(
         if !inserted {
             // Older generations can survive a crash before deferred cleanup.
             // Retire rejected files too so the next restart cannot revive them.
+            // The map marked it retiring when it refused it.
             file_entry.unref().await;
         }
         Ok(generation)
@@ -4677,6 +4757,11 @@ pub struct RetirementBacklog {
     pub detached_in_flight: u64,
     /// The deletion queue of each retirement lane, by lane index.
     pub deletion_lanes: Vec<DeletionLaneBacklog>,
+    /// Entries out of the map, or refused entry, whose files have not been
+    /// unlinked: every retired file still on disk, wherever it waits.
+    pub retiring: RetiringCount,
+    /// Unlinks of retired files that have failed since the store started.
+    pub unlink_failures: u64,
 }
 
 impl RetirementBacklog {
@@ -5179,14 +5264,13 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
             let mut total_bytes_restored = 0_u64;
             for entry in checkpoint.entries {
                 total_bytes_restored = total_bytes_restored.saturating_add(entry.actual_length);
-                let path = EncodedFilePath {
-                    shared_context: shared_context.clone(),
-                    path_type: PathType::Content,
-                    key: entry.key.clone(),
-                    generation: entry.generation,
-                    version: entry.layout,
-                    retired_bytes: 0,
-                };
+                let path = EncodedFilePath::new(
+                    shared_context.clone(),
+                    PathType::Content,
+                    entry.key.clone(),
+                    entry.generation,
+                    entry.layout,
+                );
                 let file = Fe::create(
                     entry.actual_length,
                     block_size,
@@ -5439,6 +5523,8 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
                     }
                 })
                 .collect(),
+            retiring: self.evicting_map.retiring(),
+            unlink_failures: self.shared_context.unlink_failures.load(Ordering::Relaxed),
         }
     }
 
@@ -5452,11 +5538,24 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
             .await
     }
 
-    /// Records `backlog` as the `cache.retirement.*` and `cache.deletion.*`
-    /// gauges under `attrs`, each lane's deletion figures under its
-    /// [`CACHE_RETIREMENT_LANE`].
-    fn record_retirement_backlog(backlog: &RetirementBacklog, attrs: &[KeyValue]) {
+    /// Records `backlog` as the `cache.retirement.*`, `cache.retiring.*` and
+    /// `cache.deletion.*` instruments under `attrs`, each lane's deletion
+    /// figures under its [`CACHE_RETIREMENT_LANE`]. `failures_recorded` is
+    /// the number of unlink failures already added to
+    /// `cache.deletion.failures`; the new ones are added and it is updated.
+    fn record_retirement_backlog(
+        backlog: &RetirementBacklog,
+        attrs: &[KeyValue],
+        failures_recorded: &mut u64,
+    ) {
         let metrics = &*CACHE_METRICS;
+        metrics.retiring_files.record(backlog.retiring.files, attrs);
+        metrics.retiring_size.record(backlog.retiring.bytes, attrs);
+        let new_failures = backlog.unlink_failures.saturating_sub(*failures_recorded);
+        if new_failures > 0 {
+            metrics.deletion_failures.add(new_failures, attrs);
+            *failures_recorded = backlog.unlink_failures;
+        }
         metrics
             .retirement_queued
             .record(u64::try_from(backlog.queued_units).unwrap_or(u64::MAX), attrs);
@@ -5518,6 +5617,7 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
             superseded_files = census.superseded_files,
             entries = census.entries,
             retirement_queued_units = backlog.queued_units,
+            retiring_files = backlog.retiring.files,
             retirement_detached = backlog.detached_in_flight,
             deletion_queued_files = backlog.deletion_files(),
             sample = ?census.sample,
@@ -5557,12 +5657,17 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
         background_spawn!("filesystem_store_retirement_backlog", async move {
             let mut every = tokio::time::interval(FILESYSTEM_RETIREMENT_BACKLOG_SAMPLE_EVERY);
             every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            let mut failures_recorded = 0;
             loop {
                 every.tick().await;
                 let Some(store) = backlog_store.upgrade() else {
                     return;
                 };
-                Self::record_retirement_backlog(&store.retirement_backlog(), &attrs);
+                Self::record_retirement_backlog(
+                    &store.retirement_backlog(),
+                    &attrs,
+                    &mut failures_recorded,
+                );
             }
         });
     }
@@ -6625,16 +6730,15 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
         Fe::make_and_open_file(
             self.block_size,
             generation,
-            EncodedFilePath {
-                shared_context: self.shared_context.clone(),
-                path_type: PathType::Temp,
-                key: temp_key,
+            EncodedFilePath::new(
+                self.shared_context.clone(),
+                PathType::Temp,
+                temp_key,
                 generation,
                 // Written in the shard its content file will be renamed into
                 // (see [`SHARD_TEMP_PREFIX`]).
-                version: Version::V2Sharded,
-                retired_bytes: 0,
-            },
+                Version::V2Sharded,
+            ),
         )
         .await
     }
@@ -6798,14 +6902,13 @@ impl<Fe: FileEntry> StoreDriver for FilesystemStore<Fe> {
                 file_size,
                 store.block_size,
                 generation,
-                RwLock::new(EncodedFilePath {
-                    shared_context: store.shared_context.clone(),
-                    path_type: PathType::Custom(path),
-                    key: key.borrow().into_owned(),
+                RwLock::new(EncodedFilePath::new(
+                    store.shared_context.clone(),
+                    PathType::Custom(path),
+                    key.borrow().into_owned(),
                     generation,
-                    version: Version::V2,
-                    retired_bytes: 0,
-                }),
+                    Version::V2,
+                )),
             );
             // We are done with the file, if we hold a reference to the file here, it could
             // result in a deadlock if `emplace_file()` also needs file descriptors.
