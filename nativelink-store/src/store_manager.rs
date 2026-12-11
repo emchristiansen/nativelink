@@ -47,21 +47,6 @@ impl StoreManager {
         }
     }
 
-    pub async fn checkpoint_filesystems(&self) -> Result<(), Error> {
-        let stores = self.filesystem.read().clone();
-        let results =
-            futures::future::join_all(stores.iter().map(|store| store.checkpoint_on_shutdown()))
-                .await;
-        let mut outcome = Ok(());
-        for result in results {
-            if let Err(error) = result {
-                tracing::error!(?error, "Filesystem store checkpoint failed");
-                outcome = Err(error);
-            }
-        }
-        outcome
-    }
-
     pub fn add_store(&self, name: &str, store: Store) -> Result<(), Error> {
         let mut stores = self.stores.write();
         if stores.contains_key(name) {

@@ -2113,15 +2113,8 @@ pub struct AtimeTouchStats {
 /// keeps an evicted entry, or its file, alive.
 #[derive(Debug)]
 struct AtimeWriter<Fe> {
-    queue: tokio::sync::mpsc::Sender<AtimeRequest<Fe>>,
-    finished: tokio_util::sync::CancellationToken,
+    queue: tokio::sync::mpsc::Sender<Vec<Weak<Fe>>>,
     stats: Arc<AtimeTouchStats>,
-}
-
-#[derive(Debug)]
-enum AtimeRequest<Fe> {
-    Touch(Vec<Weak<Fe>>),
-    Finish,
 }
 
 impl<Fe: FileEntry> AtimeWriter<Fe> {
@@ -2130,25 +2123,18 @@ impl<Fe: FileEntry> AtimeWriter<Fe> {
     fn start() -> Self {
         let (queue, receiver) = tokio::sync::mpsc::channel(ATIME_TOUCH_QUEUE_CAPACITY);
         let stats = Arc::new(AtimeTouchStats::default());
-        let finished = tokio_util::sync::CancellationToken::new();
-        let done = finished.clone().drop_guard();
         let worker_stats = stats.clone();
         background_spawn!("filesystem_store_atime_writer", async move {
-            let _done = done;
             run_atime_writer(receiver, worker_stats).await;
         });
-        Self {
-            queue,
-            stats,
-            finished,
-        }
+        Self { queue, stats }
     }
 
     /// Queues `entries` for an access-time write, or drops them if the queue
     /// is full.
     fn offer(&self, entries: Vec<Weak<Fe>>) {
         let count = entries.len() as u64;
-        if let Err(err) = self.queue.try_send(AtimeRequest::Touch(entries)) {
+        if let Err(err) = self.queue.try_send(entries) {
             self.stats.dropped.fetch_add(count, Ordering::Relaxed);
             debug!(
                 files = count,
@@ -2169,7 +2155,7 @@ impl<Fe: FileEntry> AtimeWriter<Fe> {
 /// access time needs the file's owner (or `CAP_FOWNER`), which holds while
 /// nativelink writes its own files.
 async fn run_atime_writer<Fe: FileEntry>(
-    mut receiver: tokio::sync::mpsc::Receiver<AtimeRequest<Fe>>,
+    mut receiver: tokio::sync::mpsc::Receiver<Vec<Weak<Fe>>>,
     stats: Arc<AtimeTouchStats>,
 ) {
     let mut batches = Vec::new();
@@ -2179,11 +2165,7 @@ async fn run_atime_writer<Fe: FileEntry>(
         > 0
     {
         let mut paths = Vec::new();
-        for batch in batches.drain(..) {
-            let AtimeRequest::Touch(entries) = batch else {
-                receiver.close();
-                continue;
-            };
+        for entries in batches.drain(..) {
             for entry in entries {
                 let Some(entry) = entry.upgrade() else {
                     continue;
@@ -3429,61 +3411,30 @@ const SIMULTANEOUS_METADATA_READS: usize = 200;
 type FsEvictingMap<'a, Fe> =
     EvictingMap<StoreKeyBorrow, StoreKey<'a>, Arc<Fe>, SystemTime, RemoveCallbackHolder>;
 
-/// Reconcile directory entries before admitting any checkpoint entries to the map.
-fn reconcile_checkpoint_files(
-    checkpoint: &crate::filesystem_checkpoint::Checkpoint,
-) -> Result<usize, crate::filesystem_checkpoint::Refusal> {
-    use crate::filesystem_checkpoint::{DIRECTORY, Refusal};
-    use std::collections::HashSet;
-    let content = &checkpoint.identity.content_path;
-    let root = Path::new(content);
-    let mut listed: HashSet<PathBuf> = checkpoint
-        .entries
-        .iter()
-        .map(|entry| {
-            to_full_path_from_key(content, &entry.key, entry.generation, entry.layout).into()
-        })
-        .collect();
-    let mut dirs = vec![root.to_owned()];
-    let mut strays = Vec::new();
-    let io_error = |err: std::io::Error| Refusal::Unreadable(err.kind());
-    while let Some(dir) = dirs.pop() {
-        for entry in std::fs::read_dir(&dir).map_err(io_error)? {
-            let entry = entry.map_err(io_error)?;
-            let path = entry.path();
-            let name = entry.file_name();
-            if dir == root && name == DIRECTORY {
-                continue;
+/// The directory in a content path where earlier builds wrote the index
+/// checkpoint of a clean stop. Nothing writes it now.
+const LEFTOVER_CHECKPOINT_DIRECTORY: &str = ".nativelink-index";
+
+/// Removes the index checkpoint an earlier build left in `content_path`, so
+/// the start-up scan neither trips over it nor leaves it on disk uncounted.
+/// A failure is logged and the scan goes on; the next start tries again.
+async fn remove_leftover_checkpoint(content_path: &str) {
+    let directory = Path::new(content_path).join(LEFTOVER_CHECKPOINT_DIRECTORY);
+    let removed = fs::call_with_permit(move |_| {
+        match std::fs::remove_dir_all(&directory) {
+            Ok(()) => {
+                info!(?directory, "Removed a leftover filesystem store checkpoint");
+                Ok(())
             }
-            let kind = entry.file_type().map_err(io_error)?;
-            if kind.is_dir() {
-                let version_folder = dir == root
-                    && [
-                        DIGEST_FOLDER_V2,
-                        STR_FOLDER_V2,
-                        DIGEST_FOLDER_V1,
-                        STR_FOLDER_V1,
-                    ]
-                    .iter()
-                    .any(|folder| name == *folder);
-                let shard = dir == root.join(DIGEST_FOLDER_V2)
-                    && name.to_str().is_some_and(is_digest_shard_name);
-                if version_folder || shard {
-                    dirs.push(path);
-                }
-            } else if !kind.is_file() || !listed.remove(&path) {
-                strays.push(path);
-            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(Error::from(err)
+                .append(format!("Removing leftover checkpoint {}", directory.display()))),
         }
+    })
+    .await;
+    if let Err(err) = removed {
+        warn!(?err, "Could not remove a leftover filesystem store checkpoint");
     }
-    if !listed.is_empty() {
-        return Err(Refusal::MissingContent);
-    }
-    let unlisted_files_removed = strays.len();
-    for path in strays {
-        std::fs::remove_file(path).map_err(io_error)?;
-    }
-    Ok(unlisted_files_removed)
 }
 
 async fn add_files_to_cache<Fe: FileEntry>(
@@ -3588,8 +3539,7 @@ async fn add_files_to_cache<Fe: FileEntry>(
                 // We need to filter out folders - we do not want to try to cache
                 // the per-version key folders, nor the shard folders under
                 // `d2`, which the loader reads as folders of their own.
-                let is_file = !(folder.is_none()
-                    && file_name == crate::filesystem_checkpoint::DIRECTORY)
+                let is_file = !(folder.is_none() && file_name == LEFTOVER_CHECKPOINT_DIRECTORY)
                     && (metadata.is_file()
                         || !([
                             STR_FOLDER_V2,
@@ -4821,40 +4771,11 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
             .await
         }
 
-        use crate::filesystem_checkpoint::{
-            Refusal, StoreIdentity, invalidate_on_startup, read_clean,
-        };
-        let identity = StoreIdentity {
-            content_path: spec.content_path.clone(),
-            digest_layout: Version::V2Sharded,
-        };
-        let restore_started = Instant::now();
-        let candidate = fs::call_with_permit(move |_| {
-            let candidate = read_clean(&identity).and_then(|checkpoint| {
-                let anchor = SystemTime::UNIX_EPOCH
-                    .checked_add(Duration::from_secs(checkpoint.anchor_unix_seconds))
-                    .filter(|anchor| *anchor <= SystemTime::now())
-                    .ok_or(Refusal::InvalidAnchor)?;
-                Ok((anchor, checkpoint))
-            });
-            invalidate_on_startup(Path::new(&identity.content_path))?;
-            Ok(candidate.and_then(|(anchor, checkpoint)| {
-                let unlisted_files_removed = reconcile_checkpoint_files(&checkpoint)?;
-                Ok((anchor, (checkpoint, unlisted_files_removed)))
-            }))
-        })
-        .await
-        .err_tip(|| "Invalidating filesystem checkpoint")?;
-        let (anchor_time, checkpoint) = match candidate {
-            Ok((anchor, checkpoint)) => (anchor, Some(checkpoint)),
-            Err(reason) => {
-                tracing::info!(
-                    ?reason,
-                    "Scanning filesystem store after checkpoint refusal"
-                );
-                (SystemTime::now(), None)
-            }
-        };
+        // Every start scans the content directories, which are the record of
+        // what the store holds; a stop writes nothing for it. Earlier builds
+        // wrote an index checkpoint at a clean stop: remove what one left.
+        remove_leftover_checkpoint(&spec.content_path).await;
+        let anchor_time = SystemTime::now();
 
         let empty_policy = nativelink_config::stores::EvictionPolicy::default();
         let eviction_policy = spec.eviction_policy.as_ref().unwrap_or(&empty_policy);
@@ -4924,55 +4845,21 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
         } else {
             spec.block_size
         };
-        let next_generation = if let Some((checkpoint, unlisted_files_removed)) = checkpoint {
-            let entry_count = checkpoint.entries.len();
-            let mut total_bytes_restored = 0_u64;
-            for entry in checkpoint.entries {
-                total_bytes_restored = total_bytes_restored.saturating_add(entry.actual_length);
-                let path = EncodedFilePath {
-                    shared_context: shared_context.clone(),
-                    path_type: PathType::Content,
-                    key: entry.key.clone(),
-                    generation: entry.generation,
-                    version: entry.layout,
-                };
-                let file = Fe::create(
-                    entry.actual_length,
-                    block_size,
-                    entry.generation,
-                    RwLock::new(path),
-                );
-                evicting_map
-                    .insert_with_time(entry.key.into(), Arc::new(file), entry.seconds_since_anchor)
-                    .await;
-            }
-            tracing::info!(
-                content_path = %spec.content_path,
-                entry_count,
-                total_bytes_restored,
-                unlisted_files_removed,
-                elapsed_ms = u64::try_from(restore_started.elapsed().as_millis()).unwrap_or(u64::MAX),
-                "Restored filesystem store index from checkpoint"
-            );
-            checkpoint.next_generation
-        } else {
-            let scan_started = Instant::now();
-            let next_generation = add_files_to_cache(
-                evicting_map.as_ref(),
-                &anchor_time,
-                &shared_context,
-                block_size,
-                rename_fn,
-                migrate,
-            )
-            .await?;
-            tracing::info!(
-                content_path = %spec.content_path,
-                elapsed_ms = u64::try_from(scan_started.elapsed().as_millis()).unwrap_or(u64::MAX),
-                "Finished scanning filesystem store"
-            );
-            next_generation
-        };
+        let scan_started = Instant::now();
+        let next_generation = add_files_to_cache(
+            evicting_map.as_ref(),
+            &anchor_time,
+            &shared_context,
+            block_size,
+            rename_fn,
+            migrate,
+        )
+        .await?;
+        tracing::info!(
+            content_path = %spec.content_path,
+            elapsed_ms = u64::try_from(scan_started.elapsed().as_millis()).unwrap_or(u64::MAX),
+            "Finished scanning filesystem store"
+        );
         prune_temp_path(&shared_context.temp_path).await?;
 
         let read_buffer_size = if spec.read_buffer_size == 0 {
@@ -5035,83 +4922,10 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
             .ok_or_else(|| make_err!(Code::Unavailable, "Filesystem store is shutting down"))
     }
 
-    pub(crate) fn stop_mutations(&self) {
+    /// Refuses new disk work and interrupts uploads and downloads in
+    /// progress, without waiting for anything. Used when the process stops.
+    pub fn stop_mutations(&self) {
         self.stopping.cancel();
-    }
-
-    pub async fn checkpoint_on_shutdown(&self) -> Result<(), Error> {
-        use crate::filesystem_checkpoint::{Checkpoint, IndexEntry, StoreIdentity};
-        self.stop_mutations();
-        let _exclusive = self.disk_work.write().await;
-        // Exclusive admission puts the finish request after every accepted batch.
-        drop(self.atime_writer.queue.send(AtimeRequest::Finish).await);
-        self.atime_writer.finished.cancelled().await;
-        self.retirement.wait_settled().await;
-        if self.retirement.accounting().panicked_units_total != 0 {
-            return Err(make_err!(
-                Code::Internal,
-                "Filesystem retirement did not complete"
-            ));
-        }
-        loop {
-            let changed = self.shared_context.deletions_changed.notified();
-            tokio::pin!(changed);
-            changed.as_mut().enable();
-            if self
-                .shared_context
-                .interrupted_deletions
-                .load(Ordering::Acquire)
-            {
-                return Err(make_err!(
-                    Code::Internal,
-                    "Filesystem retirement interrupted"
-                ));
-            }
-            if self
-                .shared_context
-                .active_drop_spawns
-                .load(Ordering::Acquire)
-                == 0
-            {
-                break;
-            }
-            changed.await;
-        }
-        if self.shared_context.deletion_failed.load(Ordering::Acquire) {
-            return Err(make_err!(
-                Code::Internal,
-                "Filesystem store failed to delete a retired file"
-            ));
-        }
-        let (anchor_unix_seconds, resident) = self.evicting_map.checkpoint_entries();
-        let mut entries = Vec::with_capacity(resident.len());
-        for (key, file, seconds_since_anchor) in resident {
-            let path = file.get_encoded_file_path().read().await;
-            entries.push(IndexEntry {
-                key: key.into(),
-                layout: path.version,
-                generation: file.generation(),
-                actual_length: file.data_size(),
-                seconds_since_anchor,
-            });
-        }
-        let checkpoint = Checkpoint {
-            identity: StoreIdentity {
-                content_path: self.shared_context.content_path.clone(),
-                digest_layout: Version::V2Sharded,
-            },
-            next_generation: Generation::new(self.next_generation.load(Ordering::Relaxed)),
-            anchor_unix_seconds,
-            entries,
-        };
-        fs::call_with_permit(move |_| crate::filesystem_checkpoint::publish(&checkpoint))
-            .await
-            .err_tip(|| {
-                format!(
-                    "Writing filesystem checkpoint in {}",
-                    self.shared_context.content_path
-                )
-            })
     }
 
     pub fn get_arc(&self) -> Option<Arc<Self>> {

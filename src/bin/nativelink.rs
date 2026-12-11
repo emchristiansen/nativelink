@@ -81,7 +81,7 @@ async fn inner_main(
     let result = select! {
         biased;
         Ok(code) = signal_rx => {
-            return Ok(Some(server.finish_signal_shutdown(&shutdown_tx, code).await));
+            return Ok(Some(server.finish_signal_shutdown(&shutdown_tx, code)));
         }
         result = &mut roots => result.map(|_| ()),
         result = &mut server.single_use_complete_rx, if server.single_use_enabled => {
@@ -240,7 +240,7 @@ mod tests {
     use super::*;
 
     #[nativelink_macro::nativelink_test]
-    async fn signal_checkpoints_both_tiers_before_returning_exit_code() -> Result<(), Error> {
+    async fn signal_returns_exit_code_at_once_and_writes_nothing() -> Result<(), Error> {
         let root = nativelink_util::common::make_temp_path("shutdown").replace('\\', "/");
         let config = CasConfig::try_from_json5_str(&format!(
             r#"{{
@@ -260,10 +260,10 @@ mod tests {
         );
         for tier in ["fast", "slow"] {
             assert!(
-                std::path::Path::new(&root)
+                !std::path::Path::new(&root)
                     .join(tier)
-                    .join(".nativelink-index/clean")
-                    .is_file()
+                    .join(".nativelink-index")
+                    .exists()
             );
         }
         Ok(())
