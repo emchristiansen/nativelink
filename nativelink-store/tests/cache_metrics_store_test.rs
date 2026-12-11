@@ -185,7 +185,6 @@ async fn repair_truncated_cache(corrupt_tier: &str, truncated: &'static str) -> 
                 .to_string_lossy()
                 .into_owned(),
             temp_path: directory.path().join("temp").to_string_lossy().into_owned(),
-            block_size: 1,
             ..Default::default()
         }),
         &manager,
@@ -305,7 +304,6 @@ async fn verification_preserves_the_only_copy_by_default() -> Result<(), Error> 
                         .to_string_lossy()
                         .into_owned(),
                     temp_path: directory.path().join("temp").to_string_lossy().into_owned(),
-                    block_size: 1,
                     ..Default::default()
                 })
             } else {

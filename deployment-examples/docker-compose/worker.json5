@@ -37,7 +37,7 @@
             temp_path: "/root/.cache/nativelink/data-worker-test/tmp_path-cas",
             eviction_policy: {
               // 10gb.
-              max_bytes: 10000000000,
+              max_disk_bytes: 10000000000,
             },
           },
         },

@@ -316,7 +316,7 @@ pub enum StoreSpec {
     ///       "content_path": "~/.cache/nativelink/content_path-ac",
     ///       "temp_path": "~/.cache/nativelink/tmp_path-ac",
     ///       "eviction_policy": {
-    ///         "max_bytes": "500mb",
+    ///         "max_disk_bytes": "500mb",
     ///       }
     ///     }
     ///   },
@@ -348,7 +348,7 @@ pub enum StoreSpec {
     ///       "content_path": "/tmp/nativelink/data/content_path-cas",
     ///       "temp_path": "/tmp/nativelink/data/tmp_path-cas",
     ///       "eviction_policy": {
-    ///         "max_bytes": "2gb",
+    ///         "max_disk_bytes": "2gb",
     ///       }
     ///     }
     ///   }
@@ -411,7 +411,7 @@ pub enum StoreSpec {
     ///               "content_path": "/tmp/nativelink/data/content_path-content",
     ///               "temp_path": "/tmp/nativelink/data/tmp_path-content",
     ///               "eviction_policy": {
-    ///                 "max_bytes": "2gb"
+    ///                 "max_disk_bytes": "2gb"
     ///               }
     ///             }
     ///           }
@@ -472,7 +472,7 @@ pub enum StoreSpec {
     ///       "content_path": "/tmp/nativelink/data/content_path-index",
     ///       "temp_path": "/tmp/nativelink/data/tmp_path-index",
     ///       "eviction_policy": {
-    ///         "max_bytes": "500mb",
+    ///         "max_disk_bytes": "500mb",
     ///       }
     ///     }
     ///   },
@@ -481,7 +481,7 @@ pub enum StoreSpec {
     ///       "content_path": "/tmp/nativelink/data/content_path-index",
     ///       "temp_path": "/tmp/nativelink/data/tmp_path-index",
     ///       "eviction_policy": {
-    ///         "max_bytes": "500mb",
+    ///         "max_disk_bytes": "500mb",
     ///       }
     ///     }
     ///   }
@@ -525,7 +525,7 @@ pub enum StoreSpec {
     ///   "content_path": "/tmp/nativelink/data-worker-test/content_path-cas",
     ///   "temp_path": "/tmp/nativelink/data-worker-test/tmp_path-cas",
     ///   "eviction_policy": {
-    ///     "max_bytes": "10gb",
+    ///     "max_disk_bytes": "10gb",
     ///   }
     /// }
     /// ```
@@ -898,17 +898,10 @@ pub struct FilesystemSpec {
     #[serde(default, deserialize_with = "convert_data_size_with_shellexpand")]
     pub read_buffer_size: u32,
 
-    /// Policy used to evict items out of the store. Failure to set this
-    /// value will cause items to never be removed from the store causing
-    /// infinite memory usage.
-    pub eviction_policy: Option<EvictionPolicy>,
-
-    /// The block size of the filesystem for the running machine
-    /// value is used to determine an entry's actual size on disk consumed
-    /// For a 4KB block size filesystem, a 1B file actually consumes 4KB
-    /// Default: 4kb
-    #[serde(default, deserialize_with = "convert_data_size_with_shellexpand")]
-    pub block_size: u64,
+    /// Policy used to evict files out of the store, in bytes on disk. Failure
+    /// to set this value will cause files to never be removed from the store,
+    /// so it grows until the disk is full.
+    pub eviction_policy: Option<FilesystemEvictionPolicy>,
 
     /// Maximum number of concurrent write operations allowed.
     /// Each write involves streaming data to a temp file and calling `sync_all()`,
@@ -1376,6 +1369,35 @@ pub struct CompressionSpec {
 
     /// The compression algorithm to use.
     pub compression_algorithm: CompressionAlgorithm,
+}
+
+/// The eviction policy of a filesystem store, in bytes on disk.
+///
+/// A filesystem store counts each file at the space it takes on disk: its
+/// allocated blocks (`st_blocks` × 512), at least 4 KiB, re-read once the
+/// filesystem has settled the file's allocation (on ZFS, once the transaction
+/// group holding its writes has synced). Under a compressing filesystem that
+/// is the compressed size, so the bound holds the disk use it names whatever
+/// the compression ratio. Eviction is LRU (Least Recently Used), as in
+/// [`EvictionPolicy`]. Files out of the store but not yet unlinked, and files
+/// being written, are not evicted against: disk use can exceed the bound by
+/// them, and the store exports both.
+#[derive(Serialize, Deserialize, Debug, Default, Clone, Copy)]
+#[serde(deny_unknown_fields)]
+#[cfg_attr(feature = "dev-schema", derive(JsonSchema))]
+pub struct FilesystemEvictionPolicy {
+    /// Bytes on disk of the files in the store before eviction takes place.
+    /// Default: 0. Zero means never evict based on size.
+    #[serde(default, deserialize_with = "convert_data_size_with_shellexpand")]
+    pub max_disk_bytes: u64,
+
+    /// When eviction starts based on hitting `max_disk_bytes`, continue until
+    /// `max_disk_bytes - evict_disk_bytes` is met to create a low watermark.
+    /// This stops operations from thrashing when the store is close to the
+    /// limit.
+    /// Default: 0
+    #[serde(default, deserialize_with = "convert_data_size_with_shellexpand")]
+    pub evict_disk_bytes: u64,
 }
 
 /// Eviction policy always works on LRU (Least Recently Used). Any time an entry

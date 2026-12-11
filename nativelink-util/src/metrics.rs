@@ -620,6 +620,30 @@ pub static CACHE_METRICS: LazyLock<CacheMetrics> = LazyLock::new(|| {
             .with_unit("By")
             .build(),
 
+        unsettled_files: meter
+            .u64_gauge("cache.unsettled.files")
+            .with_description(
+                "Files of a filesystem store on ZFS whose first disk reading has not yet been re-read: their counted size may under-count them until their transaction group syncs",
+            )
+            .with_unit("{file}")
+            .build(),
+
+        unsettled_size: meter
+            .u64_gauge("cache.unsettled.size")
+            .with_description(
+                "Logical bytes of the files counted by cache.unsettled.files",
+            )
+            .with_unit("By")
+            .build(),
+
+        settle_ended_at_max_reads: meter
+            .u64_gauge("cache.settle.ended_at_max_reads")
+            .with_description(
+                "Files of a filesystem store whose settling ended at its most re-readings without two agreeing, since the store started",
+            )
+            .with_unit("{file}")
+            .build(),
+
         deletion_failures: meter
             .u64_counter("cache.deletion.failures")
             .with_description(
@@ -671,6 +695,14 @@ pub struct CacheMetrics {
     pub retiring_files: metrics::Gauge<u64>,
     /// Bytes of the entries counted by `retiring_files`.
     pub retiring_size: metrics::Gauge<u64>,
+    /// Files of a filesystem store on ZFS not yet re-read since their first
+    /// disk reading.
+    pub unsettled_files: metrics::Gauge<u64>,
+    /// Logical bytes of the files counted by `unsettled_files`.
+    pub unsettled_size: metrics::Gauge<u64>,
+    /// Files whose settling ended at its most re-readings without two
+    /// agreeing.
+    pub settle_ended_at_max_reads: metrics::Gauge<u64>,
     /// Failed unlinks of a filesystem store's retired files.
     pub deletion_failures: metrics::Counter<u64>,
 }

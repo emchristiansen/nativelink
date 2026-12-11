@@ -61,7 +61,8 @@ impl LenEntry for BytesWrapper {
 impl From<Bytes> for BytesWrapper {
     #[inline]
     fn from(bytes: Bytes) -> Self {
-        Self(bytes, Arc::new(Residence::new(UnlinkReport::AtDrop)))
+        let len = bytes.len() as u64;
+        Self(bytes, Arc::new(Residence::new(UnlinkReport::AtDrop, len)))
     }
 }
 
@@ -208,7 +209,7 @@ async fn size_queries_report_content_len_while_eviction_charges_len() -> Result<
     let block = |content| BlockEntry {
         content,
         on_disk: 4096,
-        residence: Arc::new(Residence::new(UnlinkReport::AtDrop)),
+        residence: Arc::new(Residence::new(UnlinkReport::AtDrop, 4096)),
     };
 
     let evicting_map = EvictingMap::<String, String, BlockEntry, MockInstantWrapped>::new(
@@ -848,7 +849,7 @@ async fn unref_called_on_replace() -> Result<(), Error> {
         let entry1 = Arc::new(MockEntry {
             data: Bytes::from(DATA1),
             unref_called: AtomicBool::new(false),
-            residence: Residence::new(UnlinkReport::AtDrop),
+            residence: Residence::new(UnlinkReport::AtDrop, 0),
         });
         evicting_map
             .insert(DigestInfo::try_new(HASH1, 0)?, entry1.clone())
@@ -857,7 +858,7 @@ async fn unref_called_on_replace() -> Result<(), Error> {
         let entry2 = Arc::new(MockEntry {
             data: Bytes::from(DATA2),
             unref_called: AtomicBool::new(false),
-            residence: Residence::new(UnlinkReport::AtDrop),
+            residence: Residence::new(UnlinkReport::AtDrop, 0),
         });
         evicting_map
             .insert(DigestInfo::try_new(HASH1, 0)?, entry2.clone())
@@ -1201,7 +1202,7 @@ async fn conditional_insert_preserves_resident_and_cleans_up_replaced_entry() ->
     let entry = |size| CountedUnref {
         size,
         unref_count: unrefs.clone(),
-        residence: Arc::new(Residence::new(UnlinkReport::AtDrop)),
+        residence: Arc::new(Residence::new(UnlinkReport::AtDrop, size)),
     };
     let (inserted, _) = map
         .insert_if(key, entry(2), |old, new| old.size < new.size)
@@ -1237,7 +1238,7 @@ async fn get_does_not_cascade_evict_expired_neighbors() -> Result<(), Error> {
     let entry = || CountedUnref {
         size: 1,
         unref_count: unref_count.clone(),
-        residence: Arc::new(Residence::new(UnlinkReport::AtDrop)),
+        residence: Arc::new(Residence::new(UnlinkReport::AtDrop, 1)),
     };
 
     let evicting_map = EvictingMap::<DigestInfo, DigestInfo, CountedUnref, MockInstantWrapped>::new(
@@ -1296,7 +1297,7 @@ async fn get_of_expired_key_reaps_only_that_key() -> Result<(), Error> {
     let entry = || CountedUnref {
         size: 1,
         unref_count: unref_count.clone(),
-        residence: Arc::new(Residence::new(UnlinkReport::AtDrop)),
+        residence: Arc::new(Residence::new(UnlinkReport::AtDrop, 1)),
     };
 
     let evicting_map = EvictingMap::<DigestInfo, DigestInfo, CountedUnref, MockInstantWrapped>::new(
@@ -1521,7 +1522,7 @@ where
         );
         Box::new(move |size| TrackedUnref {
             size,
-            residence: Arc::new(Residence::new(UnlinkReport::AtDrop)),
+            residence: Arc::new(Residence::new(UnlinkReport::AtDrop, size)),
             unrefs: unrefs.clone(),
             callbacks: callbacks.clone(),
             unref_saw_unfinished_callback: unref_saw_unfinished_callback.clone(),
@@ -1668,7 +1669,7 @@ impl FileLike {
     fn new(size: u64) -> Self {
         Self {
             size,
-            residence: Arc::new(Residence::new(UnlinkReport::ByStore)),
+            residence: Arc::new(Residence::new(UnlinkReport::ByStore, size)),
         }
     }
 }
@@ -1937,5 +1938,104 @@ async fn entries_without_files_release_their_retiring_count_when_dropped() -> Re
     }
     assert_eq!(while_held, retiring(1, 10), "a removed value still held is retiring");
     assert_eq!(entries, 0);
+    Ok(())
+}
+
+/// A correction is one map operation per state (design R1, point 0 and 1):
+/// held in the cell of an entry in flight and counted by its insert, or by
+/// its refusal; moved with the resident sum, evicting when it grows; moved
+/// with the retiring sums; and nothing once unlinked. Removal subtracts the
+/// stored size, so every sum ends at zero.
+#[nativelink_test]
+async fn corrections_move_the_stored_size_and_its_state_sum_together() -> Result<(), Error> {
+    let map = EvictingMap::<DigestInfo, DigestInfo, FileLike, MockInstantWrapped>::new(
+        &EvictionPolicy {
+            max_bytes: 100,
+            ..Default::default()
+        },
+        MockInstantWrapped::default(),
+    );
+    let key = DigestInfo::try_new(HASH1, 0)?;
+    let other_key = DigestInfo::try_new(HASH2, 0)?;
+
+    // In flight: only the stored size moves, and the insert counts it.
+    let first = FileLike::new(10);
+    assert!(map.correct_size(&key, &first, 30).is_empty());
+    assert_eq!(map.resident_bytes(), 0);
+    map.insert(key, first.clone()).await;
+    assert_eq!(map.resident_bytes(), 30);
+
+    // In flight, then refused: the refusal counts the corrected size.
+    let refused = FileLike::new(10);
+    assert!(map.correct_size(&key, &refused, 15).is_empty());
+    let (inserted, _) = map.insert_if(key, refused.clone(), |_, _| false).await;
+    assert!(!inserted);
+    assert_eq!(map.retiring(), retiring(1, 15));
+    refused.residence.report_unlinked();
+    assert_eq!(map.retiring(), retiring(0, 0));
+
+    // Resident: the resident sum moves with it.
+    let second = FileLike::new(40);
+    map.insert(other_key, second.clone()).await;
+    assert_eq!(map.resident_bytes(), 70);
+    assert!(map.correct_size(&key, &first, 20).is_empty());
+    assert_eq!(map.resident_bytes(), 60);
+    assert_eq!(first.residence.stored_size(), 20);
+
+    // A correction that grows the sum to the bound evicts, oldest first, and
+    // returns the cleanup the eviction owes.
+    let cleanup = map.correct_size(&other_key, &second, 85);
+    assert!(!cleanup.is_empty());
+    assert_eq!(map.resident_bytes(), 85);
+    assert_eq!(first.residence.state(), ResidenceState::Retiring);
+    assert_eq!(map.retiring(), retiring(1, 20));
+    drop(cleanup);
+
+    // Retiring: the retiring bytes move with it, and its unlink subtracts
+    // the corrected size.
+    assert!(map.correct_size(&key, &first, 25).is_empty());
+    assert_eq!(map.retiring(), retiring(1, 25));
+    first.residence.report_unlinked();
+    assert_eq!(map.retiring(), retiring(0, 0));
+
+    // Unlinked: nothing changes.
+    assert!(map.correct_size(&key, &first, 99).is_empty());
+    assert_eq!(map.retiring(), retiring(0, 0));
+    assert_eq!(first.residence.stored_size(), 25);
+
+    assert!(map.remove(&other_key).await);
+    second.residence.report_unlinked();
+    assert_eq!(map.resident_bytes(), 0);
+    assert_eq!(map.retiring(), retiring(0, 0));
+    Ok(())
+}
+
+/// The companion term (design R1, point 3): an entry with a companion counts
+/// both, its removal leaves the resident sum at zero and puts only its own
+/// stored size in the retiring sums, and a companion correction that arrives
+/// after the companion's unlink was recorded counts nothing.
+#[nativelink_test]
+async fn an_entry_with_a_companion_leaves_the_resident_sum_at_zero() -> Result<(), Error> {
+    let map = EvictingMap::<DigestInfo, DigestInfo, FileLike, MockInstantWrapped>::new(
+        &EvictionPolicy::default(),
+        MockInstantWrapped::default(),
+    );
+    let key = DigestInfo::try_new(HASH1, 0)?;
+    let entry = FileLike::new(40);
+    map.insert(key, entry.clone()).await;
+    drop(map.set_companion_size(key, Some(10)));
+    assert_eq!(map.resident_bytes(), 50);
+    drop(map.correct_companion_size(key, 12));
+    assert_eq!(map.resident_bytes(), 52);
+
+    assert!(map.remove(&key).await);
+    assert_eq!(map.resident_bytes(), 0);
+    assert_eq!(map.retiring(), retiring(1, 40));
+    drop(map.set_companion_size(key, None));
+    drop(map.correct_companion_size(key, 30));
+    assert!(!map.has_companion(&key));
+    entry.residence.report_unlinked();
+    assert_eq!(map.resident_bytes(), 0);
+    assert_eq!(map.retiring(), retiring(0, 0));
     Ok(())
 }

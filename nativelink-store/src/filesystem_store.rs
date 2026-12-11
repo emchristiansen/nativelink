@@ -43,8 +43,8 @@ use nativelink_util::buf_channel::{
 };
 use nativelink_util::common::{DigestInfo, fs};
 use nativelink_util::evicting_map::{
-    EvictingMap, EvictionSnapshot, InsertCleanup, LenEntry, RemoveFuture, Residence, RetiringCount,
-    UnlinkReport,
+    EvictingMap, EvictionBounds, EvictionSnapshot, InsertCleanup, LenEntry, RemoveFuture, Residence,
+    ResidenceState, RetiringCount, UnlinkReport,
 };
 use nativelink_util::fs::FileSlot;
 use nativelink_util::health_utils::{HealthRegistryBuilder, HealthStatus, HealthStatusIndicator};
@@ -69,7 +69,8 @@ use crate::constants::{
     ATIME_TOUCH_QUEUE_CAPACITY, FILESYSTEM_ATIME_TOUCH_INTERVAL, FILESYSTEM_CONTENT_CENSUS_EVERY,
     FILESYSTEM_CONTENT_CENSUS_LOOKUP_BATCH, FILESYSTEM_CONTENT_CENSUS_SAMPLE,
     FILESYSTEM_RETIREMENT_BACKLOG_SAMPLE_EVERY, FILESYSTEM_RETIREMENT_PARALLELISM,
-    READY_RETIREMENT_JOBS,
+    MIN_FILE_DISK_BYTES, READY_RETIREMENT_JOBS, SETTLE_MAX_READS, SETTLE_PASS_PERIOD,
+    SETTLE_REREAD_INTERVAL, SETTLE_TIME, ZFS_SUPER_MAGIC,
 };
 
 /// Once all input is available the store may finish its write without the client.
@@ -108,8 +109,6 @@ async fn finish_accepted_write<T: Send + 'static>(
 
 // Default size to allocate memory of the buffer when reading files.
 const DEFAULT_BUFF_SIZE: usize = 32 * 1024;
-// Default block size of all major filesystems is 4KB
-const DEFAULT_BLOCK_SIZE: u64 = 4 * 1024;
 
 pub const STR_FOLDER_V1: &str = "s";
 pub const DIGEST_FOLDER_V1: &str = "d";
@@ -1202,8 +1201,11 @@ enum RetirementUnit<Fe> {
     /// variant). It runs as returned by the map.
     Callback(RemoveFuture),
     /// An entry to `unref()`: its file is renamed into the temp directory and
-    /// deleted once the last reader drops it.
-    Unref(Arc<Fe>),
+    /// deleted once the last reader drops it. `bytes` is what the unit added
+    /// to `queued_bytes` when it was queued, which every site that lowers
+    /// `queued_bytes` for it subtracts: the entry's counted size can be
+    /// corrected while it waits, so it is never read again for this.
+    Unref { entry: Arc<Fe>, bytes: u64 },
 }
 
 struct RetirementState<Fe> {
@@ -1263,8 +1265,8 @@ impl<Fe> RetirementState<Fe> {
 /// The retirement of entries that left a filesystem store's map, kept off the
 /// paths that evicted them.
 ///
-/// An insertion that crosses `max_bytes` evicts down to `max_bytes -
-/// evict_bytes`, and the release of an action's input leases can evict an
+/// An insertion that crosses the bound (`max_disk_bytes`) evicts down to
+/// `max_disk_bytes - evict_disk_bytes`, and the release of an action's input leases can evict an
 /// even larger batch (a leased entry cannot be evicted, so the map can be
 /// over its limit when the leases end). Each evicted entry's file has to be
 /// renamed to a temporary name, one rename at a time in each retirement lane
@@ -1397,8 +1399,9 @@ impl<Fe: FileEntry> RetirementQueue<Fe> {
             .units
             .extend(callbacks.into_iter().map(RetirementUnit::Callback));
         for entry in entries {
-            state.queued_bytes = state.queued_bytes.saturating_add(entry.len());
-            state.units.push_back(RetirementUnit::Unref(entry));
+            let bytes = entry.residence().stored_size();
+            state.queued_bytes = state.queued_bytes.saturating_add(bytes);
+            state.units.push_back(RetirementUnit::Unref { entry, bytes });
         }
         state.note_peak();
         if state.draining || state.units.is_empty() {
@@ -1561,7 +1564,7 @@ impl<Fe: FileEntry> RetirementQueue<Fe> {
     /// first poll or while waiting, e.g. because its runtime shut down — it
     /// puts the entry back on the queue with its bytes, so neither the count
     /// nor the unref is lost; the next enqueue starts a drain to run it.
-    fn detach_unref(self: &Arc<Self>, entry: Arc<Fe>) {
+    fn detach_unref(self: &Arc<Self>, entry: Arc<Fe>, bytes: u64) {
         {
             let mut state = self.state.lock();
             state.detached_in_flight += 1;
@@ -1569,7 +1572,7 @@ impl<Fe: FileEntry> RetirementQueue<Fe> {
         }
         let detached = DetachedUnref {
             queue: self.clone(),
-            bytes: entry.len(),
+            bytes,
             entry: Some(entry),
         };
         background_spawn!("filesystem_store_detached_unref", detached.run());
@@ -1580,7 +1583,7 @@ impl<Fe: FileEntry> RetirementQueue<Fe> {
 /// [`RetirementQueue::detach_unref`].
 struct DetachedUnref<Fe> {
     queue: Arc<RetirementQueue<Fe>>,
-    /// The entry's size as the map counts it.
+    /// The bytes its unit added to `queued_bytes` when it was queued.
     bytes: u64,
     /// Taken once the unref has finished.
     entry: Option<Arc<Fe>>,
@@ -1605,7 +1608,10 @@ impl<Fe> Drop for DetachedUnref<Fe> {
             // again: it either renamed and recorded the new path, or did
             // neither (see `unref_locked`).
             state.queued_bytes = state.queued_bytes.saturating_add(self.bytes);
-            state.units.push_back(RetirementUnit::Unref(entry));
+            state.units.push_back(RetirementUnit::Unref {
+                entry,
+                bytes: self.bytes,
+            });
             state.requeued_detached_total += 1;
             state.note_peak();
         }
@@ -1687,13 +1693,13 @@ impl<Fe: FileEntry> RetirementDrain<Fe> {
                     self.report_caught_up(started, units_run, unref_bytes);
                     return;
                 };
-                let batch = Fe::BATCHES_UNREFS && matches!(unit, RetirementUnit::Unref(_));
+                let batch = Fe::BATCHES_UNREFS && matches!(unit, RetirementUnit::Unref { .. });
                 self.current.push(unit);
                 // Consecutive unrefs run as one batch; a callback runs alone,
                 // so the queue's order is kept.
                 while batch
                     && self.current.len() < RETIREMENT_RENAME_BATCH
-                    && matches!(state.units.front(), Some(RetirementUnit::Unref(_)))
+                    && matches!(state.units.front(), Some(RetirementUnit::Unref { .. }))
                 {
                     self.current.extend(state.units.pop_front());
                 }
@@ -1715,7 +1721,7 @@ impl<Fe: FileEntry> RetirementDrain<Fe> {
                         let entries: Vec<Arc<Fe>> = units
                             .iter()
                             .map(|unit| match unit {
-                                RetirementUnit::Unref(entry) => entry.clone(),
+                                RetirementUnit::Unref { entry, .. } => entry.clone(),
                                 RetirementUnit::Callback(_) => {
                                     unreachable!("a batch holds only unrefs")
                                 }
@@ -1763,26 +1769,36 @@ impl<Fe: FileEntry> RetirementDrain<Fe> {
                     let mut bytes: u64 = 0;
                     let mut not_run = Vec::new();
                     for (unit, outcome) in units.into_iter().zip(outcomes) {
-                        let RetirementUnit::Unref(entry) = unit else {
+                        let RetirementUnit::Unref {
+                            entry,
+                            bytes: unit_bytes,
+                        } = unit
+                        else {
                             continue;
                         };
                         match outcome {
                             UnrefOutcome::Retired => {
-                                bytes = bytes.saturating_add(entry.len());
+                                bytes = bytes.saturating_add(unit_bytes);
                             }
                             UnrefOutcome::Busy => {
-                                bytes = bytes.saturating_add(entry.len());
-                                self.queue.detach_unref(entry);
+                                bytes = bytes.saturating_add(unit_bytes);
+                                self.queue.detach_unref(entry, unit_bytes);
                             }
                             UnrefOutcome::Panicked(message) => {
                                 // Its bytes are released there, once.
                                 self.abandon_panicked(
-                                    Some(&RetirementUnit::Unref(entry)),
+                                    Some(&RetirementUnit::Unref {
+                                        entry,
+                                        bytes: unit_bytes,
+                                    }),
                                     Some(message.as_str()),
                                     unit_started,
                                 );
                             }
-                            UnrefOutcome::NotRun => not_run.push(RetirementUnit::Unref(entry)),
+                            UnrefOutcome::NotRun => not_run.push(RetirementUnit::Unref {
+                                entry,
+                                bytes: unit_bytes,
+                            }),
                         }
                     }
                     self.queue.release_queued(bytes);
@@ -1862,9 +1878,9 @@ impl<Fe: FileEntry> RetirementDrain<Fe> {
     ) {
         let (pending_unit, abandoned_bytes, unref_key) = match unit {
             Some(RetirementUnit::Callback(_)) => ("callback", 0, None),
-            Some(RetirementUnit::Unref(entry)) => (
+            Some(RetirementUnit::Unref { entry, bytes }) => (
                 "unref",
-                entry.len(),
+                *bytes,
                 entry
                     .get_encoded_file_path()
                     .try_read()
@@ -1996,7 +2012,9 @@ impl EncodedFilePath {
             key,
             generation,
             version,
-            residence: Arc::new(Residence::new(UnlinkReport::ByStore)),
+            // Counted nowhere until its first reading, which the store
+            // takes once the file is written or found.
+            residence: Arc::new(Residence::new(UnlinkReport::ByStore, 0)),
         }
     }
 }
@@ -2299,6 +2317,689 @@ async fn run_atime_writer<Fe: FileEntry>(
     }
 }
 
+/// The bytes in one unit of `st_blocks`: Linux reports a file's allocation in
+/// 512-byte blocks, whatever the filesystem's own block size.
+const ST_BLOCK_BYTES: u64 = 512;
+
+/// A file's counted size from a reading of its allocated bytes: at least
+/// [`MIN_FILE_DISK_BYTES`] (lattice rule 2 of `cas-disk-bound/design.md`).
+pub const fn counted_disk_size(allocated_bytes: u64) -> u64 {
+    if allocated_bytes > MIN_FILE_DISK_BYTES {
+        allocated_bytes
+    } else {
+        MIN_FILE_DISK_BYTES
+    }
+}
+
+/// A pool's transaction groups at one reading of its `txgs` kstat.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TransactionGroups {
+    /// The group open for new writes: every write already made is in it or
+    /// in an earlier group.
+    pub open: u64,
+    /// The last group whose sync has finished, if any row shows one.
+    pub synced: Option<u64>,
+}
+
+/// Reads the rows of a ZFS pool's `txgs` kstat
+/// (`/proc/spl/kstat/zfs/<pool>/txgs`): a header line, then one row per
+/// recent transaction group, its number first and its state (`O` open, `Q`
+/// quiescing, `W` waiting for sync, `S` syncing, `C` committed) third.
+/// `None` when it has no rows (`zfs_txg_history` 0). The open group is the
+/// row in state `O`, or the newest row if none is open.
+pub fn parse_transaction_groups(kstat: &str) -> Option<TransactionGroups> {
+    let mut newest: Option<u64> = None;
+    let mut open: Option<u64> = None;
+    let mut synced: Option<u64> = None;
+    for row in kstat.lines().skip(1) {
+        let mut fields = row.split_whitespace();
+        let Some(Ok(group)) = fields.next().map(str::parse::<u64>) else {
+            continue;
+        };
+        let state = fields.nth(1);
+        newest = newest.max(Some(group));
+        match state {
+            Some("O") => open = open.max(Some(group)),
+            Some("C") => synced = synced.max(Some(group)),
+            _ => {}
+        }
+    }
+    let open = open.or(newest)?;
+    Some(TransactionGroups { open, synced })
+}
+
+/// When a filesystem's reading of a file's allocated blocks is final.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AllocationTiming {
+    /// It allocates at write (tmpfs, ext4 and the like): a file's first
+    /// reading is final, and its store runs no settle pass.
+    AtWrite,
+    /// ZFS: a file's blocks are allocated when the transaction group holding
+    /// its writes syncs, and until then `st_blocks` reads about 1 KiB. Its
+    /// store re-reads each file once it is due (see [`SettleQueue`]).
+    AtGroupSync,
+}
+
+/// What a filesystem store reads of its disk to count its files
+/// (`cas-disk-bound/design.md`, R1). The store uses [`KernelDiskProbe`];
+/// tests inject one that answers unsettled first.
+pub trait DiskProbe: Debug + Send + Sync + 'static {
+    /// When this store's readings are final, decided once at its start.
+    fn allocation_timing(&self) -> AllocationTiming;
+
+    /// The bytes allocated to the file at `path`, which `metadata` describes:
+    /// its `st_blocks` × 512. Called on the blocking pool.
+    fn allocated_bytes(&self, path: &Path, metadata: &std::fs::Metadata) -> u64;
+
+    /// The pool's transaction groups, read fresh at every call: `None` when
+    /// its `txgs` kstat has no rows (`zfs_txg_history` 0) or cannot be read.
+    /// Called on the blocking pool.
+    fn transaction_groups(&self) -> Option<TransactionGroups>;
+}
+
+/// Why [`KernelDiskProbe::for_content_path`] could not find the pool of a
+/// content directory on ZFS. The store still settles its readings, on the
+/// time signal (see [`SettleSignal`]).
+#[derive(Debug)]
+#[allow(dead_code, reason = "its cause is read through its Debug form, in the warning")]
+enum PoolLookupFault {
+    /// `/proc/self/mountinfo` could not be read.
+    MountInfo(std::io::Error),
+    /// No mount in `/proc/self/mountinfo` holds the content directory.
+    NoMount,
+}
+
+/// Why [`KernelDiskProbe::for_content_path`] could not tell the content
+/// directory's filesystem. The store then settles its readings, the side
+/// that never leaves a file at an unsettled reading.
+#[derive(Debug)]
+#[allow(dead_code, reason = "its cause is read through its Debug form, in the warning")]
+enum FilesystemTypeFault {
+    /// `statfs` of the content directory failed.
+    #[cfg(target_os = "linux")]
+    Statfs(std::io::Error),
+    /// The platform has no `statfs` filesystem type to read.
+    #[cfg(not(target_os = "linux"))]
+    Unsupported,
+}
+
+/// The [`DiskProbe`] of a running store: `st_blocks` from the kernel, and the
+/// transaction groups from the ZFS pool's kstat.
+#[derive(Debug)]
+pub struct KernelDiskProbe {
+    timing: AllocationTiming,
+    /// The pool's `txgs` kstat, if its pool was found.
+    kstat_path: Option<PathBuf>,
+}
+
+impl KernelDiskProbe {
+    /// The probe for a store whose content directory is `content_path`. Its
+    /// timing is decided by the filesystem of that directory, its `statfs`
+    /// type, not by whether a kstat exists: ZFS settles, anything else
+    /// allocates at write. The pool is the first component of the dataset
+    /// mounted at the directory (`rpool/cache` gives `rpool`).
+    pub fn for_content_path(content_path: &str) -> Self {
+        let on_zfs = match Self::is_zfs(Path::new(content_path)) {
+            Ok(on_zfs) => on_zfs,
+            Err(fault) => {
+                warn!(
+                    %content_path,
+                    ?fault,
+                    "Cannot tell the filesystem of the content directory; settling its readings on the time signal"
+                );
+                true
+            }
+        };
+        if !on_zfs {
+            return Self {
+                timing: AllocationTiming::AtWrite,
+                kstat_path: None,
+            };
+        }
+        let kstat_path = match Self::zfs_pool(Path::new(content_path)) {
+            Ok(pool) => Some(PathBuf::from(format!("/proc/spl/kstat/zfs/{pool}/txgs"))),
+            Err(fault) => {
+                warn!(
+                    %content_path,
+                    ?fault,
+                    "Cannot find the ZFS pool of the content directory; settling its readings on the time signal"
+                );
+                None
+            }
+        };
+        Self {
+            timing: AllocationTiming::AtGroupSync,
+            kstat_path,
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn is_zfs(path: &Path) -> Result<bool, FilesystemTypeFault> {
+        let stat = rustix::fs::statfs(path)
+            .map_err(|errno| FilesystemTypeFault::Statfs(std::io::Error::from(errno)))?;
+        #[allow(
+            clippy::useless_conversion,
+            reason = "the type of `f_type` differs between architectures"
+        )]
+        let filesystem_type = i64::try_from(stat.f_type).ok();
+        Ok(filesystem_type == Some(ZFS_SUPER_MAGIC))
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn is_zfs(_path: &Path) -> Result<bool, FilesystemTypeFault> {
+        Err(FilesystemTypeFault::Unsupported)
+    }
+
+    /// The pool of the ZFS dataset mounted at the deepest mount point that
+    /// holds `path`, from `/proc/self/mountinfo`: each line is the mount's
+    /// fields, ` - `, then its filesystem type, its source (the dataset) and
+    /// its options; the mount point is the fifth field.
+    fn zfs_pool(path: &Path) -> Result<String, PoolLookupFault> {
+        let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        let mountinfo =
+            std::fs::read_to_string("/proc/self/mountinfo").map_err(PoolLookupFault::MountInfo)?;
+        mountinfo
+            .lines()
+            .filter_map(|line| {
+                let (mount, filesystem) = line.split_once(" - ")?;
+                let mount_point = Path::new(mount.split_whitespace().nth(4)?);
+                let source = filesystem.split_whitespace().nth(1)?;
+                path.starts_with(mount_point)
+                    .then(|| (mount_point.as_os_str().len(), source))
+            })
+            .max_by_key(|(depth, _)| *depth)
+            .and_then(|(_, source)| source.split('/').next())
+            .map(str::to_string)
+            .ok_or(PoolLookupFault::NoMount)
+    }
+}
+
+impl DiskProbe for KernelDiskProbe {
+    fn allocation_timing(&self) -> AllocationTiming {
+        self.timing
+    }
+
+    #[cfg(unix)]
+    fn allocated_bytes(&self, _path: &Path, metadata: &std::fs::Metadata) -> u64 {
+        use std::os::unix::fs::MetadataExt;
+        metadata.blocks().saturating_mul(ST_BLOCK_BYTES)
+    }
+
+    /// No `st_blocks` here: the length, the only size the platform reports.
+    #[cfg(not(unix))]
+    fn allocated_bytes(&self, _path: &Path, metadata: &std::fs::Metadata) -> u64 {
+        metadata.len()
+    }
+
+    fn transaction_groups(&self) -> Option<TransactionGroups> {
+        let kstat = std::fs::read_to_string(self.kstat_path.as_ref()?).ok()?;
+        parse_transaction_groups(&kstat)
+    }
+}
+
+/// A file's first reading (lattice rule 2 of `cas-disk-bound/design.md`):
+/// its counted size, and what the settle pass needs to know when it is due.
+#[derive(Debug, Clone, Copy)]
+struct FirstReading {
+    /// `st_blocks` × 512, at least [`MIN_FILE_DISK_BYTES`].
+    counted_size: u64,
+    /// The pool's open transaction group when it was taken, read fresh;
+    /// `None` when the kstat had no rows.
+    open_group: Option<u64>,
+    taken_at: Instant,
+}
+
+impl FirstReading {
+    /// Takes a reading of the file at `path` that `metadata` describes. On
+    /// the blocking pool.
+    fn take(probe: &dyn DiskProbe, path: &Path, metadata: &std::fs::Metadata) -> Self {
+        let open_group = match probe.allocation_timing() {
+            AllocationTiming::AtWrite => None,
+            AllocationTiming::AtGroupSync => probe.transaction_groups().map(|groups| groups.open),
+        };
+        Self {
+            counted_size: counted_disk_size(probe.allocated_bytes(path, metadata)),
+            open_group,
+            taken_at: Instant::now(),
+        }
+    }
+}
+
+/// What a re-reading of an unsettled file corrects.
+enum SettleTarget<Fe> {
+    /// An entry, under `key`, whose file is the content file of `generation`
+    /// in `version`'s layout. Held weakly: a record never keeps an entry
+    /// alive, nor counts as a holder when retirement decides between
+    /// deleting and renaming its file.
+    Entry {
+        key: StoreKey<'static>,
+        entry: Weak<Fe>,
+        generation: Generation,
+        version: Version,
+    },
+    /// The companion of `key`: its executable variant, at `path`.
+    Companion {
+        key: StoreKey<'static>,
+        path: OsString,
+    },
+}
+
+/// How far an unsettled file's settling has gone.
+#[derive(Debug, Clone, Copy)]
+enum SettleProgress {
+    /// Waiting for its signal: not yet re-read.
+    AwaitingSignal,
+    /// Re-read `reads` times, the last re-reading giving `last` (`None` if
+    /// the file could not be read then); re-read again at `next_due`.
+    Rereading {
+        reads: u32,
+        last: Option<u64>,
+        next_due: Instant,
+    },
+}
+
+/// A file whose disk reading may not be final yet.
+struct UnsettledFile<Fe> {
+    target: SettleTarget<Fe>,
+    reading: FirstReading,
+    /// Its logical length: what it holds while its first reading may
+    /// under-count it.
+    logical_size: u64,
+    progress: SettleProgress,
+}
+
+/// Which signal a settle pass used, chosen afresh at each pass
+/// (`cas-disk-bound/design.md`, R1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SettleSignal {
+    /// The pool's `txgs` kstat has rows: a file is due once the group open at
+    /// its first reading has synced, at or below `synced`.
+    GroupSynced { synced: Option<u64> },
+    /// The kstat has no rows: a file is due once [`SETTLE_TIME`] has passed
+    /// since its first reading.
+    Time,
+}
+
+impl SettleSignal {
+    fn kind(self) -> &'static str {
+        match self {
+            Self::GroupSynced { .. } => "group synced",
+            Self::Time => "time",
+        }
+    }
+
+    /// Whether a file not yet re-read is due at `now`. A file read while the
+    /// kstat had no rows has no group, and is due by time whatever the
+    /// signal.
+    fn is_due(self, reading: &FirstReading, now: Instant) -> bool {
+        let by_time = now.saturating_duration_since(reading.taken_at) >= SETTLE_TIME;
+        match (self, reading.open_group) {
+            (Self::GroupSynced { synced }, Some(group)) => synced.is_some_and(|synced| group <= synced),
+            (Self::GroupSynced { .. }, None) | (Self::Time, _) => by_time,
+        }
+    }
+}
+
+/// The files of a store on ZFS whose disk readings may not be final, and the
+/// settle pass that re-reads them (`cas-disk-bound/design.md`, R1).
+///
+/// A file is due for its first re-reading once its signal says so; each
+/// re-reading is applied at once as a correction through the map
+/// ([`EvictingMap::correct_size`], or for a companion
+/// [`EvictingMap::correct_companion_size`]), whatever the entry's state, so
+/// a correction for an entry not yet inserted is held in its cell and counted
+/// at its insert. The file is re-read every [`SETTLE_REREAD_INTERVAL`] until
+/// two consecutive re-readings agree or it has been re-read
+/// [`SETTLE_MAX_READS`] times; its last re-reading then stands. The pass
+/// opens no file and takes no entry lock: it stats the file's content path
+/// and updates one counted size under the map's lock.
+pub struct SettleQueue<Fe> {
+    state: parking_lot::Mutex<SettleState<Fe>>,
+}
+
+struct SettleState<Fe> {
+    /// Files not yet re-read, in the order of their first readings.
+    awaiting_signal: VecDeque<UnsettledFile<Fe>>,
+    /// Files re-read at least once, in the order of their next re-reading.
+    rereading: VecDeque<UnsettledFile<Fe>>,
+    /// The logical bytes of the files in `awaiting_signal`.
+    awaiting_logical_bytes: u64,
+    /// The signal of the last pass, to log when it changes.
+    last_signal: Option<&'static str>,
+    /// Files whose settling ended at [`SETTLE_MAX_READS`] without two
+    /// agreeing re-readings.
+    ended_at_max_reads: u64,
+}
+
+/// A snapshot of a store's settling, for metrics and tests.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SettleAccounting {
+    /// Files whose first reading has not yet been re-read: their counted
+    /// size may under-count them.
+    pub unsettled_files: u64,
+    /// The logical bytes of those files.
+    pub unsettled_logical_bytes: u64,
+    /// Files re-read at least once, waiting to be re-read again.
+    pub rereading_files: u64,
+    /// Files whose settling ended at [`SETTLE_MAX_READS`] without two
+    /// agreeing re-readings.
+    pub ended_at_max_reads: u64,
+}
+
+/// One re-reading of an unsettled file.
+enum Rereading {
+    /// Its counted size now.
+    Read(u64),
+    /// Its file is not at its path.
+    NotFound,
+    /// Its file could not be stat'ed for another reason.
+    Failed(std::io::Error),
+}
+
+impl<Fe> Debug for SettleQueue<Fe> {
+    fn fmt(&self, f: &mut Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("SettleQueue")
+            .field("accounting", &self.accounting())
+            .finish()
+    }
+}
+
+impl<Fe> SettleQueue<Fe> {
+    fn new() -> Self {
+        Self {
+            state: parking_lot::Mutex::new(SettleState {
+                awaiting_signal: VecDeque::new(),
+                rereading: VecDeque::new(),
+                awaiting_logical_bytes: 0,
+                last_signal: None,
+                ended_at_max_reads: 0,
+            }),
+        }
+    }
+
+    fn accounting(&self) -> SettleAccounting {
+        let state = self.state.lock();
+        SettleAccounting {
+            unsettled_files: state.awaiting_signal.len() as u64,
+            unsettled_logical_bytes: state.awaiting_logical_bytes,
+            rereading_files: state.rereading.len() as u64,
+            ended_at_max_reads: state.ended_at_max_reads,
+        }
+    }
+
+    fn push_awaiting(state: &mut SettleState<Fe>, file: UnsettledFile<Fe>) {
+        state.awaiting_logical_bytes = state.awaiting_logical_bytes.saturating_add(file.logical_size);
+        state.awaiting_signal.push_back(file);
+    }
+
+    /// Enrolls a file at its first reading, on a store whose readings settle
+    /// at group sync; on any other store the first reading is final and
+    /// nothing is enrolled.
+    fn enroll(
+        &self,
+        timing: AllocationTiming,
+        target: SettleTarget<Fe>,
+        reading: FirstReading,
+        logical_size: u64,
+    ) {
+        if timing == AllocationTiming::AtWrite {
+            return;
+        }
+        Self::push_awaiting(
+            &mut self.state.lock(),
+            UnsettledFile {
+                target,
+                reading,
+                logical_size,
+                progress: SettleProgress::AwaitingSignal,
+            },
+        );
+    }
+
+    /// Takes the files due at `now` under `signal`, logging the signal if it
+    /// differs from the last pass's.
+    fn take_due(&self, signal: SettleSignal, now: Instant, content_path: &str) -> Vec<UnsettledFile<Fe>> {
+        let mut state = self.state.lock();
+        match state.last_signal {
+            Some(last) if last == signal.kind() => {}
+            Some(last) => warn!(
+                store = %content_path,
+                signal = signal.kind(),
+                previous = last,
+                "Filesystem store settle pass signal changed"
+            ),
+            None => info!(
+                store = %content_path,
+                signal = signal.kind(),
+                "Filesystem store settle pass signal"
+            ),
+        }
+        state.last_signal = Some(signal.kind());
+        let mut due = Vec::new();
+        while state
+            .awaiting_signal
+            .front()
+            .is_some_and(|file| signal.is_due(&file.reading, now))
+        {
+            let file = state.awaiting_signal.pop_front().expect("front was just seen");
+            state.awaiting_logical_bytes = state.awaiting_logical_bytes.saturating_sub(file.logical_size);
+            due.push(file);
+        }
+        while state.rereading.front().is_some_and(|file| match file.progress {
+            SettleProgress::Rereading { next_due, .. } => next_due <= now,
+            SettleProgress::AwaitingSignal => true,
+        }) {
+            due.extend(state.rereading.pop_front());
+        }
+        due
+    }
+}
+
+impl<Fe: FileEntry> SettleQueue<Fe> {
+    /// The path a re-reading of `target` stats.
+    fn path_of(target: &SettleTarget<Fe>, shared_context: &SharedContext) -> OsString {
+        match target {
+            SettleTarget::Entry {
+                key,
+                generation,
+                version,
+                ..
+            } => get_file_path_raw(&PathType::Content, shared_context, key, *generation, *version)
+                .into_owned(),
+            SettleTarget::Companion { path, .. } => path.clone(),
+        }
+    }
+
+    /// One settle pass at `now`, on the blocking pool: reads the signal,
+    /// re-reads every due file, applies each re-reading as a correction, and
+    /// hands the cleanup the corrections' evictions owe to `retirement`.
+    async fn pass(
+        self: &Arc<Self>,
+        now: Instant,
+        probe: &Arc<dyn DiskProbe>,
+        shared_context: &Arc<SharedContext>,
+        evicting_map: &Arc<FsEvictingMap<'static, Fe>>,
+        retirement: &Arc<RetirementQueue<Fe>>,
+    ) -> Result<(), Error> {
+        let (settle, probe, shared_context, evicting_map, retirement) = (
+            self.clone(),
+            probe.clone(),
+            shared_context.clone(),
+            evicting_map.clone(),
+            retirement.clone(),
+        );
+        spawn_blocking!("filesystem_store_settle_pass", move || {
+            settle.pass_blocking(
+                now,
+                probe.as_ref(),
+                &shared_context,
+                &evicting_map,
+                &retirement,
+            );
+        })
+        .await
+        .map_err(Error::from)
+    }
+
+    fn pass_blocking(
+        &self,
+        now: Instant,
+        probe: &dyn DiskProbe,
+        shared_context: &SharedContext,
+        evicting_map: &FsEvictingMap<'static, Fe>,
+        retirement: &Arc<RetirementQueue<Fe>>,
+    ) {
+        let signal = probe
+            .transaction_groups()
+            .map_or(SettleSignal::Time, |groups| SettleSignal::GroupSynced {
+                synced: groups.synced,
+            });
+        for file in self.take_due(signal, now, &shared_context.content_path) {
+            let path = Self::path_of(&file.target, shared_context);
+            let rereading = match std::fs::metadata(&path) {
+                Ok(metadata) => {
+                    Rereading::Read(counted_disk_size(probe.allocated_bytes(Path::new(&path), &metadata)))
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => Rereading::NotFound,
+                Err(err) => Rereading::Failed(err),
+            };
+            self.apply(file, rereading, now, &shared_context.content_path, evicting_map, retirement);
+        }
+    }
+
+    /// Applies one re-reading of `file` and requeues it if it is not settled.
+    fn apply(
+        &self,
+        mut file: UnsettledFile<Fe>,
+        rereading: Rereading,
+        now: Instant,
+        content_path: &str,
+        evicting_map: &FsEvictingMap<'static, Fe>,
+        retirement: &Arc<RetirementQueue<Fe>>,
+    ) {
+        let reading = match rereading {
+            Rereading::Read(size) => Some(size),
+            Rereading::NotFound => {
+                // A published file not yet renamed to its content path is
+                // still in flight: it is re-read at a later pass. Any other
+                // entry or companion whose file is gone has nothing left to
+                // count; its sums are its unlink's to lower.
+                let in_flight = match &file.target {
+                    SettleTarget::Entry { entry, .. } => entry
+                        .upgrade()
+                        .is_some_and(|entry| entry.residence().state() == ResidenceState::InFlight),
+                    SettleTarget::Companion { .. } => false,
+                };
+                if in_flight {
+                    Self::push_awaiting(&mut self.state.lock(), file);
+                }
+                return;
+            }
+            Rereading::Failed(err) => {
+                warn!(
+                    store = %content_path,
+                    ?err,
+                    "Filesystem store settle pass could not re-read a file; it is re-read later"
+                );
+                None
+            }
+        };
+        if let Some(size) = reading {
+            let cleanup = match &file.target {
+                SettleTarget::Entry { key, entry, .. } => {
+                    let Some(entry) = entry.upgrade() else {
+                        return;
+                    };
+                    evicting_map.correct_size(key, &entry, size)
+                }
+                SettleTarget::Companion { key, .. } => {
+                    evicting_map.correct_companion_size(key.clone().into(), size)
+                }
+            };
+            if !cleanup.is_empty() {
+                retirement.enqueue_cleanup(cleanup);
+            }
+        }
+        let reads = match file.progress {
+            SettleProgress::AwaitingSignal => 1,
+            SettleProgress::Rereading { reads, last, .. } => {
+                if reading.is_some() && reading == last {
+                    // Two consecutive re-readings agree: settled.
+                    return;
+                }
+                reads + 1
+            }
+        };
+        if reads >= SETTLE_MAX_READS {
+            // Its last re-reading stands.
+            self.state.lock().ended_at_max_reads += 1;
+            return;
+        }
+        file.progress = SettleProgress::Rereading {
+            reads,
+            last: reading,
+            next_due: now + SETTLE_REREAD_INTERVAL,
+        };
+        self.state.lock().rereading.push_back(file);
+    }
+}
+
+/// Where a store's [`DiskProbe`] comes from.
+enum DiskProbeChoice {
+    /// The kernel's, for the store's content directory, made once the
+    /// directory exists.
+    Kernel,
+    /// One a test injects.
+    Given(Arc<dyn DiskProbe>),
+}
+
+/// Who runs a store's settle passes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SettlePassRunner {
+    /// A background task, every [`SETTLE_PASS_PERIOD`], while the store's
+    /// map lives.
+    Background,
+    /// The caller, through [`FilesystemStore::settle_pass_for_test`].
+    Caller,
+}
+
+/// Starts the settle pass of a store on ZFS: every [`SETTLE_PASS_PERIOD`]
+/// until the store's map is dropped.
+fn start_settle_pass<Fe: FileEntry>(
+    evicting_map: Weak<FsEvictingMap<'static, Fe>>,
+    settle: Arc<SettleQueue<Fe>>,
+    probe: Arc<dyn DiskProbe>,
+    shared_context: Arc<SharedContext>,
+    retirement: Arc<RetirementQueue<Fe>>,
+) {
+    background_spawn!("filesystem_store_settle_pass", async move {
+        let mut every = tokio::time::interval(SETTLE_PASS_PERIOD);
+        every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            every.tick().await;
+            let Some(evicting_map) = evicting_map.upgrade() else {
+                return;
+            };
+            if let Err(err) = settle
+                .pass(
+                    Instant::now(),
+                    &probe,
+                    &shared_context,
+                    &evicting_map,
+                    &retirement,
+                )
+                .await
+            {
+                warn!(
+                    store = %shared_context.content_path,
+                    ?err,
+                    "Filesystem store settle pass failed; the next pass tries again"
+                );
+            }
+        }
+    });
+}
+
 /// What [`FileEntry::try_unref_batch`] did with one entry.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UnrefOutcome {
@@ -2317,17 +3018,18 @@ pub enum UnrefOutcome {
 }
 
 pub trait FileEntry: LenEntry + Send + Sync + Debug + 'static {
-    /// Responsible for creating the underlying `FileEntry`.
+    /// Responsible for creating the underlying `FileEntry`. `data_size` is
+    /// the file's logical length; its counted size is its first reading,
+    /// stored in its path's [`Residence`] cell (see
+    /// [`Residence::record_first_reading`]).
     fn create(
         data_size: u64,
-        block_size: u64,
         generation: Generation,
         encoded_file_path: RwLock<EncodedFilePath>,
     ) -> Self;
 
     /// Creates a (usually) temp file, opens it and returns the path to the temp file.
     fn make_and_open_file(
-        block_size: u64,
         generation: Generation,
         encoded_file_path: EncodedFilePath,
     ) -> impl Future<Output = Result<(Self, FileSlot, OsString), Error>> + Send
@@ -2342,9 +3044,6 @@ pub trait FileEntry: LenEntry + Send + Sync + Debug + 'static {
 
     /// Returns the underlying reference to the size of the data in bytes
     fn data_size_mut(&mut self) -> &mut u64;
-
-    /// Returns the actual size of the underlying file on the disk after accounting for filesystem block size.
-    fn size_on_disk(&self) -> u64;
 
     /// Gets the underlying `EncodedfilePath`.
     fn get_encoded_file_path(&self) -> &RwLock<EncodedFilePath>;
@@ -2420,13 +3119,14 @@ pub trait FileEntry: LenEntry + Send + Sync + Debug + 'static {
 }
 
 pub struct FileEntryImpl {
+    /// The file's logical length, which reads and `has` report.
     data_size: u64,
-    block_size: u64,
     // We lock around this as it gets rewritten when we move between temp and content types.
     // Shared so that a retirement rename can own the write guard until it has
     // recorded the file's new path (see `unref_locked`).
     encoded_file_path: Arc<RwLock<EncodedFilePath>>,
-    /// Its cell in the store's map: the same cell as its path's.
+    /// Its cell in the store's map: the same cell as its path's. Its stored
+    /// size is the file's counted size on disk, which `len()` returns.
     residence: Arc<Residence>,
     generation: Generation,
     atime_touch: AtimeTouchRecord,
@@ -2446,14 +3146,12 @@ impl FileEntry for FileEntryImpl {
 
     fn create(
         data_size: u64,
-        block_size: u64,
         generation: Generation,
         mut encoded_file_path: RwLock<EncodedFilePath>,
     ) -> Self {
         let residence = encoded_file_path.get_mut().residence.clone();
         Self {
             data_size,
-            block_size,
             encoded_file_path: Arc::new(encoded_file_path),
             residence,
             generation,
@@ -2465,7 +3163,6 @@ impl FileEntry for FileEntryImpl {
     /// the cleanup of the file is handled without creating a `FileEntry`, which would
     /// try to cleanup the file as well during `drop()`.
     async fn make_and_open_file(
-        block_size: u64,
         generation: Generation,
         encoded_file_path: EncodedFilePath,
     ) -> Result<(Self, FileSlot, OsString), Error> {
@@ -2487,7 +3184,7 @@ impl FileEntry for FileEntryImpl {
                 if let Err(remove_err) = remove_result {
                     err = err.merge(remove_err);
                 }
-                warn!(?err, ?block_size, ?temp_full_path, "Failed to create file",);
+                warn!(?err, ?temp_full_path, "Failed to create file",);
                 Err(err).err_tip(|| {
                     format!(
                         "Failed to create {} in filesystem store",
@@ -2499,7 +3196,6 @@ impl FileEntry for FileEntryImpl {
 
         let mut entry = <Self as FileEntry>::create(
             0, /* Unknown yet, we will fill it in later */
-            block_size,
             generation,
             RwLock::new(encoded_file_path),
         );
@@ -2518,10 +3214,6 @@ impl FileEntry for FileEntryImpl {
 
     fn data_size_mut(&mut self) -> &mut u64 {
         &mut self.data_size
-    }
-
-    fn size_on_disk(&self) -> u64 {
-        self.data_size.div_ceil(self.block_size) * self.block_size
     }
 
     fn get_encoded_file_path(&self) -> &RwLock<EncodedFilePath> {
@@ -2997,12 +3689,15 @@ async fn prepare_executable_dir(content_path: &str) -> Result<bool, Error> {
 }
 
 impl LenEntry for FileEntryImpl {
+    /// The file's counted size on disk: its stored size (lattice rule 2 of
+    /// `cas-disk-bound/design.md`), its allocated blocks, at least
+    /// [`MIN_FILE_DISK_BYTES`].
     #[inline]
     fn len(&self) -> u64 {
-        self.size_on_disk()
+        self.residence.stored_size()
     }
 
-    /// The file's actual length; `len()` is rounded up to whole blocks.
+    /// The file's actual length; `len()` is its size on disk.
     #[inline]
     fn content_len(&self) -> u64 {
         self.data_size
@@ -3335,9 +4030,10 @@ pub fn key_and_generation_from_file_v2(
     Ok((key, generation))
 }
 
-/// One content file found at startup: its name, last access time, length
-/// and whether it is a file (rather than a per-version folder).
-type ScannedFile = (String, SystemTime, u64, bool);
+/// One content file found at startup: its name, last access time, length,
+/// allocated bytes (`st_blocks` × 512, from the same metadata) and whether it
+/// is a file (rather than a per-version folder).
+type ScannedFile = (String, SystemTime, u64, u64, bool);
 
 /// A [`ScannedFile`] tagged with the index of the folder it was found in.
 type FolderScannedFile = (usize, ScannedFile);
@@ -3457,10 +4153,13 @@ fn remove_stray_shard_file(path: &Path, why: StrayShardFile) {
 }
 
 /// Reads every regular file of each shard folder in `batch` (folder index,
-/// full path) on one blocking task: its name, access time and length. A
-/// missing shard folder holds nothing. Anything in a shard that is not a
-/// regular file is left alone.
-async fn scan_shard_batch(batch: Vec<(usize, String)>) -> Result<Vec<FolderScannedFile>, Error> {
+/// full path) on one blocking task: its name, access time, length and
+/// allocated bytes. A missing shard folder holds nothing. Anything in a shard
+/// that is not a regular file is left alone.
+async fn scan_shard_batch(
+    batch: Vec<(usize, String)>,
+    probe: Arc<dyn DiskProbe>,
+) -> Result<Vec<FolderScannedFile>, Error> {
     fs::call_with_permit(move |_permit| {
         let mut found = Vec::new();
         for (folder_index, path) in batch {
@@ -3497,7 +4196,11 @@ async fn scan_shard_batch(batch: Vec<(usize, String)>) -> Result<Vec<FolderScann
                     .accessed()
                     .or_else(|_| metadata.modified())
                     .unwrap_or(SystemTime::UNIX_EPOCH);
-                found.push((folder_index, (file_name, atime, metadata.len(), true)));
+                let allocated = probe.allocated_bytes(&entry.path(), &metadata);
+                found.push((
+                    folder_index,
+                    (file_name, atime, metadata.len(), allocated, true),
+                ));
             }
         }
         Ok(found)
@@ -3538,23 +4241,35 @@ async fn remove_leftover_checkpoint(content_path: &str) {
     }
 }
 
+/// The scan's own reading of the files it finds: the pool's open group and
+/// the time when it started, which every file it finds stores as its first
+/// reading's (`cas-disk-bound/design.md`, R1, "The scan").
+struct ScanReading<'a, Fe> {
+    probe: &'a Arc<dyn DiskProbe>,
+    settle: &'a SettleQueue<Fe>,
+    open_group: Option<u64>,
+    started: Instant,
+}
+
 async fn add_files_to_cache<Fe: FileEntry>(
-    evicting_map: &FsEvictingMap<'_, Fe>,
+    evicting_map: &FsEvictingMap<'static, Fe>,
     anchor_time: &SystemTime,
     shared_context: &Arc<SharedContext>,
-    block_size: u64,
+    probe: &Arc<dyn DiskProbe>,
+    settle: &SettleQueue<Fe>,
     rename_fn: fn(&OsStr, &OsStr) -> Result<(), std::io::Error>,
     migrate: bool,
 ) -> Result<Generation, Error> {
     #[expect(clippy::too_many_arguments)]
     async fn process_entry<Fe: FileEntry>(
-        evicting_map: &FsEvictingMap<'_, Fe>,
+        evicting_map: &FsEvictingMap<'static, Fe>,
         file_name: &str,
         file_type: FileType,
         version: Version,
         atime: SystemTime,
         data_size: u64,
-        block_size: u64,
+        allocated_bytes: u64,
+        scan: &ScanReading<'_, Fe>,
         anchor_time: &SystemTime,
         shared_context: &Arc<SharedContext>,
         retire: bool,
@@ -3570,7 +4285,6 @@ async fn add_files_to_cache<Fe: FileEntry>(
 
         let file_entry = Arc::new(Fe::create(
             data_size,
-            block_size,
             generation,
             RwLock::new(EncodedFilePath::new(
                 shared_context.clone(),
@@ -3580,6 +4294,28 @@ async fn add_files_to_cache<Fe: FileEntry>(
                 version,
                 )),
         ));
+        // A found file follows the rule of a written one: it counts its
+        // reading at once, and the settle pass corrects it, whether or not it
+        // is in the map yet (lattice rule 2).
+        let reading = FirstReading {
+            counted_size: counted_disk_size(allocated_bytes),
+            open_group: scan.open_group,
+            taken_at: scan.started,
+        };
+        file_entry
+            .residence()
+            .record_first_reading(reading.counted_size);
+        scan.settle.enroll(
+            scan.probe.allocation_timing(),
+            SettleTarget::Entry {
+                key: key.borrow().into_owned(),
+                entry: Arc::downgrade(&file_entry),
+                generation,
+                version,
+            },
+            reading,
+            data_size,
+        );
         if retire {
             // A newer generation of this key is on disk: drop this file
             // without letting it into the map, where it could only add
@@ -3611,7 +4347,8 @@ async fn add_files_to_cache<Fe: FileEntry>(
     async fn read_files(
         folder: Option<&str>,
         shared_context: &SharedContext,
-    ) -> Result<Vec<(String, SystemTime, u64, bool)>, Error> {
+        probe: &Arc<dyn DiskProbe>,
+    ) -> Result<Vec<ScannedFile>, Error> {
         // Note: In Dec 2024 this is for backwards compatibility with the old
         // way files were stored on disk. Previously all files were in a single
         // folder regardless of the StoreKey type. This allows old versions of
@@ -3661,10 +4398,12 @@ async fn add_files_to_cache<Fe: FileEntry>(
                     .accessed()
                     .or_else(|_| metadata.modified())
                     .unwrap_or(SystemTime::UNIX_EPOCH);
-                Result::<(String, SystemTime, u64, bool), Error>::Ok((
+                let allocated = probe.allocated_bytes(&dir_entry.path(), &metadata);
+                Result::<ScannedFile, Error>::Ok((
                     file_name,
                     atime,
                     metadata.len(),
+                    allocated,
                     is_file,
                 ))
             })
@@ -3692,13 +4431,14 @@ async fn add_files_to_cache<Fe: FileEntry>(
     /// folder regardless of the [`StoreKey`] type.
     async fn migrate_old_cache_1(
         shared_context: &Arc<SharedContext>,
+        probe: &Arc<dyn DiskProbe>,
         rename_fn: fn(&OsStr, &OsStr) -> Result<(), std::io::Error>,
     ) -> Result<(), Error> {
-        let file_infos = read_files(None, shared_context).await?;
+        let file_infos = read_files(None, shared_context, probe).await?;
         let from_path = &shared_context.content_path;
         let to_path = format!("{}/{DIGEST_FOLDER_V2}", shared_context.content_path);
 
-        for (file_name, _, _, _) in file_infos.into_iter().filter(|x| x.3) {
+        for (file_name, ..) in file_infos.into_iter().filter(|x| x.4) {
             migrate_file(
                 &OsString::from(format!("{from_path}/{file_name}")),
                 &OsString::from(format!("{to_path}/{file_name}-0")),
@@ -3711,17 +4451,18 @@ async fn add_files_to_cache<Fe: FileEntry>(
     /// Moves [`Version::V1`] folders into [`Version::V2`].
     async fn migrate_old_cache_2(
         shared_context: &Arc<SharedContext>,
+        probe: &Arc<dyn DiskProbe>,
         rename_fn: fn(&OsStr, &OsStr) -> Result<(), std::io::Error>,
     ) -> Result<(), Error> {
         for (legacy_folder, folder) in [
             (DIGEST_FOLDER_V1, DIGEST_FOLDER_V2),
             (STR_FOLDER_V1, STR_FOLDER_V2),
         ] {
-            let file_infos = read_files(Some(legacy_folder), shared_context).await?;
+            let file_infos = read_files(Some(legacy_folder), shared_context, probe).await?;
             let from_path = format!("{}/{legacy_folder}", shared_context.content_path);
             let to_path = format!("{}/{folder}", shared_context.content_path);
 
-            for (file_name, _, _, _) in file_infos.into_iter().filter(|x| x.3) {
+            for (file_name, ..) in file_infos.into_iter().filter(|x| x.4) {
                 migrate_file(
                     &OsString::from(format!("{from_path}/{file_name}")),
                     &OsString::from(format!("{to_path}/{file_name}-0")),
@@ -3732,9 +4473,29 @@ async fn add_files_to_cache<Fe: FileEntry>(
         Ok(())
     }
 
+    // The pool's open group and the time, before any file is read: every
+    // write to a file found here is in this group or an earlier one.
+    let scan = ScanReading {
+        probe,
+        settle,
+        open_group: match probe.allocation_timing() {
+            AllocationTiming::AtWrite => None,
+            AllocationTiming::AtGroupSync => {
+                let group_probe = probe.clone();
+                spawn_blocking!("filesystem_store_scan_group", move || {
+                    group_probe.transaction_groups()
+                })
+                .await
+                .map_err(Error::from)?
+                .map(|groups| groups.open)
+            }
+        },
+        started: Instant::now(),
+    };
+
     if migrate {
-        migrate_old_cache_1(shared_context, rename_fn).await?;
-        migrate_old_cache_2(shared_context, rename_fn).await?;
+        migrate_old_cache_1(shared_context, probe, rename_fn).await?;
+        migrate_old_cache_2(shared_context, probe, rename_fn).await?;
     }
 
     // The flat `d2` folder, then its 256 shards: files written before the
@@ -3772,10 +4533,10 @@ async fn add_files_to_cache<Fe: FileEntry>(
             ));
             continue;
         }
-        let file_infos = read_files(Some(folder), shared_context)
+        let file_infos = read_files(Some(folder), shared_context, probe)
             .await?
             .into_iter()
-            .filter(|x| x.3)
+            .filter(|x| x.4)
             .map(|info| (folder_index, info));
         match (version, file_type) {
             (Version::V2 | Version::V2Sharded, FileType::Digest) => {
@@ -3795,7 +4556,7 @@ async fn add_files_to_cache<Fe: FileEntry>(
         .map(<[_]>::to_vec)
         .collect();
     let scanned: Vec<Vec<FolderScannedFile>> = futures::stream::iter(shard_batches)
-        .map(scan_shard_batch)
+        .map(|batch| scan_shard_batch(batch, probe.clone()))
         .buffer_unordered(SHARD_SCAN_PARALLELISM)
         .try_collect()
         .await?;
@@ -3819,7 +4580,7 @@ async fn add_files_to_cache<Fe: FileEntry>(
     });
 
     let mut max_generation = 0;
-    for (retire, (folder_index, (file_name, atime, data_size, _))) in superseded
+    for (retire, (folder_index, (file_name, atime, data_size, allocated_bytes, _))) in superseded
         .into_iter()
         .map(|entry| (true, entry))
         .chain(live.into_iter().map(|entry| (false, entry)))
@@ -3832,7 +4593,8 @@ async fn add_files_to_cache<Fe: FileEntry>(
             *version,
             atime,
             data_size,
-            block_size,
+            allocated_bytes,
+            &scan,
             anchor_time,
             shared_context,
             retire,
@@ -4487,10 +5249,10 @@ async fn publish_file<Fe: FileEntry>(
 /// Deletes a digest's `.exec` variant (see
 /// [`FilesystemStore::get_executable_source`]) when that digest is
 /// evicted or replaced in the primary CAS `evicting_map`. Without this, the
-/// `.exec` directory is invisible to `max_bytes` and is only ever cleared by
+/// `.exec` directory is invisible to the bound and is only ever cleared by
 /// the startup `remove_dir_all`, so it grows without bound at runtime (#2474).
 /// Tying its lifetime to the primary entry instead bounds total disk use to
-/// roughly `2 * max_bytes` in the worst case (every blob also executable).
+/// the bound, since each variant is charged as its digest's companion.
 ///
 /// A variant is named by its digest alone and serves whichever generation of
 /// the digest is resident, while a callback names only the key it was
@@ -4869,8 +5631,12 @@ pub struct FilesystemStore<Fe: FileEntry = FileEntryImpl> {
     shared_context: Arc<SharedContext>,
     #[metric(group = "evicting_map")]
     evicting_map: Arc<FsEvictingMap<'static, Fe>>,
-    #[metric(help = "Block size of the configured filesystem")]
-    block_size: u64,
+    /// Reads the disk to count the store's files (lattice rule 2 of
+    /// `cas-disk-bound/design.md`).
+    disk_probe: Arc<dyn DiskProbe>,
+    /// The files whose disk readings may not be final yet. See
+    /// [`SettleQueue`].
+    settle: Arc<SettleQueue<Fe>>,
     #[metric(help = "Size of the configured read buffer size")]
     read_buffer_size: usize,
     /// See [`FilesystemSpec::evict_page_cache`]. When false (the default) the
@@ -5064,21 +5830,56 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
         spec: &FilesystemSpec,
         rename_fn: fn(&OsStr, &OsStr) -> Result<(), std::io::Error>,
     ) -> Result<Arc<Self>, Error> {
-        Self::new_with_retirement_lanes(spec, rename_fn, FILESYSTEM_RETIREMENT_PARALLELISM).await
+        Self::new_with_retirement_lanes(
+            spec,
+            rename_fn,
+            FILESYSTEM_RETIREMENT_PARALLELISM,
+            DiskProbeChoice::Kernel,
+            SettlePassRunner::Background,
+        )
+        .await
     }
 
-    /// Tests may pass one to put every retirement in the same directory queue.
+    /// Tests may pass one to put every retirement in the same directory
+    /// queue. The store reads its disk through `probe`, and its settle passes
+    /// run only when the test calls [`Self::settle_pass_for_test`].
     pub async fn new_with_retirement_lanes_for_test(
         spec: &FilesystemSpec,
         lanes: usize,
+        probe: Arc<dyn DiskProbe>,
     ) -> Result<Arc<Self>, Error> {
-        Self::new_with_retirement_lanes(spec, |from, to| std::fs::rename(from, to), lanes).await
+        Self::new_with_retirement_lanes(
+            spec,
+            |from, to| std::fs::rename(from, to),
+            lanes,
+            DiskProbeChoice::Given(probe),
+            SettlePassRunner::Caller,
+        )
+        .await
+    }
+
+    /// A store that reads its disk through `probe`, whose settle passes run
+    /// only when the test calls [`Self::settle_pass_for_test`].
+    pub async fn new_with_disk_probe_for_test(
+        spec: &FilesystemSpec,
+        probe: Arc<dyn DiskProbe>,
+    ) -> Result<Arc<Self>, Error> {
+        Self::new_with_retirement_lanes(
+            spec,
+            |from, to| std::fs::rename(from, to),
+            FILESYSTEM_RETIREMENT_PARALLELISM,
+            DiskProbeChoice::Given(probe),
+            SettlePassRunner::Caller,
+        )
+        .await
     }
 
     async fn new_with_retirement_lanes(
         spec: &FilesystemSpec,
         rename_fn: fn(&OsStr, &OsStr) -> Result<(), std::io::Error>,
         lanes: usize,
+        disk_probe: DiskProbeChoice,
+        settle_runner: SettlePassRunner,
     ) -> Result<Arc<Self>, Error> {
         /// Makes every folder of `folders` under `path` on one blocking task.
         async fn create_subdirs(
@@ -5112,9 +5913,12 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
         remove_leftover_checkpoint(&spec.content_path).await;
         let anchor_time = SystemTime::now();
 
-        let empty_policy = nativelink_config::stores::EvictionPolicy::default();
-        let eviction_policy = spec.eviction_policy.as_ref().unwrap_or(&empty_policy);
-        let evicting_map = Arc::new(EvictingMap::new(eviction_policy, anchor_time));
+        let bounds = spec
+            .eviction_policy
+            .as_ref()
+            .map(EvictionBounds::from)
+            .unwrap_or_default();
+        let evicting_map = Arc::new(EvictingMap::new(bounds, anchor_time));
 
         // Create the generation-aware temp and content directories.
 
@@ -5132,6 +5936,21 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
         .await?;
         // Nothing to migrate into; skip the scan rather than warn per file.
         let migrate = temp_dirs_writable && content_dirs_writable;
+        // Decided once the content directory exists: its filesystem decides
+        // whether its readings settle.
+        let disk_probe: Arc<dyn DiskProbe> = match disk_probe {
+            DiskProbeChoice::Kernel => {
+                let content_path = spec.content_path.clone();
+                Arc::new(
+                    spawn_blocking!("filesystem_store_disk_probe", move || {
+                        KernelDiskProbe::for_content_path(&content_path)
+                    })
+                    .await
+                    .map_err(Error::from)?,
+                )
+            }
+            DiskProbeChoice::Given(probe) => probe,
+        };
 
         // Executable-variant directory: a sibling of `content_path` holding
         // per-digest 0o555 copies used as hardlink sources for executable
@@ -5175,17 +5994,31 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
             enabled
         };
 
-        let block_size = if spec.block_size == 0 {
-            DEFAULT_BLOCK_SIZE
-        } else {
-            spec.block_size
-        };
+        let retirement = Arc::new(RetirementQueue::new(
+            shared_context.content_path.clone(),
+            shared_context.lanes.clone(),
+        ));
+        // The settle pass runs from before the scan: it corrects the files the
+        // scan finds once they are due, whether or not they are inserted yet.
+        let settle = Arc::new(SettleQueue::new());
+        if settle_runner == SettlePassRunner::Background
+            && disk_probe.allocation_timing() == AllocationTiming::AtGroupSync
+        {
+            start_settle_pass(
+                Arc::downgrade(&evicting_map),
+                settle.clone(),
+                disk_probe.clone(),
+                shared_context.clone(),
+                retirement.clone(),
+            );
+        }
         let scan_started = Instant::now();
         let next_generation = add_files_to_cache(
-            evicting_map.as_ref(),
+            &evicting_map,
             &anchor_time,
             &shared_context,
-            block_size,
+            &disk_probe,
+            &settle,
             rename_fn,
             migrate,
         )
@@ -5221,15 +6054,12 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
             })
             .ok();
 
-        let retirement = Arc::new(RetirementQueue::new(
-            shared_context.content_path.clone(),
-            shared_context.lanes.clone(),
-        ));
         let atime_writer = AtimeWriter::start();
         Ok(Arc::new_cyclic(|weak_self| Self {
             shared_context,
             evicting_map,
-            block_size,
+            disk_probe,
+            settle,
             read_buffer_size,
             evict_page_cache: spec.evict_page_cache,
             stopping: Default::default(),
@@ -5315,6 +6145,60 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
     /// The store's retirement accounting. See [`RetirementQueue`].
     pub fn retirement_accounting(&self) -> RetirementAccounting {
         self.retirement.accounting()
+    }
+
+    /// The store's settling of its files' disk readings. See [`SettleQueue`].
+    pub fn settle_accounting(&self) -> SettleAccounting {
+        self.settle.accounting()
+    }
+
+    /// Runs one settle pass at `now`, for a store made by
+    /// [`Self::new_with_disk_probe_for_test`], whose passes run only here.
+    pub async fn settle_pass_for_test(&self, now: Instant) -> Result<(), Error> {
+        self.settle
+            .pass(
+                now,
+                &self.disk_probe,
+                &self.shared_context,
+                &self.evicting_map,
+                &self.retirement,
+            )
+            .await
+    }
+
+    /// The map's resident sum, as eviction compares it with the bound.
+    pub fn resident_bytes(&self) -> u64 {
+        self.evicting_map.resident_bytes()
+    }
+
+    /// Takes `entry`'s first reading from `metadata` as a publication does,
+    /// for a test that publishes the entry itself
+    /// ([`Self::publish_for_test`]).
+    pub async fn count_first_reading_for_test(
+        &self,
+        key: &StoreKey<'static>,
+        entry: &Arc<Fe>,
+        metadata: &std::fs::Metadata,
+        data_size: u64,
+    ) -> Result<(), Error> {
+        self.count_first_reading(key, entry, metadata, data_size)
+            .await
+    }
+
+    /// Applies a correction of `entry`'s counted size, as the settle pass
+    /// does, and queues the cleanup it owes.
+    pub fn correct_size_for_test(&self, key: &StoreKey<'static>, entry: &Arc<Fe>, size: u64) {
+        let cleanup = self.evicting_map.correct_size(key, entry, size);
+        self.retirement.enqueue_cleanup(cleanup);
+    }
+
+    /// Publishes `entry`, a written temp file, as `key`: renames it to its
+    /// content path and inserts it, as a write does after its fsync.
+    pub async fn publish_for_test(&self, key: StoreKey<'static>, entry: Arc<Fe>) -> Result<(), Error> {
+        publish_file(&self.evicting_map, self.rename_fn, key, entry)
+            .await?
+            .defer(&self.retirement);
+        Ok(())
     }
 
     /// What this store has taken out of its map but not yet removed from
@@ -5482,6 +6366,15 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
                     &attrs,
                     &mut failures_recorded,
                 );
+                let settle = store.settle_accounting();
+                let metrics = &*CACHE_METRICS;
+                metrics.unsettled_files.record(settle.unsettled_files, &attrs);
+                metrics
+                    .unsettled_size
+                    .record(settle.unsettled_logical_bytes, &attrs);
+                metrics
+                    .settle_ended_at_max_reads
+                    .record(settle.ended_at_max_reads, &attrs);
             }
         });
     }
@@ -5508,7 +6401,8 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
     /// reader holds, so a test can cancel that task. `entry` must already be
     /// out of the map.
     pub fn detach_unref_for_test(&self, entry: Arc<Fe>) {
-        self.retirement.detach_unref(entry);
+        let bytes = entry.residence().stored_size();
+        self.retirement.detach_unref(entry, bytes);
     }
 
     /// See [`SharedContext::peak_blocking_retirement_for_test`].
@@ -5780,15 +6674,21 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
     /// The executable variant for `digest` already on disk, in any folder,
     /// regardless of residency or lease: for callers that hold the lease.
     #[cfg(unix)]
-    async fn variant_on_disk(&self, digest: &DigestInfo) -> Option<ExecutableSource> {
+    async fn variant_on_disk(
+        &self,
+        digest: &DigestInfo,
+    ) -> Option<(ExecutableSource, std::fs::Metadata)> {
         for folder in executable_variant_folders() {
             let path = self.variant_path(folder, digest);
-            if fs::metadata(&path).await.is_ok() {
-                return Some(if *folder == MAIN_EXECUTABLE_FOLDER {
-                    ExecutableSource::Private(path)
-                } else {
-                    ExecutableSource::Shared(path)
-                });
+            if let Ok(metadata) = fs::metadata(&path).await {
+                return Some((
+                    if *folder == MAIN_EXECUTABLE_FOLDER {
+                        ExecutableSource::Private(path)
+                    } else {
+                        ExecutableSource::Shared(path)
+                    },
+                    metadata,
+                ));
             }
         }
         None
@@ -5878,19 +6778,41 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
                 "CAS blob {digest} left the store before executable publication"
             ));
         }
-        let size = file_entry.size_on_disk();
         let map = self.evicting_map.clone();
         let retirement = self.retirement.clone();
+        let probe = self.disk_probe.clone();
+        let settle = self.settle.clone();
         let work = Arc::new(_work);
         let publication = work.clone();
-        let record_variant = move || {
+        // Charges the variant as the key's companion at its own first
+        // reading, under lattice rule 2, and enrolls it for settling, whose
+        // corrections go through `correct_companion_size`. On the blocking
+        // pool: the reading reads the pool's kstat.
+        let record_variant = move |variant_path: &OsStr, metadata: &std::fs::Metadata| {
             let _work = publication;
-            retirement.enqueue_cleanup(map.set_companion_size(key.into(), Some(size)));
+            let reading = FirstReading::take(probe.as_ref(), Path::new(variant_path), metadata);
+            retirement.enqueue_cleanup(
+                map.set_companion_size(key.clone().into(), Some(reading.counted_size)),
+            );
+            settle.enroll(
+                probe.allocation_timing(),
+                SettleTarget::Companion {
+                    key,
+                    path: variant_path.to_os_string(),
+                },
+                reading,
+                metadata.len(),
+            );
         };
 
         // Another caller may have published the variant while we waited.
-        if let Some(source) = self.variant_on_disk(digest).await {
-            record_variant();
+        if let Some((source, metadata)) = self.variant_on_disk(digest).await {
+            let variant_path = source.path().to_os_string();
+            spawn_blocking!("filesystem_store_record_variant", move || {
+                record_variant(&variant_path, &metadata);
+            })
+            .await
+            .err_tip(|| "Recording an executable variant found on disk")?;
             return Ok(source);
         }
 
@@ -5935,7 +6857,7 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
         file_entry: &Fe,
         digest: &DigestInfo,
         lease: ExecutableVariantLease,
-        record_variant: impl FnOnce() + Send + 'static,
+        record_variant: impl FnOnce(&OsStr, &std::fs::Metadata) + Send + 'static,
     ) -> Result<ExecutableSource, Error> {
         let src_path = file_entry
             .get_file_path_locked(|p| async move { Ok(p) })
@@ -6015,13 +6937,17 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
                 let flush_result = f.sync_all();
                 flush_result
                     .map_err(|e| make_err!(Code::Internal, "executable-variant fsync: {e:?}"))?;
+                // The variant's first reading, on its open descriptor.
+                let metadata = f.metadata().map_err(|e| {
+                    make_err!(Code::Internal, "executable-variant allocation read: {e:?}")
+                })?;
                 drop(f);
                 rename_fn(&temp.path, source.path()).map_err(|e| {
                     make_err!(Code::Internal, "executable-variant rename failed: {e:?}")
                 })?;
                 temp.published = true;
                 // Keep publication and charging together even if the caller is cancelled.
-                record_variant();
+                record_variant(source.path(), &metadata);
                 Ok(source)
             }
         )
@@ -6048,7 +6974,7 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
         self.evicting_map
             .get(&digest.into())
             .await
-            .ok_or_else(|| make_err!(Code::NotFound, "{digest} not found in filesystem store. This may indicate the file was evicted due to cache pressure. Consider increasing 'max_bytes' in your filesystem store's eviction_policy configuration."))
+            .ok_or_else(|| make_err!(Code::NotFound, "{digest} not found in filesystem store. This may indicate the file was evicted due to cache pressure. Consider increasing 'max_disk_bytes' in your filesystem store's eviction_policy configuration."))
     }
 
     #[expect(
@@ -6219,6 +7145,14 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
                     }
                 }
 
+                // The first reading, on the open descriptor, after the
+                // fsync: the file counts it from its publication.
+                let metadata = temp_file.as_ref().metadata().await.err_tip(|| {
+                    "Failed to read the written file's allocation in filesystem store"
+                })?;
+                store
+                    .count_first_reading(&final_key, &entry, &metadata, data_size)
+                    .await?;
                 if store.evict_page_cache {
                     temp_file.advise_dontneed();
                 }
@@ -6256,6 +7190,50 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
         })
         .await
         .err_tip(|| "Failed to join finalize task in filesystem store")?
+    }
+
+    /// Takes the first reading of `entry`, a file to be published as `key`,
+    /// from `metadata`, which describes it: stores it as the entry's counted
+    /// size while it is in flight, and enrolls the file for settling (lattice
+    /// rule 2 of `cas-disk-bound/design.md`). The probe is given the file's
+    /// content path, the path the settle pass re-reads.
+    async fn count_first_reading(
+        &self,
+        key: &StoreKey<'static>,
+        entry: &Arc<Fe>,
+        metadata: &std::fs::Metadata,
+        data_size: u64,
+    ) -> Result<(), Error> {
+        let generation = entry.generation();
+        let version = content_version_for(key);
+        let content_path = get_file_path_raw(
+            &PathType::Content,
+            &self.shared_context,
+            key,
+            generation,
+            version,
+        )
+        .into_owned();
+        let probe = self.disk_probe.clone();
+        let metadata = metadata.clone();
+        let reading = spawn_blocking!("filesystem_store_first_reading", move || {
+            FirstReading::take(probe.as_ref(), Path::new(&content_path), &metadata)
+        })
+        .await
+        .map_err(Error::from)?;
+        entry.residence().record_first_reading(reading.counted_size);
+        self.settle.enroll(
+            self.disk_probe.allocation_timing(),
+            SettleTarget::Entry {
+                key: key.clone(),
+                entry: Arc::downgrade(entry),
+                generation,
+                version,
+            },
+            reading,
+            data_size,
+        );
+        Ok(())
     }
 
     async fn emplace_file(
@@ -6542,7 +7520,6 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
         let generation = self.get_and_update_generation()?;
 
         Fe::make_and_open_file(
-            self.block_size,
             generation,
             EncodedFilePath::new(
                 self.shared_context.clone(),
@@ -6699,12 +7676,12 @@ impl<Fe: FileEntry> StoreDriver for FilesystemStore<Fe> {
             file.flush()
                 .await
                 .err_tip(|| "Flushing whole-file upload before checking its size")?;
-            let file_size = file
+            let metadata = file
                 .as_ref()
                 .metadata()
                 .await
-                .err_tip(|| format!("While reading metadata for {}", path.display()))?
-                .len();
+                .err_tip(|| format!("While reading metadata for {}", path.display()))?;
+            let file_size = metadata.len();
             upload_size.validate_size(file_size)?;
             if is_zero_digest(key.borrow()) {
                 UploadSizeInfo::ExactSize(0).validate_size(file_size)?;
@@ -6712,9 +7689,8 @@ impl<Fe: FileEntry> StoreDriver for FilesystemStore<Fe> {
                 return Ok((0, None));
             }
             let generation = store.get_and_update_generation()?;
-            let entry = Fe::create(
+            let entry = Arc::new(Fe::create(
                 file_size,
-                store.block_size,
                 generation,
                 RwLock::new(EncodedFilePath::new(
                     store.shared_context.clone(),
@@ -6723,7 +7699,13 @@ impl<Fe: FileEntry> StoreDriver for FilesystemStore<Fe> {
                     generation,
                     Version::V2,
                 )),
-            );
+            ));
+            // Its first reading is from the metadata just read, with no
+            // descriptor at its publication.
+            let content_key = key.borrow().into_owned();
+            store
+                .count_first_reading(&content_key, &entry, &metadata, file_size)
+                .await?;
             // We are done with the file, if we hold a reference to the file here, it could
             // result in a deadlock if `emplace_file()` also needs file descriptors.
             trace!(?file, "Dropping file to to update_with_whole_file");
@@ -6733,7 +7715,7 @@ impl<Fe: FileEntry> StoreDriver for FilesystemStore<Fe> {
             drop(file);
             // Reserve after closing the file so a capped reservation holds no open-file permit.
             let reservation = store.retirement.reserve(file_size).await;
-            store.emplace_file(key.into_owned(), Arc::new(entry), work)
+            store.emplace_file(key.into_owned(), entry, work)
                 .await
                 .err_tip(|| "Could not move file into store in upload_file_to_store, maybe dest is on different volume?")?;
             drop(reservation);

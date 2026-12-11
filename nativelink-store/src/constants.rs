@@ -117,3 +117,82 @@ pub const FILESYSTEM_CONTENT_CENSUS_LOOKUP_BATCH: usize = 1024;
 /// retirement admission holds measured that day lasted 6.6 to 119 s, so a
 /// backlog of that kind spans several samples.
 pub const FILESYSTEM_RETIREMENT_BACKLOG_SAMPLE_EVERY: Duration = Duration::from_secs(10);
+
+/// The least a filesystem store counts any file at, in bytes on disk: each
+/// file counts its allocated blocks (`st_blocks` × 512) or this, whichever is
+/// more (`cas-disk-bound/design.md`, R4).
+///
+/// Provenance: chosen by the build master and the io-investigator on
+/// 2026-12-10. `rpool` has ashift 12, so 4 KiB is the smallest allocation of
+/// a block that is not embedded in its block pointer. A blob small enough to
+/// be embedded reports one or two 512-byte blocks for ever while it costs a
+/// dnode (512 bytes) and a directory entry, so the floor errs toward
+/// over-counting. One CAS shard sampled that evening (`cas/content/d2/7f`,
+/// 4,000 files) had 31.6% of files at 2 blocks, mean length 83 bytes; the
+/// floor adds about 2.6 GiB to the whole CAS. One Action-Cache shard (3,000
+/// files) had none under it. Reconsider if the pool's ashift changes or the
+/// share of tiny files grows enough to matter against the bound.
+pub const MIN_FILE_DISK_BYTES: u64 = 4 * 1024;
+
+/// How often a filesystem store on ZFS runs its settle pass, which re-reads
+/// the files whose disk reading may not yet be final
+/// (`cas-disk-bound/design.md`, R1).
+///
+/// Provenance: chosen by the build master on 2026-12-10. It is about a fifth
+/// of a median transaction-group sync on the workstation (p50 5.5 s over
+/// 17,000 groups, see [`SETTLE_TIME`]), so a file is re-read at most a second
+/// after its signal. Each pass reads the pool's `txgs` kstat once and stats
+/// only the files that are due. Reconsider if a pass's cost shows against
+/// serving.
+pub const SETTLE_PASS_PERIOD: Duration = Duration::from_secs(1);
+
+/// On the time signal, how long after a file's first reading the settle pass
+/// re-reads it: the time within which the transaction group holding its
+/// writes has synced (`cas-disk-bound/design.md`, R1). Used when the pool's
+/// `txgs` kstat has no rows (`zfs_txg_history` 0) at that pass.
+///
+/// Provenance: from the io-investigator's transaction-group logger
+/// (`/home/eric/.local/state/io-owner/reports/n1127/txg-all.tsv`, read from
+/// `/proc/spl/kstat/zfs/rpool/txgs`): the last 17,000 synced groups, from
+/// 15:43 on 2026-12-09 to 19:11 on 2026-12-10 (about 27.5 h), had a sync time
+/// per group of p50 5.5 s, p90 8.1 s, p99 15.8 s, p99.9 32.9 s and max
+/// 87.7 s. A write waits up to one sync in the open group and then its own,
+/// so the rule is twice the longest sync seen plus `zfs_txg_timeout` (5 s
+/// here): 2 × 87.7 + 5, about 180 s. `zfs_txg_timeout` alone bounds only how
+/// long a group stays open on an idle pool. Re-measure from the same logger
+/// before changing it.
+pub const SETTLE_TIME: Duration = Duration::from_secs(180);
+
+/// How long after a re-reading the settle pass re-reads a file again, until
+/// two consecutive re-readings agree (`cas-disk-bound/design.md`, R1).
+///
+/// Provenance: chosen by the build master on 2026-12-10. It is the 60 s floor
+/// of Eric's 2026-12-09 rule for waits we set, and about a third of
+/// [`SETTLE_TIME`], so a second re-reading that agrees with the first was
+/// taken long enough after it that a group still syncing would have moved
+/// it. Reconsider with [`SETTLE_TIME`].
+pub const SETTLE_REREAD_INTERVAL: Duration = Duration::from_secs(60);
+
+/// The most times the settle pass re-reads one file; its last re-reading
+/// then stands (`cas-disk-bound/design.md`, R1).
+///
+/// Provenance: chosen by the build master on 2026-12-10. [`SETTLE_TIME`]
+/// plus three [`SETTLE_REREAD_INTERVAL`]s is 360 s, twice the 180 s derived
+/// from the longest sync seen, so a file is followed well past any sync
+/// measured. On the group signal the first two re-readings agree, since a
+/// synced group's block count is final. If the files whose settling ends
+/// here without two agreeing re-readings are not zero after the switch, the
+/// settle constants are re-measured.
+pub const SETTLE_MAX_READS: u32 = 4;
+
+/// The `statfs` filesystem type of ZFS on Linux. A filesystem store whose
+/// content directory reports it settles its files' readings with the pool's
+/// transaction groups; any other filesystem allocates at write, so its first
+/// reading is final.
+///
+/// Provenance: not a choice but a fact of the kernel module, measured by the
+/// build master on 2026-12-10 with `stat -f -c %t` on the workstation's CAS
+/// content directory (`rpool/cache`): `2fc12fc1`. The design names
+/// 0x2fc12fc2; the measured value is used. Re-check it against `stat -f` if
+/// ZFS stores stop being detected.
+pub const ZFS_SUPER_MAGIC: i64 = 0x2fc1_2fc1;
