@@ -92,7 +92,7 @@ services:
         // Temp can be worker-specific
         temp_path: "/tmp/${WORKER_NAME}/temp",
         eviction_policy: {
-          max_bytes: 10000000000,
+          max_disk_bytes: 10000000000,
         },
       },
     },

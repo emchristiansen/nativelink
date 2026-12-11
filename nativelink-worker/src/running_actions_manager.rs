@@ -1898,14 +1898,14 @@ fn hardlink_error(filesystem_store: Pin<&FilesystemStore>, link: &PendingLink, e
         e.append(
             format!(
             "Could not make {link_kind} from {} to {}, file was likely evicted from cache.\n\
-            This error often occurs when the filesystem store's max_bytes is too small for your workload.\n\
+            This error often occurs when the filesystem store's max_disk_bytes is too small for your workload.\n\
             To fix this issue:\n\
-            1. Increase the 'max_bytes' value in your filesystem store configuration\n\
-            2. Example: Change 'max_bytes: 10000000000' to 'max_bytes: 50000000000' (or higher)\n\
+            1. Increase the 'max_disk_bytes' value in your filesystem store configuration\n\
+            2. Example: Change 'max_disk_bytes: 10000000000' to 'max_disk_bytes: 50000000000' (or higher)\n\
             3. The setting is typically found in your nativelink.json config under:\n\
-            stores -> [your_filesystem_store] -> filesystem -> eviction_policy -> max_bytes\n\
+            stores -> [your_filesystem_store] -> filesystem -> eviction_policy -> max_disk_bytes\n\
             4. Restart NativeLink after making the change\n\n\
-            If this error persists after increasing max_bytes several times, please report at:\n\
+            If this error persists after increasing max_disk_bytes several times, please report at:\n\
             https://github.com/TraceMachina/nativelink/issues\n\
             Include your config file and both server and client logs to help us assist you.",
             src_path.display(), dest.display()
@@ -6115,7 +6115,8 @@ pub struct RunningActionsManagerArgs<'a> {
     /// When true, every digest in an active action's input Merkle closure is
     /// leased in the locally eviction-managed CAS tiers until the action's
     /// cleanup completes. While leases are held, those tiers may temporarily
-    /// exceed their configured `max_bytes` / `max_count` eviction limits.
+    /// exceed their configured eviction limits (`max_disk_bytes` for a
+    /// filesystem tier, `max_bytes` / `max_count` for a memory tier).
     pub active_input_leases: bool,
     #[cfg(target_os = "linux")]
     pub readonly_input_mounts: Vec<String>,

@@ -43,7 +43,7 @@ struct ExistenceItem(u64, Arc<Residence>);
 
 impl ExistenceItem {
     fn new(size: u64) -> Self {
-        Self(size, Arc::new(Residence::new(UnlinkReport::AtDrop)))
+        Self(size, Arc::new(Residence::new(UnlinkReport::AtDrop, size)))
     }
 }
 

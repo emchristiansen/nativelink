@@ -43,7 +43,7 @@ cache: two stores and one server.
       filesystem: {
         content_path: "/tmp/nativelink/data/content_path-cas",
         temp_path: "/tmp/nativelink/data/tmp_path-cas",
-        eviction_policy: { max_bytes: 10000000000 }, // 10 GB
+        eviction_policy: { max_disk_bytes: 10000000000 }, // 10 GB
       },
     },
     {
@@ -51,7 +51,7 @@ cache: two stores and one server.
       filesystem: {
         content_path: "/tmp/nativelink/data/content_path-ac",
         temp_path: "/tmp/nativelink/data/tmp_path-ac",
-        eviction_policy: { max_bytes: 500000000 }, // 500 MB
+        eviction_policy: { max_disk_bytes: 500000000 }, // 500 MB
       },
     },
   ],
@@ -220,7 +220,7 @@ A worker needs a `fast_slow` store with a filesystem fast tier. Replace
       filesystem: {
         content_path: "/tmp/nativelink/data/content_path-cas",
         temp_path: "/tmp/nativelink/data/tmp_path-cas",
-        eviction_policy: { max_bytes: 10000000000 },
+        eviction_policy: { max_disk_bytes: 10000000000 },
       },
     },
     slow: { noop: {} },
@@ -312,7 +312,7 @@ here.
           filesystem: {
             content_path: "/tmp/nativelink/data/content_path-cas",
             temp_path: "/tmp/nativelink/data/tmp_path-cas",
-            eviction_policy: { max_bytes: 10000000000 },
+            eviction_policy: { max_disk_bytes: 10000000000 },
           },
         },
         slow: { noop: {} },
@@ -323,7 +323,7 @@ here.
       filesystem: {
         content_path: "/tmp/nativelink/data/content_path-ac",
         temp_path: "/tmp/nativelink/data/tmp_path-ac",
-        eviction_policy: { max_bytes: 500000000 },
+        eviction_policy: { max_disk_bytes: 500000000 },
       },
     },
   ],

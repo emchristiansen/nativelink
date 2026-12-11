@@ -805,7 +805,6 @@ fn filesystem_spec(directory: &std::path::Path, name: &str) -> StoreSpec {
             .join(format!("{name}-tmp"))
             .to_string_lossy()
             .into_owned(),
-        block_size: 1,
         ..Default::default()
     })
 }

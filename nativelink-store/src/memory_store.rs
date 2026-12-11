@@ -47,7 +47,8 @@ pub struct BytesWrapper(Bytes, Arc<Residence>);
 
 impl BytesWrapper {
     fn new(bytes: Bytes) -> Self {
-        Self(bytes, Arc::new(Residence::new(UnlinkReport::AtDrop)))
+        let len = bytes.len() as u64;
+        Self(bytes, Arc::new(Residence::new(UnlinkReport::AtDrop, len)))
     }
 }
 

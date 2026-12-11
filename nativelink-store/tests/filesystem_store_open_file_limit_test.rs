@@ -25,9 +25,10 @@ use core::time::Duration;
 use std::ffi::OsStr;
 use std::sync::{Condvar, Mutex};
 
-use nativelink_config::stores::{EvictionPolicy, FilesystemSpec};
+use nativelink_config::stores::{FilesystemEvictionPolicy, FilesystemSpec};
 use nativelink_error::{Code, Error, make_err};
 use nativelink_macro::nativelink_test;
+use nativelink_store::constants::MIN_FILE_DISK_BYTES;
 use nativelink_store::filesystem_store::{FileEntryImpl, FilesystemStore};
 use nativelink_util::background_spawn;
 use nativelink_util::common::{DigestInfo, make_temp_path};
@@ -272,8 +273,9 @@ async fn retiring_an_evicted_file_does_not_wait_under_the_write_permit() -> Resu
             content_path: make_temp_path("content_path"),
             temp_path: make_temp_path("temp_path"),
             max_concurrent_writes: 1,
-            eviction_policy: Some(EvictionPolicy {
-                max_count: 1,
+            // Room for one small file: the second evicts the first.
+            eviction_policy: Some(FilesystemEvictionPolicy {
+                max_disk_bytes: 2 * MIN_FILE_DISK_BYTES,
                 ..Default::default()
             }),
             ..Default::default()

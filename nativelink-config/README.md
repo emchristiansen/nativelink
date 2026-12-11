@@ -85,7 +85,7 @@ the data is retrieved.
             "temp_path": "/tmp/bazel_cache/tmp_data",
             "eviction_policy": {
               // 10gb.
-              "max_bytes": 10000000000,
+              "max_disk_bytes": 10000000000,
             }
           }
         }
@@ -98,7 +98,7 @@ the data is retrieved.
         "temp_path": "/tmp/bazel_cache/tmp_data",
         "eviction_policy": {
           // 100mb.
-          "max_bytes": 100000000,
+          "max_disk_bytes": 100000000,
         }
       }
     }
@@ -137,7 +137,7 @@ only transfer the bytes around where the changes occurred.
             "temp_path": "/tmp/bazel_cache/tmp_data",
             "eviction_policy": {
               // 100mb.
-              "max_bytes": 100000000,
+              "max_disk_bytes": 100000000,
             }
           }
         },
@@ -156,7 +156,7 @@ only transfer the bytes around where the changes occurred.
                 "temp_path": "/tmp/bazel_cache/tmp_data",
                 "eviction_policy": {
                   // 10gb.
-                  "max_bytes": 10000000000,
+                  "max_disk_bytes": 10000000000,
                 }
               }
             }
@@ -178,7 +178,7 @@ only transfer the bytes around where the changes occurred.
         "temp_path": "/tmp/bazel_cache/tmp_data",
         "eviction_policy": {
           // 100mb.
-          "max_bytes": 100000000,
+          "max_disk_bytes": 100000000,
         }
       }
     }

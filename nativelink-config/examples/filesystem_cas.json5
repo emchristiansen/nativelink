@@ -17,7 +17,7 @@
             temp_path: "/tmp/nativelink/data/tmp_path-cas",
             eviction_policy: {
               // 2gb.
-              max_bytes: 2000000000,
+              max_disk_bytes: 2000000000,
             },
           },
         },
@@ -62,7 +62,7 @@
                         temp_path: "/tmp/nativelink/data/tmp_path-index",
                         eviction_policy: {
                           // 500mb.
-                          max_bytes: 500000000,
+                          max_disk_bytes: 500000000,
                         },
                       },
                     },
@@ -88,7 +88,7 @@
         temp_path: "/tmp/nativelink/data/tmp_path-ac",
         eviction_policy: {
           // 500mb.
-          max_bytes: 500000000,
+          max_disk_bytes: 500000000,
         },
       },
     },
