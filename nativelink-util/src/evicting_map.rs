@@ -993,6 +993,26 @@ where
         self.state.lock().lru.peek(key).is_some()
     }
 
+    /// The value of each of `keys`, expired or not, as [`Self::is_resident`]
+    /// finds it: without promoting, refreshing or reaping anything, under one
+    /// hold of the map's lock for the whole batch. For measurements that must
+    /// not change the eviction order they observe.
+    pub fn peek_values<'b, It>(&self, keys: It) -> Vec<Option<T>>
+    where
+        It: IntoIterator<Item = &'b Q>,
+        Q: 'b,
+    {
+        let state = self.state.lock();
+        keys.into_iter()
+            .map(|key| state.lru.peek(key).map(|item| item.data.clone()))
+            .collect()
+    }
+
+    /// The number of entries in the map now.
+    pub fn entry_count(&self) -> usize {
+        self.state.lock().lru.len()
+    }
+
     /// Returns the value for `key` if present and not expired, refreshing
     /// its LRU/atime position. If the entry is present but TTL- or
     /// count-expired, it is reaped and `None` is returned.
