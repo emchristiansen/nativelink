@@ -35,7 +35,8 @@ use nativelink_store::constants::ATIME_TOUCH_QUEUE_CAPACITY;
 use nativelink_store::filesystem_store::ExecutableSource;
 use nativelink_store::filesystem_store::{
     AtimeTouchRecord, BlockingRetirementPeak, DIGEST_FOLDER_V1, DIGEST_FOLDER_V2, EncodedFilePath,
-    FileEntry, FileEntryImpl, FileType, FilesystemStore, Generation, SHARD_TEMP_PREFIX,
+    ExtraContentFile, ExtraContentReason, FileEntry, FileEntryImpl, FileType, FilesystemStore,
+    Generation, SHARD_TEMP_PREFIX,
     STR_FOLDER_V1, STR_FOLDER_V2, check_duplicate_files, digest_shard,
     key_and_generation_from_file_v2, make_temp_key, seconds_since_anchor_for_atime,
 };
@@ -7340,5 +7341,153 @@ async fn a_locked_checkpoint_directory_does_not_make_a_writable_store_read_only(
         "startup would leave a stale clean marker after the next write"
     );
     assert!(dir.join("clean").exists());
+    Ok(())
+}
+
+/// A content census counts every file in the content folders against the
+/// map: indexed blobs, temporary files apart, and each file the map does not
+/// index by why, with its path in the sample. It changes nothing.
+#[nativelink_test]
+async fn content_census_counts_files_against_entries() -> Result<(), Error> {
+    let content_path = make_temp_path("content_path");
+    let store = FilesystemStore::<FileEntryImpl>::new(&FilesystemSpec {
+        content_path: content_path.clone(),
+        temp_path: make_temp_path("temp_path"),
+        ..Default::default()
+    })
+    .await?;
+    let first = DigestInfo::try_new(HASH1, VALUE1.len())?;
+    let second = DigestInfo::try_new(HASH2, VALUE2.len())?;
+    store.update_oneshot(first, VALUE1.into()).await?;
+    store.update_oneshot(second, VALUE2.into()).await?;
+
+    let census = store.content_census().await?;
+    assert_eq!(
+        (
+            census.files,
+            census.temp_files,
+            census.unindexed_files,
+            census.superseded_files,
+            census.entries,
+        ),
+        (2, 0, 0, 0, 2),
+    );
+    assert_eq!(census.sample, Vec::<ExtraContentFile>::new());
+
+    // A file of the first digest's shard for a key the map lacks, another
+    // generation of the first digest, a name that is no key, and a
+    // temporary file.
+    let shard = Path::new(&content_path)
+        .join(DIGEST_FOLDER_V2)
+        .join(digest_shard(&first));
+    let absent = DigestInfo::try_new(VALID_HASH, 3)?;
+    let resident = store.get_file_entry_for_digest(&first).await?.generation();
+    let stale = Generation::new(resident.inner() + 100);
+    let no_entry = shard.join(format!("{absent}-1"));
+    let other_generation = shard.join(format!("{first}-{stale}"));
+    let unparsable = shard.join("not-a-key");
+    for path in [&no_entry, &other_generation, &unparsable] {
+        std::fs::write(path, b"x")?;
+    }
+    std::fs::write(shard.join(format!("{SHARD_TEMP_PREFIX}upload")), b"x")?;
+
+    let mut census = store.content_census().await?;
+    assert_eq!(
+        (
+            census.files,
+            census.temp_files,
+            census.unindexed_files,
+            census.superseded_files,
+            census.entries,
+        ),
+        (5, 1, 2, 1, 2),
+    );
+    census.sample.sort_by(|a, b| a.path.cmp(&b.path));
+    let mut expected = vec![
+        ExtraContentFile {
+            path: no_entry,
+            reason: ExtraContentReason::NoEntry,
+        },
+        ExtraContentFile {
+            path: other_generation,
+            reason: ExtraContentReason::OtherGeneration { resident },
+        },
+        ExtraContentFile {
+            path: unparsable,
+            reason: ExtraContentReason::UnparsableName,
+        },
+    ];
+    expected.sort_by(|a, b| a.path.cmp(&b.path));
+    assert_eq!(census.sample, expected);
+
+    // The census neither removed the extra files nor changed the map.
+    assert_eq!(store.content_census().await?.files, 5);
+    assert_eq!(
+        store.get_part_unchunked(first, 0, None).await?,
+        VALUE1.as_bytes()
+    );
+    Ok(())
+}
+
+/// The retirement backlog counts an entry that left the map while its
+/// retirement waits, and then a retired file while its deletion waits, each
+/// with the bytes its entry counted in the map, and both fall to zero once
+/// the retirement admission is released.
+#[cfg(target_family = "unix")]
+#[nativelink_test]
+async fn retirement_backlog_counts_queued_retirements_and_deletions() -> Result<(), Error> {
+    let store = FilesystemStore::<FileEntryImpl>::new(&FilesystemSpec {
+        content_path: make_temp_path("content_path"),
+        temp_path: make_temp_path("temp_path"),
+        ..Default::default()
+    })
+    .await?;
+    let digest = DigestInfo::try_new(HASH1, VALUE1.len())?;
+    store.update_oneshot(digest, VALUE1.into()).await?;
+    let entry = store.get_file_entry_for_digest(&digest).await?;
+    let entry_bytes = entry.len();
+    let lane = store.retirement_lane_of_digest_for_test(&digest);
+
+    let idle = store.retirement_backlog();
+    assert_eq!(
+        (idle.queued_units, idle.queued_bytes, idle.deletion_files()),
+        (0, 0, 0)
+    );
+
+    // Displacing the first generation queues its retirement, held here.
+    let admission = store.hold_retirement_admission_for_test().await;
+    store.update_oneshot(digest, VALUE2.into()).await?;
+    // The drain may already have taken the unit, which leaves the queue's
+    // unit count but not its bytes until the retirement finishes.
+    let queued = store.retirement_backlog();
+    assert_eq!(queued.queued_bytes, entry_bytes);
+    assert_eq!(queued.deletion_files(), 0);
+    drop(admission);
+    tokio::time::timeout(Duration::from_secs(60), store.retirement_settled_for_test())
+        .await
+        .expect("retirement did not finish");
+
+    // This test holds the entry, so its file was renamed rather than
+    // deleted; dropping the last hold queues the file's deletion.
+    let admission = store.hold_retirement_admission_for_test().await;
+    drop(entry);
+    let deleting = store.retirement_backlog();
+    assert_eq!((deleting.queued_units, deleting.queued_bytes), (0, 0));
+    assert_eq!(deleting.deletion_files(), 1);
+    assert_eq!(deleting.deletion_bytes(), entry_bytes);
+    assert_eq!(deleting.deletion_lanes[lane].files, 1);
+    assert_eq!(deleting.deletion_lanes[lane].bytes, entry_bytes);
+    assert_eq!(store.content_census().await?.temp_files, 1);
+
+    drop(admission);
+    tokio::time::timeout(Duration::from_secs(60), async {
+        while store.retirement_backlog().deletion_files() != 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the retired file was not deleted");
+    assert_eq!(store.retirement_backlog().deletion_bytes(), 0);
+    assert_eq!(store.content_census().await?.temp_files, 0);
     Ok(())
 }
