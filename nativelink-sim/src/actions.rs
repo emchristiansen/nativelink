@@ -301,6 +301,10 @@ impl RunningActionsManager for SimActionsManager {
     }
 
     async fn kill_all(&self) {
+        self.kill_all_now();
+    }
+
+    fn kill_all_now(&self) {
         self.source.record(Event::KillAll {
             worker: self.worker.clone(),
         });
