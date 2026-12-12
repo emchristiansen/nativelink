@@ -345,6 +345,10 @@ pub struct SharedContext {
     lanes: RetirementLanes,
     directory_lanes: HashMap<PathBuf, usize>,
     retirement_capacity: Arc<Semaphore>,
+    /// Operations waiting for `retirement_capacity`. A deletion batch reads it
+    /// after each file and yields its permit when it is not zero (see
+    /// [`RetiredFileDrain::delete_batch`]).
+    capacity_waiting: AtomicUsize,
     interrupted_deletions: AtomicBool,
     /// Retirements waiting for their lane's admission, and when the waiting
     /// warning is due. Diagnostic only: see [`RetirementWaiters`].
@@ -390,6 +394,10 @@ struct RetirementLane {
     /// Files of this lane's retired entries waiting to be deleted. See
     /// [`SharedContext::retire_file`].
     retired_files: parking_lot::Mutex<RetiredFiles>,
+    /// Operations waiting for `admission`. A deletion batch reads it after
+    /// each file and yields the lane when it is not zero (see
+    /// [`RetiredFileDrain::delete_batch`]).
+    waiting: AtomicUsize,
 }
 
 impl Default for RetirementLane {
@@ -398,7 +406,26 @@ impl Default for RetirementLane {
             admission: Arc::new(Semaphore::new(1)),
             holder: Arc::default(),
             retired_files: parking_lot::Mutex::default(),
+            waiting: AtomicUsize::new(0),
         }
+    }
+}
+
+/// Counts one operation in a waiting count ([`RetirementLane::waiting`] or
+/// `SharedContext::capacity_waiting`) until it has the permit or its wait is
+/// cancelled.
+struct WaitingForPermit<'a>(&'a AtomicUsize);
+
+impl<'a> WaitingForPermit<'a> {
+    fn enter(waiting: &'a AtomicUsize) -> Self {
+        waiting.fetch_add(1, Ordering::AcqRel);
+        Self(waiting)
+    }
+}
+
+impl Drop for WaitingForPermit<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -775,6 +802,7 @@ impl SharedContext {
             lanes: (0..lane_count).map(|_| RetirementLane::default()).collect(),
             directory_lanes,
             retirement_capacity: Arc::new(Semaphore::new(parallelism.max(1))),
+            capacity_waiting: AtomicUsize::new(0),
             interrupted_deletions: AtomicBool::new(false),
             retirement_waiters: Arc::default(),
             after_retire_file: RetireRenameHook::default(),
@@ -875,9 +903,15 @@ impl SharedContext {
             // Join the directory queue first so a busy shard cannot reserve capacity needed by unrelated shards.
             let directory = match directory {
                 Some(permit) => permit,
-                None => self.lanes[lane].admission.clone().acquire_owned().await?,
+                None => {
+                    let _waiting = WaitingForPermit::enter(&self.lanes[lane].waiting);
+                    self.lanes[lane].admission.clone().acquire_owned().await?
+                }
             };
-            let capacity = self.retirement_capacity.clone().acquire_owned().await?;
+            let capacity = {
+                let _waiting = WaitingForPermit::enter(&self.capacity_waiting);
+                self.retirement_capacity.clone().acquire_owned().await?
+            };
             Ok(RetirementPermits {
                 _directory: directory,
                 _capacity: capacity,
@@ -1029,7 +1063,10 @@ impl SharedContext {
     ///
     /// Retired files are deleted in the lane of their directory
     /// ([`Self::lane_of`]): one at a time per lane, in the order they were
-    /// retired, by at most one drain task per lane. An eviction retires
+    /// retired, by at most one drain task per lane. A drain's batch yields its
+    /// lane and its capacity permit after any file while another operation
+    /// waits for either, so that operation waits for one unlink, not a batch.
+    /// An eviction retires
     /// thousands of files at once, and the kernel performs only one unlink
     /// at a time in a directory: each holds the directory's inode lock. A
     /// task per file, as before the drains, put one blocking-pool thread per
@@ -1173,6 +1210,19 @@ impl RetiredFileDrain {
                 ?file_path,
                 "Dropped a filesystem_delete_file"
             );
+            // Yield the lane and the capacity permit to an operation waiting
+            // for either. The retirement drain waits for every lane of its
+            // batch, so a rename queued behind a whole batch of unlinks held
+            // all of the store's retirement for that batch: on 2026-12-11
+            // deletion batches held one lane for 10 to 55 s each while the
+            // retirement queue grew to 895,035 units. This drain queues again
+            // behind the waiter.
+            let context = &self.shared_context;
+            if context.lanes[self.lane].waiting.load(Ordering::Acquire) > 0
+                || context.capacity_waiting.load(Ordering::Acquire) > 0
+            {
+                break;
+            }
         }
         let mut retired_files = self.shared_context.lanes[self.lane].retired_files.lock();
         if retired_files.paths.is_empty() {
@@ -8167,6 +8217,188 @@ mod retirement_admission_tests {
             .expect("the held lane's second operation never ran")
             .unwrap();
         same.await.unwrap()?;
+        Ok(())
+    }
+
+    /// A deletion batch yields its lane to a retirement waiting for it after
+    /// the file it is deleting, so the waiter waits for one unlink, not for
+    /// the rest of the batch. Before, a batch held the lane for up to
+    /// `RETIREMENT_RENAME_BATCH` unlinks, and the retirement drain, which
+    /// waits for every lane of its batch, waited with it.
+    #[nativelink_test]
+    async fn a_deletion_batch_yields_its_lane_to_a_waiting_retirement() -> Result<(), Error> {
+        const FILES: usize = 4;
+        let ctx = Arc::new(SharedContext::new(
+            String::new(),
+            String::new(),
+            FILESYSTEM_RETIREMENT_PARALLELISM,
+        ));
+        let (entered_tx, mut entered_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let release_rx = Arc::new(parking_lot::Mutex::new(release_rx));
+        *ctx.before_file_deletion.0.lock() = Some(Arc::new(move || {
+            entered_tx.send(()).unwrap();
+            release_rx.lock().recv().unwrap();
+        }));
+        let directory = format!("{}/00", super::DIGEST_FOLDER_V2);
+        let lane = ctx.lane_of(std::ffi::OsStr::new(&directory));
+        assert_ne!(lane, 0, "the shard has its own lane");
+        for index in 0..FILES {
+            // As `EncodedFilePath::drop` does before it queues a file.
+            ctx.active_drop_spawns
+                .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            ctx.retire_file(
+                format!("{directory}/.tmp-absent-{index}").into(),
+                Arc::new(nativelink_util::evicting_map::Residence::new(
+                    nativelink_util::evicting_map::UnlinkReport::ByStore,
+                    0,
+                )),
+            );
+        }
+        tokio::time::timeout(Duration::from_secs(60), entered_rx.recv())
+            .await
+            .expect("the first deletion never started")
+            .unwrap();
+
+        let (renamed_tx, renamed_rx) = oneshot::channel();
+        let rename = background_spawn!("rename_behind_deletions", {
+            let ctx = ctx.clone();
+            async move {
+                ctx.retire_blocking(super::RetirementKind::Rename, lane, move || {
+                    renamed_tx.send(()).unwrap();
+                })
+                .await
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(60), async {
+            while ctx.lanes[lane]
+                .waiting
+                .load(core::sync::atomic::Ordering::Acquire)
+                == 0
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the rename never waited for the lane");
+
+        // One unlink ends; the rename runs next, with three files still queued.
+        release_tx.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(60), renamed_rx)
+            .await
+            .expect("the rename waited for the rest of the deletion batch")
+            .unwrap();
+        rename.await.unwrap()?;
+
+        for _ in 1..FILES {
+            release_tx.send(()).unwrap();
+        }
+        tokio::time::timeout(Duration::from_secs(60), async {
+            loop {
+                {
+                    let retired_files = ctx.lanes[lane].retired_files.lock();
+                    if retired_files.paths.is_empty() && !retired_files.draining {
+                        break;
+                    }
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the yielded drain never deleted the rest");
+        *ctx.before_file_deletion.0.lock() = None;
+        Ok(())
+    }
+
+    /// A deletion batch yields its capacity permit, as its lane, to a
+    /// retirement of another lane waiting for the store's capacity.
+    #[nativelink_test]
+    async fn a_deletion_batch_yields_the_capacity_to_another_lane() -> Result<(), Error> {
+        const FILES: usize = 4;
+        // Two permits: one held below, one taken by the deletion batch.
+        let ctx = Arc::new(SharedContext::new(String::new(), String::new(), 2));
+        let (entered_tx, mut entered_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let release_rx = Arc::new(parking_lot::Mutex::new(release_rx));
+        *ctx.before_file_deletion.0.lock() = Some(Arc::new(move || {
+            entered_tx.send(()).unwrap();
+            release_rx.lock().recv().unwrap();
+        }));
+        let lane_of_shard = |shard: &str| {
+            ctx.lane_of(std::ffi::OsStr::new(&format!(
+                "{}/{shard}",
+                super::DIGEST_FOLDER_V2
+            )))
+        };
+        let (deleting, held, waiting) = (
+            lane_of_shard("00"),
+            lane_of_shard("01"),
+            lane_of_shard("02"),
+        );
+        let held = ctx.acquire_retirement_admission(held, None).await?;
+        for index in 0..FILES {
+            ctx.active_drop_spawns
+                .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            ctx.retire_file(
+                format!("{}/00/.tmp-absent-{index}", super::DIGEST_FOLDER_V2).into(),
+                Arc::new(nativelink_util::evicting_map::Residence::new(
+                    nativelink_util::evicting_map::UnlinkReport::ByStore,
+                    0,
+                )),
+            );
+        }
+        tokio::time::timeout(Duration::from_secs(60), entered_rx.recv())
+            .await
+            .expect("the first deletion never started")
+            .unwrap();
+
+        let (renamed_tx, renamed_rx) = oneshot::channel();
+        let rename = background_spawn!("rename_waiting_for_capacity", {
+            let ctx = ctx.clone();
+            async move {
+                ctx.retire_blocking(super::RetirementKind::Rename, waiting, move || {
+                    renamed_tx.send(()).unwrap();
+                })
+                .await
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(60), async {
+            while ctx
+                .capacity_waiting
+                .load(core::sync::atomic::Ordering::Acquire)
+                == 0
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the rename never waited for the capacity");
+
+        release_tx.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(60), renamed_rx)
+            .await
+            .expect("the rename waited for the rest of the deletion batch")
+            .unwrap();
+        rename.await.unwrap()?;
+
+        for _ in 1..FILES {
+            release_tx.send(()).unwrap();
+        }
+        tokio::time::timeout(Duration::from_secs(60), async {
+            loop {
+                {
+                    let retired_files = ctx.lanes[deleting].retired_files.lock();
+                    if retired_files.paths.is_empty() && !retired_files.draining {
+                        break;
+                    }
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the yielded drain never deleted the rest");
+        drop(held);
+        *ctx.before_file_deletion.0.lock() = None;
         Ok(())
     }
 }
