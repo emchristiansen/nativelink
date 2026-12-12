@@ -18,7 +18,7 @@ use core::pin::Pin;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use core::time::Duration;
 use std::borrow::Cow;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ffi::{OsStr, OsString};
 use std::io::SeekFrom;
 use std::panic::AssertUnwindSafe;
@@ -31,7 +31,7 @@ use async_lock::RwLock;
 use async_lock::{Mutex, MutexGuardArc};
 use async_trait::async_trait;
 use bytes::{Bytes, BytesMut};
-use futures::stream::{StreamExt, TryStreamExt};
+use futures::stream::{FuturesUnordered, StreamExt, TryStreamExt};
 use futures::{Future, FutureExt, TryFutureExt};
 use jiff::Timestamp;
 use opentelemetry::KeyValue;
@@ -69,7 +69,8 @@ use crate::constants::{
     ATIME_TOUCH_QUEUE_CAPACITY, FILESYSTEM_ATIME_TOUCH_INTERVAL, FILESYSTEM_CONTENT_CENSUS_EVERY,
     FILESYSTEM_CONTENT_CENSUS_LOOKUP_BATCH, FILESYSTEM_CONTENT_CENSUS_SAMPLE,
     FILESYSTEM_RETIREMENT_BACKLOG_SAMPLE_EVERY, FILESYSTEM_RETIREMENT_PARALLELISM,
-    MIN_FILE_DISK_BYTES, READY_RETIREMENT_JOBS, SETTLE_MAX_READS, SETTLE_PASS_PERIOD,
+    MIN_FILE_DISK_BYTES, READY_RETIREMENT_JOBS, RETIREMENT_BACKGROUND_UNITS,
+    RETIREMENT_DRAIN_BATCH, SETTLE_MAX_READS, SETTLE_PASS_PERIOD,
     SETTLE_REREAD_INTERVAL, SETTLE_TIME, ZFS_SUPER_MAGIC,
 };
 
@@ -893,20 +894,22 @@ impl SharedContext {
     /// The wake-up is registered before the check, so an end between the two
     /// is not missed. The same acquire future is kept throughout, so the
     /// waiter keeps its place in the lane's queue; dropping this future drops
-    /// it, as before.
+    /// it, as before. `admitted`, permits the caller already holds (the
+    /// lane's admission and a capacity permit, taken without waiting), is
+    /// returned as it is.
     async fn acquire_retirement_admission(
         self: &Arc<Self>,
         lane: usize,
-        directory: Option<tokio::sync::OwnedSemaphorePermit>,
+        admitted: Option<RetirementPermits>,
     ) -> Result<RetirementPermits, Error> {
+        if let Some(admitted) = admitted {
+            return Ok(admitted);
+        }
         let acquire = async {
             // Join the directory queue first so a busy shard cannot reserve capacity needed by unrelated shards.
-            let directory = match directory {
-                Some(permit) => permit,
-                None => {
-                    let _waiting = WaitingForPermit::enter(&self.lanes[lane].waiting);
-                    self.lanes[lane].admission.clone().acquire_owned().await?
-                }
+            let directory = {
+                let _waiting = WaitingForPermit::enter(&self.lanes[lane].waiting);
+                self.lanes[lane].admission.clone().acquire_owned().await?
             };
             let capacity = {
                 let _waiting = WaitingForPermit::enter(&self.capacity_waiting);
@@ -960,8 +963,9 @@ impl SharedContext {
     /// waiting for one while admitted could hold every retirement of the
     /// lane behind the writers whose files it retires.
     ///
-    /// One operation may rename several entries' files in a row (up to
-    /// [`RETIREMENT_RENAME_BATCH`], see [`FileEntry::try_unref_batch`]): it
+    /// One operation may rename several entries' files in a row (a job of a
+    /// batch of up to [`RETIREMENT_DRAIN_BATCH`], see
+    /// [`FileEntry::try_unref_batch`]): it
     /// still holds one thread and one admission, so the protections above
     /// are unchanged, and the wait for the admission and for a blocking-pool
     /// thread is paid once per batch instead of once per file.
@@ -979,7 +983,7 @@ impl SharedContext {
         self: &Arc<Self>,
         kind: RetirementKind,
         lane: usize,
-        directory: Option<tokio::sync::OwnedSemaphorePermit>,
+        admitted: Option<RetirementPermits>,
         operation: impl FnOnce() -> T + Send + 'static,
     ) -> Result<T, Error> {
         let trace = RETIRE_TRACE.try_with(Arc::clone).ok();
@@ -1000,7 +1004,7 @@ impl SharedContext {
                 since: Instant::now(),
             },
         );
-        let permit = self.acquire_retirement_admission(lane, directory).await?;
+        let permit = self.acquire_retirement_admission(lane, admitted).await?;
         drop(waiting);
         let holder = &self.lanes[lane].holder;
         *holder.lock() = Some(RetirementHolder {
@@ -1150,7 +1154,7 @@ impl RetiredFileDrain {
     }
 
     fn delete_batch(&mut self) {
-        for _ in 0..RETIREMENT_RENAME_BATCH {
+        for _ in 0..RETIRED_FILE_DELETION_BATCH {
             let RetiredFile {
                 path: file_path,
                 residence,
@@ -1326,9 +1330,10 @@ impl<Fe> RetirementState<Fe> {
 /// it for the retirement admission. Here the cleanup is queued instead, and
 /// one drain task per store runs it, in order: each cleanup's remove
 /// callbacks, then its unrefs, as [`InsertCleanup`] runs them. Consecutive
-/// unrefs run in batches of up to `RETIREMENT_RENAME_BATCH`.
+/// unrefs run in batches of up to [`RETIREMENT_DRAIN_BATCH`].
 /// Available lanes share up to `READY_RETIREMENT_JOBS` parallel operations per store and busy lanes wait independently.
-/// Each lane keeps its queue order, a batch ends before a remove callback, and the drain waits for the whole batch before starting the next unit.
+/// A batch ends before a remove callback, and the drain waits for each callback. Of a batch, the drain waits only for the jobs that hold their lanes' admissions and a capacity permit; the other jobs run behind it, up to [`RETIREMENT_BACKGROUND_UNITS`] units (see [`RetirementDrain::run`]).
+/// Units start in queue order and may finish in any order; the jobs of one lane are admitted in the order they ask.
 ///
 /// Contracts:
 /// - Enqueueing cannot fail and does not wait. An entry is out of the map
@@ -1361,6 +1366,9 @@ pub struct RetirementQueue<Fe> {
     space_freed: tokio::sync::Notify,
     /// Woken whenever the queue may have become settled.
     settled: tokio::sync::Notify,
+    /// Woken whenever units are queued, so that a running drain waiting on
+    /// its pieces with nothing queued starts them.
+    units_added: tokio::sync::Notify,
 }
 
 impl<Fe> Debug for RetirementQueue<Fe> {
@@ -1400,18 +1408,16 @@ pub struct RetirementAccounting {
 /// nothing above debug.
 const RETIREMENT_REPORT_EVERY: Duration = Duration::from_secs(10);
 
-/// The most consecutive `Unref` units a retirement drain passes to [`FileEntry::try_unref_batch`].
+/// The most retired files one deletion operation of a lane unlinks
+/// ([`RetiredFileDrain::delete_batch`]) before it gives way.
 ///
-/// One operation per unit made the drain pay a blocking-pool round trip per
-/// evicted file. On a busy worker (256 actions at once, all using the
-/// blocking pool) each submission waits behind other file operations, and
-/// the drain retired about 1,800 files a second, slower than they were
-/// inserted, while the renames themselves take microseconds. A batch pays
-/// that wait once for this many files. It also bounds how many evicted
-/// entries' path locks one operation holds, and so how long a reader of an
-/// evicted entry can wait behind the renames before its own: at most this
-/// many renames.
-const RETIREMENT_RENAME_BATCH: usize = 256;
+/// One operation per file made the deletion pay a blocking-pool round trip
+/// per file. On a busy worker (256 actions at once, all using the
+/// blocking pool) each submission waits behind other file operations, while
+/// the unlinks themselves take microseconds to milliseconds. A batch pays
+/// that wait once for this many files, and yields its lane after any file
+/// to an operation waiting for it.
+const RETIRED_FILE_DELETION_BATCH: usize = 256;
 
 impl<Fe: FileEntry> RetirementQueue<Fe> {
     fn new(content_path: String, lanes: RetirementLanes) -> Self {
@@ -1437,6 +1443,7 @@ impl<Fe: FileEntry> RetirementQueue<Fe> {
             }),
             space_freed: tokio::sync::Notify::new(),
             settled: tokio::sync::Notify::new(),
+            units_added: tokio::sync::Notify::new(),
         }
     }
 
@@ -1456,7 +1463,10 @@ impl<Fe: FileEntry> RetirementQueue<Fe> {
         state.note_peak();
         if state.draining || state.units.is_empty() {
             // The running drain takes these units before it can find the
-            // queue empty: both happen under this lock.
+            // queue empty: both happen under this lock. It may be waiting
+            // on its pieces meanwhile: wake it to start them.
+            drop(state);
+            self.units_added.notify_waiters();
             return;
         }
         state.draining = true;
@@ -1468,7 +1478,7 @@ impl<Fe: FileEntry> RetirementQueue<Fe> {
     fn spawn_drain(self: &Arc<Self>) {
         let drain = RetirementDrain {
             queue: self.clone(),
-            current: Vec::new(),
+            pieces: FuturesUnordered::new(),
             finished: false,
         };
         background_spawn!("filesystem_store_retirement_drain", drain.run());
@@ -1543,6 +1553,7 @@ impl<Fe: FileEntry> RetirementQueue<Fe> {
         started: Instant,
         units_run: u64,
         unref_bytes: u64,
+        background_units: usize,
         pending: Option<(&'static str, Instant)>,
     ) {
         let backlog = self.accounting();
@@ -1569,6 +1580,7 @@ impl<Fe: FileEntry> RetirementQueue<Fe> {
             pending_ms,
             queued_units = backlog.queued_units,
             queued_bytes = backlog.queued_bytes,
+            background_units,
             detached_in_flight = backlog.detached_in_flight,
             holder = ?holder,
             "Filesystem store retirement backlog"
@@ -1667,6 +1679,9 @@ impl<Fe> Drop for DetachedUnref<Fe> {
         }
         drop(state);
         self.queue.settled.notify_waiters();
+        // A running drain may be waiting on its pieces with nothing queued:
+        // wake it to take the requeued unref.
+        self.queue.units_added.notify_waiters();
         // A requeued unref is owed by no running drain until one starts; wake
         // waiting reservations so one can start it.
         self.queue.space_freed.notify_waiters();
@@ -1702,207 +1717,430 @@ impl<Fe> Drop for SpaceReservation<Fe> {
 /// The one task allowed to run a store's queued retirement, while it exists.
 struct RetirementDrain<Fe> {
     queue: Arc<RetirementQueue<Fe>>,
-    /// The units being run: one callback, or a batch of up to
-    /// [`RETIREMENT_RENAME_BATCH`] consecutive unrefs. Taken off the queue,
-    /// but put back at its head, in order, if the drain is dropped before
-    /// they have finished.
-    current: Vec<RetirementUnit<Fe>>,
+    /// The pieces of work it has started and not finished: remove callbacks,
+    /// and the [`UnrefJob`]s of its batches. Each owns its units
+    /// ([`OwedUnits`]), which go back at the queue's head, in order, if the
+    /// drain is dropped before they have finished.
+    pieces: FuturesUnordered<PieceFuture<Fe>>,
     finished: bool,
 }
 
+/// A piece of a drain's work in flight. See [`RetirementDrain::pieces`].
+type PieceFuture<Fe> = Pin<Box<dyn Future<Output = PieceDone<Fe>> + Send>>;
+
+/// What a piece of a drain's work is, for its backlog reports.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PieceKind {
+    /// One remove callback.
+    Callback,
+    /// One [`UnrefJob`] of a batch.
+    Unref,
+}
+
+impl PieceKind {
+    /// Its name in a backlog report's `pending_unit` field.
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Callback => "callback",
+            Self::Unref => "unref",
+        }
+    }
+}
+
+/// A finished piece of a drain's work, with the units it ran.
+struct PieceDone<Fe> {
+    /// The drain's number for the piece.
+    id: u64,
+    /// Whether the drain waited for it before starting its next unit (a
+    /// callback, or an admitted [`UnrefJob`]), rather than running it behind
+    /// (a job waiting for a busy lane).
+    foreground: bool,
+    units: Vec<RetirementUnit<Fe>>,
+    /// `Ok(None)`: the callback finished. `Ok(Some(outcomes))`: the job
+    /// finished, with one outcome per unit. `Err`: its future panicked.
+    outcome: Result<Option<Vec<UnrefOutcome>>, Box<dyn core::any::Any + Send>>,
+}
+
+/// Units a drain has taken off its queue and not yet finished. Dropped while
+/// still owed (the drain was dropped with their piece in flight), it puts
+/// them back at the queue's head, in order, with their bytes still counted,
+/// so no unit is silently lost, and wakes whatever may start a drain for
+/// them.
+struct OwedUnits<Fe> {
+    queue: Arc<RetirementQueue<Fe>>,
+    units: Vec<RetirementUnit<Fe>>,
+    owed: bool,
+}
+
+impl<Fe> OwedUnits<Fe> {
+    /// The units, no longer owed: their piece has finished.
+    fn settle(mut self) -> Vec<RetirementUnit<Fe>> {
+        self.owed = false;
+        core::mem::take(&mut self.units)
+    }
+}
+
+impl<Fe> Drop for OwedUnits<Fe> {
+    fn drop(&mut self) {
+        if !self.owed || self.units.is_empty() {
+            return;
+        }
+        let mut state = self.queue.state.lock();
+        for unit in self.units.drain(..).rev() {
+            state.units.push_front(unit);
+        }
+        drop(state);
+        self.queue.units_added.notify_waiters();
+        self.queue.space_freed.notify_waiters();
+    }
+}
+
+/// A piece running one remove callback, in place in its [`OwedUnits`], so a
+/// callback cancelled part-way is put back as it is and resumed by a later
+/// drain.
+fn callback_piece<Fe: FileEntry>(
+    queue: Arc<RetirementQueue<Fe>>,
+    id: u64,
+    unit: RetirementUnit<Fe>,
+) -> PieceFuture<Fe> {
+    let mut owed = OwedUnits {
+        queue,
+        units: vec![unit],
+        owed: true,
+    };
+    Box::pin(async move {
+        // A unit whose future panics can never be polled again. Caught here,
+        // the drain abandons it and goes on to the units behind it; uncaught,
+        // the drain's `Drop` would put the panicked unit back at the queue's
+        // head, and every later drain would panic on it and never reach the
+        // rest. Unwind safety: the abandoned future is dropped, never
+        // observed again, and the state it shares with the store is behind
+        // locks that do not poison.
+        let outcome = match owed.units.as_mut_slice() {
+            [RetirementUnit::Callback(callback)] => AssertUnwindSafe(callback.as_mut())
+                .catch_unwind()
+                .await
+                .map(|()| None),
+            _ => unreachable!("a callback piece holds one callback"),
+        };
+        PieceDone {
+            id,
+            foreground: true,
+            units: owed.settle(),
+            outcome,
+        }
+    })
+}
+
+/// A piece running one [`UnrefJob`] for `units`, the units at its indices.
+fn unref_piece<Fe: FileEntry>(
+    queue: Arc<RetirementQueue<Fe>>,
+    id: u64,
+    units: Vec<RetirementUnit<Fe>>,
+    job: UnrefJob,
+) -> PieceFuture<Fe> {
+    let owed = OwedUnits {
+        queue,
+        units,
+        owed: true,
+    };
+    let foreground = job.admitted;
+    let run = job.run;
+    Box::pin(async move {
+        // See `callback_piece` for why a panic is caught here.
+        let outcome = AssertUnwindSafe(run).catch_unwind().await.map(Some);
+        PieceDone {
+            id,
+            foreground,
+            units: owed.settle(),
+            outcome,
+        }
+    })
+}
+
+/// What woke a drain waiting on its pieces.
+enum DrainWake<Fe> {
+    Finished(PieceDone<Fe>),
+    UnitsAdded,
+    ReportDue,
+}
+
 impl<Fe: FileEntry> RetirementDrain<Fe> {
-    /// Runs queued units until the queue is empty.
+    /// Runs queued units until the queue is empty and every piece it started
+    /// has finished.
+    ///
+    /// The drain waits for each remove callback before its next unit, so
+    /// callbacks run one at a time in queue order, as before.
+    /// A batch of unrefs is split into [`UnrefJob`]s. The drain waits for the
+    /// jobs that already hold their lanes' admissions and a capacity permit,
+    /// which wait only for a blocking thread, and runs the other jobs (of a
+    /// busy lane, or of a free lane when no capacity permit was free) behind
+    /// it, so a lane held for seconds, or capacity taken by other
+    /// retirements, delays only those units, not the batch and every batch
+    /// after it. At most [`RETIREMENT_BACKGROUND_UNITS`]
+    /// units run behind; at that many it waits for one of them first.
     ///
     /// A run that lasts longer than the queue's report interval
     /// ([`RETIREMENT_REPORT_EVERY`] by default) logs the backlog at info level
     /// once per interval while it runs, and a summary when it catches up, so
     /// a drain that has fallen behind is visible in the journal before it
-    /// shows as disk use. The interval is timed while a unit is pending, not
-    /// only between units: a unit stalled in the retirement admission, a
+    /// shows as disk use. The interval is timed while pieces are pending, not
+    /// only between them: a piece stalled in the retirement admission, a
     /// rename or a remove callback still produces a report per interval,
-    /// naming the pending unit's kind and how long it has been pending.
-    /// Reporting never cancels or restarts the unit. Shorter runs log their
-    /// summary at debug level.
+    /// naming the oldest pending piece's kind and how long it has been
+    /// pending. Reporting never cancels or restarts a piece. Shorter runs log
+    /// their summary at debug level.
     ///
-    /// "Caught up" means the drain's queue is empty. Unrefs handed to
-    /// detached tasks may still be pending, and deleting renamed files is a
-    /// separate queue: it is not a receipt that the store's files are gone.
+    /// "Caught up" means the drain's queue is empty and its pieces have
+    /// finished. Unrefs handed to detached tasks may still be pending, and
+    /// deleting renamed files is a separate queue: it is not a receipt that
+    /// the store's files are gone.
     async fn run(mut self) {
         let started = Instant::now();
         let mut last_report = started;
         let mut units_run: u64 = 0;
         let mut unref_bytes: u64 = 0;
+        let mut next_id: u64 = 0;
+        // The pieces in flight, by id (so in the order they started), with
+        // their kind and start, for the backlog report's pending piece.
+        let mut in_flight: BTreeMap<u64, (PieceKind, Instant)> = BTreeMap::new();
+        // The callback or admitted jobs of the current unit, which the
+        // drain waits for.
+        let mut foreground: usize = 0;
+        // Units of the pieces running behind the drain.
+        let mut background_units: usize = 0;
         loop {
-            {
+            // Registered before the queue is checked, so a unit queued
+            // between the check and the wait still wakes the drain.
+            let units_added = self.queue.units_added.notified();
+            tokio::pin!(units_added);
+            units_added.as_mut().enable();
+            let may_start = foreground == 0 && background_units < RETIREMENT_BACKGROUND_UNITS;
+            if may_start {
                 let mut state = self.queue.state.lock();
-                let Some(unit) = state.units.pop_front() else {
+                if let Some(unit) = state.units.pop_front() {
+                    let batch = Fe::BATCHES_UNREFS && matches!(unit, RetirementUnit::Unref { .. });
+                    let mut units = vec![unit];
+                    // Consecutive unrefs run as one batch; a callback runs
+                    // alone, so a batch never reaches past one.
+                    while batch
+                        && units.len() < RETIREMENT_DRAIN_BATCH
+                        && matches!(state.units.front(), Some(RetirementUnit::Unref { .. }))
+                    {
+                        units.extend(state.units.pop_front());
+                    }
+                    drop(state);
+                    let unit_started = Instant::now();
+                    if matches!(units.as_slice(), [RetirementUnit::Callback(_)]) {
+                        let id = next_id;
+                        next_id += 1;
+                        in_flight.insert(id, (PieceKind::Callback, unit_started));
+                        foreground += 1;
+                        let unit = units.pop().expect("one callback");
+                        self.pieces
+                            .push(callback_piece(self.queue.clone(), id, unit));
+                        continue;
+                    }
+                    let entries: Vec<Arc<Fe>> = units
+                        .iter()
+                        .map(|unit| match unit {
+                            RetirementUnit::Unref { entry, .. } => entry.clone(),
+                            RetirementUnit::Callback(_) => {
+                                unreachable!("a batch holds only unrefs")
+                            }
+                        })
+                        .collect();
+                    // The units and `entries` are exactly the drain's
+                    // references (`RETIREMENT_DRAIN_REFERENCES`).
+                    let jobs = Fe::try_unref_batch(&entries);
+                    drop(entries);
+                    let mut slots: Vec<Option<RetirementUnit<Fe>>> =
+                        units.into_iter().map(Some).collect();
+                    for job in jobs {
+                        let job_units: Vec<RetirementUnit<Fe>> = job
+                            .indices
+                            .iter()
+                            .map(|&index| {
+                                slots[index]
+                                    .take()
+                                    .expect("each index of a batch is in one job")
+                            })
+                            .collect();
+                        let id = next_id;
+                        next_id += 1;
+                        in_flight.insert(id, (PieceKind::Unref, unit_started));
+                        if job.admitted {
+                            foreground += 1;
+                        } else {
+                            background_units += job_units.len();
+                        }
+                        self.pieces
+                            .push(unref_piece(self.queue.clone(), id, job_units, job));
+                    }
+                    debug_assert!(
+                        slots.iter().all(Option::is_none),
+                        "every index of a batch is in a job"
+                    );
+                    continue;
+                }
+                if self.pieces.is_empty() {
                     state.draining = false;
                     self.finished = true;
                     drop(state);
                     self.queue.settled.notify_waiters();
                     self.report_caught_up(started, units_run, unref_bytes);
                     return;
-                };
-                let batch = Fe::BATCHES_UNREFS && matches!(unit, RetirementUnit::Unref { .. });
-                self.current.push(unit);
-                // Consecutive unrefs run as one batch; a callback runs alone,
-                // so the queue's order is kept.
-                while batch
-                    && self.current.len() < RETIREMENT_RENAME_BATCH
-                    && matches!(state.units.front(), Some(RetirementUnit::Unref { .. }))
-                {
-                    self.current.extend(state.units.pop_front());
                 }
             }
-            let unit_started = Instant::now();
-            let outcome = {
-                // `self.current` stays in place while its units run, so a
-                // drain dropped meanwhile puts them back on the queue (see
-                // `Drop`).
-                let (pending_unit, unit) = match self.current.as_mut_slice() {
-                    [RetirementUnit::Callback(callback)] => (
-                        "callback",
-                        futures::future::Either::Left(async move {
-                            callback.as_mut().await;
-                            None
-                        }),
-                    ),
-                    units => {
-                        let entries: Vec<Arc<Fe>> = units
-                            .iter()
-                            .map(|unit| match unit {
-                                RetirementUnit::Unref { entry, .. } => entry.clone(),
-                                RetirementUnit::Callback(_) => {
-                                    unreachable!("a batch holds only unrefs")
-                                }
-                            })
-                            .collect();
-                        (
-                            "unref",
-                            futures::future::Either::Right(async move {
-                                Some(Fe::try_unref_batch(&entries).await)
-                            }),
-                        )
-                    }
-                };
-                // A unit whose future panics can never be polled again. Caught
-                // here, the drain abandons it and goes on to the units behind
-                // it; uncaught, the drain's `Drop` would put the panicked unit
-                // back at the queue's head, and every later drain would panic
-                // on it and never reach the rest. Unwind safety: the abandoned
-                // future is dropped, never observed again, and the state it
-                // shares with the store is behind locks that do not poison.
-                let unit = AssertUnwindSafe(unit).catch_unwind();
-                tokio::pin!(unit);
-                loop {
-                    let next_report =
-                        tokio::time::Instant::from_std(last_report + self.queue.report_every());
-                    tokio::select! {
-                        biased;
-                        outcome = &mut unit => break outcome,
-                        () = tokio::time::sleep_until(next_report) => {
-                            last_report = Instant::now();
-                            self.queue.report_backlog(
-                                started,
-                                units_run,
-                                unref_bytes,
-                                Some((pending_unit, unit_started)),
-                            );
-                        }
-                    }
-                }
+            let next_report =
+                tokio::time::Instant::from_std(last_report + self.queue.report_every());
+            let wake = tokio::select! {
+                biased;
+                Some(done) = self.pieces.next() => DrainWake::Finished(done),
+                () = &mut units_added, if may_start => DrainWake::UnitsAdded,
+                () = tokio::time::sleep_until(next_report) => DrainWake::ReportDue,
             };
-            let units = core::mem::take(&mut self.current);
-            let mut count = units.len() as u64;
-            match outcome {
-                Ok(Some(outcomes)) => {
-                    let mut bytes: u64 = 0;
-                    let mut not_run = Vec::new();
-                    for (unit, outcome) in units.into_iter().zip(outcomes) {
-                        let RetirementUnit::Unref {
-                            entry,
-                            bytes: unit_bytes,
-                        } = unit
-                        else {
-                            continue;
-                        };
-                        match outcome {
-                            UnrefOutcome::Retired => {
-                                bytes = bytes.saturating_add(unit_bytes);
-                            }
-                            UnrefOutcome::Busy => {
-                                bytes = bytes.saturating_add(unit_bytes);
-                                self.queue.detach_unref(entry, unit_bytes);
-                            }
-                            UnrefOutcome::Panicked(message) => {
-                                // Its bytes are released there, once.
-                                self.abandon_panicked(
-                                    Some(&RetirementUnit::Unref {
-                                        entry,
-                                        bytes: unit_bytes,
-                                    }),
-                                    Some(message.as_str()),
-                                    unit_started,
-                                );
-                            }
-                            UnrefOutcome::NotRun => not_run.push(RetirementUnit::Unref {
-                                entry,
-                                bytes: unit_bytes,
-                            }),
-                        }
+            let pending = |in_flight: &BTreeMap<u64, (PieceKind, Instant)>| {
+                in_flight
+                    .first_key_value()
+                    .map(|(_, (kind, since))| (kind.name(), *since))
+            };
+            match wake {
+                DrainWake::Finished(done) => {
+                    let Some((_, piece_started)) = in_flight.remove(&done.id) else {
+                        unreachable!("every piece is recorded when it starts");
+                    };
+                    if done.foreground {
+                        foreground -= 1;
+                    } else {
+                        background_units -= done.units.len();
                     }
-                    self.queue.release_queued(bytes);
-                    unref_bytes = unref_bytes.saturating_add(bytes);
-                    if !not_run.is_empty() {
-                        // Never attempted: still owed, with their bytes, at
-                        // the head of the queue in their order.
-                        let requeued = not_run.len();
-                        count -= requeued as u64;
-                        let stalled = count == 0;
-                        {
-                            let mut state = self.queue.state.lock();
-                            for unit in not_run.into_iter().rev() {
-                                state.units.push_front(unit);
-                            }
-                        }
-                        if stalled {
-                            // Nothing in the batch ran (its blocking task
-                            // never started, e.g. at runtime shutdown).
-                            // Stop as a dropped drain does, so the next
-                            // enqueue or reservation starts a new one,
-                            // instead of retrying at once.
-                            warn!(
-                                store = %self.queue.content_path,
-                                requeued,
-                                "Filesystem store retirement batch did not run; its unrefs are queued again"
-                            );
-                            return;
-                        }
-                        warn!(
-                            store = %self.queue.content_path,
-                            requeued,
-                            "Filesystem store retirement batch stopped early; its remaining unrefs are queued again"
+                    if self.finish_piece(done, piece_started, &mut units_run, &mut unref_bytes)
+                        == PieceEnd::Stalled
+                    {
+                        return;
+                    }
+                    if last_report.elapsed() >= self.queue.report_every() {
+                        last_report = Instant::now();
+                        self.queue.report_backlog(
+                            started,
+                            units_run,
+                            unref_bytes,
+                            background_units,
+                            pending(&in_flight),
                         );
                     }
                 }
-                Err(panic) => {
-                    let message = panic
-                        .downcast_ref::<&str>()
-                        .map(|message| (*message).to_string())
-                        .or_else(|| panic.downcast_ref::<String>().cloned());
-                    for unit in &units {
-                        self.abandon_panicked(Some(unit), message.as_deref(), unit_started);
-                    }
+                DrainWake::UnitsAdded => {}
+                DrainWake::ReportDue => {
+                    last_report = Instant::now();
+                    self.queue.report_backlog(
+                        started,
+                        units_run,
+                        unref_bytes,
+                        background_units,
+                        pending(&in_flight),
+                    );
                 }
-                Ok(None) => {}
-            }
-            units_run += count;
-            if last_report.elapsed() >= self.queue.report_every() {
-                last_report = Instant::now();
-                self.queue
-                    .report_backlog(started, units_run, unref_bytes, None);
             }
         }
+    }
+
+    /// Accounts for a finished piece: releases the bytes of its retired and
+    /// detached units, abandons its panicked ones, and puts the ones never
+    /// attempted back at the queue's head. Returns [`PieceEnd::Stalled`] if
+    /// none of its units ran (its blocking task never started, e.g. at
+    /// runtime shutdown): the drain then stops as a dropped drain does, so
+    /// the next enqueue or reservation starts a new one, instead of retrying
+    /// at once.
+    fn finish_piece(
+        &self,
+        done: PieceDone<Fe>,
+        piece_started: Instant,
+        units_run: &mut u64,
+        unref_bytes: &mut u64,
+    ) -> PieceEnd {
+        let PieceDone { units, outcome, .. } = done;
+        let mut count = units.len() as u64;
+        match outcome {
+            Ok(Some(outcomes)) => {
+                let mut bytes: u64 = 0;
+                let mut not_run = Vec::new();
+                for (unit, outcome) in units.into_iter().zip(outcomes) {
+                    let RetirementUnit::Unref {
+                        entry,
+                        bytes: unit_bytes,
+                    } = unit
+                    else {
+                        continue;
+                    };
+                    match outcome {
+                        UnrefOutcome::Retired => {
+                            bytes = bytes.saturating_add(unit_bytes);
+                        }
+                        UnrefOutcome::Busy => {
+                            bytes = bytes.saturating_add(unit_bytes);
+                            self.queue.detach_unref(entry, unit_bytes);
+                        }
+                        UnrefOutcome::Panicked(message) => {
+                            // Its bytes are released there, once.
+                            self.abandon_panicked(
+                                Some(&RetirementUnit::Unref {
+                                    entry,
+                                    bytes: unit_bytes,
+                                }),
+                                Some(message.as_str()),
+                                piece_started,
+                            );
+                        }
+                        UnrefOutcome::NotRun => not_run.push(RetirementUnit::Unref {
+                            entry,
+                            bytes: unit_bytes,
+                        }),
+                    }
+                }
+                self.queue.release_queued(bytes);
+                *unref_bytes = unref_bytes.saturating_add(bytes);
+                if !not_run.is_empty() {
+                    // Never attempted: still owed, with their bytes, at the
+                    // head of the queue in their order.
+                    let requeued = not_run.len();
+                    count -= requeued as u64;
+                    {
+                        let mut state = self.queue.state.lock();
+                        for unit in not_run.into_iter().rev() {
+                            state.units.push_front(unit);
+                        }
+                    }
+                    if count == 0 {
+                        warn!(
+                            store = %self.queue.content_path,
+                            requeued,
+                            "Filesystem store retirement batch did not run; its unrefs are queued again"
+                        );
+                        *units_run += count;
+                        return PieceEnd::Stalled;
+                    }
+                    warn!(
+                        store = %self.queue.content_path,
+                        requeued,
+                        "Filesystem store retirement batch stopped early; its remaining unrefs are queued again"
+                    );
+                }
+            }
+            Err(panic) => {
+                let message = panic
+                    .downcast_ref::<&str>()
+                    .map(|message| (*message).to_string())
+                    .or_else(|| panic.downcast_ref::<String>().cloned());
+                for unit in &units {
+                    self.abandon_panicked(Some(unit), message.as_deref(), piece_started);
+                }
+            }
+            Ok(None) => {}
+        }
+        *units_run += count;
+        PieceEnd::Ran
     }
 
     /// Accounts for a unit whose future panicked, which the drain abandons.
@@ -1978,15 +2216,24 @@ impl<Fe: FileEntry> RetirementDrain<Fe> {
     }
 }
 
+/// How a finished piece left its drain. See [`RetirementDrain::finish_piece`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PieceEnd {
+    /// At least one of its units ran; the drain goes on.
+    Ran,
+    /// None of its units ran; the drain stops.
+    Stalled,
+}
+
 impl<Fe> Drop for RetirementDrain<Fe> {
     fn drop(&mut self) {
         if self.finished {
             return;
         }
+        // The pieces in flight put their units back first, so that a
+        // reservation woken below finds them queued.
+        drop(core::mem::take(&mut self.pieces));
         let mut state = self.queue.state.lock();
-        for unit in self.current.drain(..).rev() {
-            state.units.push_front(unit);
-        }
         state.draining = false;
         drop(state);
         // A reservation may be asleep waiting for this drain to free space,
@@ -3074,6 +3321,34 @@ pub enum UnrefOutcome {
     NotRun,
 }
 
+/// One independent part of a batch of unrefs (see
+/// [`FileEntry::try_unref_batch`]): the entries at `indices` in the batch, in
+/// order, retired by `run`, which returns one [`UnrefOutcome`] per index.
+/// The jobs of a batch finish independently, so the retirement drain does not
+/// wait for a slow one to go on with the others.
+pub struct UnrefJob {
+    /// Positions in the batch of the entries this job retires, in order.
+    pub indices: Vec<usize>,
+    /// Whether the job already holds every permit it needs (its lanes'
+    /// admissions and a capacity permit), so that it waits only for a
+    /// blocking thread, never for a permit another retirement holds. A job
+    /// that is not admitted holds no permit and waits for its lane and then
+    /// for capacity; the drain runs it behind its batch instead of waiting
+    /// for it.
+    pub admitted: bool,
+    /// Retires the entries and returns their outcomes, in `indices` order.
+    pub run: Pin<Box<dyn Future<Output = Vec<UnrefOutcome>> + Send>>,
+}
+
+impl Debug for UnrefJob {
+    fn fmt(&self, f: &mut Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("UnrefJob")
+            .field("indices", &self.indices)
+            .field("admitted", &self.admitted)
+            .finish_non_exhaustive()
+    }
+}
+
 pub trait FileEntry: LenEntry + Send + Sync + Debug + 'static {
     /// Responsible for creating the underlying `FileEntry`. `data_size` is
     /// the file's logical length; its counted size is its first reading,
@@ -3123,33 +3398,43 @@ pub trait FileEntry: LenEntry + Send + Sync + Debug + 'static {
 
     /// Whether the retirement drain hands this type's consecutive unrefs to
     /// [`Self::try_unref_batch`] in batches of up to
-    /// `RETIREMENT_RENAME_BATCH` (256). If not (the default), it runs each one
+    /// [`RETIREMENT_DRAIN_BATCH`]. If not (the default), it runs each one
     /// alone with [`Self::try_unref`], so a unit whose future panics is
     /// abandoned alone (see [`RetirementQueue`]).
     /// [`FileEntryImpl`] batches: its batch does its fallible work on the
     /// blocking pool, where a panic is reported as a failed join instead.
     const BATCHES_UNREFS: bool = false;
 
-    /// [`Self::try_unref`] for each of `entries`, all of one store, in order,
-    /// returning one [`UnrefOutcome`] per entry. The retirement drain uses it
-    /// for a batch of consecutive unrefs when [`Self::BATCHES_UNREFS`] is set.
-    /// The default runs them one after another.
-    /// [`FileEntryImpl`] retires the entries it can lock in parallel across lanes.
-    fn try_unref_batch(entries: &[Arc<Self>]) -> impl Future<Output = Vec<UnrefOutcome>> + Send
+    /// [`Self::try_unref`] for each of `entries`, all of one store, split
+    /// into [`UnrefJob`]s that together cover every index of `entries` once
+    /// and each return one [`UnrefOutcome`] per entry. The retirement drain
+    /// uses it for a batch of consecutive unrefs when [`Self::BATCHES_UNREFS`]
+    /// is set. It is called with exactly the drain's references to the
+    /// entries ([`RETIREMENT_DRAIN_REFERENCES`]) and returns at once; the
+    /// jobs hold no reference to `entries` beyond what they clone.
+    /// The default is one admitted job that runs them one after another.
+    /// [`FileEntryImpl`] makes one job per group of lanes, each running in
+    /// parallel with the others.
+    fn try_unref_batch(entries: &[Arc<Self>]) -> Vec<UnrefJob>
     where
         Self: Sized,
     {
-        async move {
-            let mut outcomes = Vec::with_capacity(entries.len());
-            for entry in entries {
-                outcomes.push(if entry.try_unref().await {
-                    UnrefOutcome::Retired
-                } else {
-                    UnrefOutcome::Busy
-                });
-            }
-            outcomes
-        }
+        let entries: Vec<Arc<Self>> = entries.to_vec();
+        vec![UnrefJob {
+            indices: (0..entries.len()).collect(),
+            admitted: true,
+            run: Box::pin(async move {
+                let mut outcomes = Vec::with_capacity(entries.len());
+                for entry in &entries {
+                    outcomes.push(if entry.try_unref().await {
+                        UnrefOutcome::Retired
+                    } else {
+                        UnrefOutcome::Busy
+                    });
+                }
+                outcomes
+            }),
+        }]
     }
 
     /// Returns a reader that will read part of the underlying file.
@@ -3300,9 +3585,15 @@ impl FileEntry for FileEntryImpl {
     /// [`Self::try_unref`], and an operation that never starts locks nothing
     /// (each of its entries is `NotRun`). An entry whose path lock is held for
     /// writing when its lane is chosen (by a retirement of its own) is `Busy`
-    /// too, and goes to no lane.
-    async fn try_unref_batch(entries: &[Arc<Self>]) -> Vec<UnrefOutcome> {
-        let mut outcomes = vec![UnrefOutcome::Busy; entries.len()];
+    /// too, and goes to no lane (its job returns at once).
+    /// Each job is independent: a job whose lanes and a capacity permit were
+    /// free when the batch was split already holds them and is `admitted`; a
+    /// job of a busy lane, or of a free lane when no capacity permit was free
+    /// and no admitted job could take the lane in, holds nothing and waits
+    /// for its lane and then for capacity, and its batch's other jobs do not
+    /// wait for it.
+    fn try_unref_batch(entries: &[Arc<Self>]) -> Vec<UnrefJob> {
+        let mut unplaced = Vec::new();
         // The entries of each lane, by their index in `entries`, in order.
         // The lane is read under a shared lock taken and dropped at once: it
         // never waits.
@@ -3313,6 +3604,7 @@ impl FileEntry for FileEntryImpl {
                 .try_read()
                 .map(|path| (retirement_lane(&path), path.shared_context.clone()))
             else {
+                unplaced.push(index);
                 continue;
             };
             match lanes
@@ -3326,43 +3618,78 @@ impl FileEntry for FileEntryImpl {
         // Place the largest directories first so the smallest job can absorb each remaining directory.
         lanes.sort_unstable_by_key(|(_, _, indices)| cmp::Reverse(indices.len()));
         // Contended directories still wait independently, without holding any other permit.
+        // An admitted job holds its lanes' admissions and a capacity permit,
+        // all taken here without waiting, so it waits only for a blocking
+        // thread: it never holds a lane while it waits for capacity.
         let mut jobs: Vec<RenameJob> = Vec::new();
         for (lane, context, indices) in lanes {
-            let directory = context.lanes[lane]
-                .admission
-                .clone()
-                .try_acquire_owned()
-                .ok();
-            if directory.is_some() {
-                let ready = jobs.iter().enumerate().filter(|(_, job)| {
-                    job.directory.is_some() && Arc::ptr_eq(&job.context, &context)
-                });
-                if ready.clone().count() == READY_RETIREMENT_JOBS {
-                    let (index, _) = ready.min_by_key(|(_, job)| job.indices.len()).unwrap();
-                    let job = &mut jobs[index];
-                    job.extra_directories.extend(directory);
-                    job.indices.extend(indices);
-                    continue;
-                }
-            }
-            jobs.push(RenameJob {
+            let busy = |lane, context, indices| RenameJob {
                 lane,
                 context,
                 indices,
-                directory,
+                admission: None,
                 extra_directories: Vec::new(),
+            };
+            let Ok(directory) = context.lanes[lane].admission.clone().try_acquire_owned() else {
+                jobs.push(busy(lane, context, indices));
+                continue;
+            };
+            let ready = jobs.iter().enumerate().filter(|(_, job)| {
+                job.admission.is_some() && Arc::ptr_eq(&job.context, &context)
+            });
+            let smallest = ready.clone().min_by_key(|(_, job)| job.indices.len()).map(|(index, _)| index);
+            // A new admitted job needs a capacity permit now. Without one,
+            // the lane joins the smallest admitted job, whose permit covers
+            // it; with no admitted job, the lane's admission is released and
+            // its entries wait like a busy lane's, holding nothing.
+            let capacity = if ready.count() == READY_RETIREMENT_JOBS {
+                None
+            } else {
+                context.retirement_capacity.clone().try_acquire_owned().ok()
+            };
+            match (capacity, smallest) {
+                (Some(capacity), _) => jobs.push(RenameJob {
+                    lane,
+                    context,
+                    indices,
+                    admission: Some(RetirementPermits {
+                        _directory: directory,
+                        _capacity: capacity,
+                    }),
+                    extra_directories: Vec::new(),
+                }),
+                (None, Some(index)) => {
+                    let job = &mut jobs[index];
+                    job.extra_directories.push(directory);
+                    job.indices.extend(indices);
+                }
+                (None, None) => {
+                    drop(directory);
+                    jobs.push(busy(lane, context, indices));
+                }
+            }
+        }
+        let mut unref_jobs: Vec<UnrefJob> = Vec::with_capacity(jobs.len() + 1);
+        if !unplaced.is_empty() {
+            let busy = vec![UnrefOutcome::Busy; unplaced.len()];
+            unref_jobs.push(UnrefJob {
+                indices: unplaced,
+                admitted: true,
+                run: Box::pin(futures::future::ready(busy)),
             });
         }
-        let renamed = futures::future::join_all(jobs.into_iter().map(
+        unref_jobs.extend(jobs.into_iter().map(
             |RenameJob {
                  lane,
                  context,
                  indices,
-                 directory,
+                 admission,
                  extra_directories,
              }| {
                 // Once the entry leaves the map, new readers cannot acquire it.
                 // The access-time writer may upgrade its weak reference, but only updates the timestamp and tolerates NotFound.
+                // The method is chosen here, while the caller holds exactly
+                // its own references to the entries; the job holds none.
                 let locks: Vec<_> = indices
                     .iter()
                     .map(|&index| {
@@ -3375,45 +3702,44 @@ impl FileEntry for FileEntryImpl {
                         (entry.encoded_file_path.clone(), method)
                     })
                     .collect();
-                async move {
-                    let progress = Arc::new(BatchProgress::default());
-                    let renamed = context
-                        .retire_with_directory(RetirementKind::Rename, lane, directory, {
-                            let progress = progress.clone();
-                            move || {
-                                let _directories = extra_directories;
-                                unref_batch_blocking(&locks, &progress)
+                let admitted = admission.is_some();
+                let count = indices.len();
+                UnrefJob {
+                    indices,
+                    admitted,
+                    run: Box::pin(async move {
+                        let progress = Arc::new(BatchProgress::default());
+                        let renamed = context
+                            .retire_with_directory(RetirementKind::Rename, lane, admission, {
+                                let progress = progress.clone();
+                                move || {
+                                    let _directories = extra_directories;
+                                    unref_batch_blocking(&locks, &progress)
+                                }
+                            })
+                            .await;
+                        retirement_detail("entry_after_rename");
+                        match renamed {
+                            Ok(outcomes) => outcomes,
+                            Err(err) => {
+                                // The operation panicked part-way, or never ran.
+                                // The entries it finished are retired; the one it
+                                // had started panicked; the rest were never
+                                // touched.
+                                let mut outcomes = progress.done.lock().clone();
+                                let started = progress.started.load(Ordering::Acquire);
+                                if started > outcomes.len() {
+                                    outcomes.push(UnrefOutcome::Panicked(format!("{err:?}")));
+                                }
+                                outcomes.resize(count, UnrefOutcome::NotRun);
+                                outcomes
                             }
-                        })
-                        .await;
-                    let outcomes = match renamed {
-                        Ok(outcomes) => outcomes,
-                        Err(err) => {
-                            // The operation panicked part-way, or never ran.
-                            // The entries it finished are retired; the one it
-                            // had started panicked; the rest were never
-                            // touched.
-                            let mut outcomes = progress.done.lock().clone();
-                            let started = progress.started.load(Ordering::Acquire);
-                            if started > outcomes.len() {
-                                outcomes.push(UnrefOutcome::Panicked(format!("{err:?}")));
-                            }
-                            outcomes.resize(indices.len(), UnrefOutcome::NotRun);
-                            outcomes
                         }
-                    };
-                    (indices, outcomes)
+                    }),
                 }
             },
-        ))
-        .await;
-        retirement_detail("entry_after_rename");
-        for (indices, lane_outcomes) in renamed {
-            for (index, outcome) in indices.into_iter().zip(lane_outcomes) {
-                outcomes[index] = outcome;
-            }
-        }
-        outcomes
+        ));
+        unref_jobs
     }
 
     fn read_file_part(
@@ -3821,12 +4147,14 @@ async fn unref_locked(encoded_file_path: async_lock::RwLockWriteGuardArc<Encoded
     }
 }
 
-/// All directories in a job are already admitted, or it waits for its single directory.
+/// A job either already holds the admissions of all its directories and a
+/// capacity permit (`admission` and `extra_directories`), or holds nothing
+/// and waits for its single directory and then for capacity.
 struct RenameJob {
     lane: usize,
     context: Arc<SharedContext>,
     indices: Vec<usize>,
-    directory: Option<tokio::sync::OwnedSemaphorePermit>,
+    admission: Option<RetirementPermits>,
     extra_directories: Vec<tokio::sync::OwnedSemaphorePermit>,
 }
 
@@ -7437,6 +7765,34 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
         permits
     }
 
+    /// Takes every free retirement capacity permit of the store, without
+    /// waiting, and holds them until the returned permits are dropped, as
+    /// retirements waiting for blocking threads do.
+    pub fn hold_retirement_capacity_for_test(&self) -> Vec<tokio::sync::OwnedSemaphorePermit> {
+        core::iter::from_fn(|| {
+            self.shared_context
+                .retirement_capacity
+                .clone()
+                .try_acquire_owned()
+                .ok()
+        })
+        .collect()
+    }
+
+    /// Holds the admission of retirement lane `lane` alone until the returned
+    /// permit is dropped, as a slow operation of that lane does.
+    pub async fn hold_retirement_lane_for_test(
+        &self,
+        lane: usize,
+    ) -> tokio::sync::OwnedSemaphorePermit {
+        self.shared_context.lanes[lane]
+            .admission
+            .clone()
+            .acquire_owned()
+            .await
+            .expect("retirement admission is never closed")
+    }
+
     /// The retirement lane of the shard directory `digest` is published into,
     /// so a test can tell which digests' retirements share a lane.
     pub fn retirement_lane_of_digest_for_test(&self, digest: &DigestInfo) -> usize {
@@ -8223,7 +8579,7 @@ mod retirement_admission_tests {
     /// A deletion batch yields its lane to a retirement waiting for it after
     /// the file it is deleting, so the waiter waits for one unlink, not for
     /// the rest of the batch. Before, a batch held the lane for up to
-    /// `RETIREMENT_RENAME_BATCH` unlinks, and the retirement drain, which
+    /// `RETIRED_FILE_DELETION_BATCH` unlinks, and the retirement drain, which
     /// waits for every lane of its batch, waited with it.
     #[nativelink_test]
     async fn a_deletion_batch_yields_its_lane_to_a_waiting_retirement() -> Result<(), Error> {

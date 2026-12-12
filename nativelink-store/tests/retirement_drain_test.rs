@@ -2633,3 +2633,205 @@ async fn retirement_unlinks_unheld_files_and_preserves_readers() -> Result<(), E
     .await;
     Ok(())
 }
+
+/// The evicted digests among `digests` (no longer in the store's map), split
+/// by whether they are in retirement lane `lane`.
+async fn evicted_by_lane(
+    store: &Arc<FilesystemStore>,
+    digests: &[DigestInfo],
+    lane: usize,
+) -> Result<(Vec<DigestInfo>, Vec<DigestInfo>), Error> {
+    let mut in_lane = Vec::new();
+    let mut elsewhere = Vec::new();
+    for digest in digests {
+        if store.has(*digest).await?.is_none() {
+            if store.retirement_lane_of_digest_for_test(digest) == lane {
+                in_lane.push(*digest);
+            } else {
+                elsewhere.push(*digest);
+            }
+        }
+    }
+    Ok((in_lane, elsewhere))
+}
+
+/// Waits until every digest of `retired` has no content file left, while
+/// the drain still owes exactly the bytes of `owed`, whose files are all
+/// still in place.
+async fn retired_around_a_held_lane(
+    store: &Arc<FilesystemStore>,
+    dirs: &Dirs,
+    retired: &[DigestInfo],
+    owed: &[DigestInfo],
+) {
+    let owed_bytes = (owed.len() * SIZE) as u64;
+    let deadline = tokio::time::Instant::now() + WAIT;
+    loop {
+        let accounting = store.retirement_accounting();
+        let mut left = 0;
+        for digest in retired {
+            left += content_files_of(dirs, *digest).await.len();
+        }
+        if left == 0 && accounting.queued_bytes == owed_bytes {
+            assert!(accounting.draining, "{accounting:?}");
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "{left} files of other lanes not retired while one lane was held: {accounting:?}"
+        );
+        sleep(Duration::from_millis(5)).await;
+    }
+    for digest in owed {
+        assert_eq!(
+            content_files_of(dirs, *digest).await.len(),
+            1,
+            "{digest} was retired while its lane was held"
+        );
+    }
+}
+
+// RETIRE-DRAIN-THROUGHPUT-01: a lane whose admission is held (on 2026-12-11,
+// for 1 to 10 s at a time by a slow rename or unlink of that shard) delays
+// only its own units. The drain retires the rest of the batch, and the next
+// eviction's batch too, while the lane is still held, and retires the held
+// lane's units once it is released. Before, the drain waited for every lane
+// of its batch before it started the next unit, so one held lane stopped all
+// retirement: the queue reached 3.07 million units while the drain ran 50 to
+// 400 units a second.
+#[nativelink_test]
+async fn a_held_lane_delays_only_its_own_units() -> Result<(), Error> {
+    const N: usize = 256;
+    let _serial = SERIAL.lock().await;
+    let dirs = dirs();
+    let store = open_store(&dirs, N * SIZE, N * SIZE / 2).await?;
+    let mut digests = fill(&store, N - 1).await?;
+    // The oldest entry is the first victim; hold its lane.
+    let lane = store.retirement_lane_of_digest_for_test(&digests[0]);
+    let held = store.hold_retirement_lane_for_test(lane).await;
+
+    // This insertion crosses max_bytes and evicts about half of the store.
+    digests.push(write(&store, N).await?);
+    let (owed, retired) = evicted_by_lane(&store, &digests, lane).await?;
+    assert!(!owed.is_empty() && retired.len() > N / 4, "{owed:?}");
+    retired_around_a_held_lane(&store, &dirs, &retired, &owed).await;
+
+    // A second eviction, with the lane still held, is not queued behind it.
+    for index in N + 1..N + N / 2 + 2 {
+        digests.push(write(&store, index).await?);
+    }
+    let (owed, retired) = evicted_by_lane(&store, &digests, lane).await?;
+    assert!(retired.len() > N / 2, "a second batch was evicted: {retired:?}");
+    retired_around_a_held_lane(&store, &dirs, &retired, &owed).await;
+
+    drop(held);
+    settle(&store).await;
+    let settled = store.retirement_accounting();
+    assert_eq!(
+        (settled.queued_units, settled.queued_bytes, settled.draining),
+        (0, 0, false),
+        "{settled:?}"
+    );
+    for digest in &owed {
+        assert_eq!(
+            content_files_of(&dirs, *digest).await,
+            Vec::<String>::new(),
+            "{digest} kept its content file after its lane was released"
+        );
+    }
+    Ok(())
+}
+
+/// A remove callback that counts its calls.
+#[derive(Debug, Default)]
+struct CountsCalls(core::sync::atomic::AtomicUsize);
+
+impl nativelink_util::store_trait::RemoveItemCallback for CountsCalls {
+    fn callback<'a>(
+        &'a self,
+        _store_key: StoreKey<'a>,
+    ) -> core::pin::Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+        self.0.fetch_add(1, core::sync::atomic::Ordering::SeqCst);
+        Box::pin(async {})
+    }
+}
+
+// RETIRE-DRAIN-THROUGHPUT-02 (review of PR 46): a job is admitted only with
+// its lanes' admissions and a capacity permit taken at once, so the drain
+// never waits for capacity while holding lanes. Here every capacity permit
+// is held (as retirements queued for blocking threads hold them at the
+// pool's ceiling): the batch's jobs all run behind, and the drain goes on to
+// the next eviction's remove callbacks. Before, a job holding a free lane
+// was admitted and waited for capacity with the drain waiting on it, so the
+// next eviction's callbacks did not run until capacity came back.
+#[nativelink_test]
+async fn an_admitted_job_never_waits_for_capacity() -> Result<(), Error> {
+    use core::sync::atomic::Ordering;
+
+    use nativelink_util::store_trait::StoreDriver;
+    const N: usize = 256;
+    let _serial = SERIAL.lock().await;
+    let dirs = dirs();
+    let store = open_store(&dirs, N * SIZE, N * SIZE / 2).await?;
+    let mut digests = fill(&store, N - 1).await?;
+    let calls = Arc::new(CountsCalls::default());
+    store.clone().register_remove_callback(calls.clone())?;
+    let capacity = store.hold_retirement_capacity_for_test();
+    assert!(!capacity.is_empty());
+
+    // The first eviction's batch cannot get capacity; its callbacks run.
+    digests.push(write(&store, N).await?);
+    let first: usize = {
+        let mut evicted = 0;
+        for digest in &digests {
+            if store.has(*digest).await?.is_none() {
+                evicted += 1;
+            }
+        }
+        evicted
+    };
+    eventually("the first eviction's callbacks", || {
+        calls.0.load(Ordering::SeqCst) >= first
+    })
+    .await;
+    let owed = store.retirement_accounting();
+    assert!(owed.queued_bytes > 0 && owed.draining, "{owed:?}");
+
+    // A second eviction, with capacity still held: the drain is not stuck
+    // on the first batch, so its callbacks run too.
+    for index in N + 1..N + N / 2 + 2 {
+        digests.push(write(&store, index).await?);
+    }
+    let mut evicted = 0;
+    for digest in &digests {
+        if store.has(*digest).await?.is_none() {
+            evicted += 1;
+        }
+    }
+    assert!(evicted > first, "a second eviction: {evicted} after {first}");
+    eventually("the second eviction's callbacks while capacity is held", || {
+        calls.0.load(Ordering::SeqCst) >= evicted
+    })
+    .await;
+    let still = store.retirement_accounting();
+    assert!(still.queued_bytes > 0 && still.draining, "{still:?}");
+
+    drop(capacity);
+    settle(&store).await;
+    let settled = store.retirement_accounting();
+    assert_eq!(
+        (settled.queued_units, settled.queued_bytes, settled.draining),
+        (0, 0, false),
+        "{settled:?}"
+    );
+    for digest in &digests {
+        if store.has(*digest).await?.is_none() {
+            assert_eq!(
+                content_files_of(&dirs, *digest).await,
+                Vec::<String>::new(),
+                "{digest} kept its content file"
+            );
+        }
+    }
+    Ok(())
+}
