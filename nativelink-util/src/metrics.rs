@@ -607,7 +607,7 @@ pub static CACHE_METRICS: LazyLock<CacheMetrics> = LazyLock::new(|| {
         retiring_files: meter
             .u64_gauge("cache.retiring.files")
             .with_description(
-                "Entries out of a store's map, or refused entry, whose unlink has not been reported: for a filesystem store, files still on disk outside its resident bound",
+                "Files out of a store's map (entries, or refused entry, and companions of keys not resident) whose unlink has not been reported: for a filesystem store, files still on disk outside its resident bound",
             )
             .with_unit("{entry}")
             .build(),

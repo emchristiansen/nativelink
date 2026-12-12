@@ -1262,8 +1262,15 @@ enum RetirementUnit<Fe> {
     Unref { entry: Arc<Fe>, bytes: u64 },
 }
 
+/// Two independent queues: a remove callback and an unref touch different
+/// files (for the CAS, an executable variant and the entry's own file), so
+/// neither waits for the other. Callbacks run one at a time in queue order;
+/// unrefs run in batches.
 struct RetirementState<Fe> {
-    units: VecDeque<RetirementUnit<Fe>>,
+    /// Only [`RetirementUnit::Callback`] units.
+    callbacks: VecDeque<RetirementUnit<Fe>>,
+    /// Only [`RetirementUnit::Unref`] units.
+    unrefs: VecDeque<RetirementUnit<Fe>>,
     /// Whether a [`RetirementDrain`] is running.
     draining: bool,
     /// Bytes (as the map counts them) of the `Unref` units queued or in
@@ -1312,7 +1319,28 @@ impl<Fe> RetirementState<Fe> {
     }
 
     fn settled(&self) -> bool {
-        self.units.is_empty() && !self.draining && self.detached_in_flight == 0
+        self.queued_units() == 0 && !self.draining && self.detached_in_flight == 0
+    }
+
+    fn queued_units(&self) -> usize {
+        self.callbacks.len() + self.unrefs.len()
+    }
+
+    /// The queue `unit` belongs on.
+    fn queue_of(&mut self, unit: &RetirementUnit<Fe>) -> &mut VecDeque<RetirementUnit<Fe>> {
+        match unit {
+            RetirementUnit::Callback(_) => &mut self.callbacks,
+            RetirementUnit::Unref { .. } => &mut self.unrefs,
+        }
+    }
+
+    fn push_back(&mut self, unit: RetirementUnit<Fe>) {
+        self.queue_of(&unit).push_back(unit);
+    }
+
+    /// Puts `unit` back at the head of its queue: it was taken and not run.
+    fn push_front(&mut self, unit: RetirementUnit<Fe>) {
+        self.queue_of(&unit).push_front(unit);
     }
 }
 
@@ -1332,7 +1360,7 @@ impl<Fe> RetirementState<Fe> {
 /// callbacks, then its unrefs, as [`InsertCleanup`] runs them. Consecutive
 /// unrefs run in batches of up to [`RETIREMENT_DRAIN_BATCH`].
 /// Available lanes share up to `READY_RETIREMENT_JOBS` parallel operations per store and busy lanes wait independently.
-/// A batch ends before a remove callback, and the drain waits for each callback. Of a batch, the drain waits only for the jobs that hold their lanes' admissions and a capacity permit; the other jobs run behind it, up to [`RETIREMENT_BACKGROUND_UNITS`] units (see [`RetirementDrain::run`]).
+/// Remove callbacks run one at a time in queue order, beside the unrefs and never in a batch. Of a batch, the drain waits only for the jobs that hold their lanes' admissions and a capacity permit; the other jobs run behind it, up to [`RETIREMENT_BACKGROUND_UNITS`] units (see [`RetirementDrain::run`]).
 /// Units start in queue order and may finish in any order; the jobs of one lane are admitted in the order they ask.
 ///
 /// Contracts:
@@ -1375,7 +1403,7 @@ impl<Fe> Debug for RetirementQueue<Fe> {
     fn fmt(&self, f: &mut Formatter<'_>) -> core::fmt::Result {
         let state = self.state.lock();
         f.debug_struct("RetirementQueue")
-            .field("units", &state.units.len())
+            .field("units", &state.queued_units())
             .field("draining", &state.draining)
             .field("queued_bytes", &state.queued_bytes)
             .field("reserved_bytes", &state.reserved_bytes)
@@ -1428,7 +1456,8 @@ impl<Fe: FileEntry> RetirementQueue<Fe> {
                 u64::try_from(RETIREMENT_REPORT_EVERY.as_millis()).unwrap_or(u64::MAX),
             ),
             state: parking_lot::Mutex::new(RetirementState {
-                units: VecDeque::new(),
+                callbacks: VecDeque::new(),
+                unrefs: VecDeque::new(),
                 draining: false,
                 queued_bytes: 0,
                 reserved_bytes: 0,
@@ -1447,21 +1476,21 @@ impl<Fe: FileEntry> RetirementQueue<Fe> {
         }
     }
 
-    /// Queues `callbacks`, then the unrefs of `entries`, and starts a drain if
+    /// Queues `callbacks` and the unrefs of `entries`, each on its own queue, and starts a drain if
     /// none is running and anything is queued, including units an earlier
     /// drain left when it was dropped.
     fn enqueue(self: &Arc<Self>, callbacks: Vec<RemoveFuture>, entries: Vec<Arc<Fe>>) {
         let mut state = self.state.lock();
         state
-            .units
+            .callbacks
             .extend(callbacks.into_iter().map(RetirementUnit::Callback));
         for entry in entries {
             let bytes = entry.residence().stored_size();
             state.queued_bytes = state.queued_bytes.saturating_add(bytes);
-            state.units.push_back(RetirementUnit::Unref { entry, bytes });
+            state.unrefs.push_back(RetirementUnit::Unref { entry, bytes });
         }
         state.note_peak();
-        if state.draining || state.units.is_empty() {
+        if state.draining || state.queued_units() == 0 {
             // The running drain takes these units before it can find the
             // queue empty: both happen under this lock. It may be waiting
             // on its pieces meanwhile: wake it to start them.
@@ -1525,7 +1554,7 @@ impl<Fe: FileEntry> RetirementQueue<Fe> {
                 // The queued bytes this write waits for may belong to units
                 // an earlier drain left when it was dropped. No write that
                 // waits here can enqueue and restart one, so start it here.
-                let restart = !state.draining && !state.units.is_empty();
+                let restart = !state.draining && state.queued_units() != 0;
                 if restart {
                     state.draining = true;
                 }
@@ -1590,7 +1619,7 @@ impl<Fe: FileEntry> RetirementQueue<Fe> {
     fn accounting(&self) -> RetirementAccounting {
         let state = self.state.lock();
         RetirementAccounting {
-            queued_units: state.units.len(),
+            queued_units: state.queued_units(),
             queued_bytes: state.queued_bytes,
             reserved_bytes: state.reserved_bytes,
             peak_bytes: state.peak_bytes,
@@ -1670,7 +1699,7 @@ impl<Fe> Drop for DetachedUnref<Fe> {
             // again: it either renamed and recorded the new path, or did
             // neither (see `unref_locked`).
             state.queued_bytes = state.queued_bytes.saturating_add(self.bytes);
-            state.units.push_back(RetirementUnit::Unref {
+            state.unrefs.push_back(RetirementUnit::Unref {
                 entry,
                 bytes: self.bytes,
             });
@@ -1751,9 +1780,10 @@ impl PieceKind {
 struct PieceDone<Fe> {
     /// The drain's number for the piece.
     id: u64,
-    /// Whether the drain waited for it before starting its next unit (a
-    /// callback, or an admitted [`UnrefJob`]), rather than running it behind
-    /// (a job waiting for a busy lane).
+    /// Whether the drain waited for it before starting its next batch (an
+    /// admitted [`UnrefJob`]), rather than running it behind (a job waiting
+    /// for a busy lane, or a callback, which only the next callback waits
+    /// for).
     foreground: bool,
     units: Vec<RetirementUnit<Fe>>,
     /// `Ok(None)`: the callback finished. `Ok(Some(outcomes))`: the job
@@ -1787,7 +1817,7 @@ impl<Fe> Drop for OwedUnits<Fe> {
         }
         let mut state = self.queue.state.lock();
         for unit in self.units.drain(..).rev() {
-            state.units.push_front(unit);
+            state.push_front(unit);
         }
         drop(state);
         self.queue.units_added.notify_waiters();
@@ -1825,7 +1855,7 @@ fn callback_piece<Fe: FileEntry>(
         };
         PieceDone {
             id,
-            foreground: true,
+            foreground: false,
             units: owed.settle(),
             outcome,
         }
@@ -1869,8 +1899,14 @@ impl<Fe: FileEntry> RetirementDrain<Fe> {
     /// Runs queued units until the queue is empty and every piece it started
     /// has finished.
     ///
-    /// The drain waits for each remove callback before its next unit, so
-    /// callbacks run one at a time in queue order, as before.
+    /// Callbacks and unrefs are two streams that never wait for each other
+    /// (see [`RetirementState`]). Callbacks run one at a time, in queue order:
+    /// the next starts when the one before it has finished. A callback runs
+    /// behind the unrefs, so a callback waiting seconds for a lane (for the
+    /// CAS, every executable variant is in the one `content.exec` lane) holds
+    /// back only the callbacks after it, not the unrefs, and consecutive
+    /// unrefs form full batches however the two kinds were interleaved when
+    /// they were queued.
     /// A batch of unrefs is split into [`UnrefJob`]s. The drain waits for the
     /// jobs that already hold their lanes' admissions and a capacity permit,
     /// which wait only for a blocking thread, and runs the other jobs (of a
@@ -1904,9 +1940,11 @@ impl<Fe: FileEntry> RetirementDrain<Fe> {
         // The pieces in flight, by id (so in the order they started), with
         // their kind and start, for the backlog report's pending piece.
         let mut in_flight: BTreeMap<u64, (PieceKind, Instant)> = BTreeMap::new();
-        // The callback or admitted jobs of the current unit, which the
-        // drain waits for.
+        // The admitted jobs of the current batch, which the drain waits for
+        // before its next batch.
         let mut foreground: usize = 0;
+        // Whether a callback is running: the next waits for it.
+        let mut callback_running = false;
         // Units of the pieces running behind the drain.
         let mut background_units: usize = 0;
         loop {
@@ -1915,32 +1953,31 @@ impl<Fe: FileEntry> RetirementDrain<Fe> {
             let units_added = self.queue.units_added.notified();
             tokio::pin!(units_added);
             units_added.as_mut().enable();
-            let may_start = foreground == 0 && background_units < RETIREMENT_BACKGROUND_UNITS;
+            let may_start_unrefs =
+                foreground == 0 && background_units < RETIREMENT_BACKGROUND_UNITS;
+            let may_start = may_start_unrefs || !callback_running;
             if may_start {
                 let mut state = self.queue.state.lock();
-                if let Some(unit) = state.units.pop_front() {
-                    let batch = Fe::BATCHES_UNREFS && matches!(unit, RetirementUnit::Unref { .. });
+                if !callback_running && let Some(unit) = state.callbacks.pop_front() {
+                    drop(state);
+                    let id = next_id;
+                    next_id += 1;
+                    in_flight.insert(id, (PieceKind::Callback, Instant::now()));
+                    callback_running = true;
+                    self.pieces
+                        .push(callback_piece(self.queue.clone(), id, unit));
+                    continue;
+                }
+                if may_start_unrefs && let Some(unit) = state.unrefs.pop_front() {
                     let mut units = vec![unit];
-                    // Consecutive unrefs run as one batch; a callback runs
-                    // alone, so a batch never reaches past one.
-                    while batch
-                        && units.len() < RETIREMENT_DRAIN_BATCH
-                        && matches!(state.units.front(), Some(RetirementUnit::Unref { .. }))
-                    {
-                        units.extend(state.units.pop_front());
+                    while Fe::BATCHES_UNREFS && units.len() < RETIREMENT_DRAIN_BATCH {
+                        let Some(unit) = state.unrefs.pop_front() else {
+                            break;
+                        };
+                        units.push(unit);
                     }
                     drop(state);
                     let unit_started = Instant::now();
-                    if matches!(units.as_slice(), [RetirementUnit::Callback(_)]) {
-                        let id = next_id;
-                        next_id += 1;
-                        in_flight.insert(id, (PieceKind::Callback, unit_started));
-                        foreground += 1;
-                        let unit = units.pop().expect("one callback");
-                        self.pieces
-                            .push(callback_piece(self.queue.clone(), id, unit));
-                        continue;
-                    }
                     let entries: Vec<Arc<Fe>> = units
                         .iter()
                         .map(|unit| match unit {
@@ -2007,10 +2044,12 @@ impl<Fe: FileEntry> RetirementDrain<Fe> {
             };
             match wake {
                 DrainWake::Finished(done) => {
-                    let Some((_, piece_started)) = in_flight.remove(&done.id) else {
+                    let Some((kind, piece_started)) = in_flight.remove(&done.id) else {
                         unreachable!("every piece is recorded when it starts");
                     };
-                    if done.foreground {
+                    if kind == PieceKind::Callback {
+                        callback_running = false;
+                    } else if done.foreground {
                         foreground -= 1;
                     } else {
                         background_units -= done.units.len();
@@ -2109,7 +2148,7 @@ impl<Fe: FileEntry> RetirementDrain<Fe> {
                     {
                         let mut state = self.queue.state.lock();
                         for unit in not_run.into_iter().rev() {
-                            state.units.push_front(unit);
+                            state.unrefs.push_front(unit);
                         }
                     }
                     if count == 0 {
@@ -5636,8 +5675,9 @@ async fn publish_file<Fe: FileEntry>(
 /// evicted or replaced in the primary CAS `evicting_map`. Without this, the
 /// `.exec` directory is invisible to the bound and is only ever cleared by
 /// the startup `remove_dir_all`, so it grows without bound at runtime (#2474).
-/// Tying its lifetime to the primary entry instead bounds total disk use to
-/// the bound, since each variant is charged as its digest's companion.
+/// Tying its lifetime to the primary entry instead counts every variant on
+/// disk as its digest's companion: in the resident sum (against the bound)
+/// while the digest is resident, in the retiring sums until this unlink after.
 ///
 /// A variant is named by its digest alone and serves whichever generation of
 /// the digest is resident, while a callback names only the key it was

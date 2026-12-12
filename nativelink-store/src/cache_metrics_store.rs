@@ -299,6 +299,10 @@ impl StoreDriver for CacheMetricsStore {
         self
     }
 
+    fn observed_store(&self, key: Option<StoreKey<'_>>) -> Option<&dyn StoreDriver> {
+        Some(self.backend.inner_store(key))
+    }
+
     fn as_any(&self) -> &(dyn core::any::Any + Sync + Send + 'static) {
         self
     }
