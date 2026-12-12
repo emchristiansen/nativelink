@@ -315,8 +315,8 @@ impl Drop for Residence {
     }
 }
 
-/// A map's retiring sums: the entries out of the map, or refused entry, whose
-/// unlink has not been reported, and their stored sizes.
+/// A map's retiring sums: the files out of the map whose unlink has not been
+/// reported (entries, or refused entry, and companions of keys not resident), and their sizes.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct RetiringCount {
     pub files: u64,
@@ -416,6 +416,10 @@ struct State<
     /// which closes the admission-to-insert race for cache populations.
     leases: HashMap<K, u32>,
     /// On-disk companions can outlive a resident generation until its deferred removal runs.
+    /// Every recorded companion is counted in exactly one sum: the resident
+    /// sum while its key is resident, the retiring sums (as one file) while
+    /// it is not, until its unlink is recorded. So the two sums together
+    /// cover every byte the store holds on disk, companions included.
     companion_sizes: HashMap<K, u64>,
     #[metric(help = "Total size of all items in the store")]
     sum_store_size: u64,
@@ -435,11 +439,11 @@ struct State<
     #[metric(help = "Number of bytes inserted into the store since it was created")]
     lifetime_inserted_bytes: Counter,
     #[metric(
-        help = "Number of entries out of the store, or refused entry, whose unlink has not been reported"
+        help = "Number of files out of the store (entries, or refused entry, and the companions of keys not resident) whose unlink has not been reported"
     )]
     retiring_files: u64,
     #[metric(
-        help = "Bytes of the entries out of the store, or refused entry, whose unlink has not been reported, as the store counted them"
+        help = "Bytes of the files out of the store (entries, or refused entry, and the companions of keys not resident) whose unlink has not been reported, as the store counted them"
     )]
     retiring_bytes: u64,
     /// This state's own lock, handed to the cells of the entries it counts so
@@ -687,6 +691,12 @@ impl<
         if let Some(stored) = eviction_item.data.residence().leave() {
             self.add_retiring(stored);
         }
+        // The key's companion leaves the resident sum with it and is retiring
+        // until its unlink is recorded (`change_companion_size`), or until the
+        // key is resident again (`enter`).
+        if let Some(companion) = self.companion_sizes.get(key).copied() {
+            self.add_retiring(companion);
+        }
         self.pending_size_delta -= saturating_i64(bytes);
         self.pending_entries_delta -= 1;
         match removal {
@@ -787,7 +797,8 @@ impl<
 
     /// Marks the entry just inserted for `key` resident, counted at its
     /// stored size. An entry inserted again while retiring (the same value
-    /// put back) leaves the retiring sums.
+    /// put back) leaves the retiring sums, and so does the key's companion,
+    /// which the resident sum counts again from here on.
     fn enter(&mut self, key: &Q) {
         let retiring = self
             .lru
@@ -795,6 +806,9 @@ impl<
             .and_then(|item| item.data.residence().enter(&self.ledger));
         if let Some(retiring) = retiring {
             self.remove_retiring(retiring);
+        }
+        if let Some(companion) = self.companion_sizes.get(key).copied() {
+            self.remove_retiring(companion);
         }
     }
 
@@ -844,13 +858,23 @@ impl<
 
     /// Under this lock: records `key`'s companion size (`None`: its companion
     /// is unlinked), moving the resident sum by the difference if the key is
-    /// resident. Returns whether the resident sum grew.
+    /// resident, and the retiring sums if it is not. Returns whether the
+    /// resident sum grew.
     fn change_companion_size(&mut self, key: K, size: Option<u64>) -> bool {
         let old = match size {
             Some(bytes) => self.companion_sizes.insert(key.clone(), bytes),
             None => self.companion_sizes.remove(key.borrow()),
         };
-        if old == size || !self.lru.contains(key.borrow()) {
+        if old == size {
+            return false;
+        }
+        if !self.lru.contains(key.borrow()) {
+            if let Some(old) = old {
+                self.remove_retiring(old);
+            }
+            if let Some(new) = size {
+                self.add_retiring(new);
+            }
             return false;
         }
         let old = old.unwrap_or_default();

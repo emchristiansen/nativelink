@@ -2011,9 +2011,12 @@ async fn corrections_move_the_stored_size_and_its_state_sum_together() -> Result
 }
 
 /// The companion term (design R1, point 3): an entry with a companion counts
-/// both, its removal leaves the resident sum at zero and puts only its own
-/// stored size in the retiring sums, and a companion correction that arrives
-/// after the companion's unlink was recorded counts nothing.
+/// both, and every companion is counted in exactly one sum until its unlink
+/// is recorded: the resident sum while its key is resident, the retiring sums
+/// while it is not. So the removal leaves the resident sum at zero and puts
+/// the entry and its companion in the retiring sums, the key's return takes
+/// the companion back into the resident sum, and a companion correction that
+/// arrives after the companion's unlink was recorded counts nothing.
 #[nativelink_test]
 async fn an_entry_with_a_companion_leaves_the_resident_sum_at_zero() -> Result<(), Error> {
     let map = EvictingMap::<DigestInfo, DigestInfo, FileLike, MockInstantWrapped>::new(
@@ -2030,12 +2033,53 @@ async fn an_entry_with_a_companion_leaves_the_resident_sum_at_zero() -> Result<(
 
     assert!(map.remove(&key).await);
     assert_eq!(map.resident_bytes(), 0);
+    assert_eq!(map.retiring(), retiring(2, 52));
+    // A correction while the key is not resident moves the retiring sums.
+    drop(map.correct_companion_size(key, 14));
+    assert_eq!(map.retiring(), retiring(2, 54));
+
+    // The key returns: its companion is resident again, the old entry still
+    // retiring.
+    let second = FileLike::new(20);
+    map.insert(key, second.clone()).await;
+    assert_eq!(map.resident_bytes(), 34);
     assert_eq!(map.retiring(), retiring(1, 40));
+
+    // Replaced: the companion stays resident with the new value.
+    let third = FileLike::new(30);
+    map.insert(key, third.clone()).await;
+    assert_eq!(map.resident_bytes(), 44);
+    assert_eq!(map.retiring(), retiring(2, 60));
+    second.residence.report_unlinked();
+
+    assert!(map.remove(&key).await);
+    assert_eq!(map.retiring(), retiring(3, 84));
     drop(map.set_companion_size(key, None));
+    assert_eq!(map.retiring(), retiring(2, 70));
     drop(map.correct_companion_size(key, 30));
     assert!(!map.has_companion(&key));
+    assert_eq!(map.retiring(), retiring(2, 70));
     entry.residence.report_unlinked();
+    third.residence.report_unlinked();
     assert_eq!(map.resident_bytes(), 0);
+    assert_eq!(map.retiring(), retiring(0, 0));
+    Ok(())
+}
+
+/// A companion recorded while its key is not resident (a variant published
+/// for a digest that has just been evicted) is on disk outside the resident
+/// bound: it is counted in the retiring sums until its unlink is recorded.
+#[nativelink_test]
+async fn a_companion_of_a_key_not_resident_is_retiring() -> Result<(), Error> {
+    let map = EvictingMap::<DigestInfo, DigestInfo, FileLike, MockInstantWrapped>::new(
+        &EvictionPolicy::default(),
+        MockInstantWrapped::default(),
+    );
+    let key = DigestInfo::try_new(HASH1, 0)?;
+    drop(map.set_companion_size(key, Some(10)));
+    assert_eq!(map.resident_bytes(), 0);
+    assert_eq!(map.retiring(), retiring(1, 10));
+    drop(map.set_companion_size(key, None));
     assert_eq!(map.retiring(), retiring(0, 0));
     Ok(())
 }
