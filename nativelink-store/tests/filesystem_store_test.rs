@@ -5713,6 +5713,61 @@ async fn eviction_unrefs_entries_one_at_a_time() -> Result<(), Error> {
     check_temp_files_gone(&temp_path, &content_path).await
 }
 
+/// Remove callbacks and unrefs are two streams of a store's retirement: a
+/// callback that does not finish (for the CAS, an executable variant's
+/// unlink waiting for the one `content.exec` lane) holds back only the
+/// callbacks after it, never the unrefs, so the evicted entries' own files
+/// leave the content directory while it waits.
+#[nativelink_test]
+async fn a_held_remove_callback_does_not_hold_the_unrefs() -> Result<(), Error> {
+    const ENTRIES: u64 = 4;
+    let content_path = make_temp_path("content_path");
+    let temp_path = make_temp_path("temp_path");
+    // Each one-byte entry counts the floor; the last one written reaches the
+    // bound and evicts the first.
+    let probe = ScriptedProbe::lengths();
+    let store = FilesystemStore::<FileEntryImpl>::new_with_disk_probe_for_test(
+        &FilesystemSpec {
+            content_path: content_path.clone(),
+            temp_path: temp_path.clone(),
+            eviction_policy: disk_bound(ENTRIES * MIN_FILE_DISK_BYTES),
+            ..Default::default()
+        },
+        probe,
+    )
+    .await?;
+    let callback = Arc::new(HeldRemoveCallback::default());
+    store.clone().register_remove_callback(callback.clone())?;
+    let digests: Vec<DigestInfo> = (0..ENTRIES)
+        .map(|i| DigestInfo::try_new(&format!("{i:064x}"), 1))
+        .collect::<Result<_, _>>()?;
+    for digest in &digests {
+        store
+            .update_oneshot(*digest, Bytes::from_static(b"x"))
+            .await?;
+    }
+    let evicted = StoreKey::Digest(digests[0]);
+    callback.wait_entered().await;
+    assert!(!store.get_evicting_map().is_resident(&evicted));
+
+    // The callback is held; the evicted entry's unref still runs.
+    tokio::time::timeout(TASK_JOIN_LIMIT, async {
+        while content_file_exists(&content_path, &evicted).await? {
+            sleep(Duration::from_millis(1)).await;
+        }
+        Ok::<(), Error>(())
+    })
+    .await
+    .expect("the evicted entry's unref waited for a held remove callback")?;
+    assert!(!callback.finished.load(Ordering::Acquire));
+
+    callback.release.notify_one();
+    callback.wait_finished().await;
+    store.retirement_settled_for_test().await;
+    assert!(!callback.abandoned.load(Ordering::Acquire));
+    check_temp_files_gone(&temp_path, &content_path).await
+}
+
 /// Builds a current-thread runtime that counts the blocking-pool threads it
 /// starts (its only threads besides the caller's).
 fn runtime_counting_blocking_threads(

@@ -427,10 +427,20 @@ impl Store {
         self.inner.inner_store(digest.map(Into::into))
     }
 
-    /// Tries to cast the underlying store to the given type.
+    /// Tries to cast the underlying store to the given type. A store that
+    /// only observes another ([`StoreDriver::observed_store`], a
+    /// `cache_metrics` wrapper) is seen through, so wrapping a store to
+    /// export its metrics never hides it from code that needs its type.
     #[inline]
     pub fn downcast_ref<U: StoreDriver>(&self, maybe_digest: Option<StoreKey<'_>>) -> Option<&U> {
-        self.inner.inner_store(maybe_digest).as_any().downcast_ref()
+        let key = || maybe_digest.as_ref().map(StoreKey::borrow);
+        let mut store = self.inner.inner_store(key());
+        loop {
+            if let Some(found) = store.as_any().downcast_ref() {
+                return Some(found);
+            }
+            store = store.observed_store(key())?;
+        }
     }
 
     /// Register health checks used to monitor the store.
@@ -923,6 +933,15 @@ pub trait StoreDriver:
 
     /// See: [`Store::inner_store`] for details.
     fn inner_store(&self, _digest: Option<StoreKey<'_>>) -> &dyn StoreDriver;
+
+    /// The store this one only observes, resolved like [`Store::inner_store`]:
+    /// a store that passes every operation through unchanged and adds only
+    /// observation (metrics) returns its backend here, and
+    /// [`Store::downcast_ref`] looks through it. Every other store returns
+    /// `None`.
+    fn observed_store(&self, _digest: Option<StoreKey<'_>>) -> Option<&dyn StoreDriver> {
+        None
+    }
 
     /// Returns an Any variation of whatever Self is.
     fn as_any(&self) -> &(dyn core::any::Any + Sync + Send + 'static);
