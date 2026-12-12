@@ -105,8 +105,8 @@ pub const RETIREMENT_DRAIN_BATCH: usize = 4096;
 /// behind the unit it is running: the jobs of earlier batches whose
 /// retirement lanes were busy when their batch was formed. While
 /// fewer are in flight, the drain starts its next unit as soon as the jobs
-/// of its current batch that hold their lanes have finished, without waiting
-/// for a busy lane; at this many it waits for one of them to finish.
+/// of its current batch that hold their lanes and a capacity permit have
+/// finished, without waiting for a busy lane or for capacity; at this many it waits for one of them to finish.
 ///
 /// Provenance: chosen by the build master on 2026-12-11 from the same journal
 /// as [`RETIREMENT_DRAIN_BATCH`]. One lane's admission was held for up to

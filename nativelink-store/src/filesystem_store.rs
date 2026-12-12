@@ -894,20 +894,22 @@ impl SharedContext {
     /// The wake-up is registered before the check, so an end between the two
     /// is not missed. The same acquire future is kept throughout, so the
     /// waiter keeps its place in the lane's queue; dropping this future drops
-    /// it, as before.
+    /// it, as before. `admitted`, permits the caller already holds (the
+    /// lane's admission and a capacity permit, taken without waiting), is
+    /// returned as it is.
     async fn acquire_retirement_admission(
         self: &Arc<Self>,
         lane: usize,
-        directory: Option<tokio::sync::OwnedSemaphorePermit>,
+        admitted: Option<RetirementPermits>,
     ) -> Result<RetirementPermits, Error> {
+        if let Some(admitted) = admitted {
+            return Ok(admitted);
+        }
         let acquire = async {
             // Join the directory queue first so a busy shard cannot reserve capacity needed by unrelated shards.
-            let directory = match directory {
-                Some(permit) => permit,
-                None => {
-                    let _waiting = WaitingForPermit::enter(&self.lanes[lane].waiting);
-                    self.lanes[lane].admission.clone().acquire_owned().await?
-                }
+            let directory = {
+                let _waiting = WaitingForPermit::enter(&self.lanes[lane].waiting);
+                self.lanes[lane].admission.clone().acquire_owned().await?
             };
             let capacity = {
                 let _waiting = WaitingForPermit::enter(&self.capacity_waiting);
@@ -981,7 +983,7 @@ impl SharedContext {
         self: &Arc<Self>,
         kind: RetirementKind,
         lane: usize,
-        directory: Option<tokio::sync::OwnedSemaphorePermit>,
+        admitted: Option<RetirementPermits>,
         operation: impl FnOnce() -> T + Send + 'static,
     ) -> Result<T, Error> {
         let trace = RETIRE_TRACE.try_with(Arc::clone).ok();
@@ -1002,7 +1004,7 @@ impl SharedContext {
                 since: Instant::now(),
             },
         );
-        let permit = self.acquire_retirement_admission(lane, directory).await?;
+        let permit = self.acquire_retirement_admission(lane, admitted).await?;
         drop(waiting);
         let holder = &self.lanes[lane].holder;
         *holder.lock() = Some(RetirementHolder {
@@ -1330,7 +1332,7 @@ impl<Fe> RetirementState<Fe> {
 /// callbacks, then its unrefs, as [`InsertCleanup`] runs them. Consecutive
 /// unrefs run in batches of up to [`RETIREMENT_DRAIN_BATCH`].
 /// Available lanes share up to `READY_RETIREMENT_JOBS` parallel operations per store and busy lanes wait independently.
-/// A batch ends before a remove callback, and the drain waits for each callback. Of a batch, the drain waits only for the jobs that hold their lanes; the jobs of busy lanes run behind it, up to [`RETIREMENT_BACKGROUND_UNITS`] units (see [`RetirementDrain::run`]).
+/// A batch ends before a remove callback, and the drain waits for each callback. Of a batch, the drain waits only for the jobs that hold their lanes' admissions and a capacity permit; the other jobs run behind it, up to [`RETIREMENT_BACKGROUND_UNITS`] units (see [`RetirementDrain::run`]).
 /// Units start in queue order and may finish in any order; the jobs of one lane are admitted in the order they ask.
 ///
 /// Contracts:
@@ -1870,10 +1872,12 @@ impl<Fe: FileEntry> RetirementDrain<Fe> {
     /// The drain waits for each remove callback before its next unit, so
     /// callbacks run one at a time in queue order, as before.
     /// A batch of unrefs is split into [`UnrefJob`]s. The drain waits for the
-    /// jobs that already hold their lanes' admissions, which wait for nothing
-    /// another retirement holds, and runs the jobs of busy lanes behind it,
-    /// so a lane held for seconds delays only its own units, not the batch
-    /// and every batch after it. At most [`RETIREMENT_BACKGROUND_UNITS`]
+    /// jobs that already hold their lanes' admissions and a capacity permit,
+    /// which wait only for a blocking thread, and runs the other jobs (of a
+    /// busy lane, or of a free lane when no capacity permit was free) behind
+    /// it, so a lane held for seconds, or capacity taken by other
+    /// retirements, delays only those units, not the batch and every batch
+    /// after it. At most [`RETIREMENT_BACKGROUND_UNITS`]
     /// units run behind; at that many it waits for one of them first.
     ///
     /// A run that lasts longer than the queue's report interval
@@ -3325,10 +3329,12 @@ pub enum UnrefOutcome {
 pub struct UnrefJob {
     /// Positions in the batch of the entries this job retires, in order.
     pub indices: Vec<usize>,
-    /// Whether the job already holds every retirement admission it needs, so
-    /// that it waits for nothing another retirement holds. A job that is not
-    /// admitted waits for a busy lane; the drain runs it behind its batch
-    /// instead of waiting for it.
+    /// Whether the job already holds every permit it needs (its lanes'
+    /// admissions and a capacity permit), so that it waits only for a
+    /// blocking thread, never for a permit another retirement holds. A job
+    /// that is not admitted holds no permit and waits for its lane and then
+    /// for capacity; the drain runs it behind its batch instead of waiting
+    /// for it.
     pub admitted: bool,
     /// Retires the entries and returns their outcomes, in `indices` order.
     pub run: Pin<Box<dyn Future<Output = Vec<UnrefOutcome>> + Send>>,
@@ -3580,10 +3586,12 @@ impl FileEntry for FileEntryImpl {
     /// (each of its entries is `NotRun`). An entry whose path lock is held for
     /// writing when its lane is chosen (by a retirement of its own) is `Busy`
     /// too, and goes to no lane (its job returns at once).
-    /// Each job is independent: a job whose lanes were free when the batch
-    /// was split already holds their admissions and is `admitted`; a job of
-    /// a busy lane waits for that lane alone, and its batch's other jobs do
-    /// not wait for it.
+    /// Each job is independent: a job whose lanes and a capacity permit were
+    /// free when the batch was split already holds them and is `admitted`; a
+    /// job of a busy lane, or of a free lane when no capacity permit was free
+    /// and no admitted job could take the lane in, holds nothing and waits
+    /// for its lane and then for capacity, and its batch's other jobs do not
+    /// wait for it.
     fn try_unref_batch(entries: &[Arc<Self>]) -> Vec<UnrefJob> {
         let mut unplaced = Vec::new();
         // The entries of each lane, by their index in `entries`, in order.
@@ -3610,32 +3618,56 @@ impl FileEntry for FileEntryImpl {
         // Place the largest directories first so the smallest job can absorb each remaining directory.
         lanes.sort_unstable_by_key(|(_, _, indices)| cmp::Reverse(indices.len()));
         // Contended directories still wait independently, without holding any other permit.
+        // An admitted job holds its lanes' admissions and a capacity permit,
+        // all taken here without waiting, so it waits only for a blocking
+        // thread: it never holds a lane while it waits for capacity.
         let mut jobs: Vec<RenameJob> = Vec::new();
         for (lane, context, indices) in lanes {
-            let directory = context.lanes[lane]
-                .admission
-                .clone()
-                .try_acquire_owned()
-                .ok();
-            if directory.is_some() {
-                let ready = jobs.iter().enumerate().filter(|(_, job)| {
-                    job.directory.is_some() && Arc::ptr_eq(&job.context, &context)
-                });
-                if ready.clone().count() == READY_RETIREMENT_JOBS {
-                    let (index, _) = ready.min_by_key(|(_, job)| job.indices.len()).unwrap();
-                    let job = &mut jobs[index];
-                    job.extra_directories.extend(directory);
-                    job.indices.extend(indices);
-                    continue;
-                }
-            }
-            jobs.push(RenameJob {
+            let busy = |lane, context, indices| RenameJob {
                 lane,
                 context,
                 indices,
-                directory,
+                admission: None,
                 extra_directories: Vec::new(),
+            };
+            let Ok(directory) = context.lanes[lane].admission.clone().try_acquire_owned() else {
+                jobs.push(busy(lane, context, indices));
+                continue;
+            };
+            let ready = jobs.iter().enumerate().filter(|(_, job)| {
+                job.admission.is_some() && Arc::ptr_eq(&job.context, &context)
             });
+            let smallest = ready.clone().min_by_key(|(_, job)| job.indices.len()).map(|(index, _)| index);
+            // A new admitted job needs a capacity permit now. Without one,
+            // the lane joins the smallest admitted job, whose permit covers
+            // it; with no admitted job, the lane's admission is released and
+            // its entries wait like a busy lane's, holding nothing.
+            let capacity = if ready.count() == READY_RETIREMENT_JOBS {
+                None
+            } else {
+                context.retirement_capacity.clone().try_acquire_owned().ok()
+            };
+            match (capacity, smallest) {
+                (Some(capacity), _) => jobs.push(RenameJob {
+                    lane,
+                    context,
+                    indices,
+                    admission: Some(RetirementPermits {
+                        _directory: directory,
+                        _capacity: capacity,
+                    }),
+                    extra_directories: Vec::new(),
+                }),
+                (None, Some(index)) => {
+                    let job = &mut jobs[index];
+                    job.extra_directories.push(directory);
+                    job.indices.extend(indices);
+                }
+                (None, None) => {
+                    drop(directory);
+                    jobs.push(busy(lane, context, indices));
+                }
+            }
         }
         let mut unref_jobs: Vec<UnrefJob> = Vec::with_capacity(jobs.len() + 1);
         if !unplaced.is_empty() {
@@ -3651,7 +3683,7 @@ impl FileEntry for FileEntryImpl {
                  lane,
                  context,
                  indices,
-                 directory,
+                 admission,
                  extra_directories,
              }| {
                 // Once the entry leaves the map, new readers cannot acquire it.
@@ -3670,7 +3702,7 @@ impl FileEntry for FileEntryImpl {
                         (entry.encoded_file_path.clone(), method)
                     })
                     .collect();
-                let admitted = directory.is_some();
+                let admitted = admission.is_some();
                 let count = indices.len();
                 UnrefJob {
                     indices,
@@ -3678,7 +3710,7 @@ impl FileEntry for FileEntryImpl {
                     run: Box::pin(async move {
                         let progress = Arc::new(BatchProgress::default());
                         let renamed = context
-                            .retire_with_directory(RetirementKind::Rename, lane, directory, {
+                            .retire_with_directory(RetirementKind::Rename, lane, admission, {
                                 let progress = progress.clone();
                                 move || {
                                     let _directories = extra_directories;
@@ -4115,12 +4147,14 @@ async fn unref_locked(encoded_file_path: async_lock::RwLockWriteGuardArc<Encoded
     }
 }
 
-/// All directories in a job are already admitted, or it waits for its single directory.
+/// A job either already holds the admissions of all its directories and a
+/// capacity permit (`admission` and `extra_directories`), or holds nothing
+/// and waits for its single directory and then for capacity.
 struct RenameJob {
     lane: usize,
     context: Arc<SharedContext>,
     indices: Vec<usize>,
-    directory: Option<tokio::sync::OwnedSemaphorePermit>,
+    admission: Option<RetirementPermits>,
     extra_directories: Vec<tokio::sync::OwnedSemaphorePermit>,
 }
 
@@ -7729,6 +7763,20 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
             );
         }
         permits
+    }
+
+    /// Takes every free retirement capacity permit of the store, without
+    /// waiting, and holds them until the returned permits are dropped, as
+    /// retirements waiting for blocking threads do.
+    pub fn hold_retirement_capacity_for_test(&self) -> Vec<tokio::sync::OwnedSemaphorePermit> {
+        core::iter::from_fn(|| {
+            self.shared_context
+                .retirement_capacity
+                .clone()
+                .try_acquire_owned()
+                .ok()
+        })
+        .collect()
     }
 
     /// Holds the admission of retirement lane `lane` alone until the returned
