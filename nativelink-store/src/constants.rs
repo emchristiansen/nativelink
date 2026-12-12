@@ -102,8 +102,8 @@ pub const READY_RETIREMENT_JOBS: usize = 16;
 pub const RETIREMENT_DRAIN_BATCH: usize = 4096;
 
 /// The most units a filesystem store's retirement drain keeps in flight
-/// behind the batch it is running: remove callbacks, and the jobs of earlier
-/// batches whose retirement lanes were busy when the batch was formed. While
+/// behind the unit it is running: the jobs of earlier batches whose
+/// retirement lanes were busy when their batch was formed. While
 /// fewer are in flight, the drain starts its next unit as soon as the jobs
 /// of its current batch that hold their lanes have finished, without waiting
 /// for a busy lane; at this many it waits for one of them to finish.
@@ -114,9 +114,8 @@ pub const RETIREMENT_DRAIN_BATCH: usize = 4096;
 /// whole drain waited for it. A batch of [`RETIREMENT_DRAIN_BATCH`] units puts
 /// about 16 in each of the 257 lanes, so a lane held for 10 s while the drain
 /// runs at its quick rate of about 20,000 units a second gathers about 800
-/// units; this bound lets about 80 lane-stalls of that size, or a few
-/// callbacks waiting on the executable-variant lane, overlap before the
-/// drain waits. Each unit in flight holds one entry and a small future, a few
+/// units; this bound lets about 80 lane-stalls of that size overlap before
+/// the drain waits. Each unit in flight holds one entry and a small future, a few
 /// hundred bytes. Recheck against the backlog reports' `background_units` if
 /// the drain is often at this bound.
 pub const RETIREMENT_BACKGROUND_UNITS: usize = 65_536;

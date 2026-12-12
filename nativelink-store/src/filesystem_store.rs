@@ -1330,7 +1330,7 @@ impl<Fe> RetirementState<Fe> {
 /// callbacks, then its unrefs, as [`InsertCleanup`] runs them. Consecutive
 /// unrefs run in batches of up to [`RETIREMENT_DRAIN_BATCH`].
 /// Available lanes share up to `READY_RETIREMENT_JOBS` parallel operations per store and busy lanes wait independently.
-/// A batch ends before a remove callback. The drain waits only for the jobs of its batch that hold their lanes; callbacks and the jobs of busy lanes run behind it, up to [`RETIREMENT_BACKGROUND_UNITS`] units (see [`RetirementDrain::run`]).
+/// A batch ends before a remove callback, and the drain waits for each callback. Of a batch, the drain waits only for the jobs that hold their lanes; the jobs of busy lanes run behind it, up to [`RETIREMENT_BACKGROUND_UNITS`] units (see [`RetirementDrain::run`]).
 /// Units start in queue order and may finish in any order; the jobs of one lane are admitted in the order they ask.
 ///
 /// Contracts:
@@ -1749,9 +1749,9 @@ impl PieceKind {
 struct PieceDone<Fe> {
     /// The drain's number for the piece.
     id: u64,
-    /// Whether the drain waited for it before starting its next unit (an
-    /// admitted [`UnrefJob`]), rather than running it behind (a callback, or
-    /// a job waiting for a busy lane).
+    /// Whether the drain waited for it before starting its next unit (a
+    /// callback, or an admitted [`UnrefJob`]), rather than running it behind
+    /// (a job waiting for a busy lane).
     foreground: bool,
     units: Vec<RetirementUnit<Fe>>,
     /// `Ok(None)`: the callback finished. `Ok(Some(outcomes))`: the job
@@ -1823,7 +1823,7 @@ fn callback_piece<Fe: FileEntry>(
         };
         PieceDone {
             id,
-            foreground: false,
+            foreground: true,
             units: owed.settle(),
             outcome,
         }
@@ -1867,7 +1867,8 @@ impl<Fe: FileEntry> RetirementDrain<Fe> {
     /// Runs queued units until the queue is empty and every piece it started
     /// has finished.
     ///
-    /// A callback runs behind the drain: the drain starts it and goes on.
+    /// The drain waits for each remove callback before its next unit, so
+    /// callbacks run one at a time in queue order, as before.
     /// A batch of unrefs is split into [`UnrefJob`]s. The drain waits for the
     /// jobs that already hold their lanes' admissions, which wait for nothing
     /// another retirement holds, and runs the jobs of busy lanes behind it,
@@ -1899,7 +1900,8 @@ impl<Fe: FileEntry> RetirementDrain<Fe> {
         // The pieces in flight, by id (so in the order they started), with
         // their kind and start, for the backlog report's pending piece.
         let mut in_flight: BTreeMap<u64, (PieceKind, Instant)> = BTreeMap::new();
-        // Admitted jobs of the current batch, which the drain waits for.
+        // The callback or admitted jobs of the current unit, which the
+        // drain waits for.
         let mut foreground: usize = 0;
         // Units of the pieces running behind the drain.
         let mut background_units: usize = 0;
@@ -1929,7 +1931,7 @@ impl<Fe: FileEntry> RetirementDrain<Fe> {
                         let id = next_id;
                         next_id += 1;
                         in_flight.insert(id, (PieceKind::Callback, unit_started));
-                        background_units += 1;
+                        foreground += 1;
                         let unit = units.pop().expect("one callback");
                         self.pieces
                             .push(callback_piece(self.queue.clone(), id, unit));
