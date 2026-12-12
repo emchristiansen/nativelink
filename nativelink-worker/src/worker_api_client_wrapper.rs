@@ -19,7 +19,7 @@ use nativelink_error::{make_err, Error, ResultExt};
 use nativelink_proto::com::github::trace_machina::nativelink::remote_execution::update_for_scheduler::Update;
 use nativelink_proto::com::github::trace_machina::nativelink::remote_execution::worker_api_client::WorkerApiClient;
 use nativelink_proto::com::github::trace_machina::nativelink::remote_execution::{
-    ConnectWorkerRequest, ExecuteAccepted, ExecuteComplete, ExecuteDeclined, ExecuteResult, GoingAwayRequest, KeepAliveRequest, UpdateForScheduler, UpdateForWorker
+    ConnectWorkerRequest, ExecuteAccepted, ExecuteComplete, ExecuteDeclined, ExecuteResult, ExecuteStarted, GoingAwayRequest, KeepAliveRequest, UpdateForScheduler, UpdateForWorker
 };
 use tokio::sync::mpsc::Sender;
 use tonic::codec::Streaming;
@@ -62,6 +62,11 @@ pub trait WorkerApiClientTrait: Clone + Sync + Send + Sized + Unpin {
     fn execution_complete(
         &mut self,
         request: ExecuteComplete,
+    ) -> impl Future<Output = Result<(), Error>> + Send;
+
+    fn execute_started(
+        &mut self,
+        request: ExecuteStarted,
     ) -> impl Future<Output = Result<(), Error>> + Send;
 }
 
@@ -150,5 +155,9 @@ impl WorkerApiClientTrait for WorkerApiClientWrapper {
 
     async fn execute_declined(&mut self, request: ExecuteDeclined) -> Result<(), Error> {
         self.send_update(Update::ExecuteDeclined(request)).await
+    }
+
+    async fn execute_started(&mut self, request: ExecuteStarted) -> Result<(), Error> {
+        self.send_update(Update::ExecuteStarted(request)).await
     }
 }

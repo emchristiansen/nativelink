@@ -33,7 +33,7 @@ use nativelink_metric::{MetricsComponent, RootMetricsComponent};
 use nativelink_proto::com::github::trace_machina::nativelink::remote_execution::update_for_worker::Update;
 use nativelink_proto::com::github::trace_machina::nativelink::remote_execution::worker_api_client::WorkerApiClient;
 use nativelink_proto::com::github::trace_machina::nativelink::remote_execution::{
-    ActionResourceUsage, ExecuteAccepted, ExecuteComplete, ExecuteDeclined, ExecuteResult,
+    ActionResourceUsage, ExecuteAccepted, ExecuteComplete, ExecuteDeclined, ExecuteResult, ExecuteStarted,
     GoingAwayRequest, KeepAliveRequest, OperationMemory, RunningOperations, StartExecute,
     UpdateForWorker, WorkerLoad, execute_declined, execute_result,
 };
@@ -596,6 +596,33 @@ impl<'a, T: WorkerApiClientTrait + 'static, U: RunningActionsManager> LocalWorke
                             }
                         }
                         Update::StartAction(start_execute) => {
+                            // A dispatch of an operation this worker is
+                            // already running is the scheduler sending the
+                            // same attempt again. The run in progress is the
+                            // attempt, and its own result (its own timeout
+                            // included) settles the operation. Starting it a
+                            // second time only fails with AlreadyExists,
+                            // which the scheduler would count as a failed
+                            // attempt and requeue, spending the action's
+                            // retries on a command that is still running. So
+                            // it is taken (acknowledged, when the scheduler
+                            // speaks acknowledgements) and nothing new runs.
+                            if running_operations.lock().contains(&start_execute.operation_id) {
+                                warn!(
+                                    operation_id = %start_execute.operation_id,
+                                    "Dispatch of an operation already running here; the running attempt answers it"
+                                );
+                                if self.dispatch_ack {
+                                    let mut grpc_client = self.grpc_client.clone();
+                                    let operation_id = start_execute.operation_id;
+                                    futures.push(self.scheduler_send("ExecuteAccepted", async move {
+                                        grpc_client
+                                            .execute_accepted(ExecuteAccepted { operation_id })
+                                            .await
+                                    }));
+                                }
+                                continue;
+                            }
                             if self.config.single_use && self.accepted_action.load(Ordering::Acquire) {
                                 if self.dispatch_ack {
                                     futures.push(self.decline(start_execute.operation_id, Refusal::ShuttingDown));
@@ -700,6 +727,10 @@ impl<'a, T: WorkerApiClientTrait + 'static, U: RunningActionsManager> LocalWorke
                                 let complete = ExecuteComplete {
                                     operation_id: operation_id.clone(),
                                 };
+                                let mut started_client = self.grpc_client.clone();
+                                let started = ExecuteStarted {
+                                    operation_id: operation_id.clone(),
+                                };
                                 let single_use = self.config.single_use;
                                 let slots = self.slots.clone();
                                 self.metrics.clone().wrap(move |metrics| async move {
@@ -728,6 +759,15 @@ impl<'a, T: WorkerApiClientTrait + 'static, U: RunningActionsManager> LocalWorke
                                                 // execution slot, giving up the fetch
                                                 // slot, and hold it only to execute.
                                                 let execution_slot = slots.execute(fetch_slot).await?;
+                                                // The command starts now, and with it this
+                                                // worker's clock for `Action.timeout`: tell
+                                                // the scheduler, which counts its own
+                                                // backstop from here. A lost message only
+                                                // leaves the backstop counting from the
+                                                // assignment, as before.
+                                                if let Err(err) = started_client.execute_started(started).await {
+                                                    warn!(?err, "Could not send ExecuteStarted");
+                                                }
                                                 let result = action.execute().await;
                                                 drop(execution_slot);
                                                 result
