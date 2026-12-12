@@ -73,6 +73,53 @@ pub const FILESYSTEM_RETIREMENT_PARALLELISM: usize = 32;
 /// Recheck backlog growth, unlink throughput and write latency under peak load before tuning.
 pub const READY_RETIREMENT_JOBS: usize = 16;
 
+/// The most consecutive `Unref` units a filesystem store's retirement drain
+/// takes off its queue as one batch (see
+/// [`crate::filesystem_store::FileEntry::try_unref_batch`]).
+///
+/// Provenance: chosen by the build master on 2026-12-11 (23:5x PST) from the
+/// drain's journal reports on the workstation's `NativeLink` server that night
+/// (`nl-stall-2346`, 07:22 to 07:50 UTC). With 256-unit batches the drain ran
+/// about 19,600 units a second when its admissions were quick (07:48:51 to
+/// 07:49:11) and 50 to 400 a second for minutes at a time otherwise
+/// (07:36:00 to 07:38:20, 336 a second; 07:49:21 to 07:49:51, about 160),
+/// with each batch pending 0.3 to 9.3 s, while about 3,800 units a second
+/// arrived on average and up to about 24,000 in bursts (07:33:00 to
+/// 07:35:30). The process was at its blocking-pool ceiling (772 threads: 256
+/// workers, 512 blocking, 4 others), so each of a batch's parallel jobs paid
+/// one queue wait for a blocking thread, and a batch retired at most 256 files
+/// per wait. A batch of this size spreads over about
+/// [`READY_RETIREMENT_JOBS`] jobs of about 256 files each, so one such wait
+/// retires 16 times as many files, enough for the average arrival rate at a
+/// one-second wait. Each job then runs about 256 renames or unlinks in a row
+/// under its lanes' admissions: about 0.4 s at the quick rate above (about
+/// half the units are remove callbacks, so about 10,000 files a second over
+/// 16 jobs, 1.6 ms each), and up to 2.6 s at the 3.4 to 10 ms per operation
+/// measured on 2026-12-05. A deletion or another retirement of one of those
+/// lanes waits that long at most, behind no other batch. Recheck the drain's
+/// `units_run` rate and the longest admission hold in its backlog reports
+/// before changing it.
+pub const RETIREMENT_DRAIN_BATCH: usize = 4096;
+
+/// The most units a filesystem store's retirement drain keeps in flight
+/// behind the unit it is running: the jobs of earlier batches whose
+/// retirement lanes were busy when their batch was formed. While
+/// fewer are in flight, the drain starts its next unit as soon as the jobs
+/// of its current batch that hold their lanes and a capacity permit have
+/// finished, without waiting for a busy lane or for capacity; at this many it waits for one of them to finish.
+///
+/// Provenance: chosen by the build master on 2026-12-11 from the same journal
+/// as [`RETIREMENT_DRAIN_BATCH`]. One lane's admission was held for up to
+/// 9.7 s (07:25:50 UTC, `held_ms: 9697`) and others for 3 to 7 s, and the
+/// whole drain waited for it. A batch of [`RETIREMENT_DRAIN_BATCH`] units puts
+/// about 16 in each of the 257 lanes, so a lane held for 10 s while the drain
+/// runs at its quick rate of about 20,000 units a second gathers about 800
+/// units; this bound lets about 80 lane-stalls of that size overlap before
+/// the drain waits. Each unit in flight holds one entry and a small future, a few
+/// hundred bytes. Recheck against the backlog reports' `background_units` if
+/// the drain is often at this bound.
+pub const RETIREMENT_BACKGROUND_UNITS: usize = 65_536;
+
 /// How often a filesystem store that reports cache metrics counts the files in
 /// its content directories against the entries of its map (see
 /// [`crate::filesystem_store::ContentCensus`]).
