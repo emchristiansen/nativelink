@@ -2217,6 +2217,113 @@ async fn an_action_fetching_inputs_does_not_hold_the_execution_slot() -> Result<
     Ok(())
 }
 
+/// The worker tells the scheduler when an action's command starts, which is
+/// when its own clock for `Action.timeout` starts, and not before: the
+/// scheduler counts its backstop from that message, so the input fetch must
+/// not come before it.
+#[nativelink_test]
+async fn the_worker_reports_execute_started_when_the_command_starts() -> Result<(), Error> {
+    let test_context = connect_memory_worker(LocalWorkerConfig::default()).await?;
+    let within = |what: &'static str| {
+        move |_: tokio::time::error::Elapsed| {
+            make_err!(Code::DeadlineExceeded, "timed out waiting for {what}")
+        }
+    };
+
+    send_update(&test_context, &start_reserving("timed", 0)).await?;
+    let accepted = test_context.client.expect_execute_accepted(Ok(())).await;
+    assert_eq!(accepted.operation_id, "timed");
+    let action = Arc::new(MockRunningAction::new());
+    test_context
+        .actions_manager
+        .expect_create_and_add_action(Ok(action.clone()))
+        .await;
+    assert!(
+        test_context.client.execute_started.lock().unwrap().is_empty(),
+        "ExecuteStarted went out while the inputs were still being fetched"
+    );
+
+    tokio::time::timeout(Duration::from_secs(10), action.expect_prepare_action(Ok(())))
+        .await
+        .map_err(within("the action's prepare"))??;
+    tokio::time::timeout(Duration::from_secs(10), action.expect_execute_no_reply())
+        .await
+        .map_err(within("the action to execute"))?;
+    assert_eq!(
+        *test_context.client.execute_started.lock().unwrap(),
+        vec!["timed".to_string()],
+        "the command started without an ExecuteStarted"
+    );
+    Ok(())
+}
+
+/// A second dispatch of an operation the worker is already running (the
+/// scheduler timed the attempt out early, or lost track of it) is taken and
+/// not run again. Running it again failed with AlreadyExists, which went to
+/// the scheduler as an error result: it counted a failed attempt and
+/// requeued the operation onto the same worker, until the action's retries
+/// were spent on a command that was still running (operation
+/// 80c7b6e0-35bf-47c7-a30c-3253e7c56a21, 2026-12-12).
+#[nativelink_test]
+async fn a_second_dispatch_of_a_running_operation_is_taken_and_not_run_again()
+-> Result<(), Error> {
+    let test_context = connect_memory_worker(LocalWorkerConfig::default()).await?;
+    let within = |what: &'static str| {
+        move |_: tokio::time::error::Elapsed| {
+            make_err!(Code::DeadlineExceeded, "timed out waiting for {what}")
+        }
+    };
+
+    send_update(&test_context, &start_reserving("running", 0)).await?;
+    let accepted = test_context.client.expect_execute_accepted(Ok(())).await;
+    assert_eq!(accepted.operation_id, "running");
+    let action = Arc::new(MockRunningAction::new());
+    test_context
+        .actions_manager
+        .expect_create_and_add_action(Ok(action.clone()))
+        .await;
+    tokio::time::timeout(Duration::from_secs(10), action.expect_prepare_action(Ok(())))
+        .await
+        .map_err(within("the action's prepare"))??;
+    tokio::time::timeout(Duration::from_secs(10), action.expect_execute_no_reply())
+        .await
+        .map_err(within("the action to execute"))?;
+
+    // The same operation again, while its command runs.
+    send_update(&test_context, &start_reserving("running", 0)).await?;
+    let accepted = tokio::time::timeout(
+        Duration::from_secs(10),
+        test_context.client.expect_execute_accepted(Ok(())),
+    )
+    .await
+    .map_err(within("the second dispatch's acknowledgement"))?;
+    assert_eq!(accepted.operation_id, "running");
+    assert!(
+        tokio::time::timeout(
+            Duration::from_millis(300),
+            test_context
+                .actions_manager
+                .expect_create_and_add_action_no_reply()
+        )
+        .await
+        .is_err(),
+        "the operation was started a second time"
+    );
+    assert!(
+        tokio::time::timeout(
+            Duration::from_millis(300),
+            test_context.client.expect_execution_response(Ok(()))
+        )
+        .await
+        .is_err(),
+        "the second dispatch sent a result of its own"
+    );
+    assert!(logs_contain(
+        "Dispatch of an operation already running here; the running attempt answers it"
+    ));
+    Ok(())
+}
+
 /// A worker connected to a scheduler that speaks the acknowledgement and
 /// reads memory reservations from `memory_kb`, as worker "foobar".
 async fn connect_memory_worker(config: LocalWorkerConfig) -> Result<TestContext, Error> {

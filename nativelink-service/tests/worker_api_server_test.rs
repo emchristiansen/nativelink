@@ -32,7 +32,7 @@ use nativelink_proto::build::bazel::remote::execution::v2::{
 use nativelink_proto::build::bazel::remote::execution::v2::platform::Property;
 use nativelink_proto::com::github::trace_machina::nativelink::remote_execution::update_for_scheduler::Update;
 use nativelink_proto::com::github::trace_machina::nativelink::remote_execution::{
-    execute_declined, execute_result, update_for_worker, ConnectWorkerRequest, ExecuteAccepted, ExecuteComplete, ExecuteDeclined, ExecuteResult, ExecuteResultAccepted, GoingAwayRequest, KeepAliveRequest, OperationMemory, RunningOperations, UpdateForScheduler, WorkerLoad
+    execute_declined, execute_result, update_for_worker, ConnectWorkerRequest, ExecuteAccepted, ExecuteComplete, ExecuteDeclined, ExecuteResult, ExecuteResultAccepted, ExecuteStarted, GoingAwayRequest, KeepAliveRequest, OperationMemory, RunningOperations, UpdateForScheduler, WorkerLoad
 };
 use nativelink_proto::google::rpc::Status as ProtoStatus;
 use nativelink_scheduler::api_worker_scheduler::ApiWorkerScheduler;
@@ -998,6 +998,34 @@ pub async fn execution_response_lands_when_clock_steps_backwards_test()
             .contains_worker_for_test(&test_context.worker_id)
             .await,
         "a backwards clock step must not cost the worker its registration"
+    );
+    Ok(())
+}
+
+/// `ExecuteStarted` is the worker's update on the operation at its command
+/// start: it reaches the state manager as that worker's keepalive on the
+/// operation, which stamps the record's last worker update, the moment the
+/// scheduler's `Action.timeout` backstop counts from. It ends no attempt.
+#[nativelink_test]
+pub async fn execute_started_stamps_the_operation_for_the_worker_test()
+-> Result<(), Box<dyn core::error::Error>> {
+    let test_context = setup_api_server(BASE_WORKER_TIMEOUT_S, Box::new(static_now_fn)).await?;
+    let operation_id = dispatch(&test_context, 12).await?;
+
+    let (sent, (updated_operation_id, updated_worker_id, update)) = join!(
+        test_context
+            .worker_stream
+            .send(Update::ExecuteStarted(ExecuteStarted {
+                operation_id: operation_id.to_string(),
+            })),
+        test_context.state_manager.expect_update_operation(Ok(())),
+    );
+    sent.map_err(|e| make_err!(tonic::Code::Internal, "Error sending ExecuteStarted {e}"))?;
+    assert_eq!(updated_operation_id, operation_id);
+    assert_eq!(updated_worker_id, test_context.worker_id);
+    assert!(
+        matches!(update, UpdateOperationType::KeepAlive),
+        "{update:?}"
     );
     Ok(())
 }
