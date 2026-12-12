@@ -8022,7 +8022,25 @@ async fn retired_state_a_file_refused_at_load_is_retired() -> Result<(), Error> 
         ..Default::default()
     })
     .await?;
-    assert_disk_is_resident_plus_retiring(&store, &content_path, "after the scan")?;
+    // The older generation's file is deleted by its lane's drain, which may
+    // still be running when `new` returns, and that drain reports each unlink
+    // only after it. Between the two the disk holds one name fewer than the
+    // map counts, so equality is checked once the report has caught up. A
+    // name the map does not count is never legitimate: the map is read
+    // before the disk, and its retiring count only falls after an unlink, so
+    // every sample must have no more names than resident plus retiring.
+    eventually("the names on disk to equal resident plus retiring after the scan", || {
+        let map = store.get_evicting_map();
+        let resident = map.entry_count() as u64;
+        let retiring = map.retiring();
+        let names = content_names(&content_path)?;
+        assert!(
+            names <= resident + retiring.files,
+            "after the scan: {names} names on disk against {resident} resident and {retiring:?} retiring"
+        );
+        Ok(names == resident + retiring.files)
+    })
+    .await?;
     eventually("the older generation to be deleted and its unlink reported", || {
         Ok(content_names(&content_path)? == 1
             && store.get_evicting_map().retiring().files == 0)
