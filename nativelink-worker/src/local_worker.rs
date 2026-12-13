@@ -549,12 +549,17 @@ impl<'a, T: WorkerApiClientTrait + 'static, U: RunningActionsManager> LocalWorke
             let mut unreadable = false;
             loop {
                 interval.tick().await;
-                let held_kb = running_actions_manager.memory_held_kb(&reports.property);
                 let floor_kb = reports.floor_kb;
+                let property = reports.property.clone();
+                let held_from = running_actions_manager.clone();
                 // Reading `/proc/meminfo` is file I/O; it stays off the
-                // async workers.
+                // async workers. `MemAvailable` is read first and the held
+                // memory after it (`admission_capacity_kb_with` says why).
                 let capacity_kb = spawn_blocking!("read MemAvailable", move || {
-                    crate::capacity::admission_capacity_kb_now(held_kb, floor_kb)
+                    crate::capacity::admission_capacity_kb_now(
+                        move || held_from.memory_held_kb(&property),
+                        floor_kb,
+                    )
                 })
                 .await
                 .unwrap_or_else(|err| {
@@ -586,7 +591,7 @@ impl<'a, T: WorkerApiClientTrait + 'static, U: RunningActionsManager> LocalWorke
                     error!(?e, "Failed to send MemoryCapacity in LocalWorker");
                     return Err(e.append("MemoryCapacity failed; reconnecting to the scheduler"));
                 }
-                trace!(held_kb, ?capacity_kb, "Sent MemoryCapacity");
+                trace!(?capacity_kb, "Sent MemoryCapacity");
             }
         })
         .await

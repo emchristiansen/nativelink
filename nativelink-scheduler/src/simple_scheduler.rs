@@ -236,8 +236,9 @@ pub struct SimpleScheduler {
     /// for it, so that fallback does not wait on some other event.
     avoid_fallback_due: Mutex<Option<SystemTime>>,
 
-    /// The Memory-Admission's wait bound, when it is on.
-    memory_admission_max_wait: Option<Duration>,
+    /// The Memory-Admission, when it is on: its wait bound, and the default
+    /// reservation given to an action that carries none.
+    memory_admission: Option<crate::memory_admission::MemoryAdmission>,
 
     /// When the earliest action the last pass left waiting reaches the
     /// Memory-Admission's bound, if that is still to come: the matching task
@@ -669,6 +670,7 @@ impl SimpleScheduler {
             action_state_result: Box<dyn ActionStateResult>,
             platform_property_manager: &PlatformPropertyManager,
             typed_properties: &Mutex<HashMap<u64, PlatformProperties>>,
+            memory_admission: Option<&crate::memory_admission::MemoryAdmission>,
         ) -> Result<Option<Loaded>, Error> {
             let (action_info, maybe_origin_metadata) =
                 match action_state_result.as_action_info().await {
@@ -703,6 +705,12 @@ impl SimpleScheduler {
                 &action_info.platform_properties,
             )
             .err_tip(|| "Failed to make platform properties in SimpleScheduler::do_try_match")?;
+            // While the Memory-Admission is on, an action that carries no
+            // reservation is given the default one (rule 0).
+            let platform_properties = match memory_admission {
+                Some(admission) => admission.with_default_reservation(platform_properties),
+                None => platform_properties,
+            };
 
             // One read of the record for what the pass needs of it.
             let facts = action_state_result
@@ -1117,6 +1125,7 @@ impl SimpleScheduler {
                     action_state_result,
                     self.platform_property_manager.as_ref(),
                     &self.typed_properties,
+                    self.memory_admission.as_ref(),
                 ))
                 .await;
             result = result.merge(completed);
@@ -1278,7 +1287,8 @@ impl SimpleScheduler {
             .min();
         // The Memory-Admission's bound still to come for an action left
         // waiting (`release_at_memory_bound`).
-        *self.memory_release_due.lock() = self.memory_admission_max_wait.and_then(|max_wait| {
+        *self.memory_release_due.lock() = self.memory_admission.as_ref().and_then(|admission| {
+            let max_wait = admission.max_wait;
             parked
                 .queue
                 .iter()
@@ -1965,9 +1975,10 @@ impl SimpleScheduler {
                 no_worker_tracker: no_worker_action_timeout
                     .map(|timeout| Mutex::new(UnsatisfiableTracker::new(Some(timeout)))),
                 avoid_fallback_due: Mutex::new(None),
-                memory_admission_max_wait: spec.memory_admission.as_ref().map(|admission| {
-                    crate::memory_admission::MemoryAdmission::from_spec(admission).max_wait
-                }),
+                memory_admission: spec
+                    .memory_admission
+                    .as_ref()
+                    .map(crate::memory_admission::MemoryAdmission::from_spec),
                 memory_release_due: Mutex::new(None),
                 last_unsatisfiable_backlog: AtomicUsize::new(0),
                 now_fn: scheduler_now_fn,

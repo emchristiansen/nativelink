@@ -346,7 +346,12 @@ pub struct SimpleSpec {
     /// capacity for `property` with it. The scheduler's existing subtraction
     /// of the running actions' reservations then leaves the room: an action
     /// starts only when its Memory-Reservation fits. An action that does not
-    /// fit waits in the queue; once the action at the head of the waiting
+    /// fit waits in the queue. While it is on, an action that carries no
+    /// reservation is given 0.25 GiB (the scheduler's
+    /// `MEMORY_ADMISSION_DEFAULT_RESERVATION_KB`), in the scheduler's copy
+    /// only: the action's digest is unchanged. A capacity report wakes the
+    /// matcher only for a rise of at least that much, or one that reaches the
+    /// oldest waiting action's reservation. Once the action at the head of the waiting
     /// queue has waited `max_wait_s` it starts regardless, one at a time: the
     /// next such start waits until that action's reported memory reaches its
     /// reservation or it has ended. Each such start is logged as the gate
@@ -357,7 +362,9 @@ pub struct SimpleSpec {
     /// becomes a per-action limit and a second killer; `live_memory_veto` is
     /// unset, so a start at the bound is not vetoed; and every worker
     /// registers `property` as a `minimum` larger than the machine's memory,
-    /// the capacity it falls back to when it cannot read memory.
+    /// the capacity it falls back to when it cannot read memory (an action
+    /// given the default reservation then also needs the property on its
+    /// worker).
     /// Default: unset (off; the scheduler and the workers behave as without it)
     #[serde(default)]
     pub memory_admission: Option<MemoryAdmissionSpec>,

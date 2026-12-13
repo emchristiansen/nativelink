@@ -30,7 +30,10 @@ use nativelink_proto::com::github::trace_machina::nativelink::remote_execution::
     MemoryAdmission, UpdateForWorker, update_for_worker,
 };
 use nativelink_scheduler::default_scheduler_factory::memory_awaited_action_db_factory;
-use nativelink_scheduler::memory_admission::ReportedMemory;
+use nativelink_scheduler::memory_admission::{
+    MEMORY_ADMISSION_DEFAULT_RESERVATION_KB, MEMORY_ADMISSION_WAKE_RISE_KB, ReportedMemory,
+    wakes_matcher,
+};
 use nativelink_scheduler::simple_scheduler::SimpleScheduler;
 use nativelink_scheduler::worker::Worker;
 use nativelink_scheduler::worker_scheduler::WorkerScheduler;
@@ -354,5 +357,128 @@ async fn a_restore_after_a_lowering_report_gives_back_no_more_than_the_capacity(
     // Unreadable memory goes back to the registered capacity, and no more.
     report(&scheduler, ReportedMemory::Unreadable).await?;
     assert_eq!(left_kb(&scheduler).await, 10_000);
+    Ok(())
+}
+
+/// Adds an action that carries no `memory_kb` at all.
+async fn add_action_without_reservation(
+    scheduler: &SimpleScheduler,
+    digest_byte: u8,
+) -> Result<(), Error> {
+    let action_info = make_base_action_info(
+        UNIX_EPOCH + MockClock::time(),
+        DigestInfo::new([digest_byte; 32], 512),
+    );
+    assert!(!action_info.platform_properties.contains_key("memory_kb"));
+    scheduler
+        .add_action(OperationId::default(), action_info)
+        .await?;
+    tokio::task::yield_now().await;
+    Ok(())
+}
+
+/// While the Memory-Admission is on, an action that carries no reservation
+/// is given the default one: it is admitted against it, the ledger holds
+/// it, and the worker is told it in the action's platform. Off, such an
+/// action reserves nothing, as before.
+#[nativelink_test]
+async fn an_action_without_a_reservation_gets_the_default_only_when_on() -> Result<(), Error> {
+    let scheduler = make_scheduler(&admission_on());
+    let (mut rx, _) = add_worker(&scheduler, REGISTERED_KB).await?;
+    let capacity_kb = MEMORY_ADMISSION_DEFAULT_RESERVATION_KB + 1_000;
+    report(&scheduler, ReportedMemory::CapacityKb(capacity_kb)).await?;
+
+    add_action_without_reservation(&scheduler, 1).await?;
+    let mut sent = Vec::new();
+    while let Ok(msg) = rx.try_recv() {
+        if let Some(update_for_worker::Update::StartAction(start)) = msg.update {
+            sent.push(start);
+        }
+    }
+    assert_eq!(sent.len(), 1, "it fits the default reservation");
+    let platform = sent[0].platform.as_ref().expect("the action's platform");
+    assert!(
+        platform.properties.iter().any(|p| p.name == "memory_kb"
+            && p.value == MEMORY_ADMISSION_DEFAULT_RESERVATION_KB.to_string()),
+        "the worker is told the default reservation: {platform:?}"
+    );
+    assert_eq!(left_kb(&scheduler).await, 1_000);
+
+    // The next one does not fit the 1,000 KiB left.
+    add_action_without_reservation(&scheduler, 2).await?;
+    assert_eq!(started(&mut rx).len(), 0);
+
+    let off = make_scheduler(&spec(None));
+    let (mut rx, _) = add_worker(&off, 3_000).await?;
+    add_action_without_reservation(&off, 3).await?;
+    assert_eq!(started(&mut rx).len(), 1);
+    assert_eq!(left_kb(&off).await, 3_000, "off, nothing is reserved");
+    Ok(())
+}
+
+/// The wake rule: a rise of at least the threshold, or a rise that reaches
+/// the oldest waiter's reservation from below it; never a fall.
+#[test]
+fn the_wake_rule() {
+    let step = MEMORY_ADMISSION_WAKE_RISE_KB;
+    assert!(!wakes_matcher(10, 10, None));
+    assert!(!wakes_matcher(10 * step, step, Some(5 * step)), "a fall");
+    assert!(!wakes_matcher(0, step - 1, None), "a small rise");
+    assert!(wakes_matcher(0, step, None), "a rise of the threshold");
+    assert!(
+        wakes_matcher(5 * step - 1, 5 * step, Some(5 * step)),
+        "a small rise that reaches the oldest waiter's reservation"
+    );
+    assert!(
+        !wakes_matcher(5 * step, 5 * step + 1, Some(5 * step)),
+        "already at it before the rise"
+    );
+    assert!(
+        !wakes_matcher(step, step + 1, Some(5 * step)),
+        "a small rise still short of it"
+    );
+}
+
+/// A small rise in a report that reaches no waiting action's turn does not
+/// run a pass; one that reaches the oldest waiter's reservation does, and
+/// starts it.
+#[nativelink_test]
+async fn a_small_rise_wakes_the_matcher_only_for_the_oldest_waiter() -> Result<(), Error> {
+    const HEAD_KB: u64 = 1_000_000;
+    const SMALL_KB: u64 = 150_000;
+    // Both rises below are under the threshold.
+    assert!(100_000 < MEMORY_ADMISSION_WAKE_RISE_KB);
+    let scheduler = make_scheduler(&admission_on());
+    let (mut rx, _) = add_worker(&scheduler, REGISTERED_KB).await?;
+    report(&scheduler, ReportedMemory::CapacityKb(0)).await?;
+    add_action(&scheduler, 1, HEAD_KB).await?;
+    MockClock::advance(Duration::from_secs(1));
+    add_action(&scheduler, 2, SMALL_KB).await?;
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(started(&mut rx).len(), 0);
+
+    // 100,000 then 200,000 KiB: the small action fits the second, but
+    // neither rise is the threshold nor reaches the head's 1,000,000.
+    report(&scheduler, ReportedMemory::CapacityKb(100_000)).await?;
+    report(&scheduler, ReportedMemory::CapacityKb(200_000)).await?;
+    assert_eq!(started(&mut rx).len(), 0, "no pass for a small rise");
+    // The next pass, whatever starts it, places it.
+    scheduler.do_try_match_for_test().await?;
+    assert_eq!(started(&mut rx).len(), 1);
+
+    // 150,000 runs. A capacity of 1,100,000 leaves 950,000: a large rise
+    // wakes a pass, but the head does not fit yet.
+    report(&scheduler, ReportedMemory::CapacityKb(1_100_000)).await?;
+    assert_eq!(started(&mut rx).len(), 0);
+    // 1,150,000 leaves exactly the head's 1,000,000: a rise of 50,000 that
+    // reaches it wakes the matcher on its own.
+    report(&scheduler, ReportedMemory::CapacityKb(1_150_000)).await?;
+    assert_eq!(
+        started(&mut rx).len(),
+        1,
+        "the head starts without another event"
+    );
     Ok(())
 }

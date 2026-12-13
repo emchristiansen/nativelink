@@ -37,6 +37,9 @@ use nativelink_util::action_messages::{ActionUniqueQualifier, WorkerId};
 use nativelink_util::platform_properties::{PlatformProperties, PlatformPropertyValue};
 use tracing::warn;
 
+pub use crate::constants::{
+    MEMORY_ADMISSION_DEFAULT_RESERVATION_KB, MEMORY_ADMISSION_WAKE_RISE_KB,
+};
 use crate::worker::Worker;
 
 /// The Memory-Admission as the scheduler runs it.
@@ -91,6 +94,25 @@ impl MemoryAdmission {
         }
     }
 
+    /// The action's properties with the default Memory-Reservation
+    /// (`MEMORY_ADMISSION_DEFAULT_RESERVATION_KB`) added when it carries none
+    /// (rule 0). Only the scheduler's typed copy changes: the action's digest
+    /// and its cache key are the client's and stay as they were. The worker
+    /// is sent the typed copy, so it counts the same reservation as held.
+    #[must_use]
+    pub fn with_default_reservation(
+        &self,
+        mut platform_properties: PlatformProperties,
+    ) -> PlatformProperties {
+        platform_properties
+            .properties
+            .entry(self.property.clone())
+            .or_insert(PlatformPropertyValue::Minimum(
+                MEMORY_ADMISSION_DEFAULT_RESERVATION_KB,
+            ));
+        platform_properties
+    }
+
     /// The action's properties without its Memory-Reservation: what a start
     /// at the bound must still fit, since only memory is waived.
     #[must_use]
@@ -139,6 +161,10 @@ pub struct MemoryRelease {
     /// The first action this pass found waiting for room: the head of the
     /// waiting queue, the only one that may start at the bound.
     pass_head: Option<ActionUniqueQualifier>,
+    /// The Memory-Reservation of the head the last pass found, kept past
+    /// the pass: a capacity report that brings a worker's room up to it
+    /// wakes the matcher however small the rise (`wakes_matcher`).
+    head_reservation_kb: Option<u64>,
     /// The last action started at the bound, until it holds its whole
     /// reservation or has ended.
     forced: Option<ForcedStart>,
@@ -177,8 +203,19 @@ impl MemoryRelease {
 
     /// Whether `action` is the head of the waiting queue in this pass: the
     /// first action found waiting is.
-    pub fn is_pass_head(&mut self, action: &ActionUniqueQualifier) -> bool {
-        self.pass_head.get_or_insert_with(|| action.clone()) == action
+    pub fn is_pass_head(&mut self, action: &ActionUniqueQualifier, reservation_kb: u64) -> bool {
+        if self.pass_head.is_none() {
+            self.pass_head = Some(action.clone());
+            self.head_reservation_kb = Some(reservation_kb);
+        }
+        self.pass_head.as_ref() == Some(action)
+    }
+
+    /// Whether a worker's room moving from `before_kb` to `after_kb` on a
+    /// capacity report should wake the matcher (`wakes_matcher`).
+    #[must_use]
+    pub fn report_wakes_matcher(&self, before_kb: u64, after_kb: u64) -> bool {
+        wakes_matcher(before_kb, after_kb, self.head_reservation_kb)
     }
 
     /// Whether the last action started at the bound still holds back the
@@ -240,4 +277,21 @@ pub fn waited_the_bound(
 ) -> bool {
     now.duration_since(queued_since)
         .is_ok_and(|waited| waited >= admission.max_wait)
+}
+
+/// Whether a worker's room moving from `before_kb` to `after_kb` on a
+/// capacity report wakes the matcher. A report comes every second, and a
+/// pass for every rise, however small, would run the matcher about once a
+/// second when nothing can start. So it wakes when the room rises by at
+/// least `MEMORY_ADMISSION_WAKE_RISE_KB`, the smallest reservation any
+/// action carries, or when it rises to the reservation of the oldest waiting
+/// action the last pass found (`head_reservation_kb`) from below it. A
+/// fall never wakes it.
+#[must_use]
+pub fn wakes_matcher(before_kb: u64, after_kb: u64, head_reservation_kb: Option<u64>) -> bool {
+    if after_kb <= before_kb {
+        return false;
+    }
+    after_kb - before_kb >= MEMORY_ADMISSION_WAKE_RISE_KB
+        || head_reservation_kb.is_some_and(|head_kb| before_kb < head_kb && head_kb <= after_kb)
 }
