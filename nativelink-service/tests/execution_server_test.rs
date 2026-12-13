@@ -1037,13 +1037,20 @@ async fn operations_wait_operation_timeout() -> Result<(), Box<dyn core::error::
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+enum CommandRead {
+    Available,
+    Failed(Code),
+    Pending,
+}
+
 /// A store that loses a blob without telling anyone, as an object store
 /// does when its lifecycle rule or an operator deletes it.
 #[derive(nativelink_metric::MetricsComponent)]
 struct SilentStore {
     watch: Option<DigestInfo>,
     reads: AtomicUsize,
-    read_error: Option<Code>,
+    command_read: CommandRead,
     inner: Arc<nativelink_store::memory_store::MemoryStore>,
 }
 
@@ -1088,8 +1095,10 @@ impl StoreDriver for SilentStore {
             // Like a filesystem read, this cannot finish in the first two polls.
             tokio::task::yield_now().await;
             tokio::task::yield_now().await;
-            if let Some(code) = self.read_error {
-                return Err(make_err!(code, "Command read failed"));
+            match self.command_read {
+                CommandRead::Available => {}
+                CommandRead::Failed(code) => return Err(make_err!(code, "Command read failed")),
+                CommandRead::Pending => return futures::future::pending().await,
             }
         }
         Pin::new(self.inner.as_ref())
@@ -1122,26 +1131,43 @@ impl StoreDriver for SilentStore {
 
 default_health_status_indicator!(SilentStore);
 
-#[nativelink_test]
+#[nativelink_test(start_paused = true)]
 async fn execute_awaits_the_command_only_when_needed() -> Result<(), Error> {
     use nativelink_config::schedulers::MemoryAdmissionSpec;
     use nativelink_scheduler::memory_admission::MemoryAdmission;
     use nativelink_store::memory_store::MemoryStore;
     use nativelink_util::store_trait::Store;
 
-    for (property, action_key, read_error, reads, expected) in [
-        (None, Some("os"), None, 0, ActionKind::Unclassified),
-        (Some("ram"), Some("ram"), None, 0, ActionKind::Unclassified),
-        (Some("ram"), Some("os"), None, 1, ActionKind::Link),
+    use crate::CommandRead::{Available, Failed, Pending};
+
+    // The documented optional read bound, measured on the paused clock.
+    const READ_BOUND: core::time::Duration = core::time::Duration::from_secs(60);
+    for (property, action_key, command_read, reads, expected) in [
+        (None, Some("os"), Available, 0, ActionKind::Unclassified),
+        (
+            Some("ram"),
+            Some("ram"),
+            Available,
+            0,
+            ActionKind::Unclassified,
+        ),
+        (Some("ram"), Some("os"), Available, 1, ActionKind::Link),
         (
             Some("ram"),
             Some("os"),
-            Some(Code::Unavailable),
+            Failed(Code::Unavailable),
+            1,
+            ActionKind::Unclassified,
+        ),
+        (
+            Some("ram"),
+            Some("os"),
+            Pending,
             1,
             ActionKind::Unclassified,
         ),
         // Goma still needs the Command even with admission disabled.
-        (None, None, None, 1, ActionKind::Link),
+        (None, None, Available, 1, ActionKind::Link),
     ] {
         let inner = MemoryStore::new(&MemorySpec::default());
         let command_digest = serialize_and_upload_message(
@@ -1161,7 +1187,7 @@ async fn execute_awaits_the_command_only_when_needed() -> Result<(), Error> {
             inner,
             watch: Some(command_digest),
             reads: AtomicUsize::new(0),
-            read_error,
+            command_read,
         });
         let store = Store::new(counter.clone());
         let action_digest = upload_action(
@@ -1190,14 +1216,23 @@ async fn execute_awaits_the_command_only_when_needed() -> Result<(), Error> {
                 last_transition_timestamp: SystemTime::now(),
             })],
         };
-        let (_, (_, info)) = tokio::try_join!(
-            server.execute(Request::new(make_execute_request(action_digest))),
-            async { Ok(scheduler.expect_add_action(Ok(Box::new(state))).await) },
-        )
+        let start = tokio::time::Instant::now();
+        // Allow a second interval so a missing deadline fails instead of hanging the test.
+        let (_, (_, info)) = tokio::time::timeout(READ_BOUND * 2, async {
+            tokio::try_join!(
+                server.execute(Request::new(make_execute_request(action_digest))),
+                async { Ok(scheduler.expect_add_action(Ok(Box::new(state))).await) },
+            )
+        })
+        .await
+        .expect("Execute stalled waiting for the Command")
         .expect("Execute should schedule the action even if optional classification fails");
+        if matches!(command_read, Pending) {
+            assert_eq!(start.elapsed(), READ_BOUND);
+        }
         assert_eq!(counter.reads.load(Ordering::Relaxed), reads);
         assert_eq!(info.action_kind, expected);
-        if read_error.is_some() {
+        if matches!(command_read, Failed(_) | Pending) {
             let admission = MemoryAdmission::from_spec(&MemoryAdmissionSpec {
                 property: property.unwrap().to_owned(),
                 ..Default::default()
@@ -1229,7 +1264,7 @@ async fn missing_input_drops_the_blob_from_the_existence_cache()
     let inner = Arc::new(SilentStore {
         watch: None,
         reads: AtomicUsize::new(0),
-        read_error: None,
+        command_read: CommandRead::Available,
         inner: MemoryStore::new(&MemorySpec::default()),
     });
     let cache = ExistenceCacheStore::new(

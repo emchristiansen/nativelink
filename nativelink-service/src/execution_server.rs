@@ -341,14 +341,24 @@ impl InstanceInfo {
         {
             // The client uploads the small Command blob to the local CAS before Execute.
             // A fresh upload avoids a FastSlow miss and slow fill, but even a local file read can yield.
-            match get_and_decode_digest::<Command>(&self.cas_store, command_digest.into()).await {
-                Ok(command) => kind(&command),
-                Err(error) => {
+            let read = get_and_decode_digest::<Command>(&self.cas_store, command_digest.into());
+            match tokio::time::timeout(crate::constants::COMMAND_CLASSIFICATION_TIMEOUT, read).await
+            {
+                Ok(Ok(command)) => kind(&command),
+                Ok(Err(error)) => {
                     warn!(
                         %action_digest,
                         %command_digest,
                         %error,
                         "Execute could not read the Command for classification, using the largest memory reservation"
+                    );
+                    ActionKind::Unclassified
+                }
+                Err(_) => {
+                    warn!(
+                        %action_digest,
+                        %command_digest,
+                        "Command classification deadline expired, using the largest memory reservation"
                     );
                     ActionKind::Unclassified
                 }
