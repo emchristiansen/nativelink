@@ -3912,6 +3912,31 @@ async fn setup_store_for_duplicates()
 }
 
 #[nativelink_test]
+async fn duplicate_uploads_and_reads_share_the_resident_path() -> Result<(), Error> {
+    let (digest, store) = setup_store_for_duplicates().await?;
+    let resident = store.get_file_entry_for_digest(&digest).await?;
+    // Keep a reader in the open step for the whole burst.
+    // An exclusive duplicate check cannot finish until this guard drops.
+    let held = resident.get_encoded_file_path().read().await;
+    let store = &store;
+    // Sixteen pairs exercise contention without exhausting the test process's file permits.
+    let pairs = (0..16).map(|_| async move {
+        let ((), bytes) = tokio::try_join!(
+            store.update_oneshot(digest, VALUE1.into()),
+            store.get_part_unchunked(digest, 0, None),
+        )?;
+        assert_eq!(bytes, Bytes::from_static(VALUE1.as_bytes()));
+        Ok::<(), Error>(())
+    });
+    tokio::time::timeout(TASK_JOIN_LIMIT, futures::future::try_join_all(pairs))
+        .await
+        .expect("duplicates and reads must finish while the resident path is shared")?;
+    drop(held);
+    assert!(Arc::ptr_eq(&resident, &store.get_file_entry_for_digest(&digest).await?));
+    Ok(())
+}
+
+#[nativelink_test]
 async fn duplicate_upload_of_same_entry() -> Result<(), Error> {
     let (digest, store) = setup_store_for_duplicates().await?;
 
