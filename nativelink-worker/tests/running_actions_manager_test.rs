@@ -5289,6 +5289,23 @@ exit 0
         cas_store: &Arc<FastSlowStore>,
         execution_configuration: ExecutionConfiguration,
     ) -> Result<Arc<RunningActionsManagerImpl>, Error> {
+        manager_for_execution(
+            root_action_directory,
+            cas_store,
+            execution_configuration,
+            #[cfg(target_os = "linux")]
+            use_namespaces(),
+        )
+    }
+
+    #[cfg(target_family = "unix")]
+    fn manager_for_execution(
+        root_action_directory: &str,
+        cas_store: &Arc<FastSlowStore>,
+        execution_configuration: ExecutionConfiguration,
+        #[cfg(target_os = "linux")]
+        namespaces: nativelink_worker::running_actions_manager::UseNamespaces,
+    ) -> Result<Arc<RunningActionsManagerImpl>, Error> {
         Ok(Arc::new(RunningActionsManagerImpl::new(
             RunningActionsManagerArgs {
                 root_action_directory: root_action_directory.to_string(),
@@ -5311,7 +5328,7 @@ exit 0
                 readonly_input_mounts: Vec::new(),
                 directory_cache: None,
                 #[cfg(target_os = "linux")]
-                use_namespaces: use_namespaces(),
+                use_namespaces: namespaces,
             },
         )?))
     }
@@ -5383,17 +5400,30 @@ exit 0
         let (_, slow_store, cas_store, _ac_store) = setup_stores().await?;
         let root = make_temp_path("root_action_directory");
         fs::create_dir_all(&root).await?;
-        let manager =
-            enforcing_manager(&root, &cas_store, ExecutionConfiguration::default()).await?;
+        let manager = manager_for_execution(
+            &root,
+            &cas_store,
+            ExecutionConfiguration::default(),
+            nativelink_worker::running_actions_manager::UseNamespaces::No,
+        )?;
+        let gate = Path::new(&root).join("read-nice");
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&gate)
+                .status()?
+                .success()
+        );
         let digest = upload_action(
             &cas_store,
             &Command {
                 arguments: vec![
-                    "sh".into(),
+                    "/bin/sh".into(),
                     "-c".into(),
                     // After removing pid and the parenthesized name, field 19 (nice) is word 17.
-                    "read -r stat < /proc/self/stat; set -- ${stat##*) }; printf %s \"${17}\""
+                    "read -r _ < \"$1\"; read -r stat < /proc/$$/stat; set -- ${stat##*) }; printf %s \"${17}\""
                         .into(),
+                    "check-nice".into(),
+                    gate.to_string_lossy().into_owned(),
                 ],
                 working_directory: ".".into(),
                 environment_variables: vec![EnvironmentVariable {
@@ -5407,7 +5437,7 @@ exit 0
         let action = get_and_decode_digest::<Action>(slow_store.as_ref(), digest.into()).await?;
         // SAFETY: A zero id reads the calling thread's own nice.
         let inherited = unsafe { libc::getpriority(libc::PRIO_PROCESS, 0) };
-        for (priority, expected) in [(0, 19), (100, inherited), (101, inherited)] {
+        for (priority, expected) in [(0, 19), (99, 19), (100, inherited), (101, inherited)] {
             let mut dispatch = dispatch_with_properties(digest, &[]);
             let mut request = dispatch.execute_request.take().unwrap();
             request.execution_policy = Some(ExecutionPolicy { priority });
@@ -5422,7 +5452,30 @@ exit 0
             let running = manager
                 .create_and_add_action(dispatch.worker_id.clone(), dispatch)
                 .await?;
-            let result = run_action(running).await?;
+            // Poll both futures on one task so the shell reads its nice only after
+            // the synchronous spawn and group adjustment have returned.
+            let release = async {
+                use std::os::unix::fs::OpenOptionsExt;
+                loop {
+                    match std::fs::OpenOptions::new()
+                        .write(true)
+                        .custom_flags(libc::O_NONBLOCK)
+                        .open(&gate)
+                    {
+                        Ok(writer) => break drop(writer),
+                        Err(e) if e.raw_os_error() == Some(libc::ENXIO) => {
+                            tokio::task::yield_now().await;
+                        }
+                        Err(e) => panic!("opening action gate: {e}"),
+                    }
+                }
+            };
+            let action = run_action(running);
+            tokio::pin!(action);
+            let result = tokio::select! {
+                result = &mut action => result?,
+                () = release => action.await?,
+            };
             assert_eq!(result.exit_code, 0);
             let stdout = slow_store
                 .as_ref()
@@ -5434,6 +5487,7 @@ exit 0
                 "priority {priority}"
             );
         }
+        fs::remove_dir_all(root).await?;
         Ok(())
     }
 
