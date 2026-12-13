@@ -400,12 +400,8 @@ impl WorkerConnection {
             let reader_now_fn = instance.now_fn.clone();
             background_spawn!("worker_api_reader", async move {
                 while let Some(maybe_update) = connection.next().await {
-                    let update = match maybe_update.map(|u| u.update) {
-                        Ok(Some(update)) => update,
-                        Ok(None) => {
-                            tracing::warn!(worker_id=?reader_worker_id, "Empty update");
-                            continue;
-                        }
+                    let maybe_update = match maybe_update {
+                        Ok(message) => message.update,
                         Err(err) => {
                             tracing::warn!(worker_id=?reader_worker_id, ?err, "Error from worker");
                             break;
@@ -413,12 +409,20 @@ impl WorkerConnection {
                     };
                     // The worker is heard from now, whenever this message
                     // gets processed: one queued behind a slow result must
-                    // not let the worker time out in the meantime.
+                    // not let the worker time out in the meantime. Every
+                    // message counts, one this scheduler cannot read too: a
+                    // worker whose traffic was all `ExecuteStarted` that an
+                    // out-of-date decoder read as empty (2026-12-12) was
+                    // evicted while it was running actions and talking.
                     if let Ok(now) = reader_now_fn() {
                         reader_scheduler
                             .worker_message_received(&reader_worker_id, now.as_secs())
                             .await;
                     }
+                    let Some(update) = maybe_update else {
+                        tracing::warn!(worker_id=?reader_worker_id, "Empty update");
+                        continue;
+                    };
                     if tx.send(update).is_err() {
                         break;
                     }
