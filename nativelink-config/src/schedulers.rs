@@ -338,7 +338,7 @@ pub struct SimpleSpec {
     #[serde(default)]
     pub live_memory_veto: Option<String>,
 
-    /// The Memory-Admission (gate-362 in Blackboard's `docs/gates.md`;
+    /// The Memory-Admission (gate-363 in Blackboard's `docs/gates.md`;
     /// the design is Blackboard's `docs/design/memory-admission.md`).
     /// When set, each worker reports its memory capacity every second,
     /// `MemAvailable` less `floor_kb` plus what its running actions hold now
@@ -726,7 +726,7 @@ const fn default_memory_escalation_percent() -> u64 {
     200
 }
 
-/// The Memory-Admission (gate-362): actions are admitted by memory. See
+/// The Memory-Admission (gate-363): actions are admitted by memory. See
 /// `SimpleSpec::memory_admission`.
 #[derive(Deserialize, Serialize, Debug, Clone)]
 #[serde(deny_unknown_fields)]

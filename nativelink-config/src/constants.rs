@@ -21,7 +21,7 @@
 ///
 /// Provenance: the io-investigator's proposal, Blackboard
 /// `docs/design/memory-admission.md` section 3, read on the workstation on
-/// 2026-12-12 and approved by Eric as gate-362 (MG 0, 16:02 PST 2026-12-12).
+/// 2026-12-12 and approved by Eric as gate-363 (MG 0, 16:02 PST 2026-12-12).
 /// 30.4 GiB of it is the kernel's high watermark for the main zone
 /// (`/proc/zoneinfo`; under it the kernel is already reclaiming in the
 /// background); the other 10 GiB is a placeholder for actions that outgrow
@@ -38,7 +38,7 @@ pub const DEFAULT_MEMORY_ADMISSION_FLOOR_KB: u64 = 40 * 1024 * 1024;
 /// of available memory under 40 GiB on 2026-12-12 was 270 s (201 spells;
 /// median 30 s, 90th percentile 90 s), so a wait past 300 s means the gate's
 /// picture is wrong rather than that memory is short. Approved by Eric with
-/// gate-362. Before changing it, re-measure the spells under the floor.
+/// gate-363. Before changing it, re-measure the spells under the floor.
 pub const DEFAULT_MEMORY_ADMISSION_MAX_WAIT_S: u64 = 300;
 
 /// The least the Memory-Admission's wait bound may be, in seconds. A

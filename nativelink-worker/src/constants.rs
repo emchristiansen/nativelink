@@ -89,11 +89,11 @@ pub const RUSTC_ARGUMENT_FILE_SUFFIXES: &[(&str, crate::action_usage::RustcArgum
 ];
 
 /// How often the worker reports its memory capacity while the scheduler runs
-/// the Memory-Admission (gate-362).
+/// the Memory-Admission (gate-363).
 ///
 /// Provenance: the build master's design of 2026-12-12 for the proposal in
 /// Blackboard's `docs/design/memory-admission.md`, approved by Eric as
-/// gate-362 (MG 0, 16:02 PST 2026-12-12). Available memory fell by up to
+/// gate-363 (MG 0, 16:02 PST 2026-12-12). Available memory fell by up to
 /// 97 GiB between two samples 30 s apart on 2026-12-12, and a Rust compile
 /// grows to 3 to 6 GiB within about half a minute of starting, so the room
 /// has to be read far more often than that; one reading of `/proc/meminfo`

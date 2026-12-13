@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! The Memory-Admission (gate-362): a worker's reported memory capacity
+//! The Memory-Admission (gate-363): a worker's reported memory capacity
 //! replaces the capacity its ledger subtracts reservations from, and the
 //! head of the waiting queue starts regardless once it has waited the bound,
 //! one at a time. Off, the scheduler behaves as without it.

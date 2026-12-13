@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! The Memory-Admission (gate-362): a NativeLink action starts only when its
+//! The Memory-Admission (gate-363): a NativeLink action starts only when its
 //! Memory-Reservation fits in the room, where the room is the worker's
 //! reported memory capacity (`MemAvailable` less the Memory-Floor plus what
 //! its running actions hold of their reservations) less the running
