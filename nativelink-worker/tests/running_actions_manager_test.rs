@@ -3436,6 +3436,29 @@ mod tests {
 
             run_action(running_action_impl.clone()).await?
         };
+        // The finished action left exactly one usage record, read from its
+        // own argv.
+        logs_assert(|lines: &[&str]| {
+            let records: Vec<&&str> = lines
+                .iter()
+                .filter(|line| line.contains("nativelink_worker::action_usage"))
+                .collect();
+            match records.as_slice() {
+                [record]
+                    if record.contains("kind=Other")
+                        && record.contains("exit_code=0")
+                        && record.contains("outcome=\"COMPLETED\"")
+                        && record.contains("argv0=\"sh\"")
+                        && record.contains("peak_memory_kb=")
+                        && record.contains("cpu_time_ms=")
+                        && record.contains("wall_time_ms=")
+                        && record.contains("operation_id=") =>
+                {
+                    Ok(())
+                }
+                other => Err(format!("expected one full usage record, got {other:?}")),
+            }
+        });
         let file_content = slow_store
             .as_ref()
             .get_part_unchunked(action_result.output_files[0].digest, 0, None)

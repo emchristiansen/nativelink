@@ -2982,6 +2982,7 @@ async fn action_timeout_is_enforced_backend_side_test() -> Result<(), Error> {
     use nativelink_scheduler::simple_scheduler_state_manager::{
         SimpleSchedulerStateManager, TimeoutCause,
     };
+    use nativelink_scheduler::ACTION_TIMEOUT_REPORT_GRACE;
 
     // Anchor MockClock so MockInstantWrapped::now() == make_system_time(0).
     MockClock::set_time(Duration::from_secs(NOW_TIME));
@@ -3007,7 +3008,9 @@ async fn action_timeout_is_enforced_backend_side_test() -> Result<(), Error> {
     let task_change_notify = Arc::new(Notify::new());
     let state_mgr = SimpleSchedulerStateManager::new(
         /* max_job_retries */ 1,
-        /* no_event_action_timeout */ Duration::from_mins(1),
+        // Longer than Action.timeout plus the grace, so only Action.timeout
+        // can fire on this action with no worker registry.
+        /* no_event_action_timeout */ Duration::from_mins(10),
         /* client_action_timeout */ Duration::from_mins(1),
         /* max_executing_timeout */ Duration::ZERO,
         memory_awaited_action_db_factory(
@@ -3033,14 +3036,14 @@ async fn action_timeout_is_enforced_backend_side_test() -> Result<(), Error> {
         "Should not time out within the grace after Action.timeout",
     );
 
-    // Past Action.timeout plus the grace (no_event_action_timeout).
-    MockClock::advance(Duration::from_mins(1));
+    // Past Action.timeout plus the grace (ACTION_TIMEOUT_REPORT_GRACE).
+    MockClock::advance(ACTION_TIMEOUT_REPORT_GRACE);
 
     assert_eq!(
         state_mgr.timeout_cause(&awaited_action).await,
         Some(TimeoutCause::ActionTimeout {
             timeout: Duration::from_secs(2),
-            grace: Duration::from_mins(1),
+            grace: ACTION_TIMEOUT_REPORT_GRACE,
         }),
         "Scheduler must time out an Executing action once Action.timeout plus the grace has elapsed",
     );

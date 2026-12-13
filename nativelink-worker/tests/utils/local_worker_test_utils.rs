@@ -23,7 +23,7 @@ use nativelink_config::cas_server::{EndpointConfig, LocalWorkerConfig, WorkerPro
 use nativelink_error::{Error, make_err};
 use nativelink_proto::com::github::trace_machina::nativelink::remote_execution::{
     ConnectWorkerRequest, ExecuteAccepted, ExecuteComplete, ExecuteDeclined, ExecuteResult,
-    GoingAwayRequest, KeepAliveRequest, MemoryCapacity, UpdateForWorker,
+    ExecuteStarted, GoingAwayRequest, KeepAliveRequest, MemoryCapacity, UpdateForWorker,
 };
 use nativelink_util::channel_body_for_tests::ChannelBody;
 use nativelink_util::shutdown_guard::ShutdownGuard;
@@ -86,6 +86,8 @@ pub(crate) struct MockWorkerApiClient {
     pub going_away_count: Arc<AtomicU64>,
     pub going_away_drain: Arc<std::sync::atomic::AtomicBool>,
     pub execution_complete_count: Arc<AtomicU64>,
+    /// Every `ExecuteStarted` the worker sent, by operation id, in order.
+    pub execute_started: Arc<std::sync::Mutex<Vec<String>>>,
     /// Every keepalive request the worker sent, in order.
     pub keep_alive_requests: Arc<std::sync::Mutex<Vec<KeepAliveRequest>>>,
     /// When each keepalive send started, on tokio's clock.
@@ -114,6 +116,7 @@ impl MockWorkerApiClient {
             going_away_count: Arc::new(AtomicU64::new(0)),
             going_away_drain: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             execution_complete_count: Arc::new(AtomicU64::new(0)),
+            execute_started: Arc::new(std::sync::Mutex::new(Vec::new())),
             keep_alive_requests: Arc::new(std::sync::Mutex::new(Vec::new())),
             keep_alive_starts: Arc::new(std::sync::Mutex::new(Vec::new())),
             keep_alive_send_times: Arc::new(std::sync::Mutex::new(Vec::new())),
@@ -294,6 +297,14 @@ impl WorkerApiClientTrait for MockWorkerApiClient {
     async fn execution_complete(&mut self, _request: ExecuteComplete) -> Result<(), Error> {
         self.execution_complete_count
             .fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+
+    async fn execute_started(&mut self, request: ExecuteStarted) -> Result<(), Error> {
+        self.execute_started
+            .lock()
+            .unwrap()
+            .push(request.operation_id);
         Ok(())
     }
 

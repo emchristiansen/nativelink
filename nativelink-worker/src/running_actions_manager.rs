@@ -89,6 +89,7 @@ use tonic::Request;
 use tracing::{debug, error, info, trace, warn};
 use uuid::Uuid;
 
+use crate::action_usage::record_finished_action;
 use crate::buck2_file_capture::Buck2FileCapture;
 use crate::input_mounts::{InputMounts, Selection};
 use crate::persistent_worker::{
@@ -4935,6 +4936,14 @@ impl RunningActionImpl {
                 state.execution_metadata.clone(),
             )
         };
+        // The action has finished and its usage is final; the record does
+        // not wait on the upload, so a failed upload still leaves one.
+        record_finished_action(
+            &self.operation_id,
+            &command_proto.arguments,
+            execution_result.exit_code,
+            execution_result.resource_usage.as_ref(),
+        );
         let cas_store = self.running_actions_manager.cas_store.as_ref();
         let hasher = self.action_info.unique_qualifier.digest_function();
 

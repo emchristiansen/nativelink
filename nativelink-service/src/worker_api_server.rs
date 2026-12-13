@@ -29,7 +29,7 @@ use nativelink_proto::com::github::trace_machina::nativelink::remote_execution::
     WorkerApi, WorkerApiServer as Server,
 };
 use nativelink_proto::com::github::trace_machina::nativelink::remote_execution::{
-    execute_declined, execute_result, memory_capacity, ExecuteAccepted, ExecuteComplete, ExecuteDeclined, ExecuteResult, GoingAwayRequest, KeepAliveRequest, MemoryCapacity, UpdateForScheduler, UpdateForWorker
+    execute_declined, execute_result, memory_capacity, ExecuteAccepted, ExecuteComplete, ExecuteDeclined, ExecuteResult, ExecuteStarted, GoingAwayRequest, KeepAliveRequest, MemoryCapacity, UpdateForScheduler, UpdateForWorker
 };
 use nativelink_scheduler::memory_admission::ReportedMemory;
 use nativelink_scheduler::worker::{Worker, WorkerIdChosenBy};
@@ -453,6 +453,9 @@ impl WorkerConnection {
                     Update::ExecuteDeclined(execute_declined) => {
                         instance.dispatch_declined(execute_declined).await
                     }
+                    Update::ExecuteStarted(execute_started) => {
+                        instance.execution_started(execute_started).await
+                    }
                     Update::MemoryCapacity(memory_capacity) => {
                         instance.memory_capacity(memory_capacity).await
                     }
@@ -654,6 +657,18 @@ impl WorkerConnection {
             .err_tip(|| format!("Failed to record decline of operation {operation_id}"))?;
         self.touch_liveness_best_effort().await;
         Ok(())
+    }
+
+    /// The command started: the operation's record takes the moment as
+    /// the worker's last update on it, which is where the scheduler's
+    /// `Action.timeout` backstop counts from (`timeout_cause`).
+    async fn execution_started(&self, execute_started: ExecuteStarted) -> Result<(), Error> {
+        self.touch_liveness_best_effort().await;
+        let operation_id = OperationId::from(execute_started.operation_id);
+        self.scheduler
+            .update_action(&self.worker_id, &operation_id, UpdateOperationType::KeepAlive)
+            .await
+            .err_tip(|| format!("Recording the start of operation {operation_id}"))
     }
 
     async fn execution_complete(&self, execute_complete: ExecuteComplete) -> Result<(), Error> {

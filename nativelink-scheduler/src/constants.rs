@@ -15,6 +15,32 @@
 /// Existing SimpleSpec kill grace period, in seconds, from the scheduler configuration.
 pub(crate) const DEFAULT_UNACKNOWLEDGED_KILL_TIMEOUT_S: u64 = 60;
 
+/// How long past an action's `Action.timeout` the scheduler waits for the
+/// worker's own result before it ends the attempt itself.
+///
+/// The worker is the authority on an action it runs: its clock starts when
+/// the command starts (it reports that moment with `ExecuteStarted`, which
+/// the scheduler counts from), it kills the command at `Action.timeout`,
+/// waits up to `kill_grace_ms` (default 5 s) between SIGTERM and SIGKILL,
+/// uploads the outputs and sends a `DEADLINE_EXCEEDED` result. This grace
+/// covers that whole kill and report, so a live worker always reports
+/// first and the client sees a timeout; the scheduler's backstop only ends
+/// an attempt whose worker is wedged (an unkillable child, a hung upload).
+///
+/// Chosen by the build master on 2026-12-12 from operation
+/// 80c7b6e0-35bf-47c7-a30c-3253e7c56a21 on the workstation: the worker
+/// killed the command at 21:55:00.13Z and its result reached the scheduler
+/// at 21:55:06.30Z, 6.2 s. 120 s is about twenty times that, and above the
+/// 60 s floor for timeouts. Before this the grace was the configured
+/// `no_event_action_timeout` (10 s there), unrelated to the kill and report,
+/// and counted from the assignment rather than the command start, so a
+/// 68 s input fetch let the scheduler pre-empt the worker's own result.
+/// Re-measure the kill-to-result time (the `Command timed out` worker log
+/// line against the `Action ended by a kill` scheduler log line) on actions
+/// with large outputs before lowering it.
+pub const ACTION_TIMEOUT_REPORT_GRACE: core::time::Duration =
+    core::time::Duration::from_secs(120);
+
 /// The Memory-Reservation, in KiB, given to an action that carries none
 /// while the Memory-Admission (gate-362) is on: 0.25 GiB.
 ///
