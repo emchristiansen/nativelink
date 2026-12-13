@@ -5374,6 +5374,69 @@ exit 0
         }
     }
 
+    #[cfg(target_os = "linux")]
+    #[nativelink_test]
+    async fn action_nice_follows_dispatched_priority() -> Result<(), Box<dyn core::error::Error>> {
+        use nativelink_proto::build::bazel::remote::execution::v2::ExecutionPolicy;
+        use nativelink_util::action_messages::ActionInfo;
+
+        let (_, slow_store, cas_store, _ac_store) = setup_stores().await?;
+        let root = make_temp_path("root_action_directory");
+        fs::create_dir_all(&root).await?;
+        let manager =
+            enforcing_manager(&root, &cas_store, ExecutionConfiguration::default()).await?;
+        let digest = upload_action(
+            &cas_store,
+            &Command {
+                arguments: vec![
+                    "sh".into(),
+                    "-c".into(),
+                    // After removing pid and the parenthesized name, field 19 (nice) is word 17.
+                    "read -r stat < /proc/self/stat; set -- ${stat##*) }; printf %s \"${17}\""
+                        .into(),
+                ],
+                working_directory: ".".into(),
+                environment_variables: vec![EnvironmentVariable {
+                    name: "PATH".into(),
+                    value: env::var("PATH")?,
+                }],
+                ..Default::default()
+            },
+        )
+        .await?;
+        let action = get_and_decode_digest::<Action>(slow_store.as_ref(), digest.into()).await?;
+        // SAFETY: A zero id reads the calling thread's own nice.
+        let inherited = unsafe { libc::getpriority(libc::PRIO_PROCESS, 0) };
+        for (priority, expected) in [(0, 19), (100, inherited), (101, inherited)] {
+            let mut dispatch = dispatch_with_properties(digest, &[]);
+            let mut request = dispatch.execute_request.take().unwrap();
+            request.execution_policy = Some(ExecutionPolicy { priority });
+            // Exercise the scheduler's conversion back into a worker request.
+            let info = ActionInfo::try_from_action_and_execute_request(
+                request,
+                action.clone(),
+                UNIX_EPOCH,
+                UNIX_EPOCH,
+            )?;
+            dispatch.execute_request = Some((&info).into());
+            let running = manager
+                .create_and_add_action(dispatch.worker_id.clone(), dispatch)
+                .await?;
+            let result = run_action(running).await?;
+            assert_eq!(result.exit_code, 0);
+            let stdout = slow_store
+                .as_ref()
+                .get_part_unchunked(result.stdout_digest, 0, None)
+                .await?;
+            assert_eq!(
+                from_utf8(&stdout)?.parse::<i32>()?,
+                expected,
+                "priority {priority}"
+            );
+        }
+        Ok(())
+    }
+
     /// The guard counts what the admitted actions reserved: with almost all
     /// the free space reserved by one action still running, a second is
     /// refused although the disk itself would admit it, and admitted again
