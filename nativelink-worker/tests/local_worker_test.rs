@@ -202,6 +202,7 @@ async fn kill_all_called_on_disconnect() -> Result<(), Error> {
                         worker_id: "foobar".to_string(),
                         dispatch_ack: false,
                         memory_property: String::new(),
+                        memory_admission: None,
                     })),
                 })
                 .unwrap(),
@@ -242,6 +243,7 @@ async fn reconnects_when_action_stuck_in_transit_on_disconnect() -> Result<(), E
                     worker_id: expected_worker_id.clone(),
                     dispatch_ack: false,
                     memory_property: String::new(),
+                    memory_admission: None,
                 })),
             })
             .unwrap(),
@@ -339,6 +341,7 @@ async fn blake3_digest_function_registered_properly() -> Result<(), Error> {
                         worker_id: expected_worker_id.clone(),
                         dispatch_ack: false,
                         memory_property: String::new(),
+                        memory_admission: None,
                     })),
                 })
                 .unwrap(),
@@ -465,6 +468,7 @@ async fn start_action_lifecycle_test(single_use: bool, do_not_cache: bool) -> Re
                         worker_id: expected_worker_id.clone(),
                         dispatch_ack: false,
                         memory_property: String::new(),
+                        memory_admission: None,
                     })),
                 })
                 .unwrap(),
@@ -797,6 +801,7 @@ async fn experimental_precondition_script_fails() -> Result<(), Error> {
                         worker_id: expected_worker_id.clone(),
                         dispatch_ack: false,
                         memory_property: String::new(),
+                        memory_admission: None,
                     })),
                 })
                 .unwrap(),
@@ -894,6 +899,7 @@ async fn kill_action_request_kills_action() -> Result<(), Error> {
                         worker_id: expected_worker_id.clone(),
                         dispatch_ack: false,
                         memory_property: String::new(),
+                        memory_admission: None,
                     })),
                 })
                 .unwrap(),
@@ -1000,6 +1006,7 @@ async fn cas_not_found_returns_failed_precondition_test() -> Result<(), Error> {
                         worker_id: expected_worker_id.clone(),
                         dispatch_ack: false,
                         memory_property: String::new(),
+                        memory_admission: None,
                     })),
                 })
                 .unwrap(),
@@ -1131,6 +1138,7 @@ async fn non_cas_not_found_returns_internal_error_test() -> Result<(), Error> {
                         worker_id: expected_worker_id.clone(),
                         dispatch_ack: false,
                         memory_property: String::new(),
+                        memory_admission: None,
                     })),
                 })
                 .unwrap(),
@@ -1266,6 +1274,7 @@ async fn keep_alive_fail_logs() -> Result<(), Error> {
                     worker_id: "foobar".to_string(),
                     dispatch_ack: false,
                     memory_property: String::new(),
+                    memory_admission: None,
                 })),
             })
             .unwrap(),
@@ -1319,6 +1328,7 @@ async fn keepalive_reports_running_peaks() -> Result<(), Error> {
                     worker_id: "foobar".to_string(),
                     dispatch_ack: false,
                     memory_property: String::new(),
+                    memory_admission: None,
                 })),
             })
             .unwrap(),
@@ -1378,6 +1388,7 @@ async fn connected_worker(
                     worker_id: "foobar".to_string(),
                     dispatch_ack: false,
                     memory_property: String::new(),
+                    memory_admission: None,
                 })),
             })
             .unwrap(),
@@ -1531,6 +1542,7 @@ async fn a_hung_keepalive_waits_for_the_scheduler_to_close_the_stream() -> Resul
                     worker_id: "foobar".to_string(),
                     dispatch_ack: false,
                     memory_property: String::new(),
+                    memory_admission: None,
                 })),
             })
             .unwrap(),
@@ -1614,6 +1626,7 @@ async fn a_hung_acknowledgement_does_not_block_the_loop() -> Result<(), Error> {
                     worker_id: worker_id.clone(),
                     dispatch_ack: true,
                     memory_property: String::new(),
+                    memory_admission: None,
                 })),
             })
             .unwrap(),
@@ -1716,6 +1729,7 @@ async fn a_failed_acknowledgement_leaves_a_single_use_worker_unspent() -> Result
             worker_id: worker_id.clone(),
             dispatch_ack: true,
             memory_property: String::new(),
+            memory_admission: None,
         })),
     };
     let tx_stream = test_context.maybe_tx_stream.take().unwrap();
@@ -1855,6 +1869,7 @@ async fn disconnect_with_action_in_transit(single_use: bool) -> Result<(), Error
                         worker_id: expected_worker_id.clone(),
                         dispatch_ack: false,
                         memory_property: String::new(),
+                        memory_admission: None,
                     })),
                 })
                 .unwrap(),
@@ -1976,6 +1991,7 @@ async fn a_worker_at_capacity_declines_the_next_dispatch() -> Result<(), Error> 
                     worker_id: worker_id.clone(),
                     dispatch_ack: true,
                     memory_property: String::new(),
+                    memory_admission: None,
                 })),
             })
             .unwrap(),
@@ -2161,6 +2177,7 @@ async fn an_action_fetching_inputs_does_not_hold_the_execution_slot() -> Result<
                 worker_id: "foobar".to_string(),
                 dispatch_ack: true,
                 memory_property: String::new(),
+                memory_admission: None,
             })),
         },
     )
@@ -2347,6 +2364,7 @@ async fn connect_memory_worker(config: LocalWorkerConfig) -> Result<TestContext,
                 worker_id: "foobar".to_string(),
                 dispatch_ack: true,
                 memory_property: "memory_kb".to_string(),
+                memory_admission: None,
             })),
         },
     )
@@ -2517,6 +2535,7 @@ async fn registration_flag_follows_the_scheduler_connection() -> Result<(), Erro
                     worker_id: "foobar".to_string(),
                     dispatch_ack: false,
                     memory_property: String::new(),
+                    memory_admission: None,
                 })),
             })
             .unwrap(),

@@ -560,3 +560,91 @@ fn pressure_full_avg10_is_read_from_the_full_line() {
     assert_eq!(parse_pressure_full_avg10("full avg10=x\n"), None);
     assert_eq!(parse_pressure_full_avg10(""), None);
 }
+
+/// The Memory-Admission's capacity: `MemAvailable` less the Memory-Floor
+/// plus what the running actions hold of their reservations, never under
+/// zero. The scheduler subtracts every reservation from it, which leaves
+/// `MemAvailable` less the floor less the part of the reservations not yet
+/// used.
+#[test]
+fn admission_capacity_is_available_less_the_floor_plus_what_is_held() {
+    use nativelink_worker::capacity::admission_capacity_kb;
+    const GIB: u64 = 1024 * 1024;
+    // 70 GiB available, a 40 GiB floor, 6 GiB held of 10 GiB reserved:
+    // capacity 36 GiB, and the scheduler leaves 26 GiB of room, which is
+    // 70 - 40 - (10 - 6).
+    let capacity = admission_capacity_kb(70 * GIB, 6 * GIB, 40 * GIB);
+    assert_eq!(capacity, 36 * GIB);
+    assert_eq!(capacity - 10 * GIB, (70 - 40 - (10 - 6)) * GIB);
+    // Under the floor with nothing held: no room at all, not a wrap.
+    assert_eq!(admission_capacity_kb(30 * GIB, 0, 40 * GIB), 0);
+    // Under the floor, but what the running actions hold counts back in.
+    assert_eq!(admission_capacity_kb(30 * GIB, 15 * GIB, 40 * GIB), 5 * GIB);
+}
+
+/// `MemAvailable` is read from `/proc/meminfo`; a file that cannot be read,
+/// or one without the line, is the error path: no capacity, and the worker
+/// reports that it cannot read memory, so the scheduler admits by the
+/// worker's registered capacity.
+#[test]
+fn admission_capacity_reads_meminfo_and_reports_the_error_path() {
+    use nativelink_worker::capacity::admission_capacity_kb_with;
+    let meminfo = |text: Option<&'static str>| {
+        move |path: &Path| {
+            assert_eq!(path, Path::new("/proc/meminfo"));
+            text.map(str::to_string)
+        }
+    };
+    assert_eq!(
+        admission_capacity_kb_with(
+            meminfo(Some("MemTotal: 500000 kB\nMemAvailable:   300000 kB\n")),
+            || 50_000,
+            100_000
+        ),
+        Some(250_000)
+    );
+    assert_eq!(
+        admission_capacity_kb_with(meminfo(None), || 50_000, 100_000),
+        None,
+        "an unreadable file reports unreadable"
+    );
+    assert_eq!(
+        admission_capacity_kb_with(meminfo(Some("MemTotal: 500000 kB\n")), || 50_000, 100_000),
+        None,
+        "no MemAvailable line reports unreadable"
+    );
+}
+
+/// `MemAvailable` is read before what the running actions hold, so an
+/// action that exits between the two reads is not counted both as held and
+/// as already back in `MemAvailable`. Here it exits in between: read in
+/// this order the room is understated by what it held, never overstated.
+#[test]
+fn admission_capacity_reads_mem_available_before_what_is_held() {
+    use std::cell::RefCell;
+
+    use nativelink_worker::capacity::admission_capacity_kb_with;
+    let order = RefCell::new(Vec::new());
+    // The machine: 300,000 KiB available while the action still runs; it
+    // holds 50,000 KiB and exits right after `MemAvailable` is read.
+    let exited = RefCell::new(false);
+    let capacity = admission_capacity_kb_with(
+        |path: &Path| {
+            assert_eq!(path, Path::new("/proc/meminfo"));
+            order.borrow_mut().push("MemAvailable");
+            let available_kb = if *exited.borrow() { 350_000 } else { 300_000 };
+            *exited.borrow_mut() = true;
+            Some(format!("MemAvailable: {available_kb} kB\n"))
+        },
+        || {
+            order.borrow_mut().push("held");
+            if *exited.borrow() { 0 } else { 50_000 }
+        },
+        100_000,
+    );
+    assert_eq!(*order.borrow(), vec!["MemAvailable", "held"]);
+    // 300,000 - 100,000 + 0 held: understated by the 50,000 that is about
+    // to return, where the other order would read 350,000 - 100,000 +
+    // 50,000 = 300,000, counting it twice.
+    assert_eq!(capacity, Some(200_000));
+}

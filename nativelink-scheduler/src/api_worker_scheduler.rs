@@ -26,7 +26,8 @@ use async_lock::Mutex;
 use futures::{StreamExt, future};
 use lru::LruCache;
 use nativelink_config::schedulers::{
-    MemoryEscalationSpec, ReservationHoldSpec, WorkerAllocationStrategy, WorkerOutcomeTripwireSpec,
+    MemoryAdmissionSpec, MemoryEscalationSpec, ReservationHoldSpec, WorkerAllocationStrategy,
+    WorkerOutcomeTripwireSpec,
 };
 use nativelink_error::{Code, Error, ResultExt, make_err, make_input_err};
 use nativelink_metric::{
@@ -568,6 +569,7 @@ use crate::awaited_action_db::PeerScheduler;
 use crate::match_outcome::{
     MatchOutcome, PropertyShape, UnsatisfiableReason, explain_unsatisfiable,
 };
+use crate::memory_admission::{MemoryAdmission, MemoryRelease, ReportedMemory};
 use crate::platform_property_manager::PlatformPropertyManager;
 use crate::resource_sketch::{Observation, ResourceSketch, SketchKey};
 use crate::simple_scheduler_state_manager::OnWorker;
@@ -941,6 +943,12 @@ struct ApiWorkerSchedulerImpl {
     /// The `minimum` property compared against each worker's reported free
     /// memory before placement; unset means no veto.
     live_memory_veto: Option<String>,
+    /// The Memory-Admission (gate-362); unset means it is off and nothing
+    /// below runs.
+    memory_admission: Option<MemoryAdmission>,
+    /// The release of the head of the waiting queue at the Memory-Admission's
+    /// bound; idle while it is off.
+    memory_release: MemoryRelease,
     /// How a memory kill is turned into a retry with a larger reservation;
     /// unset means the kill fails the action.
     memory_escalation: Option<MemoryEscalationSpec>,
@@ -1212,7 +1220,11 @@ impl ApiWorkerSchedulerImpl {
 
     /// Adds a worker to the pool.
     /// Note: This function will not do any task matching.
-    fn add_worker(&mut self, worker: Worker) -> Result<(), Error> {
+    fn add_worker(&mut self, mut worker: Worker) -> Result<(), Error> {
+        worker.memory_admission_property = self
+            .memory_admission
+            .as_ref()
+            .map(|admission| admission.property.clone());
         let worker_id = worker.id.clone();
         let platform_properties = worker.platform_properties.clone();
         // A replacement is one out and one in, so the gauge only moves for a
@@ -1230,7 +1242,12 @@ impl ApiWorkerSchedulerImpl {
         // the multi-threaded runtime works.
         let worker = self.workers.peek_mut(&worker_id).unwrap();
         let res = worker
-            .send_initial_connection_result(self.live_memory_veto.as_deref())
+            .send_initial_connection_result(
+                self.live_memory_veto.as_deref(),
+                self.memory_admission
+                    .as_ref()
+                    .map(MemoryAdmission::for_worker),
+            )
             .err_tip(|| "Failed to send initial connection result to worker");
         if let Err(err) = &res {
             error!(
@@ -1915,6 +1932,11 @@ impl ApiWorkerSchedulerImpl {
         self.turn_watch.counting_for = self.pass_generation;
         self.turn_watch.waiting.clear();
         self.turn_watch.waiting_ages = AgeBuckets::default();
+        if self.memory_admission.is_some() {
+            let workers = &self.workers;
+            self.memory_release
+                .begin_pass(|worker_id| workers.peek(worker_id));
+        }
         self.pass_generation
     }
 
@@ -2319,23 +2341,138 @@ impl ApiWorkerSchedulerImpl {
         if let Some(action) = asking {
             self.note_held_action_seen(action.unique_qualifier, action.operation_id);
         }
+        let avoidance = asking.map_or(Avoidance::NONE, |action| Avoidance {
+            workers: action.avoid,
+            nodes: action.avoid_nodes,
+            fallback_ok: now
+                .duration_since(action.queued_since)
+                .is_ok_and(|waited| waited >= AVOID_FALLBACK_AFTER),
+        });
         let outcome = self.match_worker_for_action(
             platform_properties,
             full_worker_logging,
             now,
             asking.map(|action| action.unique_qualifier),
-            asking.map_or(Avoidance::NONE, |action| Avoidance {
-                workers: action.avoid,
-                nodes: action.avoid_nodes,
-                fallback_ok: now
-                    .duration_since(action.queued_since)
-                    .is_ok_and(|waited| waited >= AVOID_FALLBACK_AFTER),
-            }),
+            avoidance,
         );
         if matches!(outcome, MatchOutcome::WaitingForCapacity) {
+            if let Some(action) = asking
+                && let Some(worker_id) = self.release_at_memory_bound(
+                    platform_properties,
+                    action,
+                    avoidance,
+                    now,
+                    full_worker_logging,
+                )
+            {
+                return MatchOutcome::Matched(worker_id);
+            }
             self.consider_hold(asking, platform_properties, now, full_worker_logging);
         }
         outcome
+    }
+
+    /// The Memory-Admission's bound: `action` found no room and is waiting.
+    /// If it is the head of the waiting queue, carries a Memory-Reservation,
+    /// has waited the bound, and no earlier start at the bound still holds
+    /// back the next, it starts on a worker that fits everything it asks but
+    /// memory. Each such start is logged as the gate being wrong. Nothing
+    /// while the Memory-Admission is off.
+    fn release_at_memory_bound(
+        &mut self,
+        platform_properties: &PlatformProperties,
+        action: QueuedAction<'_>,
+        avoidance: Avoidance<'_>,
+        now: SystemTime,
+        full_worker_logging: bool,
+    ) -> Option<WorkerId> {
+        let admission = self.memory_admission.as_ref()?;
+        let reservation_kb = admission.reservation_kb(platform_properties)?;
+        if !self
+            .memory_release
+            .is_pass_head(action.unique_qualifier, reservation_kb)
+            || !crate::memory_admission::waited_the_bound(admission, action.queued_since, now)
+        {
+            return None;
+        }
+        let without_memory = admission.without_reservation(platform_properties);
+        let property = admission.property.clone();
+        let max_wait = admission.max_wait;
+        let workers = &self.workers;
+        if self
+            .memory_release
+            .outstanding(|worker_id| workers.peek(worker_id))
+        {
+            return None;
+        }
+        let candidates = self
+            .capability_index
+            .find_matching_workers(platform_properties, full_worker_logging);
+        let worker_id = self.find_available_worker(
+            &without_memory,
+            &candidates,
+            full_worker_logging,
+            Some(action.unique_qualifier),
+            avoidance,
+        )?;
+        let room_kb = self
+            .workers
+            .peek(&worker_id)
+            .and_then(|worker| worker.available_memory_kb(&property));
+        let waited_s = now
+            .duration_since(action.queued_since)
+            .map_or(0, |waited| waited.as_secs());
+        warn!(
+            action = ?action.unique_qualifier,
+            operation_id = ?action.operation_id,
+            %worker_id,
+            reservation_kb,
+            room_kb = ?room_kb,
+            waited_s,
+            max_wait_s = max_wait.as_secs(),
+            "Memory-Admission: the head of the waiting queue waited the bound and starts without room; the gate's picture is wrong"
+        );
+        self.memory_release.started(
+            action.unique_qualifier.clone(),
+            worker_id.clone(),
+            reservation_kb,
+        );
+        Some(worker_id)
+    }
+
+    /// A worker's report of its memory for the Memory-Admission replaces its
+    /// capacity under the admission's property. Enough more room wakes the
+    /// matcher (`memory_admission::wakes_matcher`); less never makes anything
+    /// eligible. Ignored while it is off.
+    fn memory_capacity_reported(&mut self, worker_id: &WorkerId, reported: ReportedMemory) {
+        let Some(admission) = self.memory_admission.as_ref() else {
+            return;
+        };
+        let property = admission.property.clone();
+        let Some(worker) = self.workers.peek_mut(worker_id) else {
+            return;
+        };
+        let before_kb = worker.available_memory_kb(&property);
+        let was_read = worker.reported_memory_capacity.is_some();
+        let capacity_kb = match reported {
+            ReportedMemory::CapacityKb(kb) => Some(kb),
+            ReportedMemory::Unreadable => None,
+        };
+        if was_read && capacity_kb.is_none() {
+            warn!(
+                %worker_id,
+                "Memory-Admission: the worker cannot read its memory; admitting by its registered capacity until it can"
+            );
+        }
+        worker.set_reported_memory_capacity(&property, capacity_kb);
+        let after_kb = worker.available_memory_kb(&property);
+        if let (Some(before_kb), Some(after_kb)) = (before_kb, after_kb)
+            && self
+                .memory_release
+                .report_wakes_matcher(before_kb, after_kb)
+        {
+            self.capacity_changed();
+        }
     }
 
     /// The match itself; `inner_find_worker_for_action` adds the hold.
@@ -2546,6 +2683,12 @@ impl ApiWorkerSchedulerImpl {
             if let Some(pending) = worker.running_action_infos.get_mut(&operation_id) {
                 pending.reported_peak_memory_kb = pending.reported_peak_memory_kb.max(peak_kb);
             }
+        }
+        // The action the Memory-Admission last started at its bound has
+        // reached its reservation here: the next start at the bound may go,
+        // so the matcher looks again.
+        if self.memory_release.reached_by(worker) {
+            self.capacity_changed();
         }
     }
 
@@ -3506,6 +3649,7 @@ impl ApiWorkerScheduler {
         platform_property_manager: Arc<PlatformPropertyManager>,
         allocation_strategy: WorkerAllocationStrategy,
         live_memory_veto: Option<String>,
+        memory_admission: Option<MemoryAdmissionSpec>,
         memory_escalation: Option<MemoryEscalationSpec>,
         reservation_hold: Option<ReservationHoldSpec>,
         outcome_tripwire: Option<WorkerOutcomeTripwireSpec>,
@@ -3539,6 +3683,8 @@ impl ApiWorkerScheduler {
                 worker_state_manager,
                 allocation_strategy,
                 live_memory_veto,
+                memory_admission: memory_admission.as_ref().map(MemoryAdmission::from_spec),
+                memory_release: MemoryRelease::default(),
                 memory_escalation,
                 reservation_hold,
                 outcome_tripwire,
@@ -4263,6 +4409,18 @@ impl WorkerScheduler for ApiWorkerScheduler {
         Ok(())
     }
 
+    async fn worker_memory_capacity_reported(
+        &self,
+        worker_id: &WorkerId,
+        reported: ReportedMemory,
+    ) -> Result<(), Error> {
+        self.inner
+            .lock()
+            .await
+            .memory_capacity_reported(worker_id, reported);
+        Ok(())
+    }
+
     async fn worker_operation_memory_reported(
         &self,
         worker_id: &WorkerId,
@@ -4737,6 +4895,7 @@ mod peer_census_trusted_tests {
                 PropertyType::Minimum,
             )]))),
             WorkerAllocationStrategy::default(),
+            None,
             None,
             None,
             None,

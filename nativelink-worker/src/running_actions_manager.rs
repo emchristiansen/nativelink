@@ -5650,6 +5650,16 @@ pub trait RunningActionsManager: Sync + Send + Sized + Unpin + 'static {
     fn memory_peaks(&self) -> Vec<(String, u64)> {
         Vec::new()
     }
+
+    /// What the running actions hold now of their Memory-Reservations under
+    /// `property`, in KiB: for each action that carries one, the smaller of
+    /// its last sampled memory and its reservation. Memory past a
+    /// reservation is not counted, since the scheduler only subtracts the
+    /// reservation, and an action without one is already in `MemAvailable`
+    /// whole. 0 where nothing samples.
+    fn memory_held_kb(&self, _property: &str) -> u64 {
+        0
+    }
 }
 
 /// A function to get the current system time, used to allow mocking for tests
@@ -7078,6 +7088,23 @@ impl RunningActionsManager for RunningActionsManagerImpl {
                 (peak_kb > 0).then(|| (operation_id.to_string(), peak_kb))
             })
             .collect()
+    }
+
+    fn memory_held_kb(&self, property: &str) -> u64 {
+        self.running_actions
+            .lock()
+            .values()
+            .filter_map(Weak::upgrade)
+            .filter_map(|action| {
+                let reserved_kb = action
+                    .action_info
+                    .platform_properties
+                    .get(property)?
+                    .parse::<u64>()
+                    .ok()?;
+                Some(action.memory_watch.last_memory_kb().min(reserved_kb))
+            })
+            .fold(0, u64::saturating_add)
     }
 }
 
