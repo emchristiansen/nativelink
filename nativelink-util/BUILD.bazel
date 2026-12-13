@@ -13,6 +13,7 @@ exports_files(["tests/data/SekienAkashita.jpg"])
 rust_library(
     name = "nativelink-util",
     srcs = [
+        "src/action_kind.rs",
         "src/action_messages.rs",
         "src/adaptive_permits.rs",
         "src/buf_channel.rs",

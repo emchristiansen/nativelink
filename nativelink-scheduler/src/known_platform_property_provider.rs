@@ -23,6 +23,11 @@ use nativelink_util::operation_state_manager::ClientStateManager;
 pub trait KnownPlatformPropertyProvider:
     ClientStateManager + Sync + Send + Unpin + RootMetricsComponent + 'static
 {
+    /// The reservation key used by local memory admission, if enabled.
+    fn memory_reservation_property(&self) -> Option<&str> {
+        None
+    }
+
     // Returns the platform property manager.
     async fn get_known_properties(&self, instance_name: &str) -> Result<Vec<String>, Error>;
 }

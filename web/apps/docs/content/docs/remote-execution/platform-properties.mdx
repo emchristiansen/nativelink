@@ -99,6 +99,19 @@ Two consequences worth internalising:
 `max_inflight_tasks` on the worker is the separate, blunter cap: it counts
 tasks rather than resources, and `0` means unlimited.
 
+### Memory reservations by command kind [#memory-reservations-by-command-kind]
+
+The simple scheduler leaves memory admission off by default.
+When you enable `memory_admission`, an action can set the configured `minimum` property (by default `memory_kb`) in KiB to override the scheduler's estimate.
+If the property is absent, the scheduler reserves 3.93 GiB for a Rust compile, 1.85 GiB for a link, 2.08 GiB for a test and 0.60 GiB for other commands, rounding up to whole KiB.
+These defaults affect placement and dispatch without changing the action digest or cache key.
+
+When the action supplies platform properties but omits the configured memory property, the execution service waits up to 60 seconds for the Command if memory admission is enabled.
+If that optional read fails or the deadline expires, execution proceeds without retrying the read and the scheduler reserves 3.93 GiB, its largest default.
+If the action supplies no platform properties, the service still reads the command to obtain them.
+
+<SourceLink file="nativelink-scheduler/src/memory_admission.rs" symbol="with_default_reservation" />
+
 ## What happens when it doesn't match [#what-happens-when-it-doesnt-match]
 
 The two failure modes are asymmetric, and knowing which one you're in tells

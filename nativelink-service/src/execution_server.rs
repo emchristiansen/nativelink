@@ -43,6 +43,7 @@ use nativelink_scheduler::known_platform_property_provider::KnownPlatformPropert
 use nativelink_store::ac_utils::get_and_decode_digest;
 use nativelink_store::existence_cache_store::ExistenceCacheStore;
 use nativelink_store::store_manager::StoreManager;
+use nativelink_util::action_kind::{ActionKind, classify};
 use nativelink_util::action_messages::{
     ActionInfo, ActionStage, ActionState, ActionUniqueKey, ActionUniqueQualifier,
     DEFAULT_EXECUTION_PRIORITY, OperationId, TypeUrl, uncacheable_by_platform,
@@ -319,16 +320,52 @@ impl InstanceInfo {
             }
         }
 
-        // Goma puts the properties in the Command.
-        if platform_properties.is_empty() {
+        let kind = |command: &Command| {
+            classify(&command.arguments).map_or(ActionKind::Other, |id| id.kind)
+        };
+        let action_kind = if platform_properties.is_empty() {
+            // Goma puts the properties on the Command instead of the Action.
             let command =
                 get_and_decode_digest::<Command>(&self.cas_store, command_digest.into()).await?;
+            let action_kind = kind(&command);
             if let Some(platform) = command.platform {
                 for property in platform.properties {
                     platform_properties.insert(property.name, property.value);
                 }
             }
-        }
+            action_kind
+        } else if self
+            .scheduler
+            .memory_reservation_property()
+            .is_some_and(|name| !platform_properties.contains_key(name))
+        {
+            // The client uploads the small Command blob to the local CAS before Execute.
+            // A fresh upload avoids a FastSlow miss and slow fill, but even a local file read can yield.
+            let read = get_and_decode_digest::<Command>(&self.cas_store, command_digest.into());
+            match tokio::time::timeout(crate::constants::COMMAND_CLASSIFICATION_TIMEOUT, read).await
+            {
+                Ok(Ok(command)) => kind(&command),
+                Ok(Err(error)) => {
+                    warn!(
+                        %action_digest,
+                        %command_digest,
+                        %error,
+                        "Execute could not read the Command for classification, using the largest memory reservation"
+                    );
+                    ActionKind::Unclassified
+                }
+                Err(_) => {
+                    warn!(
+                        %action_digest,
+                        %command_digest,
+                        "Command classification deadline expired, using the largest memory reservation"
+                    );
+                    ActionKind::Unclassified
+                }
+            }
+        } else {
+            ActionKind::Unclassified
+        };
 
         let action_key = ActionUniqueKey {
             execution_scope: self.execution_scope(),
@@ -353,6 +390,7 @@ impl InstanceInfo {
         };
 
         Ok(ActionInfo {
+            action_kind,
             command_digest,
             input_root_digest,
             timeout,

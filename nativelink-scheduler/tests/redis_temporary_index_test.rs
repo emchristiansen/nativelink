@@ -236,6 +236,7 @@ async fn open_db_paged(
 fn action(seed: u8, priority: i32, insert_ms: u64) -> Arc<ActionInfo> {
     let insert = SystemTime::UNIX_EPOCH + Duration::from_millis(insert_ms);
     Arc::new(ActionInfo {
+        action_kind: nativelink_util::action_kind::ActionKind::Other,
         command_digest: DigestInfo::new([seed; 32], 1),
         input_root_digest: DigestInfo::new([seed; 32], 2),
         timeout: Duration::from_secs(1),

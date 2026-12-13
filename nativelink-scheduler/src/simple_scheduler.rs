@@ -708,7 +708,9 @@ impl SimpleScheduler {
             // While the Memory-Admission is on, an action that carries no
             // reservation is given the default one (rule 0).
             let platform_properties = match memory_admission {
-                Some(admission) => admission.with_default_reservation(platform_properties),
+                Some(admission) => {
+                    admission.with_default_reservation(action_info.action_kind, platform_properties)
+                }
                 None => platform_properties,
             };
 
@@ -2010,6 +2012,12 @@ impl ClientStateManager for SimpleScheduler {
 
 #[async_trait]
 impl KnownPlatformPropertyProvider for SimpleScheduler {
+    fn memory_reservation_property(&self) -> Option<&str> {
+        self.memory_admission
+            .as_ref()
+            .map(|admission| admission.property.as_str())
+    }
+
     async fn get_known_properties(&self, _instance_name: &str) -> Result<Vec<String>, Error> {
         Ok(self
             .worker_scheduler

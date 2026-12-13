@@ -41,19 +41,25 @@ pub(crate) const DEFAULT_UNACKNOWLEDGED_KILL_TIMEOUT_S: u64 = 60;
 pub const ACTION_TIMEOUT_REPORT_GRACE: core::time::Duration =
     core::time::Duration::from_secs(120);
 
-/// The Memory-Reservation, in KiB, given to an action that carries none
-/// while the Memory-Admission (gate-363) is on: 0.25 GiB.
-///
-/// Provenance: rule 0 of the design, Blackboard's
-/// `docs/design/memory-admission.md` (PR #8921, section 3, "Any other
-/// action, and one that carries none"), approved by Eric with gate-363 on
-/// 2026-12-12. The actions seen without a kind of their own on the
-/// workstation that day, `python3` and `clang`, held 0.02 to 0.03 GiB each;
-/// 0.25 GiB covers them with room and is still small beside a Rust compile
-/// (4 GiB). It is a placeholder like the other reservations: before
-/// changing it, read the recorded `peak_memory_kb` of actions that carry no
-/// `memory_kb` over at least a working day and take their 95th percentile.
-pub const MEMORY_ADMISSION_DEFAULT_RESERVATION_KB: u64 = 256 * 1024;
+/// Rust compile reservation in KiB, rounded up from 3.93 GiB.
+/// The io-investigator measured the first 95th percentiles from 52,518 sampled worker `peak_memory_kb` records on 2026-12-12 at 17:21–18:37 and 20:32–23:10 PST.
+/// Re-measure before changing and retune from a working day of records under MG 1.
+pub(crate) const RUST_COMPILE_RESERVATION_KB: u64 = 4_120_904;
+
+/// Link reservation in KiB, rounded up from 1.85 GiB.
+/// The io-investigator measured the first 95th percentiles from 52,518 sampled worker `peak_memory_kb` records on 2026-12-12 at 17:21–18:37 and 20:32–23:10 PST.
+/// Re-measure before changing and retune from a working day of records under MG 1.
+pub(crate) const LINK_RESERVATION_KB: u64 = 1_939_866;
+
+/// Test reservation in KiB, rounded up from 2.08 GiB.
+/// The io-investigator measured the first 95th percentiles from 52,518 sampled worker `peak_memory_kb` records on 2026-12-12 at 17:21–18:37 and 20:32–23:10 PST.
+/// Re-measure before changing and retune from a working day of records under MG 1.
+pub(crate) const TEST_RESERVATION_KB: u64 = 2_181_039;
+
+/// Other reservation in KiB, rounded up from 0.60 GiB.
+/// The io-investigator measured the first 95th percentiles from 52,518 sampled worker `peak_memory_kb` records on 2026-12-12 at 17:21–18:37 and 20:32–23:10 PST.
+/// Re-measure before changing and retune from a working day of records under MG 1.
+pub(crate) const OTHER_RESERVATION_KB: u64 = 629_146;
 
 /// The least rise in a worker's room, in KiB, that wakes the matcher on a
 /// Memory-Admission capacity report; a smaller rise wakes it only when it
@@ -62,9 +68,7 @@ pub const MEMORY_ADMISSION_DEFAULT_RESERVATION_KB: u64 = 256 * 1024;
 /// Provenance: the io-investigator's read of nativelink PR #51 on
 /// 2026-12-12 (item 4): a report arrives every second, and waking a full
 /// pass for any rise, even 1 KiB, runs the matcher about once a second when
-/// nothing can start. The smallest reservation any action carries is the
-/// default above, so a rise smaller than it cannot by itself make room for
-/// an action that had none, except one already that close, which the
-/// oldest-waiter rule covers for the head. Before changing it, measure the
-/// matcher's pass cost and how often reports rise by less than this.
-pub const MEMORY_ADMISSION_WAKE_RISE_KB: u64 = MEMORY_ADMISSION_DEFAULT_RESERVATION_KB;
+/// nothing can start.
+/// Keep the original 256 MiB wake threshold independent of reservation tuning.
+/// Before changing it, measure the matcher’s pass cost and the distribution of reported rises.
+pub const MEMORY_ADMISSION_WAKE_RISE_KB: u64 = 256 * 1024;
