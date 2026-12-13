@@ -22,8 +22,8 @@ use hyper::body::Frame;
 use nativelink_config::cas_server::{EndpointConfig, LocalWorkerConfig, WorkerProperty};
 use nativelink_error::{Error, make_err};
 use nativelink_proto::com::github::trace_machina::nativelink::remote_execution::{
-    ConnectWorkerRequest, ExecuteAccepted, ExecuteComplete, ExecuteDeclined, ExecuteResult, ExecuteStarted,
-    GoingAwayRequest, KeepAliveRequest, UpdateForWorker,
+    ConnectWorkerRequest, ExecuteAccepted, ExecuteComplete, ExecuteDeclined, ExecuteResult,
+    ExecuteStarted, GoingAwayRequest, KeepAliveRequest, MemoryCapacity, UpdateForWorker,
 };
 use nativelink_util::channel_body_for_tests::ChannelBody;
 use nativelink_util::shutdown_guard::ShutdownGuard;
@@ -336,6 +336,13 @@ impl WorkerApiClientTrait for MockWorkerApiClient {
             WorkerClientApiReturns::ExecuteDeclined(result) => result,
             resp => panic!("execute_declined expected ExecuteDeclined response, received {resp:?}"),
         }
+    }
+
+    /// Sent only while the scheduler runs the Memory-Admission, which no
+    /// test using this mock switches on.
+    async fn memory_capacity(&mut self, request: MemoryCapacity) -> Result<(), Error> {
+        debug!(?request, "Got MemoryCapacity");
+        Ok(())
     }
 }
 

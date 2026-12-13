@@ -23,14 +23,15 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use futures::stream::unfold;
 use futures::{Stream, StreamExt};
 use nativelink_config::cas_server::WorkerApiConfig;
-use nativelink_error::{make_err, Code, Error, ResultExt};
+use nativelink_error::{make_err, make_input_err, Code, Error, ResultExt};
 use nativelink_proto::com::github::trace_machina::nativelink::remote_execution::update_for_scheduler::Update;
 use nativelink_proto::com::github::trace_machina::nativelink::remote_execution::worker_api_server::{
     WorkerApi, WorkerApiServer as Server,
 };
 use nativelink_proto::com::github::trace_machina::nativelink::remote_execution::{
-    execute_declined, execute_result, ExecuteAccepted, ExecuteComplete, ExecuteDeclined, ExecuteResult, ExecuteStarted, GoingAwayRequest, KeepAliveRequest, UpdateForScheduler, UpdateForWorker
+    execute_declined, execute_result, memory_capacity, ExecuteAccepted, ExecuteComplete, ExecuteDeclined, ExecuteResult, ExecuteStarted, GoingAwayRequest, KeepAliveRequest, MemoryCapacity, UpdateForScheduler, UpdateForWorker
 };
+use nativelink_scheduler::memory_admission::ReportedMemory;
 use nativelink_scheduler::worker::{Worker, WorkerIdChosenBy};
 use nativelink_scheduler::worker_scheduler::WorkerScheduler;
 use nativelink_util::background_spawn;
@@ -455,6 +456,9 @@ impl WorkerConnection {
                     Update::ExecuteStarted(execute_started) => {
                         instance.execution_started(execute_started).await
                     }
+                    Update::MemoryCapacity(memory_capacity) => {
+                        instance.memory_capacity(memory_capacity).await
+                    }
                 };
                 if let Err(err) = result {
                     tracing::warn!(worker_id=?instance.worker_id, ?err, "Error processing worker message");
@@ -515,6 +519,24 @@ impl WorkerConnection {
                 )?;
         }
         Ok(())
+    }
+
+    /// The worker's memory capacity for the Memory-Admission.
+    async fn memory_capacity(&self, memory_capacity: MemoryCapacity) -> Result<(), Error> {
+        let reported = match memory_capacity.reading {
+            Some(memory_capacity::Reading::CapacityKb(kb)) => ReportedMemory::CapacityKb(kb),
+            Some(memory_capacity::Reading::Unreadable(_)) => ReportedMemory::Unreadable,
+            None => {
+                return Err(make_input_err!(
+                    "MemoryCapacity from {} carries no reading",
+                    self.worker_id
+                ));
+            }
+        };
+        self.scheduler
+            .worker_memory_capacity_reported(&self.worker_id, reported)
+            .await
+            .err_tip(|| "Could not process the memory capacity in memory_capacity()")
     }
 
     async fn inner_going_away(&self, going_away_request: GoingAwayRequest) -> Result<(), Error> {

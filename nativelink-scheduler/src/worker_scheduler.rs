@@ -24,6 +24,7 @@ use nativelink_util::action_messages::{OperationId, WorkerId};
 use nativelink_util::operation_state_manager::UpdateOperationType;
 use nativelink_util::shutdown_guard::ShutdownGuard;
 
+use crate::memory_admission::ReportedMemory;
 use crate::platform_property_manager::PlatformPropertyManager;
 use crate::worker::{Worker, WorkerTimestamp};
 
@@ -118,6 +119,16 @@ pub trait WorkerScheduler: Sync + Send + Unpin + RootMetricsComponent + 'static 
         &self,
         _worker_id: &WorkerId,
         _operation_ids: Vec<OperationId>,
+    ) -> Result<(), Error> {
+        Ok(())
+    }
+
+    /// The worker reported its memory for the Memory-Admission. Ignored
+    /// unless the scheduler runs it.
+    async fn worker_memory_capacity_reported(
+        &self,
+        _worker_id: &WorkerId,
+        _reported: ReportedMemory,
     ) -> Result<(), Error> {
         Ok(())
     }

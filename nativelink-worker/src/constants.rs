@@ -87,3 +87,17 @@ pub const RUSTC_ARGUMENT_FILE_SUFFIXES: &[(&str, crate::action_usage::RustcArgum
         crate::action_usage::RustcArgumentFile::RustdocJson,
     ),
 ];
+
+/// How often the worker reports its memory capacity while the scheduler runs
+/// the Memory-Admission (gate-362).
+///
+/// Provenance: the build master's design of 2026-12-12 for the proposal in
+/// Blackboard's `docs/design/memory-admission.md`, approved by Eric as
+/// gate-362 (MG 0, 16:02 PST 2026-12-12). Available memory fell by up to
+/// 97 GiB between two samples 30 s apart on 2026-12-12, and a Rust compile
+/// grows to 3 to 6 GiB within about half a minute of starting, so the room
+/// has to be read far more often than that; one reading of `/proc/meminfo`
+/// and one small message a second cost nothing measurable. Before changing
+/// it, measure how fast available memory moves at one-second resolution.
+pub const MEMORY_CAPACITY_REPORT_INTERVAL: core::time::Duration =
+    core::time::Duration::from_secs(1);

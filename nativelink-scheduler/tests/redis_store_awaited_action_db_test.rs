@@ -152,6 +152,7 @@ async fn verify_initial_connection_message(
                 worker_id: worker_id.into(),
                 dispatch_ack: true,
                 memory_property: String::new(),
+                memory_admission: None,
             },
         )),
     };
