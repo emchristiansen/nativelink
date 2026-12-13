@@ -382,11 +382,11 @@ async fn add_action_without_reservation(
 #[nativelink_test]
 async fn a_missing_reservation_uses_the_command_kind() -> Result<(), Error> {
     for (kind, expected_kb) in [
-        (ActionKind::RustCompile, 4_120_904_u64),
-        (ActionKind::Link, 1_939_866),
-        (ActionKind::Test, 2_181_039),
-        (ActionKind::Other, 629_146),
-        (ActionKind::Unclassified, 4_120_904),
+        (ActionKind::RustCompile, 4_865_393_u64),
+        (ActionKind::Link, 2_076_181),
+        (ActionKind::Test, 2_831_156),
+        (ActionKind::Other, 723_518),
+        (ActionKind::Unclassified, 4_865_393),
     ] {
         let scheduler = make_scheduler(&admission_on());
         let (mut rx, _) = add_worker(&scheduler, REGISTERED_KB).await?;
