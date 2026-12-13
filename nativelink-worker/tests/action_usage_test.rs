@@ -1,0 +1,193 @@
+// Copyright 2026 Trace Machina, Inc. All rights reserved.
+//
+// Licensed under the Functional Source License, Version 1.1, Apache 2.0 Future License (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//    See LICENSE file for details
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+use nativelink_macro::nativelink_test;
+use nativelink_proto::com::github::trace_machina::nativelink::remote_execution::{
+    ActionResourceUsage, ResourceOutcome,
+};
+use nativelink_util::action_messages::OperationId;
+use nativelink_worker::action_usage::{
+    ActionIdentity, ActionKind, classify, record_finished_action,
+};
+
+const PYTHON: &str = "/nix/store/lcfvy379m5j0parmzhs1icf6g0prck1q-python3-3.15.0/bin/python3";
+
+fn argv(arguments: &[&str]) -> Vec<String> {
+    arguments.iter().map(ToString::to_string).collect()
+}
+
+fn kind_of(arguments: &[&str]) -> ActionKind {
+    classify(&argv(arguments)).expect("non-empty argv").kind
+}
+
+// The argv shapes below are copied from the workstation worker's
+// `Executing command` lines of 2026-12-09/10.
+
+#[test]
+fn buck2_rustc_compiles_are_rust_compile() {
+    for file in [
+        "@buck-out/whole-build/art/root/bootstrap/auth_startup/__bootstrap_auth_startup-test__/e4a41f447abf5733/LPPM/bootstrap_auth_startup-metadata-fast-diag.args",
+        "@buck-out/x/conductor_nushell-metadata-full-diag.args",
+        "@buck-out/x/blackboard_model_call-rlib-diag.args",
+    ] {
+        let arguments = argv(&[
+            PYTHON,
+            "buck-out/whole-build/art/prelude/rust/tools/__rustc_action__/82d3c6af577ed295/__rustc_action__/rustc_action.py",
+            file,
+        ]);
+        assert_eq!(
+            classify(&arguments),
+            Some(ActionIdentity {
+                argv0: "python3",
+                program: "rustc_action.py",
+                kind: ActionKind::RustCompile,
+            }),
+            "{file}"
+        );
+    }
+}
+
+#[test]
+fn buck2_rustc_links_are_link() {
+    assert_eq!(
+        kind_of(&[
+            PYTHON,
+            "buck-out/whole-build/art/prelude/rust/tools/__rustc_action__/82d3c6af577ed295/__rustc_action__/rustc_action.py",
+            "@buck-out/x/blackboard_service-link-diag.args",
+        ]),
+        ActionKind::Link
+    );
+}
+
+#[test]
+fn buck2_rustdoc_is_other() {
+    assert_eq!(
+        kind_of(&[
+            PYTHON,
+            "buck-out/x/rustc_action.py",
+            "@buck-out/x/blackboard_protocol-rustdoc-json.args",
+        ]),
+        ActionKind::Other
+    );
+}
+
+#[test]
+fn buck2_test_runner_is_test() {
+    let arguments = argv(&[
+        PYTHON,
+        "buck-out/whole-build/art/toolchains/970ad65c1ba56423/__libtest_process_runner__/__libtest_process_runner__/libtest_process_runner_main.py",
+        "--",
+        "buck-out/whole-build/art/root/970ad65c1ba56423/conductor-sketch/__real_run_fixes_2__/real_run_fixes_2",
+    ]);
+    assert_eq!(
+        classify(&arguments),
+        Some(ActionIdentity {
+            argv0: "python3",
+            program: "libtest_process_runner_main.py",
+            kind: ActionKind::Test,
+        })
+    );
+}
+
+#[test]
+fn direct_rustc_and_linkers() {
+    assert_eq!(
+        kind_of(&["/usr/bin/rustc", "--crate-type=lib", "src/lib.rs"]),
+        ActionKind::RustCompile
+    );
+    for linker in ["rust-lld", "/nix/store/x/bin/ld.lld", "lld"] {
+        assert_eq!(kind_of(&[linker, "-o", "out"]), ActionKind::Link, "{linker}");
+    }
+}
+
+#[test]
+fn interpreter_skips_flags_to_find_the_script() {
+    assert_eq!(
+        classify(&argv(&["python3", "-I", "tools/rustc_action.py", "@a-rlib-diag.args"])),
+        Some(ActionIdentity {
+            argv0: "python3",
+            program: "rustc_action.py",
+            kind: ActionKind::RustCompile,
+        })
+    );
+}
+
+#[test]
+fn everything_else_is_other() {
+    assert_eq!(
+        kind_of(&[PYTHON, "buck-out/x/transitive_dependency_symlinks.py", "--name=x"]),
+        ActionKind::Other
+    );
+    assert_eq!(
+        kind_of(&["/nix/store/x/bin/nu", "--no-config-file", "check.nu"]),
+        ActionKind::Other
+    );
+    assert_eq!(
+        kind_of(&["buck-out/x/error_types_check", "check"]),
+        ActionKind::Other
+    );
+    assert_eq!(kind_of(&["sh", "-c", "echo hi"]), ActionKind::Other);
+}
+
+#[test]
+fn empty_argv_has_no_identity() {
+    assert_eq!(classify(&[]), None);
+}
+
+#[nativelink_test]
+async fn record_names_every_field() -> Result<(), Box<dyn core::error::Error>> {
+    let operation_id = OperationId::from("op-record-names-every-field");
+    let usage = ActionResourceUsage {
+        peak_memory_kb: 123_456,
+        cpu_time_ms: 789,
+        wall_time_ms: 1_011,
+        sampled: true,
+        outcome: ResourceOutcome::KilledMemory.into(),
+        ..Default::default()
+    };
+    record_finished_action(
+        &operation_id,
+        &argv(&[PYTHON, "x/rustc_action.py", "@x/foo-link-diag.args"]),
+        137,
+        Some(&usage),
+    );
+    logs_assert(|lines: &[&str]| {
+        let records: Vec<&&str> = lines
+            .iter()
+            .filter(|line| line.contains("nativelink_worker::action_usage"))
+            .collect();
+        if records.len() != 1 {
+            return Err(format!("expected one record, got {}", records.len()));
+        }
+        let record = records[0];
+        for field in [
+            "kind=Link",
+            "peak_memory_kb=123456",
+            "cpu_time_ms=789",
+            "wall_time_ms=1011",
+            "sampled=true",
+            "exit_code=137",
+            "outcome=\"KILLED_MEMORY\"",
+            "operation_id=op-record-names-every-field",
+            "argv0=\"python3\"",
+            "program=\"rustc_action.py\"",
+        ] {
+            if !record.contains(field) {
+                return Err(format!("{field} missing from {record}"));
+            }
+        }
+        Ok(())
+    });
+    Ok(())
+}
