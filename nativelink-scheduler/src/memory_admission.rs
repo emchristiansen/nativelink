@@ -21,7 +21,7 @@
 //! scheduler uses it, and the release of the head of the waiting queue once
 //! it has waited the bound, one at a time.
 //!
-//! The rules, from Blackboard's `docs/proposals/memory-admission.md`:
+//! The rules, from Blackboard's `docs/design/memory-admission.md`:
 //! an action that does not fit waits in the queue, in the queue's order;
 //! the head of the waiting queue starts once it has waited the bound, and
 //! the next such start waits until that action's reported memory has reached

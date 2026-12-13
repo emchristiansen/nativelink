@@ -34,10 +34,10 @@ use nativelink_scheduler::memory_admission::ReportedMemory;
 use nativelink_scheduler::simple_scheduler::SimpleScheduler;
 use nativelink_scheduler::worker::Worker;
 use nativelink_scheduler::worker_scheduler::WorkerScheduler;
-use nativelink_util::action_messages::{OperationId, WorkerId};
+use nativelink_util::action_messages::{ActionResult, ActionStage, OperationId, WorkerId};
 use nativelink_util::common::DigestInfo;
 use nativelink_util::instant_wrapper::MockInstantWrapped;
-use nativelink_util::operation_state_manager::ClientStateManager;
+use nativelink_util::operation_state_manager::{ClientStateManager, UpdateOperationType};
 use nativelink_util::platform_properties::{PlatformProperties, PlatformPropertyValue};
 use pretty_assertions::assert_eq;
 use tokio::sync::{Notify, mpsc};
@@ -299,5 +299,60 @@ async fn off_nothing_changes() -> Result<(), Error> {
         "without the Memory-Admission nothing starts at a bound"
     );
     assert_eq!(scheduler.next_wake_for_test(), None);
+    Ok(())
+}
+
+/// What the worker has left for new actions under `memory_kb`.
+async fn left_kb(scheduler: &SimpleScheduler) -> u64 {
+    let workers = scheduler.worker_snapshot().await;
+    workers[0].available_platform_properties["memory_kb"]
+        .parse()
+        .expect("memory_kb is a number")
+}
+
+async fn complete(scheduler: &SimpleScheduler, operation_id: &str) -> Result<(), Error> {
+    scheduler
+        .update_action(
+            &worker_id(),
+            &OperationId::from(operation_id),
+            UpdateOperationType::UpdateWithActionStage(ActionStage::Completed(
+                ActionResult::default(),
+            )),
+        )
+        .await?;
+    for _ in 0..4 {
+        tokio::task::yield_now().await;
+    }
+    Ok(())
+}
+
+/// A report that lowers the capacity below what the running actions
+/// reserve leaves no room, not a wrapped count; when an action then ends,
+/// what is given back is clamped the same way, so the worker never shows
+/// more room than its capacity less what still runs, nor more than it
+/// registered with.
+#[nativelink_test]
+async fn a_restore_after_a_lowering_report_gives_back_no_more_than_the_capacity()
+-> Result<(), Error> {
+    let scheduler = make_scheduler(&admission_on());
+    let (mut rx, _) = add_worker(&scheduler, 10_000).await?;
+    report(&scheduler, ReportedMemory::CapacityKb(5_000)).await?;
+    add_action(&scheduler, 1, 2_000).await?;
+    let first = started(&mut rx);
+    assert_eq!(first.len(), 1);
+    assert_eq!(left_kb(&scheduler).await, 3_000);
+
+    // The capacity falls below the 2 MB the running action reserves.
+    report(&scheduler, ReportedMemory::CapacityKb(1_000)).await?;
+    assert_eq!(left_kb(&scheduler).await, 0, "no room, not a wrapped count");
+
+    // The action ends: the room is the capacity, not the capacity plus
+    // the whole reservation given back on top of the clamp.
+    complete(&scheduler, &first[0]).await?;
+    assert_eq!(left_kb(&scheduler).await, 1_000);
+
+    // Unreadable memory goes back to the registered capacity, and no more.
+    report(&scheduler, ReportedMemory::Unreadable).await?;
+    assert_eq!(left_kb(&scheduler).await, 10_000);
     Ok(())
 }

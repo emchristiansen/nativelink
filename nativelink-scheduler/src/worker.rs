@@ -259,6 +259,13 @@ pub struct Worker {
     /// while the Memory-Admission is off: the registered capacity then holds.
     pub reported_memory_capacity: Option<ReportedMemoryCapacity>,
 
+    /// The Memory-Admission's property while the scheduler runs it, set
+    /// when the worker joins the pool; `None` while it is off. Its ledger is
+    /// recomputed from the reported, or registered, capacity whenever an
+    /// action starts or ends, since a start at the bound can take it below
+    /// zero.
+    pub memory_admission_property: Option<String>,
+
     /// Stats about the worker.
     #[metric]
     metrics: Arc<Metrics>,
@@ -311,11 +318,21 @@ fn send_msg_to_worker(
 /// it fits, but the Memory-Admission starts the head of its waiting queue
 /// regardless once it has waited its bound, and a worker's reported memory
 /// capacity can fall below what its running actions reserve; either leaves
-/// no room, not a wrapped-around count.
+/// no room, not a wrapped-around count. `waived` is the Memory-Admission's
+/// property while it is on: the only one an action may be placed without
+/// fitting, so every other property must still fit.
 fn reduce_platform_properties(
     parent_props: &mut PlatformProperties,
     reduction_props: &PlatformProperties,
+    waived: Option<&str>,
 ) {
+    debug_assert!({
+        let mut must_fit = reduction_props.clone();
+        if let Some(waived) = waived {
+            must_fit.properties.remove(waived);
+        }
+        must_fit.is_satisfied_by(parent_props, false)
+    });
     for (property, prop_value) in &reduction_props.properties {
         if let PlatformPropertyValue::Minimum(value) = prop_value {
             let worker_props = &mut parent_props.properties;
@@ -366,6 +383,7 @@ impl Worker {
             max_inflight_tasks,
             last_load: None,
             reported_memory_capacity: None,
+            memory_admission_property: None,
             metrics: Arc::new(Metrics {
                 connected_timestamp: SystemTime::now()
                     .duration_since(UNIX_EPOCH)
@@ -562,6 +580,7 @@ impl Worker {
         let tx = &mut self.tx;
         let worker_platform_properties = &mut self.platform_properties;
         let running_action_infos = &mut self.running_action_infos;
+        let waived = self.memory_admission_property.clone();
         let worker_id = self.id.clone().into();
         let sent = self
             .metrics
@@ -583,6 +602,7 @@ impl Worker {
                 reduce_platform_properties(
                     worker_platform_properties,
                     &action_info.platform_properties,
+                    waived.as_deref(),
                 );
                 running_action_infos.insert(
                     operation_id,
@@ -640,8 +660,9 @@ impl Worker {
             return Cow::Borrowed(&self.platform_properties);
         }
         let mut available = self.platform_properties.clone();
+        let waived = self.memory_admission_property.as_deref();
         for properties in reservations.actions.values() {
-            reduce_platform_properties(&mut available, properties);
+            reduce_platform_properties(&mut available, properties, waived);
         }
         Cow::Owned(available)
     }
@@ -665,14 +686,22 @@ impl Worker {
         }
     }
 
+    /// Gives back what the action reserved, clamped the way the reduction
+    /// is: never past what the worker registered with. The Memory-Admission's
+    /// property is then recomputed outright by `complete_action`, since a
+    /// reduction clamped at zero gave back less than it took.
     fn restore_platform_properties(&mut self, props: &PlatformProperties) {
         for (property, prop_value) in &props.properties {
             if let PlatformPropertyValue::Minimum(value) = prop_value {
+                let registered = match self.total_platform_properties.properties.get(property) {
+                    Some(PlatformPropertyValue::Minimum(registered)) => *registered,
+                    _ => u64::MAX,
+                };
                 let worker_props = &mut self.platform_properties.properties;
                 if let PlatformPropertyValue::Minimum(worker_value) =
                     worker_props.get_mut(property).unwrap()
                 {
-                    *worker_value += value;
+                    *worker_value = worker_value.saturating_add(*value).min(registered);
                 }
             }
         }
@@ -714,14 +743,13 @@ impl Worker {
         }
     }
 
-    /// Sets what the worker has left under the reported property to the
-    /// reported capacity less the running actions' reservations, after the
-    /// ledger moved for an action starting or ending. Nothing while no
-    /// capacity is reported: the registered ledger is left exactly as the
-    /// subtractions and restorations made it.
+    /// Sets what the worker has left under the Memory-Admission's property to
+    /// the reported capacity, or failing a report the registered one, less
+    /// the running actions' reservations, after the ledger moved for an
+    /// action starting or ending. Nothing while the Memory-Admission is off:
+    /// the ledger is left as the subtractions and restorations made it.
     fn apply_reported_memory_capacity(&mut self) {
-        if let Some(reported) = &self.reported_memory_capacity {
-            let property = reported.property.clone();
+        if let Some(property) = self.memory_admission_property.clone() {
             self.recompute_memory_ledger(&property);
         }
     }

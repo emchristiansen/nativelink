@@ -20,7 +20,7 @@
 /// action is admitted.
 ///
 /// Provenance: the io-investigator's proposal, Blackboard
-/// `docs/proposals/memory-admission.md` section 3, read on the workstation on
+/// `docs/design/memory-admission.md` section 3, read on the workstation on
 /// 2026-12-12 and approved by Eric as gate-362 (MG 0, 16:02 PST 2026-12-12).
 /// 30.4 GiB of it is the kernel's high watermark for the main zone
 /// (`/proc/zoneinfo`; under it the kernel is already reclaiming in the

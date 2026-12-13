@@ -339,7 +339,7 @@ pub struct SimpleSpec {
     pub live_memory_veto: Option<String>,
 
     /// The Memory-Admission (gate-362 in Blackboard's `docs/gates.md`;
-    /// the proposal is Blackboard's `docs/proposals/memory-admission.md`).
+    /// the design is Blackboard's `docs/design/memory-admission.md`).
     /// When set, each worker reports its memory capacity every second,
     /// `MemAvailable` less `floor_kb` plus what its running actions hold now
     /// of their reservations, and the scheduler replaces that worker's
