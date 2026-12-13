@@ -48,6 +48,7 @@ use nativelink_util::operation_state_manager::{UpdateOperationType, WorkerStateM
 use nativelink_util::origin_event::OriginMetadata;
 use nativelink_util::platform_properties::PlatformProperties;
 use pretty_assertions::assert_eq;
+use prost::Message;
 use tokio::join;
 use tokio::sync::{Notify, mpsc};
 use tokio_stream::StreamExt;
@@ -160,6 +161,16 @@ const fn static_now_fn() -> Result<Duration, Error> {
     Ok(Duration::from_secs(BASE_NOW_S))
 }
 
+/// `update` as the server receives it from a worker: encoded, then decoded.
+fn over_the_wire(update: Update) -> Result<UpdateForScheduler, tonic::Status> {
+    let bytes = UpdateForScheduler {
+        update: Some(update),
+    }
+    .encode_to_vec();
+    UpdateForScheduler::decode(bytes.as_slice())
+        .map_err(|err| tonic::Status::internal(format!("decoding an UpdateForScheduler: {err}")))
+}
+
 async fn setup_api_server(worker_timeout: u64, now_fn: NowFn) -> Result<TestContext, Error> {
     setup_api_server_with_task_limit(worker_timeout, now_fn, 0).await
 }
@@ -268,13 +279,11 @@ async fn setup_api_server_full(
     tx.send(Update::ConnectWorkerRequest(connect_worker_request))
         .await
         .unwrap();
+    // Every update crosses the wire codec, as it does between a real worker
+    // and this server: a message type the decoder does not know arrives as
+    // an empty update, which a typed hand-over would hide.
     let update_stream = Box::pin(futures::stream::unfold(rx, |mut rx| async move {
-        rx.recv().await.map(|update| {
-            let update = Ok(UpdateForScheduler {
-                update: Some(update),
-            });
-            (update, rx)
-        })
+        rx.recv().await.map(|update| (over_the_wire(update), rx))
     }));
     let mut connection_worker_stream = worker_api_server
         .inner_connect_worker_for_testing(update_stream)
@@ -1026,6 +1035,111 @@ pub async fn execute_started_stamps_the_operation_for_the_worker_test()
     assert!(
         matches!(update, UpdateOperationType::KeepAlive),
         "{update:?}"
+    );
+    Ok(())
+}
+
+/// Every update a worker sends survives the wire codec as itself. The
+/// `ExecuteStarted` case was added to the oneof without its tag in the
+/// message's `tags` list, so it decoded as an empty update and the server
+/// dropped every one (2026-12-12).
+#[test]
+fn every_update_for_scheduler_survives_the_wire() {
+    let updates = [
+        Update::ConnectWorkerRequest(ConnectWorkerRequest::default()),
+        Update::KeepAliveRequest(KeepAliveRequest::default()),
+        Update::GoingAwayRequest(GoingAwayRequest::default()),
+        Update::ExecuteResult(ExecuteResult::default()),
+        Update::ExecuteComplete(ExecuteComplete {
+            operation_id: "complete".to_string(),
+        }),
+        Update::ExecuteAccepted(ExecuteAccepted {
+            operation_id: "accepted".to_string(),
+        }),
+        Update::ExecuteDeclined(ExecuteDeclined::default()),
+        Update::ExecuteStarted(ExecuteStarted {
+            operation_id: "started".to_string(),
+        }),
+    ];
+    for update in updates {
+        let received = over_the_wire(update.clone())
+            .expect("an UpdateForScheduler decodes")
+            .update;
+        assert_eq!(received, Some(update));
+    }
+}
+
+/// A worker running actions for longer than `worker_timeout_s` stays in the
+/// pool while it talks, and what it says reaches the scheduler. On
+/// 2026-12-12 the in-process worker's traffic was mostly `ExecuteStarted`,
+/// one per command start; the server decoded each as an empty update,
+/// dropped it and did not count it as word from the worker, and the
+/// scheduler evicted its own worker, requeuing everything it ran, from
+/// about every 20 s at the worst.
+#[nativelink_test]
+pub async fn a_worker_reporting_command_starts_past_the_timeout_is_not_evicted_test()
+-> Result<(), Box<dyn core::error::Error>> {
+    let now_timestamp = Arc::new(Mutex::new(BASE_NOW_S));
+    let now_timestamp_clone = now_timestamp.clone();
+    let advance = move |by: u64| -> u64 {
+        let mut now = now_timestamp.lock().unwrap();
+        *now += by;
+        *now
+    };
+    let test_context = setup_api_server(
+        BASE_WORKER_TIMEOUT_S,
+        Box::new(move || Ok(Duration::from_secs(*now_timestamp_clone.lock().unwrap()))),
+    )
+    .await?;
+    let operation_id = dispatch(&test_context, 13).await?;
+
+    // The inputs took most of the window; the command starts just before
+    // the worker would time out, with no keepalive since the connect.
+    let _ = advance(BASE_WORKER_TIMEOUT_S - 1);
+    test_context
+        .worker_stream
+        .send(Update::ExecuteStarted(ExecuteStarted {
+            operation_id: operation_id.to_string(),
+        }))
+        .await
+        .map_err(|e| make_err!(tonic::Code::Internal, "Error sending ExecuteStarted {e}"))?;
+    // Bounded so that a dropped message fails the test instead of hanging
+    // it; 60 s is the floor for any timeout we set, and a delivered message
+    // arrives in milliseconds.
+    let (updated_operation_id, updated_worker_id, update) = tokio::time::timeout(
+        Duration::from_secs(60),
+        test_context.state_manager.expect_update_operation(Ok(())),
+    )
+    .await
+    .map_err(|_| {
+        make_err!(
+            tonic::Code::DeadlineExceeded,
+            "the server dropped the worker's ExecuteStarted"
+        )
+    })?;
+    assert_eq!(updated_operation_id, operation_id);
+    assert_eq!(updated_worker_id, test_context.worker_id);
+    assert!(
+        matches!(update, UpdateOperationType::KeepAlive),
+        "{update:?}"
+    );
+
+    // Past the deadline counted from the connect the worker is still in the
+    // pool. An eviction would requeue the running action through the state
+    // manager, so race the sweep against that call.
+    let timestamp = advance(2);
+    tokio::select! {
+        sweep_result = test_context.scheduler.remove_timedout_workers(timestamp) => sweep_result?,
+        _ = test_context.state_manager.expect_update_operation(Ok(())) => {
+            panic!("the worker was evicted although it had just reported a command start");
+        }
+    }
+    assert!(
+        test_context
+            .scheduler
+            .contains_worker_for_test(&test_context.worker_id)
+            .await,
+        "the worker was evicted although it had just reported a command start"
     );
     Ok(())
 }

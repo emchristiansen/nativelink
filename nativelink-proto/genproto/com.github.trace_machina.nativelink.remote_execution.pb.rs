@@ -417,7 +417,7 @@ pub mod update_for_worker {
 /// / Communication from the worker to the scheduler.
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct UpdateForScheduler {
-    #[prost(oneof = "update_for_scheduler::Update", tags = "1, 2, 3, 4, 5, 6, 7")]
+    #[prost(oneof = "update_for_scheduler::Update", tags = "1, 2, 3, 4, 5, 6, 7, 8")]
     pub update: ::core::option::Option<update_for_scheduler::Update>,
 }
 /// Nested message and enum types in `UpdateForScheduler`.
