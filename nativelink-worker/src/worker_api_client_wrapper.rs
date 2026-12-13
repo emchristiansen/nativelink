@@ -19,7 +19,7 @@ use nativelink_error::{make_err, Error, ResultExt};
 use nativelink_proto::com::github::trace_machina::nativelink::remote_execution::update_for_scheduler::Update;
 use nativelink_proto::com::github::trace_machina::nativelink::remote_execution::worker_api_client::WorkerApiClient;
 use nativelink_proto::com::github::trace_machina::nativelink::remote_execution::{
-    ConnectWorkerRequest, ExecuteAccepted, ExecuteComplete, ExecuteDeclined, ExecuteResult, GoingAwayRequest, KeepAliveRequest, UpdateForScheduler, UpdateForWorker
+    ConnectWorkerRequest, ExecuteAccepted, ExecuteComplete, ExecuteDeclined, ExecuteResult, GoingAwayRequest, KeepAliveRequest, MemoryCapacity, UpdateForScheduler, UpdateForWorker
 };
 use tokio::sync::mpsc::Sender;
 use tonic::codec::Streaming;
@@ -57,6 +57,11 @@ pub trait WorkerApiClientTrait: Clone + Sync + Send + Sized + Unpin {
     fn execute_declined(
         &mut self,
         request: ExecuteDeclined,
+    ) -> impl Future<Output = Result<(), Error>> + Send;
+
+    fn memory_capacity(
+        &mut self,
+        request: MemoryCapacity,
     ) -> impl Future<Output = Result<(), Error>> + Send;
 
     fn execution_complete(
@@ -150,5 +155,9 @@ impl WorkerApiClientTrait for WorkerApiClientWrapper {
 
     async fn execute_declined(&mut self, request: ExecuteDeclined) -> Result<(), Error> {
         self.send_update(Update::ExecuteDeclined(request)).await
+    }
+
+    async fn memory_capacity(&mut self, request: MemoryCapacity) -> Result<(), Error> {
+        self.send_update(Update::MemoryCapacity(request)).await
     }
 }

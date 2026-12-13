@@ -17,3 +17,17 @@
 /// still materializing their inputs, so a burst of slow input fetches
 /// cannot leave its execution slots idle.
 pub const DEFAULT_FETCHING_TASKS_PER_INFLIGHT_TASK: u64 = 2;
+
+/// How often the worker reports its memory capacity while the scheduler runs
+/// the Memory-Admission (gate-362).
+///
+/// Provenance: the build master's design of 2026-12-12 for the proposal in
+/// Blackboard's `docs/proposals/memory-admission.md`, approved by Eric as
+/// gate-362 (MG 0, 16:02 PST 2026-12-12). Available memory fell by up to
+/// 97 GiB between two samples 30 s apart on 2026-12-12, and a Rust compile
+/// grows to 3 to 6 GiB within about half a minute of starting, so the room
+/// has to be read far more often than that; one reading of `/proc/meminfo`
+/// and one small message a second cost nothing measurable. Before changing
+/// it, measure how fast available memory moves at one-second resolution.
+pub const MEMORY_CAPACITY_REPORT_INTERVAL: core::time::Duration =
+    core::time::Duration::from_secs(1);

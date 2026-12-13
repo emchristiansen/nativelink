@@ -1,0 +1,303 @@
+// Copyright 2026 Trace Machina, Inc. All rights reserved.
+//
+// Licensed under the Functional Source License, Version 1.1, Apache 2.0 Future License (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//    See LICENSE file for details
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! The Memory-Admission (gate-362): a worker's reported memory capacity
+//! replaces the capacity its ledger subtracts reservations from, and the
+//! head of the waiting queue starts regardless once it has waited the bound,
+//! one at a time. Off, the scheduler behaves as without it.
+
+use core::time::Duration;
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::UNIX_EPOCH;
+
+use mock_instant::thread_local::MockClock;
+use nativelink_config::schedulers::{MemoryAdmissionSpec, PropertyType, SimpleSpec};
+use nativelink_error::{Error, ResultExt};
+use nativelink_macro::nativelink_test;
+use nativelink_proto::com::github::trace_machina::nativelink::remote_execution::{
+    MemoryAdmission, UpdateForWorker, update_for_worker,
+};
+use nativelink_scheduler::default_scheduler_factory::memory_awaited_action_db_factory;
+use nativelink_scheduler::memory_admission::ReportedMemory;
+use nativelink_scheduler::simple_scheduler::SimpleScheduler;
+use nativelink_scheduler::worker::Worker;
+use nativelink_scheduler::worker_scheduler::WorkerScheduler;
+use nativelink_util::action_messages::{OperationId, WorkerId};
+use nativelink_util::common::DigestInfo;
+use nativelink_util::instant_wrapper::MockInstantWrapped;
+use nativelink_util::operation_state_manager::ClientStateManager;
+use nativelink_util::platform_properties::{PlatformProperties, PlatformPropertyValue};
+use pretty_assertions::assert_eq;
+use tokio::sync::{Notify, mpsc};
+use utils::scheduler_utils::make_base_action_info;
+
+mod utils {
+    pub(crate) mod scheduler_utils;
+}
+
+const NOW_TIME: u64 = 10000;
+
+/// What every worker registers: more memory than any test reports, the
+/// capacity a worker falls back to when it cannot read memory.
+const REGISTERED_KB: u64 = 100_000_000;
+
+/// The bound the tests run with: the default.
+const MAX_WAIT_S: u64 = 300;
+
+fn spec(memory_admission: Option<MemoryAdmissionSpec>) -> SimpleSpec {
+    SimpleSpec {
+        supported_platform_properties: Some(HashMap::from([(
+            "memory_kb".to_string(),
+            PropertyType::Minimum,
+        )])),
+        memory_admission,
+        // Only the tests' own passes and the scheduler's own wake-ups run
+        // the matcher.
+        fallback_match_interval_s: 0,
+        // The actions wait past the bound with no client polling them.
+        client_action_timeout_s: 1_000_000,
+        ..SimpleSpec::default()
+    }
+}
+
+fn admission_on() -> SimpleSpec {
+    spec(Some(MemoryAdmissionSpec {
+        property: "memory_kb".to_string(),
+        floor_kb: 40 * 1024 * 1024,
+        max_wait_s: MAX_WAIT_S,
+    }))
+}
+
+fn make_scheduler(spec: &SimpleSpec) -> Arc<SimpleScheduler> {
+    MockClock::set_time(Duration::from_secs(NOW_TIME));
+    let task_change_notify = Arc::new(Notify::new());
+    let (scheduler, _worker_scheduler) = SimpleScheduler::new_with_callback(
+        spec,
+        memory_awaited_action_db_factory(0, &task_change_notify, MockInstantWrapped::default),
+        || async move {},
+        task_change_notify,
+        MockInstantWrapped::default,
+        None,
+    );
+    scheduler
+}
+
+fn worker_id() -> WorkerId {
+    WorkerId("worker".to_string())
+}
+
+/// Adds the one worker and returns its channel and its connection result.
+async fn add_worker(
+    scheduler: &SimpleScheduler,
+    registered_kb: u64,
+) -> Result<(mpsc::Receiver<UpdateForWorker>, Option<MemoryAdmission>), Error> {
+    let (tx, mut rx) = mpsc::channel(64);
+    let worker = Worker::new(
+        worker_id(),
+        PlatformProperties::new(HashMap::from([(
+            "memory_kb".to_string(),
+            PlatformPropertyValue::Minimum(registered_kb),
+        )])),
+        tx,
+        NOW_TIME,
+        /* max_inflight_tasks */ 8,
+    );
+    scheduler
+        .add_worker(worker)
+        .await
+        .err_tip(|| "Failed to add worker")?;
+    tokio::task::yield_now().await;
+    let first = rx.try_recv().expect("worker got no connection result");
+    let Some(update_for_worker::Update::ConnectionResult(result)) = first.update else {
+        panic!("expected a ConnectionResult, got {first:?}");
+    };
+    Ok((rx, result.memory_admission))
+}
+
+async fn add_action(scheduler: &SimpleScheduler, digest_byte: u8, kb: u64) -> Result<(), Error> {
+    let mut action_info = make_base_action_info(
+        UNIX_EPOCH + MockClock::time(),
+        DigestInfo::new([digest_byte; 32], 512),
+    );
+    Arc::make_mut(&mut action_info).platform_properties =
+        HashMap::from([("memory_kb".to_string(), kb.to_string())]);
+    scheduler
+        .add_action(OperationId::default(), action_info)
+        .await?;
+    tokio::task::yield_now().await;
+    Ok(())
+}
+
+async fn report(scheduler: &SimpleScheduler, reported: ReportedMemory) -> Result<(), Error> {
+    scheduler
+        .worker_memory_capacity_reported(&worker_id(), reported)
+        .await?;
+    for _ in 0..4 {
+        tokio::task::yield_now().await;
+    }
+    Ok(())
+}
+
+/// Lets the clock run and runs a pass, as the matcher would.
+async fn pass_after(scheduler: &SimpleScheduler, seconds: u64) -> Result<(), Error> {
+    MockClock::advance(Duration::from_secs(seconds));
+    scheduler.do_try_match_for_test().await?;
+    for _ in 0..4 {
+        tokio::task::yield_now().await;
+    }
+    Ok(())
+}
+
+/// The operation ids of the actions the worker was told to start since the
+/// last look.
+fn started(rx: &mut mpsc::Receiver<UpdateForWorker>) -> Vec<String> {
+    let mut started = Vec::new();
+    while let Ok(msg) = rx.try_recv() {
+        if let Some(update_for_worker::Update::StartAction(start)) = msg.update {
+            started.push(start.operation_id);
+        }
+    }
+    started
+}
+
+/// The connection result tells the worker the property and the floor, so
+/// it reports; off, it tells it nothing and the worker reports nothing.
+#[nativelink_test]
+async fn the_connection_result_carries_the_admission_only_when_on() -> Result<(), Error> {
+    let on = make_scheduler(&admission_on());
+    let (_rx, admission) = add_worker(&on, REGISTERED_KB).await?;
+    assert_eq!(
+        admission,
+        Some(MemoryAdmission {
+            property: "memory_kb".to_string(),
+            floor_kb: 40 * 1024 * 1024,
+        })
+    );
+
+    let off = make_scheduler(&spec(None));
+    let (_rx, admission) = add_worker(&off, REGISTERED_KB).await?;
+    assert_eq!(admission, None);
+    Ok(())
+}
+
+/// A reported capacity replaces the registered one: an action that does not
+/// fit waits, and a report with room again wakes the matcher on its own. A
+/// report that the worker cannot read memory goes back to the registered
+/// capacity, so the gate fails open.
+#[nativelink_test]
+async fn a_capacity_report_changes_matching() -> Result<(), Error> {
+    let scheduler = make_scheduler(&admission_on());
+    let (mut rx, _) = add_worker(&scheduler, REGISTERED_KB).await?;
+    report(&scheduler, ReportedMemory::CapacityKb(1_000)).await?;
+
+    add_action(&scheduler, 1, 2_000).await?;
+    assert_eq!(started(&mut rx).len(), 0, "2 MB does not fit 1 MB of room");
+
+    report(&scheduler, ReportedMemory::CapacityKb(5_000)).await?;
+    assert_eq!(
+        started(&mut rx).len(),
+        1,
+        "more room in a report wakes the matcher, and the action fits"
+    );
+
+    // 5 MB less the 2 MB running leaves 3 MB: a 4 MB action waits.
+    add_action(&scheduler, 2, 4_000).await?;
+    assert_eq!(started(&mut rx).len(), 0);
+
+    report(&scheduler, ReportedMemory::Unreadable).await?;
+    assert_eq!(
+        started(&mut rx).len(),
+        1,
+        "a worker that cannot read memory is admitted by its registered capacity"
+    );
+    Ok(())
+}
+
+/// The head of the waiting queue starts once it has waited the bound, and
+/// only it: the next start at the bound waits until the first has reached
+/// its reservation.
+#[nativelink_test]
+async fn the_head_starts_at_the_bound_one_at_a_time() -> Result<(), Error> {
+    let scheduler = make_scheduler(&admission_on());
+    let (mut rx, _) = add_worker(&scheduler, REGISTERED_KB).await?;
+    report(&scheduler, ReportedMemory::CapacityKb(1_000)).await?;
+
+    add_action(&scheduler, 1, 2_000).await?;
+    MockClock::advance(Duration::from_secs(1));
+    add_action(&scheduler, 2, 2_000).await?;
+    assert_eq!(started(&mut rx).len(), 0);
+
+    // The first has waited 299 s.
+    pass_after(&scheduler, MAX_WAIT_S - 2).await?;
+    assert_eq!(started(&mut rx).len(), 0, "nothing starts before the bound");
+
+    // The first has waited 300 s, the second 299 s.
+    pass_after(&scheduler, 1).await?;
+    let first = started(&mut rx);
+    assert_eq!(first.len(), 1, "the head starts at the bound");
+
+    // Long past the bound for the second too, but the first has not yet
+    // reached its reservation.
+    pass_after(&scheduler, 100).await?;
+    assert_eq!(
+        started(&mut rx).len(),
+        0,
+        "the next start at the bound waits for the first to reach its reservation"
+    );
+
+    // The first reaches its reservation; that wakes the matcher.
+    scheduler
+        .worker_operation_memory_reported(
+            &worker_id(),
+            vec![(OperationId::from(first[0].clone()), 2_000)],
+        )
+        .await?;
+    for _ in 0..4 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(
+        started(&mut rx).len(),
+        1,
+        "once the first holds its reservation the next head starts"
+    );
+    Ok(())
+}
+
+/// Off, a capacity report changes nothing and nothing starts at a bound:
+/// the registered capacity and the ledger decide, as before.
+#[nativelink_test]
+async fn off_nothing_changes() -> Result<(), Error> {
+    let scheduler = make_scheduler(&spec(None));
+    let (mut rx, _) = add_worker(&scheduler, 3_000).await?;
+    report(&scheduler, ReportedMemory::CapacityKb(1_000)).await?;
+
+    add_action(&scheduler, 1, 2_000).await?;
+    assert_eq!(
+        started(&mut rx).len(),
+        1,
+        "the report is ignored: 2 MB fits the registered 3 MB"
+    );
+
+    add_action(&scheduler, 2, 2_000).await?;
+    assert_eq!(started(&mut rx).len(), 0, "1 MB is left");
+    pass_after(&scheduler, MAX_WAIT_S * 10).await?;
+    assert_eq!(
+        started(&mut rx).len(),
+        0,
+        "without the Memory-Admission nothing starts at a bound"
+    );
+    assert_eq!(scheduler.next_wake_for_test(), None);
+    Ok(())
+}

@@ -223,6 +223,7 @@ async fn setup_api_server_full(
         platform_property_manager,
         WorkerAllocationStrategy::default(),
         None,
+        None,
         memory_escalation,
         None,
         None, // worker_outcome_tripwire
@@ -1511,6 +1512,7 @@ fn plain_scheduler(
         None,
         None,
         None,
+        None,
         None, // worker_outcome_tripwire
         Arc::new(Notify::new()),
         worker_timeout,
@@ -1697,6 +1699,7 @@ fn answered_server() -> Result<
         state_manager.clone(),
         Arc::new(PlatformPropertyManager::new(HashMap::new())),
         WorkerAllocationStrategy::default(),
+        None,
         None,
         None,
         None,

@@ -32,7 +32,8 @@ use nativelink_proto::com::github::trace_machina::nativelink::remote_execution::
 use nativelink_proto::com::github::trace_machina::nativelink::remote_execution::update_for_worker::Update as WorkerUpdate;
 use nativelink_proto::com::github::trace_machina::nativelink::remote_execution::{
     ConnectWorkerRequest, ExecuteAccepted, ExecuteComplete, ExecuteDeclined, ExecuteResult,
-    GoingAwayRequest, KeepAliveRequest, StartExecute, UpdateForScheduler, UpdateForWorker,
+    GoingAwayRequest, KeepAliveRequest, MemoryCapacity, StartExecute, UpdateForScheduler,
+    UpdateForWorker,
     execute_result,
 };
 use nativelink_service::execution_server::ExecutionServer;
@@ -275,7 +276,8 @@ impl Net {
             },
             SchedulerUpdate::ConnectWorkerRequest(_)
             | SchedulerUpdate::KeepAliveRequest(_)
-            | SchedulerUpdate::GoingAwayRequest(_) => return,
+            | SchedulerUpdate::GoingAwayRequest(_)
+            | SchedulerUpdate::MemoryCapacity(_) => return,
         };
         self.trace.record(event);
     }
@@ -524,6 +526,10 @@ impl WorkerApiClientTrait for InProcessWorkerClient {
 
     async fn execute_declined(&mut self, request: ExecuteDeclined) -> Result<(), Error> {
         self.send(SchedulerUpdate::ExecuteDeclined(request)).await
+    }
+
+    async fn memory_capacity(&mut self, request: MemoryCapacity) -> Result<(), Error> {
+        self.send(SchedulerUpdate::MemoryCapacity(request)).await
     }
 
     async fn execution_complete(&mut self, request: ExecuteComplete) -> Result<(), Error> {
