@@ -5120,7 +5120,9 @@ where
             warn!("Tried to check duplicate of an entry we already have!");
             return Ok(true);
         }
-        let existing_item_encoded_file_path = existing_item.get_encoded_file_path().write().await;
+        // A published generation is immutable.
+        // Share its path with reads and other comparisons while excluding a retirement rename.
+        let existing_item_encoded_file_path = existing_item.get_encoded_file_path().read().await;
         if entry.data_size() == existing_item.data_size() {
             const CHUNK_SIZE: usize = 16 * 1024; // 16kb chunks, kinda picked out of the air
             let file_length = entry.data_size();
