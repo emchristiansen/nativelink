@@ -103,11 +103,12 @@ tasks rather than resources, and `0` means unlimited.
 
 The simple scheduler leaves memory admission off by default.
 When you enable `memory_admission`, an action can set the configured `minimum` property (by default `memory_kb`) in KiB to override the scheduler's estimate.
-If the property is absent, the scheduler reserves 4.64 GiB for a Rust compile, 1.98 GiB for a link, 2.70 GiB for a test and 0.69 GiB for other commands, rounding up to whole KiB.
+If the property is absent, the scheduler reserves the mean sampled peak for the command kind.
+It reserves 926,545 KiB for a Rust compile, 749,362 KiB for a link, 580,392 KiB for a test and 146,768 KiB for other commands.
 These defaults affect placement and dispatch without changing the action digest or cache key.
 
 When the action supplies platform properties but omits the configured memory property, the execution service waits up to 60 seconds for the Command if memory admission is enabled.
-If that optional read fails or the deadline expires, execution proceeds without retrying the read and the scheduler reserves 4.64 GiB, its largest default.
+If that optional read fails or the deadline expires, execution proceeds without retrying the read and the scheduler reserves 926,545 KiB, the Rust compile default.
 If the action supplies no platform properties, the service still reads the command to obtain them.
 
 <SourceLink file="nativelink-scheduler/src/memory_admission.rs" symbol="with_default_reservation" />
