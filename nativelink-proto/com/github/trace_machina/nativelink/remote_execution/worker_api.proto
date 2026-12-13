@@ -169,6 +169,15 @@ message ExecuteResult {
     reserved 6; // NextId.
 }
 
+/// The action's command has started: its inputs are in place and the
+/// worker's clock for `Action.timeout` starts now. The scheduler measures
+/// its own `Action.timeout` backstop from this message, so a slow input
+/// fetch does not make it pre-empt the worker's own timeout result.
+message ExecuteStarted {
+    /// The operation whose command started.
+    string operation_id = 1;
+}
+
 /// The result of an ExecutionComplete.
 message ExecuteComplete {
     /// The operation ID that was executed.
@@ -467,8 +476,11 @@ message UpdateForScheduler {
 
         /// The worker will not run the action.
         ExecuteDeclined execute_declined = 7;
+
+        /// The action's command has started on the worker.
+        ExecuteStarted execute_started = 8;
     }
-    reserved 8; // NextId.
+    reserved 9; // NextId.
 }
 
 message StartExecute {

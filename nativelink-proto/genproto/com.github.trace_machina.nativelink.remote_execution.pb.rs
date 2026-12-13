@@ -148,6 +148,16 @@ pub mod execute_result {
         InternalError(super::super::super::super::super::super::google::rpc::Status),
     }
 }
+/// / The action's command has started: its inputs are in place and the
+/// / worker's clock for `Action.timeout` starts now. The scheduler measures
+/// / its own `Action.timeout` backstop from this message, so a slow input
+/// / fetch does not make it pre-empt the worker's own timeout result.
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct ExecuteStarted {
+    /// / The operation whose command started.
+    #[prost(string, tag = "1")]
+    pub operation_id: ::prost::alloc::string::String,
+}
 /// / The result of an ExecutionComplete.
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct ExecuteComplete {
@@ -450,6 +460,9 @@ pub mod update_for_scheduler {
         /// / The worker will not run the action.
         #[prost(message, tag = "7")]
         ExecuteDeclined(super::ExecuteDeclined),
+        /// / The action's command has started on the worker.
+        #[prost(message, tag = "8")]
+        ExecuteStarted(super::ExecuteStarted),
     }
 }
 #[derive(Clone, PartialEq, ::prost::Message)]

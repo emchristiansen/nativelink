@@ -50,6 +50,7 @@ use super::awaited_action_db::{
     ActionListingOptions, AwaitedAction, AwaitedActionDb, AwaitedActionSubscriber,
     CLIENT_KEEPALIVE_DURATION, PeerScheduler, SortedAwaitedActionState,
 };
+use crate::constants::ACTION_TIMEOUT_REPORT_GRACE;
 use crate::worker_registry::{ORPHANED_ACTION_TIMEOUT, SharedWorkerRegistry, WorkerLiveness};
 
 /// An attempt the executing sweep ended, for the scheduler to report.
@@ -1189,14 +1190,16 @@ where
 
         // Honor the per-action `Action.timeout` from the RBE protocol as a
         // backend wall-clock deadline, in every liveness case below. The
-        // worker enforces the same timeout, but its clock starts when the
-        // command starts, after the inputs are fetched, which the scheduler
-        // cannot observe. Enforcing it at `Action.timeout` from assignment
-        // would pre-empt every live worker's own DEADLINE_EXCEEDED result, so
-        // allow `no_event_action_timeout` more, measured from the later of the
-        // assignment and the worker's last update: a live worker then reports
-        // first, and a wedged one (hung input fetch, unkillable child, broken
-        // external timeout, orphan) is still ended here.
+        // worker is the authority on an action it runs: its clock starts
+        // when the command starts, after the inputs are fetched, and it
+        // reports that moment (`ExecuteStarted`), which is the worker's
+        // last update on the record until its result. So the deadline is
+        // counted from the later of the assignment and that update, and
+        // extended by `ACTION_TIMEOUT_REPORT_GRACE`, which covers the
+        // worker's kill and report: a live worker's own DEADLINE_EXCEEDED
+        // result then always lands first, and only a wedged attempt
+        // (unkillable child, hung upload, broken external timeout, orphan)
+        // is ended here.
         let action_timeout = awaited_action.action_info().timeout;
         if action_timeout > Duration::ZERO {
             let anchor = awaited_action
@@ -1204,12 +1207,12 @@ where
                 .last_transition_timestamp
                 .max(awaited_action.last_worker_updated_timestamp());
             if let Ok(elapsed) = now.duration_since(anchor)
-                && elapsed > action_timeout.saturating_add(self.no_event_action_timeout)
+                && elapsed > action_timeout.saturating_add(ACTION_TIMEOUT_REPORT_GRACE)
                 && self.may_judge_elapsed(now)
             {
                 return Some(TimeoutCause::ActionTimeout {
                     timeout: action_timeout,
-                    grace: self.no_event_action_timeout,
+                    grace: ACTION_TIMEOUT_REPORT_GRACE,
                 });
             }
         }
