@@ -1043,7 +1043,7 @@ async fn operations_wait_operation_timeout() -> Result<(), Box<dyn core::error::
 struct SilentStore {
     watch: Option<DigestInfo>,
     reads: AtomicUsize,
-    stall: bool,
+    read_error: Option<Code>,
     inner: Arc<nativelink_store::memory_store::MemoryStore>,
 }
 
@@ -1085,8 +1085,11 @@ impl StoreDriver for SilentStore {
             && key == watch.into()
         {
             self.reads.fetch_add(1, Ordering::Relaxed);
-            if self.stall {
-                return futures::future::pending().await;
+            // Like a filesystem read, this cannot finish in the first two polls.
+            tokio::task::yield_now().await;
+            tokio::task::yield_now().await;
+            if let Some(code) = self.read_error {
+                return Err(make_err!(code, "Command read failed"));
             }
         }
         Pin::new(self.inner.as_ref())
@@ -1120,18 +1123,25 @@ impl StoreDriver for SilentStore {
 default_health_status_indicator!(SilentStore);
 
 #[nativelink_test]
-async fn execute_reads_the_command_only_when_needed_and_never_waits_for_classification()
--> Result<(), Error> {
+async fn execute_awaits_the_command_only_when_needed() -> Result<(), Error> {
+    use nativelink_config::schedulers::MemoryAdmissionSpec;
+    use nativelink_scheduler::memory_admission::MemoryAdmission;
     use nativelink_store::memory_store::MemoryStore;
     use nativelink_util::store_trait::Store;
 
-    for (property, action_key, stall, reads, expected) in [
-        (None, Some("os"), false, 0, ActionKind::Unclassified),
-        (Some("ram"), Some("ram"), false, 0, ActionKind::Unclassified),
-        (Some("ram"), Some("os"), false, 1, ActionKind::Link),
-        (Some("ram"), Some("os"), true, 1, ActionKind::Unclassified),
+    for (property, action_key, read_error, reads, expected) in [
+        (None, Some("os"), None, 0, ActionKind::Unclassified),
+        (Some("ram"), Some("ram"), None, 0, ActionKind::Unclassified),
+        (Some("ram"), Some("os"), None, 1, ActionKind::Link),
+        (
+            Some("ram"),
+            Some("os"),
+            Some(Code::Unavailable),
+            1,
+            ActionKind::Unclassified,
+        ),
         // Goma still needs the Command even with admission disabled.
-        (None, None, false, 1, ActionKind::Link),
+        (None, None, None, 1, ActionKind::Link),
     ] {
         let inner = MemoryStore::new(&MemorySpec::default());
         let command_digest = serialize_and_upload_message(
@@ -1151,7 +1161,7 @@ async fn execute_reads_the_command_only_when_needed_and_never_waits_for_classifi
             inner,
             watch: Some(command_digest),
             reads: AtomicUsize::new(0),
-            stall,
+            read_error,
         });
         let store = Store::new(counter.clone());
         let action_digest = upload_action(
@@ -1180,18 +1190,22 @@ async fn execute_reads_the_command_only_when_needed_and_never_waits_for_classifi
                 last_transition_timestamp: SystemTime::now(),
             })],
         };
-        let (response, (_, info)) =
-            tokio::time::timeout(core::time::Duration::from_secs(60), async {
-                tokio::join!(
-                    server.execute(Request::new(make_execute_request(action_digest))),
-                    scheduler.expect_add_action(Ok(Box::new(state))),
-                )
-            })
-            .await
-            .expect("Execute waited for classification");
-        assert!(response.is_ok());
+        let (_, (_, info)) = tokio::try_join!(
+            server.execute(Request::new(make_execute_request(action_digest))),
+            async { Ok(scheduler.expect_add_action(Ok(Box::new(state))).await) },
+        )
+        .expect("Execute should schedule the action even if optional classification fails");
         assert_eq!(counter.reads.load(Ordering::Relaxed), reads);
         assert_eq!(info.action_kind, expected);
+        if read_error.is_some() {
+            let admission = MemoryAdmission::from_spec(&MemoryAdmissionSpec {
+                property: property.unwrap().to_owned(),
+                ..Default::default()
+            });
+            let properties =
+                admission.with_default_reservation(info.action_kind, Default::default());
+            assert_eq!(admission.reservation_kb(&properties), Some(4_120_904));
+        }
     }
     Ok(())
 }
@@ -1215,7 +1229,7 @@ async fn missing_input_drops_the_blob_from_the_existence_cache()
     let inner = Arc::new(SilentStore {
         watch: None,
         reads: AtomicUsize::new(0),
-        stall: false,
+        read_error: None,
         inner: MemoryStore::new(&MemorySpec::default()),
     });
     let cache = ExistenceCacheStore::new(

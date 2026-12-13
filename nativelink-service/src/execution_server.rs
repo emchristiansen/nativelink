@@ -22,7 +22,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 use futures::stream::unfold;
-use futures::{FutureExt as _, Stream, StreamExt};
+use futures::{Stream, StreamExt};
 use nativelink_config::cas_server::{ExecutionConfig, InstanceName, WithInstanceName};
 use nativelink_error::{Error, ErrorContext, ResultExt, make_input_err, missing_blob_subject};
 use nativelink_proto::build::bazel::remote::execution::v2::execution_server::{
@@ -42,7 +42,6 @@ use nativelink_proto::google::rpc::{
 use nativelink_scheduler::known_platform_property_provider::KnownPlatformPropertyProvider;
 use nativelink_store::ac_utils::get_and_decode_digest;
 use nativelink_store::existence_cache_store::ExistenceCacheStore;
-use nativelink_store::fast_slow_store::FastSlowStore;
 use nativelink_store::store_manager::StoreManager;
 use nativelink_util::action_kind::{ActionKind, classify};
 use nativelink_util::action_messages::{
@@ -289,21 +288,6 @@ impl InstanceInfo {
         Some(hash.finalize_digest().packed_hash().to_string())
     }
 
-    fn ready_command(&self, digest: DigestInfo) -> Option<Command> {
-        let key = nativelink_util::store_trait::StoreKey::Digest(digest);
-        let store = self
-            .cas_store
-            .downcast_ref::<FastSlowStore>(Some(key.borrow()))
-            .map_or(&self.cas_store, FastSlowStore::fast_store);
-        let mut read = core::pin::pin!(get_and_decode_digest::<Command>(store, key));
-        // StoreDriver polls the channel reader before the writer.
-        // Poll the same future once more to consume bytes supplied synchronously.
-        read.as_mut()
-            .now_or_never()
-            .or_else(|| read.now_or_never())?
-            .ok()
-    }
-
     async fn build_action_info(
         &self,
         instance_name: String,
@@ -355,11 +339,20 @@ impl InstanceInfo {
             .memory_reservation_property()
             .is_some_and(|name| !platform_properties.contains_key(name))
         {
-            // Over-reserving can delay an action, but admitting a 3.93 GiB compile
-            // as a 0.60 GiB helper defeats the memory gate.
-            self.ready_command(command_digest)
-                .as_ref()
-                .map_or(ActionKind::Unclassified, kind)
+            // The client uploads the small Command blob to the local CAS before Execute.
+            // A fresh upload avoids a FastSlow miss and slow fill, but even a local file read can yield.
+            match get_and_decode_digest::<Command>(&self.cas_store, command_digest.into()).await {
+                Ok(command) => kind(&command),
+                Err(error) => {
+                    warn!(
+                        %action_digest,
+                        %command_digest,
+                        %error,
+                        "Execute could not read the Command for classification, using the largest memory reservation"
+                    );
+                    ActionKind::Unclassified
+                }
+            }
         } else {
             ActionKind::Unclassified
         };

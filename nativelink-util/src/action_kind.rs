@@ -28,7 +28,7 @@ pub enum ActionKind {
     /// Anything else.
     #[default]
     Other,
-    /// The scheduler had no immediately available Command to classify.
+    /// Classification was unnecessary or the Command could not be read.
     Unclassified,
 }
 
