@@ -49,8 +49,8 @@ use nativelink_error::{Code, Error, ErrorContext, ResultExt, make_err, make_inpu
 use nativelink_metric::MetricsComponent;
 use nativelink_proto::build::bazel::remote::execution::v2::{
     Action, ActionResult as ProtoActionResult, Command as ProtoCommand,
-    Directory as ProtoDirectory, Directory, DirectoryNode, ExecuteResponse, FileNode, SymlinkNode,
-    Tree as ProtoTree, UpdateActionResultRequest,
+    Directory as ProtoDirectory, Directory, DirectoryNode, ExecuteResponse, FileNode, Platform,
+    SymlinkNode, Tree as ProtoTree, UpdateActionResultRequest,
 };
 use nativelink_proto::com::github::trace_machina::nativelink::remote_execution::{
     ActionResourceUsage, HistoricalExecuteResponse, Reservation, ResourceOutcome, StartExecute,
@@ -3426,6 +3426,8 @@ pub struct RunningActionImpl {
     action_directory: String,
     work_directory: String,
     action_info: ActionInfo,
+    /// With enforcement off, keep scheduler reservations separate from command properties.
+    admission_platform: Option<Platform>,
     /// The Action's `do_not_cache`. Kept here rather than on `ActionInfo`,
     /// which is serialized into the scheduler databases.
     do_not_cache: bool,
@@ -3488,6 +3490,7 @@ impl RunningActionImpl {
             action_directory,
             work_directory,
             action_info,
+            admission_platform: None,
             do_not_cache,
             input_lease,
             timeout,
@@ -6929,7 +6932,7 @@ impl RunningActionsManager for RunningActionsManagerImpl {
     async fn create_and_add_action(
         self: &Arc<Self>,
         worker_id: String,
-        start_execute: StartExecute,
+        mut start_execute: StartExecute,
     ) -> Result<Arc<RunningActionImpl>, Error> {
         if self.processes.stopped() {
             return Err(WorkerShuttingDown.into());
@@ -6949,6 +6952,11 @@ impl RunningActionsManager for RunningActionsManagerImpl {
                     .unwrap_or(SystemTime::UNIX_EPOCH);
                 let operation_id = start_execute
                     .operation_id.as_str().into();
+                let admission_platform = if self.execution_configuration.resource_enforcement.is_none() {
+                    start_execute.platform.take()
+                } else {
+                    None
+                };
                 let (action_info, do_not_cache) =
                     self.create_action_info(start_execute, queued_timestamp).await?;
                 debug!(
@@ -6988,7 +6996,7 @@ impl RunningActionsManager for RunningActionsManagerImpl {
                 } else {
                     timeout
                 };
-                let running_action = Arc::new(RunningActionImpl::new(
+                let mut running_action = RunningActionImpl::new(
                     execution_metadata,
                     operation_id.clone(),
                     action_directory,
@@ -6996,7 +7004,9 @@ impl RunningActionsManager for RunningActionsManagerImpl {
                     do_not_cache,
                     timeout,
                     self.clone(),
-                ));
+                );
+                running_action.admission_platform = admission_platform;
+                let running_action = Arc::new(running_action);
                 {
                     let mut running_actions = self.running_actions.lock();
                     if self.processes.stopped() {
@@ -7144,9 +7154,11 @@ impl RunningActionsManager for RunningActionsManagerImpl {
             .filter_map(Weak::upgrade)
             .filter_map(|action| {
                 let reserved_kb = action
-                    .action_info
-                    .platform_properties
-                    .get(property)?
+                    .admission_platform
+                    .as_ref()
+                    .and_then(|platform| platform.properties.iter().find(|p| p.name == property))
+                    .map(|p| &p.value)
+                    .or_else(|| action.action_info.platform_properties.get(property))?
                     .parse::<u64>()
                     .ok()?;
                 Some(action.memory_watch.last_memory_kb().min(reserved_kb))
@@ -7235,6 +7247,112 @@ mod tests {
     use pretty_assertions::assert_eq;
 
     use super::*;
+
+    #[nativelink_test]
+    async fn memory_held_credits_dispatch_without_enforcement()
+    -> Result<(), Box<dyn core::error::Error>> {
+        use nativelink_config::stores::{FastSlowSpec, FilesystemSpec, MemorySpec, StoreSpec};
+        use nativelink_proto::build::bazel::remote::execution::v2::{
+            ExecuteRequest, digest_function, platform::Property,
+        };
+        use nativelink_store::memory_store::MemoryStore;
+
+        let root = tempfile::tempdir()?;
+        let fast = FilesystemSpec {
+            content_path: root.path().join("content").display().to_string(),
+            temp_path: root.path().join("temp").display().to_string(),
+            ..Default::default()
+        };
+        let slow = MemorySpec::default();
+        let fast_store = Store::new(FilesystemStore::<FileEntryImpl>::new(&fast).await?);
+        let slow_store = Store::new(MemoryStore::new(&slow));
+        let cas = FastSlowStore::new(
+            &FastSlowSpec {
+                fast: StoreSpec::Filesystem(fast),
+                slow: StoreSpec::Memory(slow),
+                fast_direction: Default::default(),
+                slow_direction: Default::default(),
+                bypass_dedup_threshold_bytes: 0,
+                has_slow_write_wait_timeout_s: 0,
+                leader_inactivity_timeout_s: 0,
+            },
+            fast_store,
+            slow_store,
+        );
+        let manager = Arc::new(RunningActionsManagerImpl::new(RunningActionsManagerArgs {
+            root_action_directory: root.path().display().to_string(),
+            execution_configuration: ExecutionConfiguration::default(),
+            cas_store: cas.clone(),
+            ac_store: None,
+            historical_store: Store::new(cas.clone()),
+            upload_action_result_config: &UploadActionResultConfig {
+                upload_ac_results_strategy: UploadCacheResultsStrategy::Never,
+                ..Default::default()
+            },
+            max_action_timeout: Duration::MAX,
+            max_upload_timeout: Duration::from_secs(60),
+            max_download_timeout: Duration::from_secs(60),
+            max_cleanup_wait: Duration::from_secs(60),
+            max_cleanup_backoff: Duration::from_secs(1),
+            timeout_handled_externally: false,
+            active_input_leases: false,
+            directory_cache: None,
+            #[cfg(target_os = "linux")]
+            readonly_input_mounts: Vec::new(),
+            #[cfg(target_os = "linux")]
+            use_namespaces: UseNamespaces::No,
+        })?);
+        let platform = |kb: u64| Platform {
+            properties: vec![Property {
+                name: "memory_kb".into(),
+                value: kb.to_string(),
+            }],
+        };
+        for (client, dispatched, credit) in [
+            (None, Some(100), 100),
+            (Some(80), Some(80), 80),
+            (Some(80), Some(90), 90),
+            (Some(80), None, 80),
+            (None, None, 0),
+        ] {
+            let action = Action {
+                command_digest: Some(test_digest(1).into()),
+                input_root_digest: Some(test_digest(2).into()),
+                platform: client.map(platform),
+                ..Default::default()
+            };
+            let digest = serialize_and_upload_message(
+                &action,
+                cas.as_pin(),
+                &mut DigestHasherFunc::Sha256.hasher(),
+            )
+            .await?;
+            let start = StartExecute {
+                execute_request: Some(ExecuteRequest {
+                    action_digest: Some(digest.into()),
+                    digest_function: digest_function::Value::Sha256.into(),
+                    ..Default::default()
+                }),
+                operation_id: OperationId::default().to_string(),
+                platform: dispatched.map(platform),
+                ..Default::default()
+            };
+            let running = manager
+                .create_and_add_action("worker".into(), start)
+                .await?;
+            assert_eq!(
+                running.action_info.platform_properties.get("memory_kb"),
+                client.map(|kb| kb.to_string()).as_ref()
+            );
+            running.memory_watch.observe(40);
+            assert_eq!(manager.memory_held_kb("memory_kb"), credit.min(40));
+            running.memory_watch.observe(120);
+            assert_eq!(manager.memory_held_kb("memory_kb"), credit);
+            assert_eq!(manager.memory_held_kb("other"), 0);
+            running.cleanup().await?;
+        }
+        Ok(())
+    }
 
     #[cfg(target_family = "unix")]
     #[test]
