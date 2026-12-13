@@ -943,7 +943,7 @@ struct ApiWorkerSchedulerImpl {
     /// The `minimum` property compared against each worker's reported free
     /// memory before placement; unset means no veto.
     live_memory_veto: Option<String>,
-    /// The Memory-Admission (gate-362); unset means it is off and nothing
+    /// The Memory-Admission (gate-363); unset means it is off and nothing
     /// below runs.
     memory_admission: Option<MemoryAdmission>,
     /// The release of the head of the waiting queue at the Memory-Admission's

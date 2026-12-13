@@ -42,11 +42,11 @@ pub const ACTION_TIMEOUT_REPORT_GRACE: core::time::Duration =
     core::time::Duration::from_secs(120);
 
 /// The Memory-Reservation, in KiB, given to an action that carries none
-/// while the Memory-Admission (gate-362) is on: 0.25 GiB.
+/// while the Memory-Admission (gate-363) is on: 0.25 GiB.
 ///
 /// Provenance: rule 0 of the design, Blackboard's
 /// `docs/design/memory-admission.md` (PR #8921, section 3, "Any other
-/// action, and one that carries none"), approved by Eric with gate-362 on
+/// action, and one that carries none"), approved by Eric with gate-363 on
 /// 2026-12-12. The actions seen without a kind of their own on the
 /// workstation that day, `python3` and `clang`, held 0.02 to 0.03 GiB each;
 /// 0.25 GiB covers them with room and is still small beside a Rust compile
