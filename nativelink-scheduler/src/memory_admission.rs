@@ -28,6 +28,7 @@
 //! its reservation or it has ended; a started action is never touched.
 
 use core::time::Duration;
+use std::sync::Arc;
 use std::time::SystemTime;
 
 use nativelink_config::constants::MIN_MEMORY_ADMISSION_MAX_WAIT_S;
@@ -36,13 +37,81 @@ use nativelink_proto::com::github::trace_machina::nativelink::remote_execution::
 use nativelink_util::action_kind::ActionKind;
 use nativelink_util::action_messages::{ActionUniqueQualifier, WorkerId};
 use nativelink_util::platform_properties::{PlatformProperties, PlatformPropertyValue};
-use tracing::warn;
+use nativelink_util::task::JoinHandleDropGuard;
+use nativelink_util::{spawn, spawn_blocking};
+use tokio::sync::{Notify, watch};
+use tracing::{info, warn};
 
 pub use crate::constants::MEMORY_ADMISSION_WAKE_RISE_KB;
 use crate::constants::{
-    LINK_RESERVATION_KB, OTHER_RESERVATION_KB, RUST_COMPILE_RESERVATION_KB, TEST_RESERVATION_KB,
+    LINK_RESERVATION_KB, MEMORY_ADMISSION_SWITCH_REREAD_INTERVAL, OTHER_RESERVATION_KB,
+    RUST_COMPILE_RESERVATION_KB, TEST_RESERVATION_KB,
 };
 use crate::worker::Worker;
+
+/// Dropping the scheduler stops the reader, even if no switch change ever arrives.
+pub(crate) struct AdmissionSwitch {
+    state: watch::Receiver<Option<bool>>,
+    _reader: JoinHandleDropGuard<()>,
+}
+
+impl AdmissionSwitch {
+    pub(crate) fn new(path: String, matcher: Arc<Notify>) -> Self {
+        let (sender, state) = watch::channel(None);
+        let reader = spawn!("memory_admission_switch", async move {
+            let mut ticks = tokio::time::interval(MEMORY_ADMISSION_SWITCH_REREAD_INTERVAL);
+            ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                ticks.tick().await;
+                let file = path.clone();
+                let enabled = match spawn_blocking!("read_memory_admission_switch", move || {
+                    std::fs::read(file)
+                })
+                .await
+                {
+                    Ok(Ok(bytes)) => match bytes.trim_ascii() {
+                        b"on" => true,
+                        b"off" => false,
+                        _ => {
+                            warn!(%path, "Unrecognized switch content, memory admission is off");
+                            false
+                        }
+                    },
+                    Ok(Err(error)) if error.kind() == std::io::ErrorKind::NotFound => false,
+                    Ok(Err(error)) => {
+                        warn!(%path, %error, "Cannot read switch, memory admission is off");
+                        false
+                    }
+                    Err(error) => {
+                        warn!(%path, %error, "Switch reader failed, memory admission is off");
+                        false
+                    }
+                };
+                if sender.send_if_modified(|state| state.replace(enabled) != Some(enabled)) {
+                    info!(%path, enabled, "Memory admission switch state");
+                    matcher.notify_one();
+                }
+            }
+        });
+        Self {
+            state,
+            _reader: reader,
+        }
+    }
+
+    pub(crate) fn enabled(&self) -> bool {
+        *self.state.borrow() == Some(true)
+    }
+
+    /// Wait for the first read before dispatching any work.
+    pub(crate) async fn for_pass(&self) -> bool {
+        let mut state = self.state.clone();
+        state
+            .wait_for(Option::is_some)
+            .await
+            .is_ok_and(|value| *value == Some(true))
+    }
+}
 
 /// The Memory-Admission as the scheduler runs it.
 #[derive(Debug, Clone, PartialEq, Eq)]

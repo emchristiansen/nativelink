@@ -12,6 +12,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+/// On 2026-12-13 the io-investigator chose five seconds for an operator's
+/// change to reach the next matching pass without restarting NativeLink.
+/// This period controls the frequency of file reads.
+pub(crate) const MEMORY_ADMISSION_SWITCH_REREAD_INTERVAL: core::time::Duration =
+    core::time::Duration::from_secs(5);
+
 /// Existing SimpleSpec kill grace period, in seconds, from the scheduler configuration.
 pub(crate) const DEFAULT_UNACKNOWLEDGED_KILL_TIMEOUT_S: u64 = 60;
 
