@@ -43,6 +43,7 @@ use serde::{Deserialize, Serialize};
 use tonic::Code;
 use uuid::Uuid;
 
+use crate::action_kind::ActionKind;
 use crate::common::{self, DigestInfo, HashMapExt, VecExt};
 use crate::digest_hasher::DigestHasherFunc;
 
@@ -322,6 +323,9 @@ impl Display for ActionUniqueKey {
 /// except for the salt field.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, MetricsComponent)]
 pub struct ActionInfo {
+    /// Older scheduler records have no command classification.
+    #[serde(default)]
+    pub action_kind: ActionKind,
     /// Digest of the underlying `Command`.
     #[metric(help = "Digest of the underlying Command.")]
     pub command_digest: DigestInfo,
@@ -390,6 +394,8 @@ impl ActionInfo {
         }
 
         Ok(Self {
+            // This constructor has no Command arguments.
+            action_kind: ActionKind::Other,
             command_digest: action
                 .command_digest
                 .err_tip(|| "Expected command_digest to exist on Action")?

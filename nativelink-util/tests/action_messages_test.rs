@@ -19,6 +19,7 @@ use hex::FromHex;
 use nativelink_error::{Code, Error, ErrorContext, ResultExt, make_err};
 use nativelink_macro::nativelink_test;
 use nativelink_proto::google::rpc::PreconditionFailure;
+use nativelink_util::action_kind::ActionKind;
 use nativelink_util::action_messages::{
     ActionInfo, ActionResult, ActionStage, ActionUniqueKey, ActionUniqueQualifier,
     ExecutionMetadata, INTERNAL_ERROR_EXIT_CODE, TypeUrl, to_execute_response,
@@ -40,6 +41,16 @@ fn make_key() -> ActionUniqueKey {
             210,
         ),
     }
+}
+
+#[nativelink_test]
+fn older_actions_default_to_other_and_new_actions_retain_their_kind() {
+    let mut info: ActionInfo =
+        serde_json::from_str(include_str!("data/action_message_cachable_060.json")).unwrap();
+    assert_eq!(info.action_kind, ActionKind::Other);
+    info.action_kind = ActionKind::RustCompile;
+    let restored: ActionInfo = serde_json::from_slice(&serde_json::to_vec(&info).unwrap()).unwrap();
+    assert_eq!(restored, info);
 }
 
 #[nativelink_test]

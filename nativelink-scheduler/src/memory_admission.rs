@@ -33,12 +33,14 @@ use std::time::SystemTime;
 use nativelink_config::constants::MIN_MEMORY_ADMISSION_MAX_WAIT_S;
 use nativelink_config::schedulers::MemoryAdmissionSpec;
 use nativelink_proto::com::github::trace_machina::nativelink::remote_execution::MemoryAdmission as MemoryAdmissionProto;
+use nativelink_util::action_kind::ActionKind;
 use nativelink_util::action_messages::{ActionUniqueQualifier, WorkerId};
 use nativelink_util::platform_properties::{PlatformProperties, PlatformPropertyValue};
 use tracing::warn;
 
-pub use crate::constants::{
-    MEMORY_ADMISSION_DEFAULT_RESERVATION_KB, MEMORY_ADMISSION_WAKE_RISE_KB,
+pub use crate::constants::MEMORY_ADMISSION_WAKE_RISE_KB;
+use crate::constants::{
+    LINK_RESERVATION_KB, OTHER_RESERVATION_KB, RUST_COMPILE_RESERVATION_KB, TEST_RESERVATION_KB,
 };
 use crate::worker::Worker;
 
@@ -94,22 +96,23 @@ impl MemoryAdmission {
         }
     }
 
-    /// The action's properties with the default Memory-Reservation
-    /// (`MEMORY_ADMISSION_DEFAULT_RESERVATION_KB`) added when it carries none
-    /// (rule 0). Only the scheduler's typed copy changes: the action's digest
-    /// and its cache key are the client's and stay as they were. The worker
-    /// is sent the typed copy, so it counts the same reservation as held.
+    /// Supply the kind’s reservation only in the typed copy sent to the worker.
+    /// The client’s digest and cache key stay unchanged.
     #[must_use]
     pub fn with_default_reservation(
         &self,
+        kind: ActionKind,
         mut platform_properties: PlatformProperties,
     ) -> PlatformProperties {
         platform_properties
             .properties
             .entry(self.property.clone())
-            .or_insert(PlatformPropertyValue::Minimum(
-                MEMORY_ADMISSION_DEFAULT_RESERVATION_KB,
-            ));
+            .or_insert(PlatformPropertyValue::Minimum(match kind {
+                ActionKind::RustCompile => RUST_COMPILE_RESERVATION_KB,
+                ActionKind::Link => LINK_RESERVATION_KB,
+                ActionKind::Test => TEST_RESERVATION_KB,
+                ActionKind::Other => OTHER_RESERVATION_KB,
+            }));
         platform_properties
     }
 

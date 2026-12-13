@@ -43,6 +43,7 @@ use nativelink_scheduler::known_platform_property_provider::KnownPlatformPropert
 use nativelink_store::ac_utils::get_and_decode_digest;
 use nativelink_store::existence_cache_store::ExistenceCacheStore;
 use nativelink_store::store_manager::StoreManager;
+use nativelink_util::action_kind::{ActionKind, classify};
 use nativelink_util::action_messages::{
     ActionInfo, ActionStage, ActionState, ActionUniqueKey, ActionUniqueQualifier,
     DEFAULT_EXECUTION_PRIORITY, OperationId, TypeUrl, uncacheable_by_platform,
@@ -319,16 +320,27 @@ impl InstanceInfo {
             }
         }
 
-        // Goma puts the properties in the Command.
-        if platform_properties.is_empty() {
-            let command =
-                get_and_decode_digest::<Command>(&self.cas_store, command_digest.into()).await?;
-            if let Some(platform) = command.platform {
-                for property in platform.properties {
-                    platform_properties.insert(property.name, property.value);
+        let action_kind =
+            match get_and_decode_digest::<Command>(&self.cas_store, command_digest.into()).await {
+                Ok(command) => {
+                    // Goma puts the properties on the Command instead of the Action.
+                    if platform_properties.is_empty()
+                        && let Some(platform) = command.platform
+                    {
+                        for property in platform.properties {
+                            platform_properties.insert(property.name, property.value);
+                        }
+                    }
+                    classify(&command.arguments).map_or(ActionKind::Other, |id| id.kind)
                 }
-            }
-        }
+                // An Action with its own properties previously needed no Command read here.
+                // A classification failure must not prevent scheduling it.
+                Err(err) if !platform_properties.is_empty() => {
+                    warn!(?err, %command_digest, "Could not classify the command, using Other");
+                    ActionKind::Other
+                }
+                Err(err) => return Err(err),
+            };
 
         let action_key = ActionUniqueKey {
             execution_scope: self.execution_scope(),
@@ -353,6 +365,7 @@ impl InstanceInfo {
         };
 
         Ok(ActionInfo {
+            action_kind,
             command_digest,
             input_root_digest,
             timeout,

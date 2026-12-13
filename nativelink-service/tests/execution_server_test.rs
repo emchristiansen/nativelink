@@ -40,6 +40,7 @@ use nativelink_service::execution_server::ExecutionServer;
 use nativelink_store::ac_utils::serialize_and_upload_message;
 use nativelink_store::default_store_factory::store_factory;
 use nativelink_store::store_manager::StoreManager;
+use nativelink_util::action_kind::ActionKind;
 use nativelink_util::action_messages::{
     ActionInfo, ActionResult, ActionStage, ActionState, ActionUniqueQualifier, OperationId,
     TypeUrl, UNCACHEABLE_PLATFORM_PROPERTY,
@@ -639,6 +640,7 @@ async fn do_not_cache_action_is_scheduled_uncacheable() -> Result<(), Error> {
             scheduler.expect_add_action(Ok(Box::new(state))),
         );
         assert!(response.is_ok());
+        assert_eq!(info.action_kind, ActionKind::Other);
         assert_eq!(
             matches!(info.unique_qualifier, ActionUniqueQualifier::Uncacheable(_)),
             do_not_cache,
@@ -646,6 +648,50 @@ async fn do_not_cache_action_is_scheduled_uncacheable() -> Result<(), Error> {
             info.unique_qualifier,
         );
     }
+    Ok(())
+}
+
+#[nativelink_test]
+async fn classification_failure_does_not_reject_an_action_with_properties() -> Result<(), Error> {
+    let store_manager = make_store_manager().await?;
+    let cas_store = store_manager.get_store("main_cas").unwrap();
+    let command_digest = make_fake_digest(0x42, 1);
+    // A truncated protobuf field cannot be decoded as a Command.
+    cas_store
+        .update_oneshot(command_digest, vec![0x80].into())
+        .await?;
+    let input_root = upload_action(&cas_store, &Action::default()).await?;
+    let action_digest = upload_action(
+        &cas_store,
+        &Action {
+            command_digest: Some(command_digest.into()),
+            input_root_digest: Some(input_root.into()),
+            platform: Some(Platform {
+                properties: vec![platform::Property {
+                    name: "memory_kb".into(),
+                    value: "8000".into(),
+                }],
+            }),
+            ..Default::default()
+        },
+    )
+    .await?;
+    let (server, scheduler) = make_execution_server(&store_manager)?;
+    let state = MockActionStateResult {
+        states: vec![Arc::new(ActionState {
+            client_operation_id: OperationId::default(),
+            stage: ActionStage::Queued,
+            action_digest,
+            last_transition_timestamp: SystemTime::now(),
+        })],
+    };
+    let (response, (_, info)) = tokio::join!(
+        server.execute(Request::new(make_execute_request(action_digest))),
+        scheduler.expect_add_action(Ok(Box::new(state))),
+    );
+    assert!(response.is_ok());
+    assert_eq!(info.action_kind, ActionKind::Other);
+    assert_eq!(info.platform_properties["memory_kb"], "8000");
     Ok(())
 }
 
@@ -673,6 +719,11 @@ async fn uncacheable_platform_property_is_scheduled_uncacheable() -> Result<(), 
     for (action_platform, command_platform, uncacheable) in cases {
         let command_digest = serialize_and_upload_message(
             &Command {
+                arguments: vec![
+                    "python3".into(),
+                    "tools/rustc_action.py".into(),
+                    "@bin-link-diag.args".into(),
+                ],
                 platform: command_platform.clone(),
                 ..Default::default()
             },
@@ -704,6 +755,8 @@ async fn uncacheable_platform_property_is_scheduled_uncacheable() -> Result<(), 
             scheduler.expect_add_action(Ok(Box::new(state))),
         );
         assert!(response.is_ok());
+        assert_eq!(info.action_kind, ActionKind::Link);
+        assert_eq!(info.digest(), action_digest);
         assert_eq!(
             matches!(info.unique_qualifier, ActionUniqueQualifier::Uncacheable(_)),
             uncacheable,
