@@ -30,6 +30,7 @@ use nativelink_proto::com::github::trace_machina::nativelink::remote_execution::
     MemoryAdmission, UpdateForWorker, update_for_worker,
 };
 use nativelink_scheduler::default_scheduler_factory::memory_awaited_action_db_factory;
+use nativelink_scheduler::known_platform_property_provider::KnownPlatformPropertyProvider;
 use nativelink_scheduler::memory_admission::{
     MEMORY_ADMISSION_WAKE_RISE_KB, ReportedMemory, wakes_matcher,
 };
@@ -77,6 +78,7 @@ fn spec(memory_admission: Option<MemoryAdmissionSpec>) -> SimpleSpec {
 
 fn admission_on() -> SimpleSpec {
     spec(Some(MemoryAdmissionSpec {
+        switch_path: None,
         property: "memory_kb".to_string(),
         floor_kb: 40 * 1024 * 1024,
         max_wait_s: MAX_WAIT_S,
@@ -84,12 +86,19 @@ fn admission_on() -> SimpleSpec {
 }
 
 fn make_scheduler(spec: &SimpleSpec) -> Arc<SimpleScheduler> {
+    make_scheduler_with_notice(spec, Arc::new(Notify::new()))
+}
+
+fn make_scheduler_with_notice(spec: &SimpleSpec, matched: Arc<Notify>) -> Arc<SimpleScheduler> {
     MockClock::set_time(Duration::from_secs(NOW_TIME));
     let task_change_notify = Arc::new(Notify::new());
     let (scheduler, _worker_scheduler) = SimpleScheduler::new_with_callback(
         spec,
         memory_awaited_action_db_factory(0, &task_change_notify, MockInstantWrapped::default),
-        || async move {},
+        move || {
+            matched.notify_one();
+            async {}
+        },
         task_change_notify,
         MockInstantWrapped::default,
         None,
@@ -180,6 +189,7 @@ fn started(rx: &mut mpsc::Receiver<UpdateForWorker>) -> Vec<String> {
 #[nativelink_test]
 async fn the_connection_result_carries_the_admission_only_when_on() -> Result<(), Error> {
     let on = make_scheduler(&admission_on());
+    assert_eq!(on.memory_reservation_property(), Some("memory_kb"));
     let (_rx, admission) = add_worker(&on, REGISTERED_KB).await?;
     assert_eq!(
         admission,
@@ -494,5 +504,94 @@ async fn a_small_rise_wakes_the_matcher_only_for_the_oldest_waiter() -> Result<(
         1,
         "the head starts without another event"
     );
+    Ok(())
+}
+
+fn switched(path: &str) -> SimpleSpec {
+    spec(Some(MemoryAdmissionSpec {
+        switch_path: Some(path.to_owned()),
+        ..MemoryAdmissionSpec::default()
+    }))
+}
+
+#[nativelink_test]
+async fn missing_off_and_invalid_switches_leave_admission_off() -> Result<(), Error> {
+    let path = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+    for contents in [None, Some("off\n"), Some("unknown")] {
+        if let Some(contents) = contents {
+            tokio::fs::write(&path, contents).await.unwrap();
+        }
+        let scheduler = make_scheduler(&switched(path.to_str().unwrap()));
+        pass_after(&scheduler, 0).await?;
+        assert_eq!(scheduler.memory_reservation_property(), None);
+        let (mut rx, _) = add_worker(&scheduler, REGISTERED_KB).await?;
+        report(&scheduler, ReportedMemory::CapacityKb(0)).await?;
+        add_action_without_reservation(&scheduler, 1, ActionKind::RustCompile).await?;
+        let Some(update_for_worker::Update::StartAction(start)) = rx.try_recv().unwrap().update
+        else {
+            panic!("expected a start with admission off");
+        };
+        assert!(start.platform.unwrap().properties.is_empty());
+    }
+    assert!(logs_contain("Unrecognized switch content"));
+    tokio::fs::remove_file(path).await.unwrap();
+    Ok(())
+}
+
+#[nativelink_test(start_paused = true)]
+async fn switching_off_wakes_the_queue_and_keeps_running_charges() -> Result<(), Error> {
+    let path = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+    tokio::fs::write(&path, "on\n").await.unwrap();
+    let matched = Arc::new(Notify::new());
+    let scheduler = make_scheduler_with_notice(&switched(path.to_str().unwrap()), matched.clone());
+    pass_after(&scheduler, 0).await?;
+    assert_eq!(scheduler.memory_reservation_property(), Some("memory_kb"));
+    let (mut rx, _) = add_worker(&scheduler, REGISTERED_KB).await?;
+    report(&scheduler, ReportedMemory::CapacityKb(3_000)).await?;
+    add_action(&scheduler, 1, 2_000).await?;
+    assert_eq!(started(&mut rx).len(), 1);
+    add_action(&scheduler, 2, 2_000).await?;
+    assert!(started(&mut rx).is_empty());
+    assert_eq!(
+        scheduler.next_wake_for_test(),
+        Some(Duration::from_secs(MAX_WAIT_S))
+    );
+
+    // No fallback pass, client submission or worker report wakes the matcher.
+    tokio::fs::write(&path, "off").await.unwrap();
+    let message = tokio::time::timeout(Duration::from_secs(60), rx.recv())
+        .await
+        .expect("the switch must wake the matcher")
+        .unwrap();
+    let Some(update_for_worker::Update::StartAction(start)) = message.update else {
+        panic!("expected the held action to start");
+    };
+    assert!(start.platform.unwrap().properties.is_empty());
+    assert_eq!(scheduler.memory_reservation_property(), None);
+    assert_eq!(left_kb(&scheduler).await, 1_000);
+    assert_eq!(scheduler.next_wake_for_test(), None);
+
+    // The worker continues to report while admission is off.
+    report(&scheduler, ReportedMemory::CapacityKb(4_000)).await?;
+    tokio::fs::write(&path, "on").await.unwrap();
+    tokio::time::timeout(Duration::from_secs(60), async {
+        while scheduler.memory_reservation_property().is_none() {
+            matched.notified().await;
+        }
+    })
+    .await
+    .expect("the switch must re-enable classification");
+    assert_eq!(left_kb(&scheduler).await, 2_000);
+    add_action_without_reservation(&scheduler, 3, ActionKind::RustCompile).await?;
+    pass_after(&scheduler, 0).await?;
+    assert!(started(&mut rx).is_empty());
+    assert_eq!(
+        scheduler.next_wake_for_test(),
+        Some(Duration::from_secs(MAX_WAIT_S))
+    );
+    report(&scheduler, ReportedMemory::CapacityKb(REGISTERED_KB)).await?;
+    assert_eq!(started(&mut rx).len(), 1);
+    assert_eq!(left_kb(&scheduler).await, REGISTERED_KB - 2_000 - 926_545);
+    tokio::fs::remove_file(path).await.unwrap();
     Ok(())
 }
