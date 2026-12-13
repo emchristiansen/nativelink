@@ -40,3 +40,31 @@ pub(crate) const DEFAULT_UNACKNOWLEDGED_KILL_TIMEOUT_S: u64 = 60;
 /// with large outputs before lowering it.
 pub const ACTION_TIMEOUT_REPORT_GRACE: core::time::Duration =
     core::time::Duration::from_secs(120);
+
+/// The Memory-Reservation, in KiB, given to an action that carries none
+/// while the Memory-Admission (gate-362) is on: 0.25 GiB.
+///
+/// Provenance: rule 0 of the design, Blackboard's
+/// `docs/design/memory-admission.md` (PR #8921, section 3, "Any other
+/// action, and one that carries none"), approved by Eric with gate-362 on
+/// 2026-12-12. The actions seen without a kind of their own on the
+/// workstation that day, `python3` and `clang`, held 0.02 to 0.03 GiB each;
+/// 0.25 GiB covers them with room and is still small beside a Rust compile
+/// (4 GiB). It is a placeholder like the other reservations: before
+/// changing it, read the recorded `peak_memory_kb` of actions that carry no
+/// `memory_kb` over at least a working day and take their 95th percentile.
+pub const MEMORY_ADMISSION_DEFAULT_RESERVATION_KB: u64 = 256 * 1024;
+
+/// The least rise in a worker's room, in KiB, that wakes the matcher on a
+/// Memory-Admission capacity report; a smaller rise wakes it only when it
+/// brings the room up to the reservation of the oldest waiting action.
+///
+/// Provenance: the io-investigator's read of nativelink PR #51 on
+/// 2026-12-12 (item 4): a report arrives every second, and waking a full
+/// pass for any rise, even 1 KiB, runs the matcher about once a second when
+/// nothing can start. The smallest reservation any action carries is the
+/// default above, so a rise smaller than it cannot by itself make room for
+/// an action that had none, except one already that close, which the
+/// oldest-waiter rule covers for the head. Before changing it, measure the
+/// matcher's pass cost and how often reports rise by less than this.
+pub const MEMORY_ADMISSION_WAKE_RISE_KB: u64 = MEMORY_ADMISSION_DEFAULT_RESERVATION_KB;
