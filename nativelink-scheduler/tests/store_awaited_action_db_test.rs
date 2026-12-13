@@ -1493,11 +1493,12 @@ async fn executing_sweep_skips_client_keepalives_and_survives_keepalive_errors()
 {
     MockClock::set_time(Duration::from_mins(170));
     let old_ts = SystemTime::UNIX_EPOCH + Duration::from_secs(10_000);
-    let mut executing = AwaitedAction::new(
-        OperationId::from("exec-op"),
-        make_cacheable_action_info(),
-        old_ts,
-    );
+    // No Action.timeout: 200 s executing is past a 1 s timeout plus
+    // `ACTION_TIMEOUT_REPORT_GRACE`, and this sweep must have nothing to
+    // retire, only listings to read.
+    let mut action_info = make_cacheable_action_info();
+    Arc::make_mut(&mut action_info).timeout = Duration::ZERO;
+    let mut executing = AwaitedAction::new(OperationId::from("exec-op"), action_info, old_ts);
     let mut next_state = executing.state().as_ref().clone();
     next_state.stage = ActionStage::Executing;
     next_state.last_transition_timestamp = old_ts;

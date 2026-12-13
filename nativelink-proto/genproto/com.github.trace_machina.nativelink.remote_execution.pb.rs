@@ -148,6 +148,16 @@ pub mod execute_result {
         InternalError(super::super::super::super::super::super::google::rpc::Status),
     }
 }
+/// / The action's command has started: its inputs are in place and the
+/// / worker's clock for `Action.timeout` starts now. The scheduler measures
+/// / its own `Action.timeout` backstop from this message, so a slow input
+/// / fetch does not make it pre-empt the worker's own timeout result.
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct ExecuteStarted {
+    /// / The operation whose command started.
+    #[prost(string, tag = "1")]
+    pub operation_id: ::prost::alloc::string::String,
+}
 /// / The result of an ExecutionComplete.
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct ExecuteComplete {
@@ -453,7 +463,7 @@ pub mod update_for_worker {
 /// / Communication from the worker to the scheduler.
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct UpdateForScheduler {
-    #[prost(oneof = "update_for_scheduler::Update", tags = "1, 2, 3, 4, 5, 6, 7, 8")]
+    #[prost(oneof = "update_for_scheduler::Update", tags = "1, 2, 3, 4, 5, 6, 7, 8, 9")]
     pub update: ::core::option::Option<update_for_scheduler::Update>,
 }
 /// Nested message and enum types in `UpdateForScheduler`.
@@ -496,8 +506,11 @@ pub mod update_for_scheduler {
         /// / The worker will not run the action.
         #[prost(message, tag = "7")]
         ExecuteDeclined(super::ExecuteDeclined),
-        /// / The worker's memory capacity, for the Memory-Admission.
+        /// / The action's command has started on the worker.
         #[prost(message, tag = "8")]
+        ExecuteStarted(super::ExecuteStarted),
+        /// / The worker's memory capacity, for the Memory-Admission.
+        #[prost(message, tag = "9")]
         MemoryCapacity(super::MemoryCapacity),
     }
 }

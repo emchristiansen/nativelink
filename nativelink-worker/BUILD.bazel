@@ -11,6 +11,7 @@ rust_library(
     name = "nativelink-worker",
     srcs = [
         "src/action_slots.rs",
+        "src/action_usage.rs",
         "src/buck2_file_capture.rs",
         "src/capacity.rs",
         "src/constants.rs",
@@ -74,6 +75,7 @@ rust_test_suite(
     name = "integration",
     timeout = "short",
     srcs = [
+        "tests/action_usage_test.rs",
         "tests/capacity_test.rs",
         "tests/directory_cache_stress_test.rs",
         "tests/directory_cache_test.rs",
