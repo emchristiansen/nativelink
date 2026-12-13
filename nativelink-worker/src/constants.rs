@@ -55,14 +55,35 @@ pub const PROGRAM_KINDS: &[(&str, crate::action_usage::ActionKind)] = &[
     ),
 ];
 
-/// For a rustc run, the suffix of its `@` argument file's name decides the
-/// kind; a rustc run with no matching file stays `RustCompile`. Provenance,
-/// the same tally (2026-12-12), over the 4,594 `rustc_action.py` runs of
-/// 2026-12-09 23:50 to 2026-12-10 00:05: `-link-diag.args` 1,644 (binaries
-/// and test binaries), `-metadata-fast-diag.args` 1,297,
-/// `-metadata-full-diag.args` 622, `-rlib-diag.args` 863 (compiles), and
-/// `-rustdoc-json.args` 168 (rustdoc, not a compile).
-pub const RUSTC_ARGUMENT_FILE_SUFFIX_KINDS: &[(&str, crate::action_usage::ActionKind)] = &[
-    ("-link-diag.args", crate::action_usage::ActionKind::Link),
-    ("-rustdoc-json.args", crate::action_usage::ActionKind::Other),
+/// The suffixes of a rustc run's `@` argument file name, each naming what
+/// the run emits; the case decides the kind (`RustcArgumentFile::kind`). A
+/// rustc run with no matching file stays `RustCompile` and has no argument
+/// file in its record. Provenance, the same tally (2026-12-12), over the
+/// 4,594 `rustc_action.py` runs of 2026-12-09 23:50 to 2026-12-10 00:05:
+/// `-link-diag.args` 1,644 (binaries and test binaries),
+/// `-metadata-fast-diag.args` 1,297, `-metadata-full-diag.args` 622,
+/// `-rlib-diag.args` 863 (compiles), and `-rustdoc-json.args` 168 (rustdoc,
+/// not a compile). All five are listed so the record can split
+/// `RustCompile` by metadata and rlib (the io-investigator, 2026-12-12).
+pub const RUSTC_ARGUMENT_FILE_SUFFIXES: &[(&str, crate::action_usage::RustcArgumentFile)] = &[
+    (
+        "-metadata-fast-diag.args",
+        crate::action_usage::RustcArgumentFile::MetadataFastDiag,
+    ),
+    (
+        "-metadata-full-diag.args",
+        crate::action_usage::RustcArgumentFile::MetadataFullDiag,
+    ),
+    (
+        "-rlib-diag.args",
+        crate::action_usage::RustcArgumentFile::RlibDiag,
+    ),
+    (
+        "-link-diag.args",
+        crate::action_usage::RustcArgumentFile::LinkDiag,
+    ),
+    (
+        "-rustdoc-json.args",
+        crate::action_usage::RustcArgumentFile::RustdocJson,
+    ),
 ];
