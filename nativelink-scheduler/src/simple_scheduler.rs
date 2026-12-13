@@ -2012,6 +2012,12 @@ impl ClientStateManager for SimpleScheduler {
 
 #[async_trait]
 impl KnownPlatformPropertyProvider for SimpleScheduler {
+    fn memory_reservation_property(&self) -> Option<&str> {
+        self.memory_admission
+            .as_ref()
+            .map(|admission| admission.property.as_str())
+    }
+
     async fn get_known_properties(&self, _instance_name: &str) -> Result<Vec<String>, Error> {
         Ok(self
             .worker_scheduler

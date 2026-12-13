@@ -15,6 +15,7 @@
 use core::pin::Pin;
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::SystemTime;
 
 use async_trait::async_trait;
@@ -86,22 +87,25 @@ fn make_execution_server_with_isolation(
     store_manager: &StoreManager,
     isolation: bool,
 ) -> Result<(ExecutionServer, Arc<MockActionScheduler>), Error> {
-    make_execution_server_inner(store_manager, isolation, 0)
+    make_execution_server_inner(store_manager, isolation, 0, None)
 }
 
 fn make_execution_server_with_heartbeat(
     store_manager: &StoreManager,
     heartbeat_s: usize,
 ) -> Result<(ExecutionServer, Arc<MockActionScheduler>), Error> {
-    make_execution_server_inner(store_manager, false, heartbeat_s)
+    make_execution_server_inner(store_manager, false, heartbeat_s, None)
 }
 
 fn make_execution_server_inner(
     store_manager: &StoreManager,
     isolation: bool,
     heartbeat_s: usize,
+    reservation_property: Option<&str>,
 ) -> Result<(ExecutionServer, Arc<MockActionScheduler>), Error> {
-    let mock_scheduler = Arc::new(MockActionScheduler::new());
+    let mut mock_scheduler = MockActionScheduler::new();
+    mock_scheduler.memory_reservation_property = reservation_property.map(str::to_owned);
+    let mock_scheduler = Arc::new(mock_scheduler);
     let mut action_schedulers: HashMap<String, Arc<dyn KnownPlatformPropertyProvider>> =
         HashMap::new();
     action_schedulers.insert("main_scheduler".to_string(), mock_scheduler.clone());
@@ -676,7 +680,7 @@ async fn classification_failure_does_not_reject_an_action_with_properties() -> R
         },
     )
     .await?;
-    let (server, scheduler) = make_execution_server(&store_manager)?;
+    let (server, scheduler) = make_execution_server_inner(&store_manager, false, 0, Some("ram"))?;
     let state = MockActionStateResult {
         states: vec![Arc::new(ActionState {
             client_operation_id: OperationId::default(),
@@ -690,7 +694,7 @@ async fn classification_failure_does_not_reject_an_action_with_properties() -> R
         scheduler.expect_add_action(Ok(Box::new(state))),
     );
     assert!(response.is_ok());
-    assert_eq!(info.action_kind, ActionKind::Other);
+    assert_eq!(info.action_kind, ActionKind::Unclassified);
     assert_eq!(info.platform_properties["memory_kb"], "8000");
     Ok(())
 }
@@ -741,7 +745,8 @@ async fn uncacheable_platform_property_is_scheduled_uncacheable() -> Result<(), 
             },
         )
         .await?;
-        let (server, scheduler) = make_execution_server(&store_manager)?;
+        let (server, scheduler) =
+            make_execution_server_inner(&store_manager, false, 0, Some("ram"))?;
         let state = MockActionStateResult {
             states: vec![Arc::new(ActionState {
                 client_operation_id: OperationId::default(),
@@ -1036,6 +1041,9 @@ async fn operations_wait_operation_timeout() -> Result<(), Box<dyn core::error::
 /// does when its lifecycle rule or an operator deletes it.
 #[derive(nativelink_metric::MetricsComponent)]
 struct SilentStore {
+    watch: Option<DigestInfo>,
+    reads: AtomicUsize,
+    stall: bool,
     inner: Arc<nativelink_store::memory_store::MemoryStore>,
 }
 
@@ -1073,6 +1081,14 @@ impl StoreDriver for SilentStore {
         offset: u64,
         length: Option<u64>,
     ) -> Result<(), Error> {
+        if let Some(watch) = self.watch
+            && key == watch.into()
+        {
+            self.reads.fetch_add(1, Ordering::Relaxed);
+            if self.stall {
+                return futures::future::pending().await;
+            }
+        }
         Pin::new(self.inner.as_ref())
             .get_part(key, writer, offset, length)
             .await
@@ -1103,6 +1119,83 @@ impl StoreDriver for SilentStore {
 
 default_health_status_indicator!(SilentStore);
 
+#[nativelink_test]
+async fn execute_reads_the_command_only_when_needed_and_never_waits_for_classification()
+-> Result<(), Error> {
+    use nativelink_store::memory_store::MemoryStore;
+    use nativelink_util::store_trait::Store;
+
+    for (property, action_key, stall, reads, expected) in [
+        (None, Some("os"), false, 0, ActionKind::Unclassified),
+        (Some("ram"), Some("ram"), false, 0, ActionKind::Unclassified),
+        (Some("ram"), Some("os"), false, 1, ActionKind::Link),
+        (Some("ram"), Some("os"), true, 1, ActionKind::Unclassified),
+        // Goma still needs the Command even with admission disabled.
+        (None, None, false, 1, ActionKind::Link),
+    ] {
+        let inner = MemoryStore::new(&MemorySpec::default());
+        let command_digest = serialize_and_upload_message(
+            &Command {
+                arguments: vec![
+                    "python3".into(),
+                    "tools/rustc_action.py".into(),
+                    "@bin-link-diag.args".into(),
+                ],
+                ..Default::default()
+            },
+            Store::new(inner.clone()).as_pin(),
+            &mut DigestHasherFunc::Sha256.hasher(),
+        )
+        .await?;
+        let counter = Arc::new(SilentStore {
+            inner,
+            watch: Some(command_digest),
+            reads: AtomicUsize::new(0),
+            stall,
+        });
+        let store = Store::new(counter.clone());
+        let action_digest = upload_action(
+            &store,
+            &Action {
+                command_digest: Some(command_digest.into()),
+                input_root_digest: Some(command_digest.into()),
+                platform: action_key.map(|name| Platform {
+                    properties: vec![platform::Property {
+                        name: name.into(),
+                        value: "8000".into(),
+                    }],
+                }),
+                ..Default::default()
+            },
+        )
+        .await?;
+        let manager = StoreManager::new();
+        manager.add_store("main_cas", store)?;
+        let (server, scheduler) = make_execution_server_inner(&manager, false, 0, property)?;
+        let state = MockActionStateResult {
+            states: vec![Arc::new(ActionState {
+                client_operation_id: OperationId::default(),
+                stage: ActionStage::Queued,
+                action_digest,
+                last_transition_timestamp: SystemTime::now(),
+            })],
+        };
+        let (response, (_, info)) =
+            tokio::time::timeout(core::time::Duration::from_secs(60), async {
+                tokio::join!(
+                    server.execute(Request::new(make_execute_request(action_digest))),
+                    scheduler.expect_add_action(Ok(Box::new(state))),
+                )
+            })
+            .await
+            .expect("Execute waited for classification");
+        assert!(response.is_ok());
+        assert_eq!(counter.reads.load(Ordering::Relaxed), reads);
+        assert_eq!(info.action_kind, expected);
+    }
+    Ok(())
+}
+
 /// A blob can leave the object store after the existence cache learned it,
 /// and the cache is told nothing. The action that needs it then fails with
 /// the blob missing; the execution server must stop vouching for it before
@@ -1120,6 +1213,9 @@ async fn missing_input_drops_the_blob_from_the_existence_cache()
     use nativelink_util::store_trait::Store;
 
     let inner = Arc::new(SilentStore {
+        watch: None,
+        reads: AtomicUsize::new(0),
+        stall: false,
         inner: MemoryStore::new(&MemorySpec::default()),
     });
     let cache = ExistenceCacheStore::new(

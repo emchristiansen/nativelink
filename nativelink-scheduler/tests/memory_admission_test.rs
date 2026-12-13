@@ -386,6 +386,7 @@ async fn a_missing_reservation_uses_the_command_kind() -> Result<(), Error> {
         (ActionKind::Link, 1_939_866),
         (ActionKind::Test, 2_181_039),
         (ActionKind::Other, 629_146),
+        (ActionKind::Unclassified, 4_120_904),
     ] {
         let scheduler = make_scheduler(&admission_on());
         let (mut rx, _) = add_worker(&scheduler, REGISTERED_KB).await?;

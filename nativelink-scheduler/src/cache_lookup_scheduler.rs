@@ -380,6 +380,10 @@ impl ClientStateManager for CacheLookupScheduler {
 
 #[async_trait]
 impl KnownPlatformPropertyProvider for CacheLookupScheduler {
+    fn memory_reservation_property(&self) -> Option<&str> {
+        self.action_scheduler.memory_reservation_property()
+    }
+
     async fn get_known_properties(&self, instance_name: &str) -> Result<Vec<String>, Error> {
         self.action_scheduler
             .get_known_properties(instance_name)

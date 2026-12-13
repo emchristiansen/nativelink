@@ -28,6 +28,8 @@ pub enum ActionKind {
     /// Anything else.
     #[default]
     Other,
+    /// The scheduler had no immediately available Command to classify.
+    Unclassified,
 }
 
 /// What a rustc run emits, named by the suffix of its `@` argument file

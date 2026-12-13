@@ -22,7 +22,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 use futures::stream::unfold;
-use futures::{Stream, StreamExt};
+use futures::{FutureExt as _, Stream, StreamExt};
 use nativelink_config::cas_server::{ExecutionConfig, InstanceName, WithInstanceName};
 use nativelink_error::{Error, ErrorContext, ResultExt, make_input_err, missing_blob_subject};
 use nativelink_proto::build::bazel::remote::execution::v2::execution_server::{
@@ -42,6 +42,7 @@ use nativelink_proto::google::rpc::{
 use nativelink_scheduler::known_platform_property_provider::KnownPlatformPropertyProvider;
 use nativelink_store::ac_utils::get_and_decode_digest;
 use nativelink_store::existence_cache_store::ExistenceCacheStore;
+use nativelink_store::fast_slow_store::FastSlowStore;
 use nativelink_store::store_manager::StoreManager;
 use nativelink_util::action_kind::{ActionKind, classify};
 use nativelink_util::action_messages::{
@@ -288,6 +289,21 @@ impl InstanceInfo {
         Some(hash.finalize_digest().packed_hash().to_string())
     }
 
+    fn ready_command(&self, digest: DigestInfo) -> Option<Command> {
+        let key = nativelink_util::store_trait::StoreKey::Digest(digest);
+        let store = self
+            .cas_store
+            .downcast_ref::<FastSlowStore>(Some(key.borrow()))
+            .map_or(&self.cas_store, FastSlowStore::fast_store);
+        let mut read = core::pin::pin!(get_and_decode_digest::<Command>(store, key));
+        // StoreDriver polls the channel reader before the writer.
+        // Poll the same future once more to consume bytes supplied synchronously.
+        read.as_mut()
+            .now_or_never()
+            .or_else(|| read.now_or_never())?
+            .ok()
+    }
+
     async fn build_action_info(
         &self,
         instance_name: String,
@@ -320,27 +336,33 @@ impl InstanceInfo {
             }
         }
 
-        let action_kind =
-            match get_and_decode_digest::<Command>(&self.cas_store, command_digest.into()).await {
-                Ok(command) => {
-                    // Goma puts the properties on the Command instead of the Action.
-                    if platform_properties.is_empty()
-                        && let Some(platform) = command.platform
-                    {
-                        for property in platform.properties {
-                            platform_properties.insert(property.name, property.value);
-                        }
-                    }
-                    classify(&command.arguments).map_or(ActionKind::Other, |id| id.kind)
+        let kind = |command: &Command| {
+            classify(&command.arguments).map_or(ActionKind::Other, |id| id.kind)
+        };
+        let action_kind = if platform_properties.is_empty() {
+            // Goma puts the properties on the Command instead of the Action.
+            let command =
+                get_and_decode_digest::<Command>(&self.cas_store, command_digest.into()).await?;
+            let action_kind = kind(&command);
+            if let Some(platform) = command.platform {
+                for property in platform.properties {
+                    platform_properties.insert(property.name, property.value);
                 }
-                // An Action with its own properties previously needed no Command read here.
-                // A classification failure must not prevent scheduling it.
-                Err(err) if !platform_properties.is_empty() => {
-                    warn!(?err, %command_digest, "Could not classify the command, using Other");
-                    ActionKind::Other
-                }
-                Err(err) => return Err(err),
-            };
+            }
+            action_kind
+        } else if self
+            .scheduler
+            .memory_reservation_property()
+            .is_some_and(|name| !platform_properties.contains_key(name))
+        {
+            // Over-reserving can delay an action, but admitting a 3.93 GiB compile
+            // as a 0.60 GiB helper defeats the memory gate.
+            self.ready_command(command_digest)
+                .as_ref()
+                .map_or(ActionKind::Unclassified, kind)
+        } else {
+            ActionKind::Unclassified
+        };
 
         let action_key = ActionUniqueKey {
             execution_scope: self.execution_scope(),

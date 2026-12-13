@@ -108,7 +108,7 @@ impl MemoryAdmission {
             .properties
             .entry(self.property.clone())
             .or_insert(PlatformPropertyValue::Minimum(match kind {
-                ActionKind::RustCompile => RUST_COMPILE_RESERVATION_KB,
+                ActionKind::RustCompile | ActionKind::Unclassified => RUST_COMPILE_RESERVATION_KB,
                 ActionKind::Link => LINK_RESERVATION_KB,
                 ActionKind::Test => TEST_RESERVATION_KB,
                 ActionKind::Other => OTHER_RESERVATION_KB,
@@ -282,14 +282,9 @@ pub fn waited_the_bound(
         .is_ok_and(|waited| waited >= admission.max_wait)
 }
 
-/// Whether a worker's room moving from `before_kb` to `after_kb` on a
-/// capacity report wakes the matcher. A report comes every second, and a
-/// pass for every rise, however small, would run the matcher about once a
-/// second when nothing can start. So it wakes when the room rises by at
-/// least `MEMORY_ADMISSION_WAKE_RISE_KB`, the smallest reservation any
-/// action carries, or when it rises to the reservation of the oldest waiting
-/// action the last pass found (`head_reservation_kb`) from below it. A
-/// fall never wakes it.
+/// A capacity rise of at least 256 MiB wakes the matcher independently of action reservations.
+/// A smaller rise also wakes it if the oldest waiting action now fits and did not fit before.
+/// Other reports leave the matcher asleep to avoid a pass every second.
 #[must_use]
 pub fn wakes_matcher(before_kb: u64, after_kb: u64, head_reservation_kb: Option<u64>) -> bool {
     if after_kb <= before_kb {
