@@ -31,12 +31,12 @@ use nativelink_proto::com::github::trace_machina::nativelink::remote_execution::
 };
 use nativelink_scheduler::default_scheduler_factory::memory_awaited_action_db_factory;
 use nativelink_scheduler::memory_admission::{
-    MEMORY_ADMISSION_DEFAULT_RESERVATION_KB, MEMORY_ADMISSION_WAKE_RISE_KB, ReportedMemory,
-    wakes_matcher,
+    MEMORY_ADMISSION_WAKE_RISE_KB, ReportedMemory, wakes_matcher,
 };
 use nativelink_scheduler::simple_scheduler::SimpleScheduler;
 use nativelink_scheduler::worker::Worker;
 use nativelink_scheduler::worker_scheduler::WorkerScheduler;
+use nativelink_util::action_kind::ActionKind;
 use nativelink_util::action_messages::{ActionResult, ActionStage, OperationId, WorkerId};
 use nativelink_util::common::DigestInfo;
 use nativelink_util::instant_wrapper::MockInstantWrapped;
@@ -364,11 +364,13 @@ async fn a_restore_after_a_lowering_report_gives_back_no_more_than_the_capacity(
 async fn add_action_without_reservation(
     scheduler: &SimpleScheduler,
     digest_byte: u8,
+    kind: ActionKind,
 ) -> Result<(), Error> {
-    let action_info = make_base_action_info(
+    let mut action_info = make_base_action_info(
         UNIX_EPOCH + MockClock::time(),
         DigestInfo::new([digest_byte; 32], 512),
     );
+    Arc::make_mut(&mut action_info).action_kind = kind;
     assert!(!action_info.platform_properties.contains_key("memory_kb"));
     scheduler
         .add_action(OperationId::default(), action_info)
@@ -377,42 +379,54 @@ async fn add_action_without_reservation(
     Ok(())
 }
 
-/// While the Memory-Admission is on, an action that carries no reservation
-/// is given the default one: it is admitted against it, the ledger holds
-/// it, and the worker is told it in the action's platform. Off, such an
-/// action reserves nothing, as before.
 #[nativelink_test]
-async fn an_action_without_a_reservation_gets_the_default_only_when_on() -> Result<(), Error> {
-    let scheduler = make_scheduler(&admission_on());
-    let (mut rx, _) = add_worker(&scheduler, REGISTERED_KB).await?;
-    let capacity_kb = MEMORY_ADMISSION_DEFAULT_RESERVATION_KB + 1_000;
-    report(&scheduler, ReportedMemory::CapacityKb(capacity_kb)).await?;
-
-    add_action_without_reservation(&scheduler, 1).await?;
-    let mut sent = Vec::new();
-    while let Ok(msg) = rx.try_recv() {
-        if let Some(update_for_worker::Update::StartAction(start)) = msg.update {
-            sent.push(start);
-        }
+async fn a_missing_reservation_uses_the_command_kind() -> Result<(), Error> {
+    for (kind, expected_kb) in [
+        (ActionKind::RustCompile, 4_120_904_u64),
+        (ActionKind::Link, 1_939_866),
+        (ActionKind::Test, 2_181_039),
+        (ActionKind::Other, 629_146),
+        (ActionKind::Unclassified, 4_120_904),
+    ] {
+        let scheduler = make_scheduler(&admission_on());
+        let (mut rx, _) = add_worker(&scheduler, REGISTERED_KB).await?;
+        report(&scheduler, ReportedMemory::CapacityKb(expected_kb + 1_000)).await?;
+        add_action_without_reservation(&scheduler, 1, kind).await?;
+        let Some(update_for_worker::Update::StartAction(start)) = rx.try_recv().unwrap().update
+        else {
+            panic!("expected the first {kind:?} action to fit");
+        };
+        let platform = start.platform.unwrap();
+        assert_eq!(platform.properties.len(), 1);
+        assert_eq!(platform.properties[0].name, "memory_kb");
+        assert_eq!(platform.properties[0].value, expected_kb.to_string());
+        assert_eq!(left_kb(&scheduler).await, 1_000);
+        add_action_without_reservation(&scheduler, 2, kind).await?;
+        assert!(started(&mut rx).is_empty());
     }
-    assert_eq!(sent.len(), 1, "it fits the default reservation");
-    let platform = sent[0].platform.as_ref().expect("the action's platform");
-    assert!(
-        platform.properties.iter().any(|p| p.name == "memory_kb"
-            && p.value == MEMORY_ADMISSION_DEFAULT_RESERVATION_KB.to_string()),
-        "the worker is told the default reservation: {platform:?}"
-    );
+    Ok(())
+}
+
+#[nativelink_test]
+async fn explicit_reservation_wins_over_the_kind() -> Result<(), Error> {
+    let scheduler = make_scheduler(&admission_on());
+    let (mut rx, _) = add_worker(&scheduler, 3_000).await?;
+    add_action(&scheduler, 1, 2_000).await?;
+    assert_eq!(started(&mut rx).len(), 1);
     assert_eq!(left_kb(&scheduler).await, 1_000);
+    Ok(())
+}
 
-    // The next one does not fit the 1,000 KiB left.
-    add_action_without_reservation(&scheduler, 2).await?;
-    assert_eq!(started(&mut rx).len(), 0);
-
+#[nativelink_test]
+async fn off_preserves_the_empty_platform_even_for_a_compile() -> Result<(), Error> {
     let off = make_scheduler(&spec(None));
     let (mut rx, _) = add_worker(&off, 3_000).await?;
-    add_action_without_reservation(&off, 3).await?;
-    assert_eq!(started(&mut rx).len(), 1);
-    assert_eq!(left_kb(&off).await, 3_000, "off, nothing is reserved");
+    add_action_without_reservation(&off, 3, ActionKind::RustCompile).await?;
+    let Some(update_for_worker::Update::StartAction(start)) = rx.try_recv().unwrap().update else {
+        panic!("expected a start without a reservation");
+    };
+    assert!(start.platform.unwrap().properties.is_empty());
+    assert_eq!(left_kb(&off).await, 3_000);
     Ok(())
 }
 

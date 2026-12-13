@@ -46,6 +46,7 @@ enum ActionSchedulerReturns {
 
 #[derive(MetricsComponent, Debug)]
 pub struct MockActionScheduler {
+    pub memory_reservation_property: Option<String>,
     rx_call: Mutex<mpsc::UnboundedReceiver<ActionSchedulerCalls>>,
     tx_call: mpsc::UnboundedSender<ActionSchedulerCalls>,
 
@@ -64,6 +65,7 @@ impl MockActionScheduler {
         let (tx_call, rx_call) = mpsc::unbounded_channel();
         let (tx_resp, rx_resp) = mpsc::unbounded_channel();
         Self {
+            memory_reservation_property: None,
             rx_call: Mutex::new(rx_call),
             tx_call,
             rx_resp: Mutex::new(rx_resp),
@@ -140,6 +142,10 @@ impl MockActionScheduler {
 
 #[async_trait]
 impl KnownPlatformPropertyProvider for MockActionScheduler {
+    fn memory_reservation_property(&self) -> Option<&str> {
+        self.memory_reservation_property.as_deref()
+    }
+
     async fn get_known_properties(&self, instance_name: &str) -> Result<Vec<String>, Error> {
         self.tx_call
             .send(ActionSchedulerCalls::GetGetKnownProperties(
