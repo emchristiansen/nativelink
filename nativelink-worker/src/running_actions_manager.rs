@@ -4331,13 +4331,16 @@ impl RunningActionImpl {
             command_builder.env(name, value);
         }
 
-        // Sandboxing of the command if we are running on Linux, this resolves issues where
-        // children can spawn children and also provides better reproducibility.
         #[cfg(target_os = "linux")]
-        {
+        let nice_errors = {
+            use crate::constants::{BELOW_LANDING_NICE, LANDING_PRIORITY_THRESHOLD};
+            use std::os::unix::net::UnixDatagram;
+
             let use_namespaces = self.running_actions_manager.use_namespaces;
 
-            if !matches!(use_namespaces, UseNamespaces::No) {
+            let namespace = if matches!(use_namespaces, UseNamespaces::No) {
+                None
+            } else {
                 let (mount, isolate_tmp) = match use_namespaces {
                     UseNamespaces::YesAndMount { isolate_tmp } => (true, isolate_tmp),
                     UseNamespaces::No | UseNamespaces::Yes => (false, false),
@@ -4369,21 +4372,54 @@ impl RunningActionImpl {
                     .map(|mounts| mounts.bind_mounts())
                     .transpose()?
                     .unwrap_or_default();
-                // SAFETY: This function is specifically designed to operate in a async-signal-safe
-                // environment.
+                Some(move || {
+                    crate::namespace_utils::configure_namespace_with_input_mounts(
+                        mount,
+                        tmp_directory.as_deref(),
+                        &root_action_directory,
+                        &action_directory,
+                        &bind_mounts,
+                    )
+                })
+            };
+            let below_landing = self.action_info.priority < LANDING_PRIORITY_THRESHOLD;
+            // Report errno to the parent without logging after fork or changing action stderr.
+            let (reader, writer) = if below_landing {
+                match UnixDatagram::pair().and_then(|(reader, writer)| {
+                    reader.set_nonblocking(true)?;
+                    Ok((reader, writer))
+                }) {
+                    Ok((reader, writer)) => (Some(reader), Some(writer)),
+                    Err(error) => {
+                        warn!(%error, "Cannot monitor action nice adjustment");
+                        (None, None)
+                    }
+                }
+            } else {
+                (None, None)
+            };
+            if below_landing || namespace.is_some() {
+                // SAFETY: Only Linux syscalls and the fork-safe namespace setup run in the child.
                 unsafe {
                     command_builder.pre_exec(move || {
-                        crate::namespace_utils::configure_namespace_with_input_mounts(
-                            mount,
-                            tmp_directory.as_deref(),
-                            &root_action_directory,
-                            &action_directory,
-                            &bind_mounts,
-                        )
+                        // Linux caps nice at 19, so this can never increase CPU priority.
+                        if below_landing
+                            && libc::setpriority(libc::PRIO_PROCESS, 0, BELOW_LANDING_NICE) != 0
+                        {
+                            let errno = *libc::__errno_location();
+                            if let Some(socket) = &writer {
+                                drop(socket.send(&errno.to_ne_bytes()));
+                            }
+                        }
+                        if let Some(configure) = &namespace {
+                            configure()?;
+                        }
+                        Ok(())
                     });
                 }
             }
-        }
+            reader
+        };
         // Run the action as its own process-group leader (pgid == child
         // pid) on every unix. The resource-usage sampler attributes memory
         // by process group, and the kill at exit ends the group, so this
@@ -4403,6 +4439,17 @@ impl RunningActionImpl {
             .err_tip(|| format!("Could not execute command {args:?}"))?;
         // Ours until the wait below collects it; the reaper leaves it alone.
         let _owned_child = crate::reaper::OwnedChild::new(child_process.id());
+        #[cfg(target_os = "linux")]
+        {
+            drop(command_builder);
+            if let Some(socket) = nice_errors {
+                let mut bytes = [0; size_of::<i32>()];
+                if socket.recv(&mut bytes).is_ok_and(|n| n == bytes.len()) {
+                    let error = std::io::Error::from_raw_os_error(i32::from_ne_bytes(bytes));
+                    warn!(%error, "Could not set action nice, continuing at worker priority");
+                }
+            }
+        }
         let stdout_reader = child_process
             .stdout
             .take()

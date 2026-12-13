@@ -29,8 +29,8 @@ use nativelink_metric::{
 };
 use nativelink_proto::build::bazel::remote::execution::v2::{
     Action, ActionResult as ProtoActionResult, ExecuteOperationMetadata, ExecuteRequest,
-    ExecuteResponse, ExecutedActionMetadata, FileNode, LogFile, OutputDirectory, OutputFile,
-    OutputSymlink, SymlinkNode, execution_stage,
+    ExecuteResponse, ExecutedActionMetadata, ExecutionPolicy, FileNode, LogFile, OutputDirectory,
+    OutputFile, OutputSymlink, SymlinkNode, execution_stage,
 };
 use nativelink_proto::google::longrunning::Operation;
 use nativelink_proto::google::longrunning::operation::Result as LongRunningResult;
@@ -435,7 +435,11 @@ impl From<&ActionInfo> for ExecuteRequest {
             instance_name: unique_qualifier.instance_name.clone(),
             action_digest: Some(digest),
             skip_cache_lookup,
-            execution_policy: None,     // Not used in the worker.
+            execution_policy: (val.priority != DEFAULT_EXECUTION_PRIORITY).then_some(
+                ExecutionPolicy {
+                    priority: val.priority,
+                },
+            ),
             results_cache_policy: None, // Not used in the worker.
             digest_function: unique_qualifier.digest_function.proto_digest_func().into(),
             // Hints only (REAPI v2.9), and `ActionInfo` does not carry them.
