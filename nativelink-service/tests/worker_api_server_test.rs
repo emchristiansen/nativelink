@@ -32,7 +32,7 @@ use nativelink_proto::build::bazel::remote::execution::v2::{
 use nativelink_proto::build::bazel::remote::execution::v2::platform::Property;
 use nativelink_proto::com::github::trace_machina::nativelink::remote_execution::update_for_scheduler::Update;
 use nativelink_proto::com::github::trace_machina::nativelink::remote_execution::{
-    execute_declined, execute_result, update_for_worker, ConnectWorkerRequest, ExecuteAccepted, ExecuteComplete, ExecuteDeclined, ExecuteResult, ExecuteResultAccepted, ExecuteStarted, GoingAwayRequest, KeepAliveRequest, OperationMemory, RunningOperations, UpdateForScheduler, WorkerLoad
+    execute_declined, execute_result, memory_capacity, update_for_worker, ConnectWorkerRequest, ExecuteAccepted, ExecuteComplete, ExecuteDeclined, ExecuteResult, ExecuteResultAccepted, ExecuteStarted, GoingAwayRequest, KeepAliveRequest, MemoryCapacity, MemoryUnreadable, OperationMemory, RunningOperations, UpdateForScheduler, WorkerLoad
 };
 use nativelink_proto::google::rpc::Status as ProtoStatus;
 use nativelink_scheduler::api_worker_scheduler::ApiWorkerScheduler;
@@ -1040,28 +1040,51 @@ pub async fn execute_started_stamps_the_operation_for_the_worker_test()
     Ok(())
 }
 
+/// The case of `Update` that follows `update`'s in the round trip below, or
+/// `None` after the last. The match has no wildcard arm, so a new case of
+/// `Update` does not compile here until it is given a place in the chain:
+/// `MemoryCapacity` was added after the fixed list this replaced, and was
+/// left out of it.
+fn next_update_case(update: &Update) -> Option<Update> {
+    match update {
+        Update::ConnectWorkerRequest(_) => {
+            Some(Update::KeepAliveRequest(KeepAliveRequest::default()))
+        }
+        Update::KeepAliveRequest(_) => Some(Update::GoingAwayRequest(GoingAwayRequest::default())),
+        Update::GoingAwayRequest(_) => Some(Update::ExecuteResult(ExecuteResult::default())),
+        Update::ExecuteResult(_) => Some(Update::ExecuteComplete(ExecuteComplete {
+            operation_id: "complete".to_string(),
+        })),
+        Update::ExecuteComplete(_) => Some(Update::ExecuteAccepted(ExecuteAccepted {
+            operation_id: "accepted".to_string(),
+        })),
+        Update::ExecuteAccepted(_) => Some(Update::ExecuteDeclined(ExecuteDeclined::default())),
+        Update::ExecuteDeclined(_) => Some(Update::ExecuteStarted(ExecuteStarted {
+            operation_id: "started".to_string(),
+        })),
+        Update::ExecuteStarted(_) => Some(Update::MemoryCapacity(MemoryCapacity {
+            reading: Some(memory_capacity::Reading::CapacityKb(1_048_576)),
+        })),
+        Update::MemoryCapacity(_) => None,
+    }
+}
+
 /// Every update a worker sends survives the wire codec as itself. The
 /// `ExecuteStarted` case was added to the oneof without its tag in the
 /// message's `tags` list, so it decoded as an empty update and the server
-/// dropped every one (2026-12-12).
+/// dropped every one (2026-12-12). The cases come from `next_update_case`,
+/// whose match covers every case of `Update`.
 #[test]
 fn every_update_for_scheduler_survives_the_wire() {
-    let updates = [
-        Update::ConnectWorkerRequest(ConnectWorkerRequest::default()),
-        Update::KeepAliveRequest(KeepAliveRequest::default()),
-        Update::GoingAwayRequest(GoingAwayRequest::default()),
-        Update::ExecuteResult(ExecuteResult::default()),
-        Update::ExecuteComplete(ExecuteComplete {
-            operation_id: "complete".to_string(),
-        }),
-        Update::ExecuteAccepted(ExecuteAccepted {
-            operation_id: "accepted".to_string(),
-        }),
-        Update::ExecuteDeclined(ExecuteDeclined::default()),
-        Update::ExecuteStarted(ExecuteStarted {
-            operation_id: "started".to_string(),
-        }),
-    ];
+    let mut updates = vec![Update::ConnectWorkerRequest(ConnectWorkerRequest::default())];
+    while let Some(next) = updates.last().and_then(next_update_case) {
+        updates.push(next);
+    }
+    // The other reading of `MemoryCapacity`, whose own oneof is decoded by
+    // the same generated code.
+    updates.push(Update::MemoryCapacity(MemoryCapacity {
+        reading: Some(memory_capacity::Reading::Unreadable(MemoryUnreadable {})),
+    }));
     for update in updates {
         let received = over_the_wire(update.clone())
             .expect("an UpdateForScheduler decodes")
