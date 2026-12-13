@@ -598,19 +598,53 @@ fn admission_capacity_reads_meminfo_and_reports_the_error_path() {
     assert_eq!(
         admission_capacity_kb_with(
             meminfo(Some("MemTotal: 500000 kB\nMemAvailable:   300000 kB\n")),
-            50_000,
+            || 50_000,
             100_000
         ),
         Some(250_000)
     );
     assert_eq!(
-        admission_capacity_kb_with(meminfo(None), 50_000, 100_000),
+        admission_capacity_kb_with(meminfo(None), || 50_000, 100_000),
         None,
         "an unreadable file reports unreadable"
     );
     assert_eq!(
-        admission_capacity_kb_with(meminfo(Some("MemTotal: 500000 kB\n")), 50_000, 100_000),
+        admission_capacity_kb_with(meminfo(Some("MemTotal: 500000 kB\n")), || 50_000, 100_000),
         None,
         "no MemAvailable line reports unreadable"
     );
+}
+
+/// `MemAvailable` is read before what the running actions hold, so an
+/// action that exits between the two reads is not counted both as held and
+/// as already back in `MemAvailable`. Here it exits in between: read in
+/// this order the room is understated by what it held, never overstated.
+#[test]
+fn admission_capacity_reads_mem_available_before_what_is_held() {
+    use std::cell::RefCell;
+
+    use nativelink_worker::capacity::admission_capacity_kb_with;
+    let order = RefCell::new(Vec::new());
+    // The machine: 300,000 KiB available while the action still runs; it
+    // holds 50,000 KiB and exits right after `MemAvailable` is read.
+    let exited = RefCell::new(false);
+    let capacity = admission_capacity_kb_with(
+        |path: &Path| {
+            assert_eq!(path, Path::new("/proc/meminfo"));
+            order.borrow_mut().push("MemAvailable");
+            let available_kb = if *exited.borrow() { 350_000 } else { 300_000 };
+            *exited.borrow_mut() = true;
+            Some(format!("MemAvailable: {available_kb} kB\n"))
+        },
+        || {
+            order.borrow_mut().push("held");
+            if *exited.borrow() { 0 } else { 50_000 }
+        },
+        100_000,
+    );
+    assert_eq!(*order.borrow(), vec!["MemAvailable", "held"]);
+    // 300,000 - 100,000 + 0 held: understated by the 50,000 that is about
+    // to return, where the other order would read 350,000 - 100,000 +
+    // 50,000 = 300,000, counting it twice.
+    assert_eq!(capacity, Some(200_000));
 }

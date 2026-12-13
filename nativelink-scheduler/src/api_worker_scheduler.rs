@@ -2388,7 +2388,9 @@ impl ApiWorkerSchedulerImpl {
     ) -> Option<WorkerId> {
         let admission = self.memory_admission.as_ref()?;
         let reservation_kb = admission.reservation_kb(platform_properties)?;
-        if !self.memory_release.is_pass_head(action.unique_qualifier)
+        if !self
+            .memory_release
+            .is_pass_head(action.unique_qualifier, reservation_kb)
             || !crate::memory_admission::waited_the_bound(admission, action.queued_since, now)
         {
             return None;
@@ -2439,8 +2441,9 @@ impl ApiWorkerSchedulerImpl {
     }
 
     /// A worker's report of its memory for the Memory-Admission replaces its
-    /// capacity under the admission's property. More room wakes the matcher;
-    /// less never makes anything eligible. Ignored while it is off.
+    /// capacity under the admission's property. Enough more room wakes the
+    /// matcher (`memory_admission::wakes_matcher`); less never makes anything
+    /// eligible. Ignored while it is off.
     fn memory_capacity_reported(&mut self, worker_id: &WorkerId, reported: ReportedMemory) {
         let Some(admission) = self.memory_admission.as_ref() else {
             return;
@@ -2463,7 +2466,11 @@ impl ApiWorkerSchedulerImpl {
         }
         worker.set_reported_memory_capacity(&property, capacity_kb);
         let after_kb = worker.available_memory_kb(&property);
-        if after_kb > before_kb {
+        if let (Some(before_kb), Some(after_kb)) = (before_kb, after_kb)
+            && self
+                .memory_release
+                .report_wakes_matcher(before_kb, after_kb)
+        {
             self.capacity_changed();
         }
     }
