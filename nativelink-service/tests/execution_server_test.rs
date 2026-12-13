@@ -1239,7 +1239,7 @@ async fn execute_awaits_the_command_only_when_needed() -> Result<(), Error> {
             });
             let properties =
                 admission.with_default_reservation(info.action_kind, Default::default());
-            assert_eq!(admission.reservation_kb(&properties), Some(4_865_393));
+            assert_eq!(admission.reservation_kb(&properties), Some(926_545));
         }
     }
     Ok(())

@@ -41,29 +41,26 @@ pub(crate) const DEFAULT_UNACKNOWLEDGED_KILL_TIMEOUT_S: u64 = 60;
 pub const ACTION_TIMEOUT_REPORT_GRACE: core::time::Duration =
     core::time::Duration::from_secs(120);
 
-/// Rust compile reservation in KiB, rounded up from 4.64 GiB.
-/// 95th percentile of the worker's sampled `peak_memory_kb` records by action kind: 171,950 actions, 2026-12-12 17:21-18:37 and 2026-12-12 20:32 to 2026-12-13 09:45 PST (overnight and a busy morning), measured by the io-investigator on 2026-12-13.
-/// The first measurement (52,518 actions, 3.8 h) gave 3.93 / 1.85 / 2.08 / 0.60 GiB.
-/// Retuned under MG 1; re-measure before changing.
-pub(crate) const RUST_COMPILE_RESERVATION_KB: u64 = 4_865_393;
+// Under MG 1, the io-investigator grouped 171,950 worker samples of `peak_memory_kb` by action kind on 2026-12-13.
+// The sample covers 2026-12-12 17:21–18:37 and 2026-12-12 20:32 to 2026-12-13 09:45 PST.
+// The gate sums reservations across hundreds of concurrent actions, so we use each kind's mean peak.
+// Summing per-action p95s overstated the total by hundreds of GiB and held work with 120 GiB free.
 
-/// Link reservation in KiB, rounded up from 1.98 GiB.
-/// 95th percentile of the worker's sampled `peak_memory_kb` records by action kind: 171,950 actions, 2026-12-12 17:21-18:37 and 2026-12-12 20:32 to 2026-12-13 09:45 PST (overnight and a busy morning), measured by the io-investigator on 2026-12-13.
-/// The first measurement (52,518 actions, 3.8 h) gave 3.93 / 1.85 / 2.08 / 0.60 GiB.
-/// Retuned under MG 1; re-measure before changing.
-pub(crate) const LINK_RESERVATION_KB: u64 = 2_076_181;
+/// Mean sampled peak in KiB for Rust compiles (about 0.88 GiB, p95 4.64 GiB).
+/// Re-measure before changing this reservation.
+pub(crate) const RUST_COMPILE_RESERVATION_KB: u64 = 926_545;
 
-/// Test reservation in KiB, rounded up from 2.70 GiB.
-/// 95th percentile of the worker's sampled `peak_memory_kb` records by action kind: 171,950 actions, 2026-12-12 17:21-18:37 and 2026-12-12 20:32 to 2026-12-13 09:45 PST (overnight and a busy morning), measured by the io-investigator on 2026-12-13.
-/// The first measurement (52,518 actions, 3.8 h) gave 3.93 / 1.85 / 2.08 / 0.60 GiB.
-/// Retuned under MG 1; re-measure before changing.
-pub(crate) const TEST_RESERVATION_KB: u64 = 2_831_156;
+/// Mean sampled peak in KiB for links (about 0.71 GiB, p95 1.98 GiB).
+/// Re-measure before changing this reservation.
+pub(crate) const LINK_RESERVATION_KB: u64 = 749_362;
 
-/// Other reservation in KiB, rounded up from 0.69 GiB.
-/// 95th percentile of the worker's sampled `peak_memory_kb` records by action kind: 171,950 actions, 2026-12-12 17:21-18:37 and 2026-12-12 20:32 to 2026-12-13 09:45 PST (overnight and a busy morning), measured by the io-investigator on 2026-12-13.
-/// The first measurement (52,518 actions, 3.8 h) gave 3.93 / 1.85 / 2.08 / 0.60 GiB.
-/// Retuned under MG 1; re-measure before changing.
-pub(crate) const OTHER_RESERVATION_KB: u64 = 723_518;
+/// Mean sampled peak in KiB for tests (about 0.55 GiB, p95 2.70 GiB).
+/// Re-measure before changing this reservation.
+pub(crate) const TEST_RESERVATION_KB: u64 = 580_392;
+
+/// Mean sampled peak in KiB for other commands (about 0.14 GiB, p95 0.69 GiB).
+/// Re-measure before changing this reservation.
+pub(crate) const OTHER_RESERVATION_KB: u64 = 146_768;
 
 /// The least rise in a worker's room, in KiB, that wakes the matcher on a
 /// Memory-Admission capacity report; a smaller rise wakes it only when it
