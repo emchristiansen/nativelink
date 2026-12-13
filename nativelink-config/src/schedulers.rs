@@ -338,6 +338,30 @@ pub struct SimpleSpec {
     #[serde(default)]
     pub live_memory_veto: Option<String>,
 
+    /// The Memory-Admission (gate-362 in Blackboard's `docs/gates.md`;
+    /// the design is Blackboard's `docs/design/memory-admission.md`).
+    /// When set, each worker reports its memory capacity every second,
+    /// `MemAvailable` less `floor_kb` plus what its running actions hold now
+    /// of their reservations, and the scheduler replaces that worker's
+    /// capacity for `property` with it. The scheduler's existing subtraction
+    /// of the running actions' reservations then leaves the room: an action
+    /// starts only when its Memory-Reservation fits. An action that does not
+    /// fit waits in the queue; once the action at the head of the waiting
+    /// queue has waited `max_wait_s` it starts regardless, one at a time: the
+    /// next such start waits until that action's reported memory reaches its
+    /// reservation or it has ended. Each such start is logged as the gate
+    /// being wrong. Nothing that has started is stopped, slowed or killed.
+    ///
+    /// Switching it on needs three settings beside it: every worker's
+    /// `resource_enforcement.memory` is `none`, so a reservation never
+    /// becomes a per-action limit and a second killer; `live_memory_veto` is
+    /// unset, so a start at the bound is not vetoed; and every worker
+    /// registers `property` as a `minimum` larger than the machine's memory,
+    /// the capacity it falls back to when it cannot read memory.
+    /// Default: unset (off; the scheduler and the workers behave as without it)
+    #[serde(default)]
+    pub memory_admission: Option<MemoryAdmissionSpec>,
+
     /// When a worker reports an action killed for memory (`KILLED_MEMORY`,
     /// by its own reservation enforcement or by the kernel), requeue the
     /// action with a larger reservation instead of failing it. Escalations
@@ -693,6 +717,60 @@ const fn default_memory_escalation_max_steps() -> u64 {
 
 const fn default_memory_escalation_percent() -> u64 {
     200
+}
+
+/// The Memory-Admission (gate-362): actions are admitted by memory. See
+/// `SimpleSpec::memory_admission`.
+#[derive(Deserialize, Serialize, Debug, Clone)]
+#[serde(deny_unknown_fields)]
+#[cfg_attr(feature = "dev-schema", derive(JsonSchema))]
+pub struct MemoryAdmissionSpec {
+    /// The `minimum` platform property carrying an action's
+    /// Memory-Reservation in KiB, and the worker's memory capacity.
+    /// Default: `memory_kb`
+    #[serde(
+        default = "default_historical_resource_memory_property_name",
+        deserialize_with = "convert_string_with_shellexpand"
+    )]
+    pub property: String,
+
+    /// The Memory-Floor in KiB: memory left to the rest of the machine,
+    /// taken off `MemAvailable` before anything is admitted. Sent to each
+    /// worker when it connects.
+    /// Default: 41943040 (40 GiB)
+    #[serde(
+        default = "default_memory_admission_floor_kb",
+        deserialize_with = "convert_numeric_with_shellexpand"
+    )]
+    pub floor_kb: u64,
+
+    /// Seconds the action at the head of the waiting queue waits for memory
+    /// before it starts regardless, one at a time. Never under 60: a smaller
+    /// value is raised to 60.
+    /// Default: 300
+    #[serde(
+        default = "default_memory_admission_max_wait_s",
+        deserialize_with = "convert_duration_with_shellexpand"
+    )]
+    pub max_wait_s: u64,
+}
+
+impl Default for MemoryAdmissionSpec {
+    fn default() -> Self {
+        Self {
+            property: default_historical_resource_memory_property_name(),
+            floor_kb: default_memory_admission_floor_kb(),
+            max_wait_s: default_memory_admission_max_wait_s(),
+        }
+    }
+}
+
+const fn default_memory_admission_floor_kb() -> u64 {
+    crate::constants::DEFAULT_MEMORY_ADMISSION_FLOOR_KB
+}
+
+const fn default_memory_admission_max_wait_s() -> u64 {
+    crate::constants::DEFAULT_MEMORY_ADMISSION_MAX_WAIT_S
 }
 
 #[derive(Deserialize, Serialize, Debug, Clone, Copy)]

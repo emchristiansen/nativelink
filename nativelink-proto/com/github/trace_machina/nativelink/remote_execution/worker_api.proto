@@ -354,7 +354,51 @@ message ConnectionResult {
     /// declines for load.
     string memory_property = 3;
 
-    reserved 4; // NextId.
+    /// Present when the scheduler runs the Memory-Admission: the worker then
+    /// sends a `MemoryCapacity` every second. Absent (the default) and the
+    /// worker sends none, as before.
+    MemoryAdmission memory_admission = 4;
+
+    reserved 5; // NextId.
+}
+
+/// What the worker needs to report its memory capacity for the
+/// Memory-Admission.
+message MemoryAdmission {
+    /// The `minimum` platform property the scheduler reads an action's
+    /// Memory-Reservation from, usually `memory_kb`. The worker counts what
+    /// each running action holds of its reservation under it.
+    string property = 1;
+
+    /// The Memory-Floor in KiB: memory the worker leaves to the rest of the
+    /// machine, taken off `MemAvailable` before anything is admitted.
+    uint64 floor_kb = 2;
+
+    reserved 3; // NextId.
+}
+
+/// The worker's memory capacity for the Memory-Admission, sent every
+/// second while the scheduler runs it. The scheduler replaces the worker's
+/// capacity for the memory property with it; its existing subtraction of
+/// the running actions' reservations then leaves the room.
+message MemoryCapacity {
+    oneof reading {
+        /// `MemAvailable` less the Memory-Floor plus what the running actions
+        /// hold now of their reservations, in KiB.
+        uint64 capacity_kb = 1;
+
+        /// The worker could not read its memory. The scheduler goes back to
+        /// the capacity the worker registered with, so admission is by count
+        /// as without the gate: the gate fails open.
+        MemoryUnreadable unreadable = 2;
+    }
+
+    reserved 3; // NextId.
+}
+
+/// The worker could not read `MemAvailable`.
+message MemoryUnreadable {
+    reserved 1; // NextId.
 }
 
 /// The worker took the action it was sent and is about to run it. Until
@@ -479,8 +523,11 @@ message UpdateForScheduler {
 
         /// The action's command has started on the worker.
         ExecuteStarted execute_started = 8;
+
+        /// The worker's memory capacity, for the Memory-Admission.
+        MemoryCapacity memory_capacity = 9;
     }
-    reserved 9; // NextId.
+    reserved 10; // NextId.
 }
 
 message StartExecute {

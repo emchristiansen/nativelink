@@ -33,9 +33,10 @@ use nativelink_metric::{MetricsComponent, RootMetricsComponent};
 use nativelink_proto::com::github::trace_machina::nativelink::remote_execution::update_for_worker::Update;
 use nativelink_proto::com::github::trace_machina::nativelink::remote_execution::worker_api_client::WorkerApiClient;
 use nativelink_proto::com::github::trace_machina::nativelink::remote_execution::{
-    ActionResourceUsage, ExecuteAccepted, ExecuteComplete, ExecuteDeclined, ExecuteResult, ExecuteStarted,
-    GoingAwayRequest, KeepAliveRequest, OperationMemory, RunningOperations, StartExecute,
-    UpdateForWorker, WorkerLoad, execute_declined, execute_result,
+    ActionResourceUsage, ExecuteAccepted, ExecuteComplete, ExecuteDeclined, ExecuteResult,
+    ExecuteStarted, GoingAwayRequest, KeepAliveRequest, MemoryCapacity, MemoryUnreadable,
+    OperationMemory, RunningOperations, StartExecute, UpdateForWorker, WorkerLoad,
+    execute_declined, execute_result, memory_capacity,
 };
 use nativelink_store::fast_slow_store::FastSlowStore;
 use nativelink_util::action_messages::{ActionResult, ActionStage, OperationId};
@@ -216,6 +217,19 @@ struct MemoryAdmission {
     /// decided once at registration and sent to the scheduler then, so the
     /// two never disagree.
     admits_when_idle: bool,
+    /// What the worker needs to report its memory capacity each second,
+    /// when the scheduler runs the Memory-Admission; `None` and it reports
+    /// nothing.
+    capacity_reports: Option<CapacityReports>,
+}
+
+/// The Memory-Admission as the scheduler described it on connection.
+#[derive(Clone, Debug)]
+struct CapacityReports {
+    /// The property the running actions' reservations are read from.
+    property: String,
+    /// The Memory-Floor, in KiB.
+    floor_kb: u64,
 }
 
 /// Why this worker will not run an action it was just sent.
@@ -513,6 +527,72 @@ impl<'a, T: WorkerApiClientTrait + 'static, U: RunningActionsManager> LocalWorke
         .map_err(|e| make_err!(Code::Internal, "KeepAlive task ended: {e:?}"))?
     }
 
+    /// Reports the worker's memory capacity for the Memory-Admission every
+    /// `MEMORY_CAPACITY_REPORT_INTERVAL`: `MemAvailable` less the
+    /// Memory-Floor plus what its running actions hold now of their
+    /// reservations. When `MemAvailable` cannot be read it reports that
+    /// instead, and the scheduler admits by the capacity the worker
+    /// registered with (the gate fails open); the change is logged each
+    /// way, not every second. A send that fails ends the connection, as a
+    /// failed keepalive does.
+    async fn start_memory_capacity_reports(&self, reports: CapacityReports) -> Result<(), Error> {
+        let mut grpc_client = self.grpc_client.clone();
+        let running_actions_manager = self.running_actions_manager.clone();
+        info!(
+            property = %reports.property,
+            floor_kb = reports.floor_kb,
+            "Memory-Admission is on: reporting memory capacity"
+        );
+        let mut interval = time::interval(crate::constants::MEMORY_CAPACITY_REPORT_INTERVAL);
+        interval.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
+        spawn!("memory capacity reports", async move {
+            let mut unreadable = false;
+            loop {
+                interval.tick().await;
+                let held_kb = running_actions_manager.memory_held_kb(&reports.property);
+                let floor_kb = reports.floor_kb;
+                // Reading `/proc/meminfo` is file I/O; it stays off the
+                // async workers.
+                let capacity_kb = spawn_blocking!("read MemAvailable", move || {
+                    crate::capacity::admission_capacity_kb_now(held_kb, floor_kb)
+                })
+                .await
+                .unwrap_or_else(|err| {
+                    warn!(?err, "Memory-Admission: the MemAvailable read did not finish");
+                    None
+                });
+                let reading = match capacity_kb {
+                    Some(capacity_kb) => {
+                        if unreadable {
+                            info!("Memory-Admission: MemAvailable is readable again");
+                        }
+                        unreadable = false;
+                        memory_capacity::Reading::CapacityKb(capacity_kb)
+                    }
+                    None => {
+                        if !unreadable {
+                            warn!(
+                                "Memory-Admission: cannot read MemAvailable; reporting it, so the scheduler admits by this worker's registered capacity"
+                            );
+                        }
+                        unreadable = true;
+                        memory_capacity::Reading::Unreadable(MemoryUnreadable {})
+                    }
+                };
+                let request = MemoryCapacity {
+                    reading: Some(reading),
+                };
+                if let Err(e) = grpc_client.memory_capacity(request).await {
+                    error!(?e, "Failed to send MemoryCapacity in LocalWorker");
+                    return Err(e.append("MemoryCapacity failed; reconnecting to the scheduler"));
+                }
+                trace!(held_kb, ?capacity_kb, "Sent MemoryCapacity");
+            }
+        })
+        .await
+        .map_err(|e| make_err!(Code::Internal, "MemoryCapacity task ended: {e:?}"))?
+    }
+
     async fn run(
         &self,
         update_for_worker_stream: Streaming<UpdateForWorker>,
@@ -536,6 +616,9 @@ impl<'a, T: WorkerApiClientTrait + 'static, U: RunningActionsManager> LocalWorke
         // published, reported on every keepalive.
         let running_operations = Arc::new(Mutex::new(HashSet::new()));
         futures.push(self.start_keep_alive(running_operations.clone()).boxed());
+        if let Some(reports) = self.memory.capacity_reports.clone() {
+            futures.push(self.start_memory_capacity_reports(reports).boxed());
+        }
 
         let (add_future_channel, add_future_rx) = mpsc::unbounded_channel();
         let mut add_future_rx = UnboundedReceiverStream::new(add_future_rx).fuse();
@@ -1596,11 +1679,12 @@ impl<T: WorkerApiClientTrait + 'static, U: RunningActionsManager> LocalWorker<T,
             .err_tip(|| "Got error when receiving UpdateForWorker")?
             .update;
 
-        let (worker_id, dispatch_ack, memory_property) = match first_msg_update {
+        let (worker_id, dispatch_ack, memory_property, memory_admission) = match first_msg_update {
             Some(Update::ConnectionResult(connection_result)) => (
                 connection_result.worker_id,
                 connection_result.dispatch_ack,
                 connection_result.memory_property,
+                connection_result.memory_admission,
             ),
             other => {
                 return Err(make_input_err!(
@@ -1615,6 +1699,10 @@ impl<T: WorkerApiClientTrait + 'static, U: RunningActionsManager> LocalWorker<T,
             MemoryAdmission {
                 property: memory_property,
                 admits_when_idle,
+                capacity_reports: memory_admission.map(|admission| CapacityReports {
+                    property: admission.property,
+                    floor_kb: admission.floor_kb,
+                }),
             },
             update_for_worker_stream,
         ))
