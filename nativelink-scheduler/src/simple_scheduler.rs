@@ -62,7 +62,7 @@ use crate::api_worker_scheduler::{AVOID_FALLBACK_AFTER, ApiWorkerScheduler, Queu
 use crate::awaited_action_db::{AwaitedActionDb, CLIENT_KEEPALIVE_DURATION, PeerScheduler};
 use crate::known_platform_property_provider::KnownPlatformPropertyProvider;
 use crate::match_outcome::{MatchOutcome, PropertyShape, UnsatisfiableReason};
-use crate::memory_admission::ReportedMemory;
+use crate::memory_admission::{AdmissionSwitch, MemoryAdmission, ReportedMemory};
 use crate::platform_property_manager::PlatformPropertyManager;
 use crate::resource_sketch::ResourceSketch;
 use crate::simple_scheduler_state_manager::{
@@ -236,9 +236,9 @@ pub struct SimpleScheduler {
     /// for it, so that fallback does not wait on some other event.
     avoid_fallback_due: Mutex<Option<SystemTime>>,
 
-    /// The Memory-Admission, when it is on: its wait bound, and the default
-    /// reservation given to an action that carries none.
-    memory_admission: Option<crate::memory_admission::MemoryAdmission>,
+    /// Workers keep reporting capacity even when the switch is off.
+    memory_admission: Option<MemoryAdmission>,
+    admission_switch: Option<AdmissionSwitch>,
 
     /// When the earliest action the last pass left waiting reaches the
     /// Memory-Admission's bound, if that is still to come: the matching task
@@ -670,7 +670,8 @@ impl SimpleScheduler {
             action_state_result: Box<dyn ActionStateResult>,
             platform_property_manager: &PlatformPropertyManager,
             typed_properties: &Mutex<HashMap<u64, PlatformProperties>>,
-            memory_admission: Option<&crate::memory_admission::MemoryAdmission>,
+            memory_admission: Option<&MemoryAdmission>,
+            admission_enabled: bool,
         ) -> Result<Option<Loaded>, Error> {
             let (action_info, maybe_origin_metadata) =
                 match action_state_result.as_action_info().await {
@@ -708,8 +709,15 @@ impl SimpleScheduler {
             // While the Memory-Admission is on, an action that carries no
             // reservation is given the default one (rule 0).
             let platform_properties = match memory_admission {
-                Some(admission) => {
+                Some(admission) if admission_enabled => {
                     admission.with_default_reservation(action_info.action_kind, platform_properties)
+                }
+                // Even an explicit reservation would otherwise participate in
+                // ordinary minimum-property matching and debit the ledger.
+                Some(admission) => {
+                    let mut properties = platform_properties;
+                    properties.properties.remove(&admission.property);
+                    properties
                 }
                 None => platform_properties,
             };
@@ -1100,7 +1108,13 @@ impl SimpleScheduler {
         let mut parked = Parked::default();
         let mut dispatches = Dispatches::default();
         let mut oldest_queued = Vec::new();
-        let hold_pass = workers.begin_pass_holds().await;
+        // One snapshot covers this pass, including parked actions and dispatches in flight.
+        // Already dispatched actions keep their original reservations until they finish.
+        let admission_enabled = match &self.admission_switch {
+            Some(switch) => switch.for_pass().await,
+            None => self.memory_admission.is_some(),
+        };
+        let hold_pass = workers.begin_pass_holds(admission_enabled).await;
         let mut capacity_seen = workers.capacity_generation();
         let mut queued_seen: u64 = 0;
         let mut stream_had_error = false;
@@ -1128,6 +1142,7 @@ impl SimpleScheduler {
                     self.platform_property_manager.as_ref(),
                     &self.typed_properties,
                     self.memory_admission.as_ref(),
+                    admission_enabled,
                 ))
                 .await;
             result = result.merge(completed);
@@ -1289,15 +1304,19 @@ impl SimpleScheduler {
             .min();
         // The Memory-Admission's bound still to come for an action left
         // waiting (`release_at_memory_bound`).
-        *self.memory_release_due.lock() = self.memory_admission.as_ref().and_then(|admission| {
-            let max_wait = admission.max_wait;
-            parked
-                .queue
-                .iter()
-                .filter_map(|(_, loaded)| loaded.queued_since.checked_add(max_wait))
-                .filter(|due| *due > unsatisfiable_pass.now)
-                .min()
-        });
+        *self.memory_release_due.lock() = self
+            .memory_admission
+            .as_ref()
+            .filter(|_| admission_enabled)
+            .and_then(|admission| {
+                let max_wait = admission.max_wait;
+                parked
+                    .queue
+                    .iter()
+                    .filter_map(|(_, loaded)| loaded.queued_since.checked_add(max_wait))
+                    .filter(|due| *due > unsatisfiable_pass.now)
+                    .min()
+            });
         // If the listing read the whole queue without dropping rows or
         // erroring, any held action the pass did not meet is gone and its hold
         // can be released. When the listing was incomplete, check each unseen
@@ -1809,6 +1828,11 @@ impl SimpleScheduler {
         // handle cannot upgrade yet; woken then (a change notice is often
         // waiting), it would read that as shutdown and never run again.
         let (built_tx, built_rx) = oneshot::channel::<()>();
+        let admission_switch = spec
+            .memory_admission
+            .as_ref()
+            .and_then(|spec| spec.switch_path.clone())
+            .map(|path| AdmissionSwitch::new(path, worker_change_notify.clone()));
         let action_scheduler = Arc::new_cyclic(move |weak_self| -> Self {
             let weak_inner = weak_self.clone();
             let task_worker_matching_spawn =
@@ -1980,7 +2004,8 @@ impl SimpleScheduler {
                 memory_admission: spec
                     .memory_admission
                     .as_ref()
-                    .map(crate::memory_admission::MemoryAdmission::from_spec),
+                    .map(MemoryAdmission::from_spec),
+                admission_switch,
                 memory_release_due: Mutex::new(None),
                 last_unsatisfiable_backlog: AtomicUsize::new(0),
                 now_fn: scheduler_now_fn,
@@ -2015,6 +2040,11 @@ impl KnownPlatformPropertyProvider for SimpleScheduler {
     fn memory_reservation_property(&self) -> Option<&str> {
         self.memory_admission
             .as_ref()
+            .filter(|_| {
+                self.admission_switch
+                    .as_ref()
+                    .is_none_or(AdmissionSwitch::enabled)
+            })
             .map(|admission| admission.property.as_str())
     }
 

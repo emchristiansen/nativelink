@@ -731,6 +731,13 @@ const fn default_memory_escalation_percent() -> u64 {
 #[serde(deny_unknown_fields)]
 #[cfg_attr(feature = "dev-schema", derive(JsonSchema))]
 pub struct MemoryAdmissionSpec {
+    /// Optional file checked every five seconds without restarting the scheduler.
+    /// Only `on` enables admission.
+    /// `off`, a missing or unreadable file, and unrecognized contents disable it.
+    /// Without a path, admission stays enabled.
+    #[serde(default)]
+    pub switch_path: Option<String>,
+
     /// The `minimum` platform property carrying an action's
     /// Memory-Reservation in KiB, and the worker's memory capacity.
     /// Default: `memory_kb`
@@ -764,6 +771,7 @@ pub struct MemoryAdmissionSpec {
 impl Default for MemoryAdmissionSpec {
     fn default() -> Self {
         Self {
+            switch_path: None,
             property: default_historical_resource_memory_property_name(),
             floor_kb: default_memory_admission_floor_kb(),
             max_wait_s: default_memory_admission_max_wait_s(),
