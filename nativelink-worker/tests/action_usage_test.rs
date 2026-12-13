@@ -18,10 +18,11 @@ use nativelink_proto::com::github::trace_machina::nativelink::remote_execution::
 };
 use nativelink_util::action_messages::OperationId;
 use nativelink_worker::action_usage::{
-    ActionIdentity, ActionKind, classify, record_finished_action,
+    ActionIdentity, ActionKind, RustcArgumentFile, classify, record_finished_action,
 };
 
 const PYTHON: &str = "/nix/store/lcfvy379m5j0parmzhs1icf6g0prck1q-python3-3.15.0/bin/python3";
+const RUSTC_ACTION: &str = "buck-out/whole-build/art/prelude/rust/tools/__rustc_action__/82d3c6af577ed295/__rustc_action__/rustc_action.py";
 
 fn argv(arguments: &[&str]) -> Vec<String> {
     arguments.iter().map(ToString::to_string).collect()
@@ -35,50 +36,76 @@ fn kind_of(arguments: &[&str]) -> ActionKind {
 // `Executing command` lines of 2026-12-09/10.
 
 #[test]
-fn buck2_rustc_compiles_are_rust_compile() {
-    for file in [
-        "@buck-out/whole-build/art/root/bootstrap/auth_startup/__bootstrap_auth_startup-test__/e4a41f447abf5733/LPPM/bootstrap_auth_startup-metadata-fast-diag.args",
-        "@buck-out/x/conductor_nushell-metadata-full-diag.args",
-        "@buck-out/x/blackboard_model_call-rlib-diag.args",
+fn buck2_rustc_argument_files_name_the_kind() {
+    for (file, argument_file, kind, suffix) in [
+        (
+            "@buck-out/whole-build/art/root/bootstrap/auth_startup/__bootstrap_auth_startup-test__/e4a41f447abf5733/LPPM/bootstrap_auth_startup-metadata-fast-diag.args",
+            RustcArgumentFile::MetadataFastDiag,
+            ActionKind::RustCompile,
+            "metadata-fast-diag",
+        ),
+        (
+            "@buck-out/x/conductor_nushell-metadata-full-diag.args",
+            RustcArgumentFile::MetadataFullDiag,
+            ActionKind::RustCompile,
+            "metadata-full-diag",
+        ),
+        (
+            "@buck-out/x/blackboard_model_call-rlib-diag.args",
+            RustcArgumentFile::RlibDiag,
+            ActionKind::RustCompile,
+            "rlib-diag",
+        ),
+        (
+            "@buck-out/x/blackboard_service-link-diag.args",
+            RustcArgumentFile::LinkDiag,
+            ActionKind::Link,
+            "link-diag",
+        ),
+        (
+            "@buck-out/x/blackboard_protocol-rustdoc-json.args",
+            RustcArgumentFile::RustdocJson,
+            ActionKind::Other,
+            "rustdoc-json",
+        ),
     ] {
-        let arguments = argv(&[
-            PYTHON,
-            "buck-out/whole-build/art/prelude/rust/tools/__rustc_action__/82d3c6af577ed295/__rustc_action__/rustc_action.py",
-            file,
-        ]);
         assert_eq!(
-            classify(&arguments),
+            classify(&argv(&[PYTHON, RUSTC_ACTION, file])),
             Some(ActionIdentity {
                 argv0: "python3",
                 program: "rustc_action.py",
-                kind: ActionKind::RustCompile,
+                argument_file: Some(argument_file),
+                kind,
             }),
             "{file}"
         );
+        assert_eq!(argument_file.as_str(), suffix);
     }
 }
 
 #[test]
-fn buck2_rustc_links_are_link() {
+fn rustc_without_a_known_argument_file_is_rust_compile() {
     assert_eq!(
-        kind_of(&[
-            PYTHON,
-            "buck-out/whole-build/art/prelude/rust/tools/__rustc_action__/82d3c6af577ed295/__rustc_action__/rustc_action.py",
-            "@buck-out/x/blackboard_service-link-diag.args",
-        ]),
-        ActionKind::Link
+        classify(&argv(&[PYTHON, RUSTC_ACTION, "@buck-out/x/foo-unknown.args"])),
+        Some(ActionIdentity {
+            argv0: "python3",
+            program: "rustc_action.py",
+            argument_file: None,
+            kind: ActionKind::RustCompile,
+        })
     );
 }
 
 #[test]
-fn buck2_rustdoc_is_other() {
+fn argument_files_count_only_for_rustc() {
     assert_eq!(
-        kind_of(&[
-            PYTHON,
-            "buck-out/x/rustc_action.py",
-            "@buck-out/x/blackboard_protocol-rustdoc-json.args",
-        ]),
-        ActionKind::Other
+        classify(&argv(&["/nix/store/x/bin/nu", "@x/foo-link-diag.args"])),
+        Some(ActionIdentity {
+            argv0: "nu",
+            program: "nu",
+            argument_file: None,
+            kind: ActionKind::Other,
+        })
     );
 }
 
@@ -95,6 +122,7 @@ fn buck2_test_runner_is_test() {
         Some(ActionIdentity {
             argv0: "python3",
             program: "libtest_process_runner_main.py",
+            argument_file: None,
             kind: ActionKind::Test,
         })
     );
@@ -118,6 +146,7 @@ fn interpreter_skips_flags_to_find_the_script() {
         Some(ActionIdentity {
             argv0: "python3",
             program: "rustc_action.py",
+            argument_file: Some(RustcArgumentFile::RlibDiag),
             kind: ActionKind::RustCompile,
         })
     );
@@ -182,12 +211,38 @@ async fn record_names_every_field() -> Result<(), Box<dyn core::error::Error>> {
             "operation_id=op-record-names-every-field",
             "argv0=\"python3\"",
             "program=\"rustc_action.py\"",
+            "args_suffix=\"link-diag\"",
         ] {
             if !record.contains(field) {
                 return Err(format!("{field} missing from {record}"));
             }
         }
         Ok(())
+    });
+    Ok(())
+}
+
+#[nativelink_test]
+async fn record_without_an_argument_file_has_no_args_suffix()
+-> Result<(), Box<dyn core::error::Error>> {
+    record_finished_action(
+        &OperationId::from("op-record-without-an-argument-file"),
+        &argv(&["sh", "-c", "true"]),
+        0,
+        None,
+    );
+    logs_assert(|lines: &[&str]| {
+        match lines
+            .iter()
+            .filter(|line| line.contains("nativelink_worker::action_usage"))
+            .collect::<Vec<_>>()
+            .as_slice()
+        {
+            [record] if record.contains("kind=Other") && !record.contains("args_suffix=") => {
+                Ok(())
+            }
+            other => Err(format!("expected one record without args_suffix, got {other:?}")),
+        }
     });
     Ok(())
 }

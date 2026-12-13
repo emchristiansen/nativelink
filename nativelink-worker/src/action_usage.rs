@@ -23,7 +23,7 @@ use nativelink_util::action_messages::OperationId;
 use tracing::info;
 
 use crate::constants::{
-    ACTION_USAGE_LOG_TARGET, INTERPRETER_PROGRAMS, PROGRAM_KINDS, RUSTC_ARGUMENT_FILE_SUFFIX_KINDS,
+    ACTION_USAGE_LOG_TARGET, INTERPRETER_PROGRAMS, PROGRAM_KINDS, RUSTC_ARGUMENT_FILE_SUFFIXES,
 };
 
 /// What an action does, as far as its arguments say.
@@ -39,6 +39,50 @@ pub enum ActionKind {
     Other,
 }
 
+/// What a rustc run emits, named by the suffix of its `@` argument file
+/// (Buck2's prelude names them; the suffixes are in
+/// `RUSTC_ARGUMENT_FILE_SUFFIXES`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RustcArgumentFile {
+    /// `-metadata-fast-diag.args`: crate metadata for pipelining.
+    MetadataFastDiag,
+    /// `-metadata-full-diag.args`: full crate metadata.
+    MetadataFullDiag,
+    /// `-rlib-diag.args`: the rlib.
+    RlibDiag,
+    /// `-link-diag.args`: a binary or test binary.
+    LinkDiag,
+    /// `-rustdoc-json.args`: rustdoc's JSON output.
+    RustdocJson,
+}
+
+impl RustcArgumentFile {
+    /// The kind of the rustc run that reads this file.
+    #[must_use]
+    pub const fn kind(self) -> ActionKind {
+        match self {
+            Self::MetadataFastDiag | Self::MetadataFullDiag | Self::RlibDiag => {
+                ActionKind::RustCompile
+            }
+            Self::LinkDiag => ActionKind::Link,
+            Self::RustdocJson => ActionKind::Other,
+        }
+    }
+
+    /// The suffix as the record names it, without its leading `-` and its
+    /// `.args`.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::MetadataFastDiag => "metadata-fast-diag",
+            Self::MetadataFullDiag => "metadata-full-diag",
+            Self::RlibDiag => "rlib-diag",
+            Self::LinkDiag => "link-diag",
+            Self::RustdocJson => "rustdoc-json",
+        }
+    }
+}
+
 /// How an action's arguments were read.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ActionIdentity<'a> {
@@ -47,6 +91,8 @@ pub struct ActionIdentity<'a> {
     /// Basename of the program that does the work: `argv[0]` itself, or the
     /// script an interpreter in `argv[0]` runs.
     pub program: &'a str,
+    /// For a rustc run, the argument file that matched a known suffix.
+    pub argument_file: Option<RustcArgumentFile>,
     pub kind: ActionKind,
 }
 
@@ -65,35 +111,36 @@ pub fn classify(arguments: &[String]) -> Option<ActionIdentity<'_>> {
     } else {
         argv0
     };
-    let kind = PROGRAM_KINDS
+    let program_kind = PROGRAM_KINDS
         .iter()
         .find(|(name, _)| *name == program)
         .map_or(ActionKind::Other, |(_, kind)| *kind);
     // rustc's arguments sit in an `@` argument file whose name says what
     // the invocation emits; a link is a rustc run too.
-    let kind = if kind == ActionKind::RustCompile {
+    let argument_file = if program_kind == ActionKind::RustCompile {
         rest.iter()
             .filter_map(|argument| argument.strip_prefix('@'))
             .find_map(|file| {
                 let file = basename(file);
-                RUSTC_ARGUMENT_FILE_SUFFIX_KINDS
+                RUSTC_ARGUMENT_FILE_SUFFIXES
                     .iter()
                     .find(|(suffix, _)| file.ends_with(suffix))
-                    .map(|(_, kind)| *kind)
+                    .map(|(_, argument_file)| *argument_file)
             })
-            .unwrap_or(kind)
     } else {
-        kind
+        None
     };
     Some(ActionIdentity {
         argv0,
         program,
-        kind,
+        argument_file,
+        kind: argument_file.map_or(program_kind, RustcArgumentFile::kind),
     })
 }
 
 /// Logs the one record of a finished action. Usage fields are left out when
-/// the action carried no usage.
+/// the action carried no usage, and `args_suffix` when no rustc argument
+/// file matched.
 pub fn record_finished_action(
     operation_id: &OperationId,
     arguments: &[String],
@@ -119,6 +166,9 @@ pub fn record_finished_action(
         %operation_id,
         argv0 = identity.map(|identity| identity.argv0),
         program = identity.map(|identity| identity.program),
+        args_suffix = identity
+            .and_then(|identity| identity.argument_file)
+            .map(RustcArgumentFile::as_str),
         "Action finished",
     );
 }
