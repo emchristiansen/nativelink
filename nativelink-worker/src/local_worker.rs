@@ -228,8 +228,6 @@ struct MemoryAdmission {
 struct CapacityReports {
     /// The property the running actions' reservations are read from.
     property: String,
-    /// The Memory-Floor, in KiB.
-    floor_kb: u64,
 }
 
 /// Why this worker will not run an action it was just sent.
@@ -527,21 +525,16 @@ impl<'a, T: WorkerApiClientTrait + 'static, U: RunningActionsManager> LocalWorke
         .map_err(|e| make_err!(Code::Internal, "KeepAlive task ended: {e:?}"))?
     }
 
-    /// Reports the worker's memory capacity for the Memory-Admission every
-    /// `MEMORY_CAPACITY_REPORT_INTERVAL`: `MemAvailable` less the
-    /// Memory-Floor plus what its running actions hold now of their
-    /// reservations. When `MemAvailable` cannot be read it reports that
-    /// instead, and the scheduler admits by the capacity the worker
-    /// registered with (the gate fails open); the change is logged each
-    /// way, not every second. A send that fails ends the connection, as a
-    /// failed keepalive does.
+    /// Report available memory plus held reservations every `MEMORY_CAPACITY_REPORT_INTERVAL`.
+    /// If the read fails, the scheduler uses the registered capacity until a report succeeds.
+    /// Log transitions into and out of failure once each.
+    /// A send failure ends the connection just like a failed keepalive.
     async fn start_memory_capacity_reports(&self, reports: CapacityReports) -> Result<(), Error> {
         let mut grpc_client = self.grpc_client.clone();
         let running_actions_manager = self.running_actions_manager.clone();
         info!(
             property = %reports.property,
-            floor_kb = reports.floor_kb,
-            "Memory-Admission is on: reporting memory capacity"
+            "Reporting memory capacity for Memory-Admission"
         );
         let mut interval = time::interval(crate::constants::MEMORY_CAPACITY_REPORT_INTERVAL);
         interval.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
@@ -549,7 +542,6 @@ impl<'a, T: WorkerApiClientTrait + 'static, U: RunningActionsManager> LocalWorke
             let mut unreadable = false;
             loop {
                 interval.tick().await;
-                let floor_kb = reports.floor_kb;
                 let property = reports.property.clone();
                 let held_from = running_actions_manager.clone();
                 // Reading `/proc/meminfo` is file I/O; it stays off the
@@ -558,7 +550,6 @@ impl<'a, T: WorkerApiClientTrait + 'static, U: RunningActionsManager> LocalWorke
                 let capacity_kb = spawn_blocking!("read MemAvailable", move || {
                     crate::capacity::admission_capacity_kb_now(
                         move || held_from.memory_held_kb(&property),
-                        floor_kb,
                     )
                 })
                 .await
@@ -1706,7 +1697,6 @@ impl<T: WorkerApiClientTrait + 'static, U: RunningActionsManager> LocalWorker<T,
                 admits_when_idle,
                 capacity_reports: memory_admission.map(|admission| CapacityReports {
                     property: admission.property,
-                    floor_kb: admission.floor_kb,
                 }),
             },
             update_for_worker_stream,

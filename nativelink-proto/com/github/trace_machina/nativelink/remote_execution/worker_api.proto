@@ -370,20 +370,16 @@ message MemoryAdmission {
     /// each running action holds of its reservation under it.
     string property = 1;
 
-    /// The Memory-Floor in KiB: memory the worker leaves to the rest of the
-    /// machine, taken off `MemAvailable` before anything is admitted.
-    uint64 floor_kb = 2;
+    reserved 2; // The scheduler now applies the floor.
 
     reserved 3; // NextId.
 }
 
 /// The worker's memory capacity for the Memory-Admission, sent every
-/// second while the scheduler runs it. The scheduler replaces the worker's
-/// capacity for the memory property with it; its existing subtraction of
-/// the running actions' reservations then leaves the room.
+/// second so the scheduler can subtract its current floor and running reservations.
 message MemoryCapacity {
     oneof reading {
-        /// `MemAvailable` less the Memory-Floor plus what the running actions
+        /// `MemAvailable` plus what the running actions
         /// hold now of their reservations, in KiB.
         uint64 capacity_kb = 1;
 

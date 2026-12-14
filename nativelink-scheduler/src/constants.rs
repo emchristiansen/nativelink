@@ -15,7 +15,7 @@
 /// On 2026-12-13 the io-investigator chose five seconds for an operator's
 /// change to reach the next matching pass without restarting NativeLink.
 /// This period controls the frequency of file reads.
-pub(crate) const MEMORY_ADMISSION_SWITCH_REREAD_INTERVAL: core::time::Duration =
+pub(crate) const MEMORY_ADMISSION_SETTINGS_REREAD_INTERVAL: core::time::Duration =
     core::time::Duration::from_secs(5);
 
 /// Existing SimpleSpec kill grace period, in seconds, from the scheduler configuration.
@@ -46,27 +46,6 @@ pub(crate) const DEFAULT_UNACKNOWLEDGED_KILL_TIMEOUT_S: u64 = 60;
 /// with large outputs before lowering it.
 pub const ACTION_TIMEOUT_REPORT_GRACE: core::time::Duration =
     core::time::Duration::from_secs(120);
-
-// Under MG 1, the io-investigator grouped 171,950 worker samples of `peak_memory_kb` by action kind on 2026-12-13.
-// The sample covers 2026-12-12 17:21–18:37 and 2026-12-12 20:32 to 2026-12-13 09:45 PST.
-// The gate sums reservations across hundreds of concurrent actions, so we use each kind's mean peak.
-// Summing per-action p95s overstated the total by hundreds of GiB and held work with 120 GiB free.
-
-/// Mean sampled peak in KiB for Rust compiles (about 0.88 GiB, p95 4.64 GiB).
-/// Re-measure before changing this reservation.
-pub(crate) const RUST_COMPILE_RESERVATION_KB: u64 = 926_545;
-
-/// Mean sampled peak in KiB for links (about 0.71 GiB, p95 1.98 GiB).
-/// Re-measure before changing this reservation.
-pub(crate) const LINK_RESERVATION_KB: u64 = 749_362;
-
-/// Mean sampled peak in KiB for tests (about 0.55 GiB, p95 2.70 GiB).
-/// Re-measure before changing this reservation.
-pub(crate) const TEST_RESERVATION_KB: u64 = 580_392;
-
-/// Mean sampled peak in KiB for other commands (about 0.14 GiB, p95 0.69 GiB).
-/// Re-measure before changing this reservation.
-pub(crate) const OTHER_RESERVATION_KB: u64 = 146_768;
 
 /// The least rise in a worker's room, in KiB, that wakes the matcher on a
 /// Memory-Admission capacity report; a smaller rise wakes it only when it

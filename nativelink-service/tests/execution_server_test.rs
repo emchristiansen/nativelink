@@ -1133,8 +1133,6 @@ default_health_status_indicator!(SilentStore);
 
 #[nativelink_test(start_paused = true)]
 async fn execute_awaits_the_command_only_when_needed() -> Result<(), Error> {
-    use nativelink_config::schedulers::MemoryAdmissionSpec;
-    use nativelink_scheduler::memory_admission::MemoryAdmission;
     use nativelink_store::memory_store::MemoryStore;
     use nativelink_util::store_trait::Store;
 
@@ -1232,15 +1230,6 @@ async fn execute_awaits_the_command_only_when_needed() -> Result<(), Error> {
         }
         assert_eq!(counter.reads.load(Ordering::Relaxed), reads);
         assert_eq!(info.action_kind, expected);
-        if matches!(command_read, Failed(_) | Pending) {
-            let admission = MemoryAdmission::from_spec(&MemoryAdmissionSpec {
-                property: property.unwrap().to_owned(),
-                ..Default::default()
-            });
-            let properties =
-                admission.with_default_reservation(info.action_kind, Default::default());
-            assert_eq!(admission.reservation_kb(&properties), Some(926_545));
-        }
     }
     Ok(())
 }
