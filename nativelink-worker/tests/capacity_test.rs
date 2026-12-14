@@ -561,25 +561,12 @@ fn pressure_full_avg10_is_read_from_the_full_line() {
     assert_eq!(parse_pressure_full_avg10(""), None);
 }
 
-/// The Memory-Admission's capacity: `MemAvailable` less the Memory-Floor
-/// plus what the running actions hold of their reservations, never under
-/// zero. The scheduler subtracts every reservation from it, which leaves
-/// `MemAvailable` less the floor less the part of the reservations not yet
-/// used.
 #[test]
-fn admission_capacity_is_available_less_the_floor_plus_what_is_held() {
+fn admission_capacity_is_available_plus_held() {
     use nativelink_worker::capacity::admission_capacity_kb;
-    const GIB: u64 = 1024 * 1024;
-    // 70 GiB available, a 40 GiB floor, 6 GiB held of 10 GiB reserved:
-    // capacity 36 GiB, and the scheduler leaves 26 GiB of room, which is
-    // 70 - 40 - (10 - 6).
-    let capacity = admission_capacity_kb(70 * GIB, 6 * GIB, 40 * GIB);
-    assert_eq!(capacity, 36 * GIB);
-    assert_eq!(capacity - 10 * GIB, (70 - 40 - (10 - 6)) * GIB);
-    // Under the floor with nothing held: no room at all, not a wrap.
-    assert_eq!(admission_capacity_kb(30 * GIB, 0, 40 * GIB), 0);
-    // Under the floor, but what the running actions hold counts back in.
-    assert_eq!(admission_capacity_kb(30 * GIB, 15 * GIB, 40 * GIB), 5 * GIB);
+    assert_eq!(admission_capacity_kb(70, 6), 76);
+    assert_eq!(admission_capacity_kb(30, 0), 30);
+    assert_eq!(admission_capacity_kb(u64::MAX, 1), u64::MAX);
 }
 
 /// `MemAvailable` is read from `/proc/meminfo`; a file that cannot be read,
@@ -599,17 +586,16 @@ fn admission_capacity_reads_meminfo_and_reports_the_error_path() {
         admission_capacity_kb_with(
             meminfo(Some("MemTotal: 500000 kB\nMemAvailable:   300000 kB\n")),
             || 50_000,
-            100_000
         ),
-        Some(250_000)
+        Some(350_000)
     );
     assert_eq!(
-        admission_capacity_kb_with(meminfo(None), || 50_000, 100_000),
+        admission_capacity_kb_with(meminfo(None), || 50_000),
         None,
         "an unreadable file reports unreadable"
     );
     assert_eq!(
-        admission_capacity_kb_with(meminfo(Some("MemTotal: 500000 kB\n")), || 50_000, 100_000),
+        admission_capacity_kb_with(meminfo(Some("MemTotal: 500000 kB\n")), || 50_000),
         None,
         "no MemAvailable line reports unreadable"
     );
@@ -640,11 +626,8 @@ fn admission_capacity_reads_mem_available_before_what_is_held() {
             order.borrow_mut().push("held");
             if *exited.borrow() { 0 } else { 50_000 }
         },
-        100_000,
     );
     assert_eq!(*order.borrow(), vec!["MemAvailable", "held"]);
-    // 300,000 - 100,000 + 0 held: understated by the 50,000 that is about
-    // to return, where the other order would read 350,000 - 100,000 +
-    // 50,000 = 300,000, counting it twice.
-    assert_eq!(capacity, Some(200_000));
+    // Only the earlier reading survives because the action has already exited.
+    assert_eq!(capacity, Some(300_000));
 }

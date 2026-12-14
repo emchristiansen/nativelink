@@ -102,13 +102,32 @@ tasks rather than resources, and `0` means unlimited.
 ### Memory reservations by command kind [#memory-reservations-by-command-kind]
 
 The simple scheduler leaves memory admission off by default.
-When you enable `memory_admission`, an action can set the configured `minimum` property (by default `memory_kb`) in KiB to override the scheduler's estimate.
-If the property is absent, the scheduler reserves the mean sampled peak for the command kind.
-It reserves 926,545 KiB for a Rust compile, 749,362 KiB for a link, 580,392 KiB for a test and 146,768 KiB for other commands.
-These defaults affect placement and dispatch without changing the action digest or cache key.
+Set `memory_admission.settings_path` to a TOML file with all the fields shown below.
+The scheduler reads the file every five seconds.
+A missing, unreadable or invalid file disables admission until the next successful read.
+Replace the complete file atomically to avoid a partial read.
+
+```toml
+enabled = true
+floor_kb = 67108864
+
+[reservations_kb]
+rust_compile = 926545
+link = 749362
+test = 580392
+other = 146768
+```
+
+Each worker reports available memory plus the part of running reservations already in use.
+The scheduler subtracts the floor and the full running reservations from that report.
+An action can set the configured `minimum` property (by default `memory_kb`) in KiB to override its command kind's reservation.
+Changes apply on the next matching pass, including to queued actions.
+Running actions keep their original charges.
+Setting `enabled = false` disables new charges and memory checks.
+Neither the action digest nor the cache key changes.
 
 When the action supplies platform properties but omits the configured memory property, the execution service waits up to 60 seconds for the Command if memory admission is enabled.
-If that optional read fails or the deadline expires, execution proceeds without retrying the read and the scheduler reserves 926,545 KiB, the Rust compile default.
+If that optional read fails or the deadline expires, execution proceeds without retrying the read and the scheduler reserves the configured `rust_compile` amount.
 If the action supplies no platform properties, the service still reads the command to obtain them.
 
 <SourceLink file="nativelink-scheduler/src/memory_admission.rs" symbol="with_default_reservation" />

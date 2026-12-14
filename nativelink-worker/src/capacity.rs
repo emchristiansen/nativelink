@@ -477,17 +477,11 @@ pub const fn free_memory_kb() -> Option<u64> {
     None
 }
 
-/// The memory capacity the worker reports for the Memory-Admission, in KiB:
-/// `MemAvailable` less the Memory-Floor plus what its running actions hold
-/// now of their reservations. The scheduler subtracts every running
-/// action's reservation from it, which leaves the room: `MemAvailable` less
-/// the floor less the part of the reservations not yet used. Never under
-/// zero.
+/// Report available memory plus the part of reservations already held.
+/// The scheduler subtracts its live floor and the full running reservations.
 #[must_use]
-pub const fn admission_capacity_kb(available_kb: u64, held_kb: u64, floor_kb: u64) -> u64 {
-    available_kb
-        .saturating_add(held_kb)
-        .saturating_sub(floor_kb)
+pub const fn admission_capacity_kb(available_kb: u64, held_kb: u64) -> u64 {
+    available_kb.saturating_add(held_kb)
 }
 
 /// `admission_capacity_kb` with `MemAvailable` read through `read`, and only
@@ -504,15 +498,14 @@ pub const fn admission_capacity_kb(available_kb: u64, held_kb: u64, floor_kb: u6
 pub fn admission_capacity_kb_with(
     read: impl Fn(&Path) -> Option<String>,
     read_held: impl FnOnce() -> u64,
-    floor_kb: u64,
 ) -> Option<u64> {
     let available_kb = read(Path::new("/proc/meminfo"))
         .and_then(|meminfo| parse_meminfo_available_kb(&meminfo))?;
     let held_kb = read_held();
-    Some(admission_capacity_kb(available_kb, held_kb, floor_kb))
+    Some(admission_capacity_kb(available_kb, held_kb))
 }
 
 /// `admission_capacity_kb_with` for this host. Blocking: it reads a file.
-pub fn admission_capacity_kb_now(read_held: impl FnOnce() -> u64, floor_kb: u64) -> Option<u64> {
-    admission_capacity_kb_with(read_file, read_held, floor_kb)
+pub fn admission_capacity_kb_now(read_held: impl FnOnce() -> u64) -> Option<u64> {
+    admission_capacity_kb_with(read_file, read_held)
 }

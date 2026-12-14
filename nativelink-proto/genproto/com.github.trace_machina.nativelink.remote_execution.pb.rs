@@ -301,15 +301,9 @@ pub struct MemoryAdmission {
     /// / each running action holds of its reservation under it.
     #[prost(string, tag = "1")]
     pub property: ::prost::alloc::string::String,
-    /// / The Memory-Floor in KiB: memory the worker leaves to the rest of the
-    /// / machine, taken off `MemAvailable` before anything is admitted.
-    #[prost(uint64, tag = "2")]
-    pub floor_kb: u64,
 }
 /// / The worker's memory capacity for the Memory-Admission, sent every
-/// / second while the scheduler runs it. The scheduler replaces the worker's
-/// / capacity for the memory property with it; its existing subtraction of
-/// / the running actions' reservations then leaves the room.
+/// / second so the scheduler can subtract its current floor and running reservations.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct MemoryCapacity {
     #[prost(oneof = "memory_capacity::Reading", tags = "1, 2")]
@@ -319,7 +313,7 @@ pub struct MemoryCapacity {
 pub mod memory_capacity {
     #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Oneof)]
     pub enum Reading {
-        /// / `MemAvailable` less the Memory-Floor plus what the running actions
+        /// / `MemAvailable` plus what the running actions
         /// / hold now of their reservations, in KiB.
         #[prost(uint64, tag = "1")]
         CapacityKb(u64),

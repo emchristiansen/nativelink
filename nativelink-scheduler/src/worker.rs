@@ -253,10 +253,8 @@ pub struct Worker {
     /// `None` until it reports, and for workers that never do.
     pub last_load: Option<WorkerLoad>,
 
-    /// The memory capacity the worker last reported for the Memory-Admission,
-    /// which replaces what it registered with for that property. `None`
-    /// until it reports, after it reports it cannot read memory, and always
-    /// while the Memory-Admission is off: the registered capacity then holds.
+    /// Keep the last raw sample while disabled so a new floor applies immediately.
+    /// Without a readable sample the worker falls back to its registered capacity.
     pub reported_memory_capacity: Option<ReportedMemoryCapacity>,
 
     /// The Memory-Admission's property while the scheduler runs it, set
@@ -346,13 +344,14 @@ fn reduce_platform_properties(
 }
 
 /// A worker's memory capacity as it last reported it for the
-/// Memory-Admission: `MemAvailable` less the Memory-Floor plus what its
+/// Memory-Admission: `MemAvailable` plus what its
 /// running actions hold now of their reservations, in KiB, under the
 /// admission's `property`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReportedMemoryCapacity {
     pub property: String,
     pub capacity_kb: u64,
+    floor_kb: u64,
 }
 
 impl Worker {
@@ -726,6 +725,7 @@ impl Worker {
         &mut self,
         property: &str,
         capacity_kb: Option<u64>,
+        floor_kb: u64,
     ) {
         if !matches!(
             self.total_platform_properties.properties.get(property),
@@ -737,6 +737,7 @@ impl Worker {
         self.reported_memory_capacity = capacity_kb.map(|capacity_kb| ReportedMemoryCapacity {
             property: property.to_string(),
             capacity_kb,
+            floor_kb,
         });
         if had_report || self.reported_memory_capacity.is_some() {
             self.recompute_memory_ledger(property);
@@ -754,12 +755,19 @@ impl Worker {
         }
     }
 
+    pub(crate) fn set_admission_floor(&mut self, floor_kb: u64) {
+        if let Some(report) = &mut self.reported_memory_capacity {
+            report.floor_kb = floor_kb;
+            self.apply_reported_memory_capacity();
+        }
+    }
+
     /// What the worker has left under `property`: the reported capacity, or
     /// failing one the registered capacity, less every running action's
     /// reservation, and never under zero.
     fn recompute_memory_ledger(&mut self, property: &str) {
         let capacity_kb = match &self.reported_memory_capacity {
-            Some(reported) => reported.capacity_kb,
+            Some(reported) => reported.capacity_kb.saturating_sub(reported.floor_kb),
             None => match self.total_platform_properties.properties.get(property) {
                 Some(PlatformPropertyValue::Minimum(kb)) => *kb,
                 _ => return,

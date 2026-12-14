@@ -340,13 +340,9 @@ pub struct SimpleSpec {
 
     /// The Memory-Admission (gate-363 in Blackboard's `docs/gates.md`;
     /// the design is Blackboard's `docs/design/memory-admission.md`).
-    /// When set, each worker reports its memory capacity every second,
-    /// `MemAvailable` less `floor_kb` plus what its running actions hold now
-    /// of their reservations, and the scheduler replaces that worker's
-    /// capacity for `property` with it. The scheduler's existing subtraction
-    /// of the running actions' reservations then leaves the room: an action
-    /// starts only when its Memory-Reservation fits. An action that does not
-    /// fit waits in the queue.
+    /// Workers report MemAvailable plus the memory held against running reservations every second.
+    /// The scheduler subtracts the current floor and the running reservations from this report.
+    /// An action waits in the queue until its reservation fits or the wait bound applies.
     /// When enabled, the scheduler supplies a missing reservation based on the command kind.
     /// Only its own copy changes, leaving the action digest intact.
     /// A capacity report wakes the matcher only for a rise of at least 256 MiB, or one that reaches the
@@ -731,12 +727,12 @@ const fn default_memory_escalation_percent() -> u64 {
 #[serde(deny_unknown_fields)]
 #[cfg_attr(feature = "dev-schema", derive(JsonSchema))]
 pub struct MemoryAdmissionSpec {
-    /// Optional file checked every five seconds without restarting the scheduler.
-    /// Only `on` enables admission.
-    /// `off`, a missing or unreadable file, and unrecognized contents disable it.
-    /// Without a path, admission stays enabled.
-    #[serde(default)]
-    pub switch_path: Option<String>,
+    /// Path to the TOML file read every five seconds by the scheduler.
+    /// It requires enabled, floor_kb and a reservations_kb table with rust_compile, link, test and other in KiB.
+    /// Missing, unreadable or invalid settings disable admission.
+    /// Changes affect new matches and leave running reservations intact.
+    #[serde(deserialize_with = "convert_string_with_shellexpand")]
+    pub settings_path: String,
 
     /// The `minimum` platform property carrying an action's
     /// Memory-Reservation in KiB, and the worker's memory capacity.
@@ -747,16 +743,6 @@ pub struct MemoryAdmissionSpec {
     )]
     pub property: String,
 
-    /// The Memory-Floor in KiB: memory left to the rest of the machine,
-    /// taken off `MemAvailable` before anything is admitted. Sent to each
-    /// worker when it connects.
-    /// Default: 41943040 (40 GiB)
-    #[serde(
-        default = "default_memory_admission_floor_kb",
-        deserialize_with = "convert_numeric_with_shellexpand"
-    )]
-    pub floor_kb: u64,
-
     /// Seconds the action at the head of the waiting queue waits for memory
     /// before it starts regardless, one at a time. Never under 60: a smaller
     /// value is raised to 60.
@@ -766,21 +752,6 @@ pub struct MemoryAdmissionSpec {
         deserialize_with = "convert_duration_with_shellexpand"
     )]
     pub max_wait_s: u64,
-}
-
-impl Default for MemoryAdmissionSpec {
-    fn default() -> Self {
-        Self {
-            switch_path: None,
-            property: default_historical_resource_memory_property_name(),
-            floor_kb: default_memory_admission_floor_kb(),
-            max_wait_s: default_memory_admission_max_wait_s(),
-        }
-    }
-}
-
-const fn default_memory_admission_floor_kb() -> u64 {
-    crate::constants::DEFAULT_MEMORY_ADMISSION_FLOOR_KB
 }
 
 const fn default_memory_admission_max_wait_s() -> u64 {
