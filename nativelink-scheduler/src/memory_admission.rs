@@ -14,8 +14,8 @@
 
 //! The Memory-Admission (gate-363): a NativeLink action starts only when its
 //! Memory-Reservation fits in the room, where the room is the worker's
-//! reported memory capacity (`MemAvailable` less the Memory-Floor plus what
-//! its running actions hold of their reservations) less the running
+//! reported memory capacity (`MemAvailable` plus what
+//! its running actions hold of their reservations) less the floor and the running
 //! actions' reservations. That subtraction is the scheduler's existing
 //! `minimum` ledger; this module holds what is new: the configuration as the
 //! scheduler uses it, and the release of the head of the waiting queue once
@@ -42,53 +42,77 @@ use nativelink_util::{spawn, spawn_blocking};
 use tokio::sync::{Notify, watch};
 use tracing::{info, warn};
 
+use crate::constants::MEMORY_ADMISSION_SETTINGS_REREAD_INTERVAL;
 pub use crate::constants::MEMORY_ADMISSION_WAKE_RISE_KB;
-use crate::constants::{
-    LINK_RESERVATION_KB, MEMORY_ADMISSION_SWITCH_REREAD_INTERVAL, OTHER_RESERVATION_KB,
-    RUST_COMPILE_RESERVATION_KB, TEST_RESERVATION_KB,
-};
 use crate::worker::Worker;
 
-/// Dropping the scheduler stops the reader, even if no switch change ever arrives.
-pub(crate) struct AdmissionSwitch {
-    state: watch::Receiver<Option<bool>>,
+/// One complete operator update, read atomically for a matching pass.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Settings {
+    enabled: bool,
+    pub(crate) floor_kb: u64,
+    pub(crate) reservations_kb: Reservations,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Reservations {
+    rust_compile: u64,
+    link: u64,
+    test: u64,
+    other: u64,
+}
+
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+enum SettingsError {
+    #[error("could not read settings: {0}")]
+    Read(std::io::ErrorKind),
+    #[error("invalid settings: {0}")]
+    Parse(toml::de::Error),
+    #[error("settings reader failed")]
+    Reader,
+}
+
+impl Settings {
+    fn read(path: &str) -> Result<Self, SettingsError> {
+        let contents =
+            std::fs::read_to_string(path).map_err(|error| SettingsError::Read(error.kind()))?;
+        toml::from_str(&contents).map_err(SettingsError::Parse)
+    }
+}
+
+/// Dropping the scheduler stops the reader even if the file never changes.
+pub(crate) struct AdmissionSettings {
+    state: watch::Receiver<Option<Result<Settings, SettingsError>>>,
     _reader: JoinHandleDropGuard<()>,
 }
 
-impl AdmissionSwitch {
+impl AdmissionSettings {
     pub(crate) fn new(path: String, matcher: Arc<Notify>) -> Self {
         let (sender, state) = watch::channel(None);
-        let reader = spawn!("memory_admission_switch", async move {
-            let mut ticks = tokio::time::interval(MEMORY_ADMISSION_SWITCH_REREAD_INTERVAL);
+        let reader = spawn!("memory_admission_settings", async move {
+            let mut ticks = tokio::time::interval(MEMORY_ADMISSION_SETTINGS_REREAD_INTERVAL);
             ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
                 ticks.tick().await;
                 let file = path.clone();
-                let enabled = match spawn_blocking!("read_memory_admission_switch", move || {
-                    std::fs::read(file)
+                let result = spawn_blocking!("read_memory_admission_settings", move || {
+                    Settings::read(&file)
                 })
                 .await
-                {
-                    Ok(Ok(bytes)) => match bytes.trim_ascii() {
-                        b"on" => true,
-                        b"off" => false,
-                        _ => {
-                            warn!(%path, "Unrecognized switch content, memory admission is off");
-                            false
-                        }
-                    },
-                    Ok(Err(error)) if error.kind() == std::io::ErrorKind::NotFound => false,
-                    Ok(Err(error)) => {
-                        warn!(%path, %error, "Cannot read switch, memory admission is off");
-                        false
+                .unwrap_or(Err(SettingsError::Reader));
+                if sender.send_if_modified(|state| {
+                    if state.as_ref() == Some(&result) {
+                        return false;
                     }
-                    Err(error) => {
-                        warn!(%path, %error, "Switch reader failed, memory admission is off");
-                        false
+                    match &result {
+                        Ok(settings) => info!(%path, ?settings, "Memory admission settings"),
+                        Err(error) => warn!(%path, %error, "Memory admission is off"),
                     }
-                };
-                if sender.send_if_modified(|state| state.replace(enabled) != Some(enabled)) {
-                    info!(%path, enabled, "Memory admission switch state");
+                    *state = Some(result);
+                    true
+                }) {
                     matcher.notify_one();
                 }
             }
@@ -100,16 +124,19 @@ impl AdmissionSwitch {
     }
 
     pub(crate) fn enabled(&self) -> bool {
-        *self.state.borrow() == Some(true)
+        matches!(&*self.state.borrow(), Some(Ok(settings)) if settings.enabled)
     }
 
     /// Wait for the first read before dispatching any work.
-    pub(crate) async fn for_pass(&self) -> bool {
+    pub(crate) async fn for_pass(&self) -> Option<Settings> {
         let mut state = self.state.clone();
-        state
-            .wait_for(Option::is_some)
-            .await
-            .is_ok_and(|value| *value == Some(true))
+        let snapshot = state.wait_for(Option::is_some).await.ok()?;
+        snapshot
+            .as_ref()?
+            .as_ref()
+            .ok()
+            .copied()
+            .filter(|settings| settings.enabled)
     }
 }
 
@@ -118,8 +145,6 @@ impl AdmissionSwitch {
 pub struct MemoryAdmission {
     /// The `minimum` property carrying reservations and capacities.
     pub property: String,
-    /// The Memory-Floor in KiB, sent to each worker.
-    pub floor_kb: u64,
     /// How long the head of the waiting queue waits before it starts
     /// regardless; never under `MIN_MEMORY_ADMISSION_MAX_WAIT_S`.
     pub max_wait: Duration,
@@ -142,7 +167,6 @@ impl MemoryAdmission {
         };
         Self {
             property: spec.property.clone(),
-            floor_kb: spec.floor_kb,
             max_wait: Duration::from_secs(max_wait_s),
         }
     }
@@ -152,7 +176,6 @@ impl MemoryAdmission {
     pub fn for_worker(&self) -> MemoryAdmissionProto {
         MemoryAdmissionProto {
             property: self.property.clone(),
-            floor_kb: self.floor_kb,
         }
     }
 
@@ -168,19 +191,20 @@ impl MemoryAdmission {
     /// Supply the kind’s reservation only in the typed copy sent to the worker.
     /// The client’s digest and cache key stay unchanged.
     #[must_use]
-    pub fn with_default_reservation(
+    pub(crate) fn with_default_reservation(
         &self,
         kind: ActionKind,
+        reservations: Reservations,
         mut platform_properties: PlatformProperties,
     ) -> PlatformProperties {
         platform_properties
             .properties
             .entry(self.property.clone())
             .or_insert(PlatformPropertyValue::Minimum(match kind {
-                ActionKind::RustCompile | ActionKind::Unclassified => RUST_COMPILE_RESERVATION_KB,
-                ActionKind::Link => LINK_RESERVATION_KB,
-                ActionKind::Test => TEST_RESERVATION_KB,
-                ActionKind::Other => OTHER_RESERVATION_KB,
+                ActionKind::RustCompile | ActionKind::Unclassified => reservations.rust_compile,
+                ActionKind::Link => reservations.link,
+                ActionKind::Test => reservations.test,
+                ActionKind::Other => reservations.other,
             }));
         platform_properties
     }
@@ -201,7 +225,7 @@ impl MemoryAdmission {
 /// What a worker reported of its memory for the Memory-Admission.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReportedMemory {
-    /// `MemAvailable` less the Memory-Floor plus what its running actions
+    /// `MemAvailable` plus what its running actions
     /// hold now of their reservations, in KiB.
     CapacityKb(u64),
     /// The worker could not read its memory; admission falls back to the

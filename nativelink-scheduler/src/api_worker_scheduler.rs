@@ -946,8 +946,8 @@ struct ApiWorkerSchedulerImpl {
     /// The Memory-Admission (gate-363); unset means it is off and nothing
     /// below runs.
     memory_admission: Option<MemoryAdmission>,
-    /// Fixed for one pass so a switch change cannot split a match and its reservation.
-    admission_enabled: bool,
+    /// The active floor for this pass, or None when admission is disabled.
+    admission_floor_kb: Option<u64>,
     /// The release of the head of the waiting queue at the Memory-Admission's
     /// bound; idle while it is off.
     memory_release: MemoryRelease,
@@ -1929,13 +1929,22 @@ impl ApiWorkerSchedulerImpl {
 
     /// A matching pass begins; returns its generation, which the holds it
     /// meets record and `end_pass_holds` compares against.
-    fn begin_pass_holds(&mut self, admission_enabled: bool) -> u64 {
+    fn begin_pass_holds(&mut self, admission_floor_kb: Option<u64>) -> u64 {
         self.pass_generation += 1;
         self.turn_watch.counting_for = self.pass_generation;
         self.turn_watch.waiting.clear();
         self.turn_watch.waiting_ages = AgeBuckets::default();
-        self.admission_enabled = admission_enabled;
-        if admission_enabled {
+        if self.admission_floor_kb != admission_floor_kb {
+            self.admission_floor_kb = admission_floor_kb;
+            // A lower floor can invalidate cached misses even without a worker report.
+            self.capacity_generation.fetch_add(1, Ordering::Relaxed);
+            // Reprice the latest raw report immediately, even if no new report arrives.
+            // Running actions retain their original charges in the worker ledger.
+            for (_, worker) in self.workers.0.iter_mut() {
+                worker.set_admission_floor(admission_floor_kb.unwrap_or_default());
+            }
+        }
+        if admission_floor_kb.is_some() {
             let workers = &self.workers;
             self.memory_release
                 .begin_pass(|worker_id| workers.peek(worker_id));
@@ -2392,7 +2401,7 @@ impl ApiWorkerSchedulerImpl {
         let admission = self
             .memory_admission
             .as_ref()
-            .filter(|_| self.admission_enabled)?;
+            .filter(|_| self.admission_floor_kb.is_some())?;
         let reservation_kb = admission.reservation_kb(platform_properties)?;
         if !self
             .memory_release
@@ -2449,7 +2458,8 @@ impl ApiWorkerSchedulerImpl {
     /// A worker's report of its memory for the Memory-Admission replaces its
     /// capacity under the admission's property. Enough more room wakes the
     /// matcher (`memory_admission::wakes_matcher`); less never makes anything
-    /// eligible. Ignored while it is off.
+    /// eligible.
+    /// Retain reports while disabled so re-enabling can use the most recent sample.
     fn memory_capacity_reported(&mut self, worker_id: &WorkerId, reported: ReportedMemory) {
         let Some(admission) = self.memory_admission.as_ref() else {
             return;
@@ -2470,9 +2480,13 @@ impl ApiWorkerSchedulerImpl {
                 "Memory-Admission: the worker cannot read its memory; admitting by its registered capacity until it can"
             );
         }
-        worker.set_reported_memory_capacity(&property, capacity_kb);
+        worker.set_reported_memory_capacity(
+            &property,
+            capacity_kb,
+            self.admission_floor_kb.unwrap_or_default(),
+        );
         let after_kb = worker.available_memory_kb(&property);
-        if self.admission_enabled
+        if self.admission_floor_kb.is_some()
             && let (Some(before_kb), Some(after_kb)) = (before_kb, after_kb)
             && self
                 .memory_release
@@ -2694,7 +2708,7 @@ impl ApiWorkerSchedulerImpl {
         // The action the Memory-Admission last started at its bound has
         // reached its reservation here: the next start at the bound may go,
         // so the matcher looks again.
-        if self.admission_enabled && self.memory_release.reached_by(worker) {
+        if self.admission_floor_kb.is_some() && self.memory_release.reached_by(worker) {
             self.capacity_changed();
         }
     }
@@ -3690,9 +3704,7 @@ impl ApiWorkerScheduler {
                 worker_state_manager,
                 allocation_strategy,
                 live_memory_veto,
-                admission_enabled: memory_admission
-                    .as_ref()
-                    .is_some_and(|spec| spec.switch_path.is_none()),
+                admission_floor_kb: None,
                 memory_admission: memory_admission.as_ref().map(MemoryAdmission::from_spec),
                 memory_release: MemoryRelease::default(),
                 memory_escalation,
@@ -3976,8 +3988,8 @@ impl ApiWorkerScheduler {
 
     /// A matching pass is about to read the queue; returns the pass, for
     /// `end_pass_holds`.
-    pub async fn begin_pass_holds(&self, admission_enabled: bool) -> u64 {
-        self.inner.lock().await.begin_pass_holds(admission_enabled)
+    pub async fn begin_pass_holds(&self, admission_floor_kb: Option<u64>) -> u64 {
+        self.inner.lock().await.begin_pass_holds(admission_floor_kb)
     }
 
     /// Unexpired, non-dispatched holds that no pass since `pass` began has met.
