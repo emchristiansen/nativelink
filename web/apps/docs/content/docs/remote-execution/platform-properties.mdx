@@ -99,10 +99,10 @@ Two consequences worth internalising:
 `max_inflight_tasks` on the worker is the separate, blunter cap: it counts
 tasks rather than resources, and `0` means unlimited.
 
-### Memory reservations by command kind [#memory-reservations-by-command-kind]
+### Memory reservations by program and command kind [#memory-reservations-by-command-kind]
 
 The simple scheduler leaves memory admission off by default.
-Set `memory_admission.settings_path` to a TOML file with all the fields shown below.
+Set `memory_admission.settings_path` to a TOML file with the required fields shown below.
 The scheduler reads the file every five seconds.
 A missing, unreadable or invalid file disables admission until the next successful read.
 Replace the complete file atomically to avoid a partial read.
@@ -118,9 +118,21 @@ test = 580392
 other = 146768
 ```
 
+To reserve memory for a particular program, append the optional table below.
+Quote basenames containing dots so TOML treats each name as a single key.
+
+```toml
+[reservations_by_program_kb]
+"quint-check.nu" = 4500000
+```
+
+The scheduler uses the action's explicit `minimum` property (by default `memory_kb`) first.
+Otherwise it looks up the program basename, then falls back to the command kind if the table is absent, empty or has no matching entry.
+For `nu`, `python` and `python3`, the classifier uses the basename of the first argument after the interpreter that does not start with a dash.
+For example, `nu --no-config-file tools/quint-check.nu` reserves 4500000 KiB with this table, while an unlisted Nushell script of kind `Other` reserves 146768 KiB.
+
 Each worker reports available memory plus the part of running reservations already in use.
 The scheduler subtracts the floor and the full running reservations from that report.
-An action can set the configured `minimum` property (by default `memory_kb`) in KiB to override its command kind's reservation.
 Changes apply on the next matching pass, including to queued actions.
 Running actions keep their original charges.
 Setting `enabled = false` disables new charges and memory checks.

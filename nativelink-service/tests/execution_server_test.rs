@@ -41,7 +41,7 @@ use nativelink_service::execution_server::ExecutionServer;
 use nativelink_store::ac_utils::serialize_and_upload_message;
 use nativelink_store::default_store_factory::store_factory;
 use nativelink_store::store_manager::StoreManager;
-use nativelink_util::action_kind::ActionKind;
+use nativelink_util::action_kind::{ActionKind, ProgramName};
 use nativelink_util::action_messages::{
     ActionInfo, ActionResult, ActionStage, ActionState, ActionUniqueQualifier, OperationId,
     TypeUrl, UNCACHEABLE_PLATFORM_PROPERTY,
@@ -761,6 +761,7 @@ async fn uncacheable_platform_property_is_scheduled_uncacheable() -> Result<(), 
         );
         assert!(response.is_ok());
         assert_eq!(info.action_kind, ActionKind::Link);
+        assert_eq!(info.program, Some(ProgramName("rustc_action.py".into())));
         assert_eq!(info.digest(), action_digest);
         assert_eq!(
             matches!(info.unique_qualifier, ActionUniqueQualifier::Uncacheable(_)),
@@ -1230,6 +1231,10 @@ async fn execute_awaits_the_command_only_when_needed() -> Result<(), Error> {
         }
         assert_eq!(counter.reads.load(Ordering::Relaxed), reads);
         assert_eq!(info.action_kind, expected);
+        assert_eq!(
+            info.program,
+            (expected == ActionKind::Link).then(|| ProgramName("rustc_action.py".into()))
+        );
     }
     Ok(())
 }

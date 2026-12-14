@@ -43,7 +43,7 @@ use serde::{Deserialize, Serialize};
 use tonic::Code;
 use uuid::Uuid;
 
-use crate::action_kind::ActionKind;
+use crate::action_kind::{ActionKind, ProgramName};
 use crate::common::{self, DigestInfo, HashMapExt, VecExt};
 use crate::digest_hasher::DigestHasherFunc;
 
@@ -326,6 +326,9 @@ pub struct ActionInfo {
     /// Older scheduler records have no command classification.
     #[serde(default)]
     pub action_kind: ActionKind,
+    /// Absent on older actions and when the server did not read a program.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub program: Option<ProgramName>,
     /// Digest of the underlying `Command`.
     #[metric(help = "Digest of the underlying Command.")]
     pub command_digest: DigestInfo,
@@ -396,6 +399,7 @@ impl ActionInfo {
         Ok(Self {
             // This constructor has no Command arguments.
             action_kind: ActionKind::Other,
+            program: None,
             command_digest: action
                 .command_digest
                 .err_tip(|| "Expected command_digest to exist on Action")?

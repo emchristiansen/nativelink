@@ -671,7 +671,7 @@ impl SimpleScheduler {
             platform_property_manager: &PlatformPropertyManager,
             typed_properties: &Mutex<HashMap<u64, PlatformProperties>>,
             memory_admission: Option<&MemoryAdmission>,
-            settings: Option<Settings>,
+            settings: Option<&Settings>,
         ) -> Result<Option<Loaded>, Error> {
             let (action_info, maybe_origin_metadata) =
                 match action_state_result.as_action_info().await {
@@ -711,7 +711,8 @@ impl SimpleScheduler {
             let platform_properties = match (memory_admission, settings) {
                 (Some(admission), Some(settings)) => admission.with_default_reservation(
                     action_info.action_kind,
-                    settings.reservations_kb,
+                    action_info.program.as_ref(),
+                    settings,
                     platform_properties,
                 ),
                 // Even an explicit reservation would otherwise participate in
@@ -1117,7 +1118,7 @@ impl SimpleScheduler {
             None => None,
         };
         let hold_pass = workers
-            .begin_pass_holds(settings.map(|value| value.floor_kb))
+            .begin_pass_holds(settings.as_ref().map(|value| value.floor_kb))
             .await;
         let mut capacity_seen = workers.capacity_generation();
         let mut queued_seen: u64 = 0;
@@ -1146,7 +1147,7 @@ impl SimpleScheduler {
                     self.platform_property_manager.as_ref(),
                     &self.typed_properties,
                     self.memory_admission.as_ref(),
-                    settings,
+                    settings.as_deref(),
                 ))
                 .await;
             result = result.merge(completed);

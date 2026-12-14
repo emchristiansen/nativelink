@@ -28,13 +28,14 @@
 //! its reservation or it has ended; a started action is never touched.
 
 use core::time::Duration;
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::SystemTime;
 
 use nativelink_config::constants::MIN_MEMORY_ADMISSION_MAX_WAIT_S;
 use nativelink_config::schedulers::MemoryAdmissionSpec;
 use nativelink_proto::com::github::trace_machina::nativelink::remote_execution::MemoryAdmission as MemoryAdmissionProto;
-use nativelink_util::action_kind::ActionKind;
+use nativelink_util::action_kind::{ActionKind, ProgramName};
 use nativelink_util::action_messages::{ActionUniqueQualifier, WorkerId};
 use nativelink_util::platform_properties::{PlatformProperties, PlatformPropertyValue};
 use nativelink_util::task::JoinHandleDropGuard;
@@ -47,17 +48,19 @@ pub use crate::constants::MEMORY_ADMISSION_WAKE_RISE_KB;
 use crate::worker::Worker;
 
 /// One complete operator update, read atomically for a matching pass.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+#[derive(Debug, PartialEq, Eq, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Settings {
     enabled: bool,
     pub(crate) floor_kb: u64,
-    pub(crate) reservations_kb: Reservations,
+    reservations_kb: Reservations,
+    #[serde(default)]
+    reservations_by_program_kb: HashMap<ProgramName, u64>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+#[derive(Debug, PartialEq, Eq, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct Reservations {
+struct Reservations {
     rust_compile: u64,
     link: u64,
     test: u64,
@@ -75,6 +78,18 @@ enum SettingsError {
 }
 
 impl Settings {
+    fn reservation_kb(&self, kind: ActionKind, program: Option<&ProgramName>) -> u64 {
+        if let Some(kb) = program.and_then(|name| self.reservations_by_program_kb.get(name)) {
+            return *kb;
+        }
+        match kind {
+            ActionKind::RustCompile | ActionKind::Unclassified => self.reservations_kb.rust_compile,
+            ActionKind::Link => self.reservations_kb.link,
+            ActionKind::Test => self.reservations_kb.test,
+            ActionKind::Other => self.reservations_kb.other,
+        }
+    }
+
     fn read(path: &str) -> Result<Self, SettingsError> {
         let contents =
             std::fs::read_to_string(path).map_err(|error| SettingsError::Read(error.kind()))?;
@@ -84,7 +99,7 @@ impl Settings {
 
 /// Dropping the scheduler stops the reader even if the file never changes.
 pub(crate) struct AdmissionSettings {
-    state: watch::Receiver<Option<Result<Settings, SettingsError>>>,
+    state: watch::Receiver<Option<Result<Arc<Settings>, SettingsError>>>,
     _reader: JoinHandleDropGuard<()>,
 }
 
@@ -98,7 +113,7 @@ impl AdmissionSettings {
                 ticks.tick().await;
                 let file = path.clone();
                 let result = spawn_blocking!("read_memory_admission_settings", move || {
-                    Settings::read(&file)
+                    Settings::read(&file).map(Arc::new)
                 })
                 .await
                 .unwrap_or(Err(SettingsError::Reader));
@@ -128,15 +143,15 @@ impl AdmissionSettings {
     }
 
     /// Wait for the first read before dispatching any work.
-    pub(crate) async fn for_pass(&self) -> Option<Settings> {
+    pub(crate) async fn for_pass(&self) -> Option<Arc<Settings>> {
         let mut state = self.state.clone();
         let snapshot = state.wait_for(Option::is_some).await.ok()?;
         snapshot
             .as_ref()?
             .as_ref()
             .ok()
-            .copied()
             .filter(|settings| settings.enabled)
+            .cloned()
     }
 }
 
@@ -188,24 +203,22 @@ impl MemoryAdmission {
         }
     }
 
-    /// Supply the kind’s reservation only in the typed copy sent to the worker.
+    /// Supply the default reservation only in the typed copy sent to the worker.
     /// The client’s digest and cache key stay unchanged.
     #[must_use]
     pub(crate) fn with_default_reservation(
         &self,
         kind: ActionKind,
-        reservations: Reservations,
+        program: Option<&ProgramName>,
+        settings: &Settings,
         mut platform_properties: PlatformProperties,
     ) -> PlatformProperties {
         platform_properties
             .properties
             .entry(self.property.clone())
-            .or_insert(PlatformPropertyValue::Minimum(match kind {
-                ActionKind::RustCompile | ActionKind::Unclassified => reservations.rust_compile,
-                ActionKind::Link => reservations.link,
-                ActionKind::Test => reservations.test,
-                ActionKind::Other => reservations.other,
-            }));
+            .or_insert_with(|| {
+                PlatformPropertyValue::Minimum(settings.reservation_kb(kind, program))
+            });
         platform_properties
     }
 
