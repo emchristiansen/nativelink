@@ -43,7 +43,7 @@ use nativelink_scheduler::known_platform_property_provider::KnownPlatformPropert
 use nativelink_store::ac_utils::get_and_decode_digest;
 use nativelink_store::existence_cache_store::ExistenceCacheStore;
 use nativelink_store::store_manager::StoreManager;
-use nativelink_util::action_kind::{ActionKind, classify};
+use nativelink_util::action_kind::{ActionKind, ProgramName, classify};
 use nativelink_util::action_messages::{
     ActionInfo, ActionStage, ActionState, ActionUniqueKey, ActionUniqueQualifier,
     DEFAULT_EXECUTION_PRIORITY, OperationId, TypeUrl, uncacheable_by_platform,
@@ -320,20 +320,22 @@ impl InstanceInfo {
             }
         }
 
-        let kind = |command: &Command| {
-            classify(&command.arguments).map_or(ActionKind::Other, |id| id.kind)
+        let classification = |command: &Command| {
+            classify(&command.arguments).map_or((ActionKind::Other, None), |id| {
+                (id.kind, Some(ProgramName(id.program.into())))
+            })
         };
-        let action_kind = if platform_properties.is_empty() {
+        let (action_kind, program) = if platform_properties.is_empty() {
             // Goma puts the properties on the Command instead of the Action.
             let command =
                 get_and_decode_digest::<Command>(&self.cas_store, command_digest.into()).await?;
-            let action_kind = kind(&command);
+            let identity = classification(&command);
             if let Some(platform) = command.platform {
                 for property in platform.properties {
                     platform_properties.insert(property.name, property.value);
                 }
             }
-            action_kind
+            identity
         } else if self
             .scheduler
             .memory_reservation_property()
@@ -344,27 +346,27 @@ impl InstanceInfo {
             let read = get_and_decode_digest::<Command>(&self.cas_store, command_digest.into());
             match tokio::time::timeout(crate::constants::COMMAND_CLASSIFICATION_TIMEOUT, read).await
             {
-                Ok(Ok(command)) => kind(&command),
+                Ok(Ok(command)) => classification(&command),
                 Ok(Err(error)) => {
                     warn!(
                         %action_digest,
                         %command_digest,
                         %error,
-                        "Execute could not read the Command for classification, using the largest memory reservation"
+                        "Execute could not read the Command for classification, using the rust_compile memory reservation"
                     );
-                    ActionKind::Unclassified
+                    (ActionKind::Unclassified, None)
                 }
                 Err(_) => {
                     warn!(
                         %action_digest,
                         %command_digest,
-                        "Command classification deadline expired, using the largest memory reservation"
+                        "Command classification deadline expired, using the rust_compile memory reservation"
                     );
-                    ActionKind::Unclassified
+                    (ActionKind::Unclassified, None)
                 }
             }
         } else {
-            ActionKind::Unclassified
+            (ActionKind::Unclassified, None)
         };
 
         let action_key = ActionUniqueKey {
@@ -391,6 +393,7 @@ impl InstanceInfo {
 
         Ok(ActionInfo {
             action_kind,
+            program,
             command_digest,
             input_root_digest,
             timeout,

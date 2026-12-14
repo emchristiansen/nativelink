@@ -37,7 +37,7 @@ use nativelink_scheduler::memory_admission::{
 use nativelink_scheduler::simple_scheduler::SimpleScheduler;
 use nativelink_scheduler::worker::Worker;
 use nativelink_scheduler::worker_scheduler::WorkerScheduler;
-use nativelink_util::action_kind::ActionKind;
+use nativelink_util::action_kind::{ActionKind, ProgramName, classify};
 use nativelink_util::action_messages::{ActionResult, ActionStage, OperationId, WorkerId};
 use nativelink_util::common::DigestInfo;
 use nativelink_util::instant_wrapper::MockInstantWrapped;
@@ -429,6 +429,60 @@ async fn a_missing_reservation_uses_the_command_kind() -> Result<(), Error> {
         assert_eq!(left_kb(&scheduler).await, 1_000);
         add_action_without_reservation(&scheduler, 2, kind).await?;
         assert!(started(&mut rx).is_empty());
+    }
+    Ok(())
+}
+
+#[nativelink_test]
+async fn program_reservations_override_the_kind_but_yield_to_the_action() -> Result<(), Error> {
+    let table = r#"
+[reservations_by_program_kb]
+"quint-check.nu" = 4500000
+"rustc_action.py" = 1200000
+"#;
+    for (interpreter, script, settings, explicit, expected) in [
+        ("nu", "tools/quint-check.nu", table, None, 4_500_000),
+        ("nu", "tools/other.nu", table, None, 146_768),
+        ("nu", "tools/quint-check.nu", table, Some(8000), 8000),
+        ("nu", "tools/quint-check.nu", "", None, 146_768),
+        (
+            "nu",
+            "tools/quint-check.nu",
+            "[reservations_by_program_kb]",
+            None,
+            146_768,
+        ),
+        ("python3", "tools/rustc_action.py", table, None, 1_200_000),
+        ("python3", "tools/rustc_action.py", "", None, 926_545),
+    ] {
+        let path = tempfile::NamedTempFile::new().unwrap().into_temp_path();
+        tokio::fs::write(&path, format!("{ENABLED}{settings}"))
+            .await
+            .unwrap();
+        let scheduler = make_scheduler(&configured(&path));
+        pass_after(&scheduler, 0).await?;
+        let (mut rx, _) = add_worker(&scheduler, REGISTERED_KB).await?;
+        let arguments = [format!("/bin/{interpreter}"), script.to_owned()];
+        let identity = classify(&arguments).unwrap();
+        let mut action = make_base_action_info(
+            UNIX_EPOCH + MockClock::time(),
+            DigestInfo::new([1; 32], 512),
+        );
+        let info = Arc::make_mut(&mut action);
+        info.action_kind = identity.kind;
+        info.program = Some(ProgramName(identity.program.into()));
+        if let Some(kb) = explicit {
+            info.platform_properties
+                .insert("memory_kb".into(), kb.to_string());
+        }
+        scheduler.add_action(OperationId::default(), action).await?;
+        tokio::task::yield_now().await;
+        assert_eq!(started(&mut rx).len(), 1);
+        assert_eq!(
+            left_kb(&scheduler).await,
+            REGISTERED_KB - expected,
+            "{script}"
+        );
     }
     Ok(())
 }
