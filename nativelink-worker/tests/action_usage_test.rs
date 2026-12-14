@@ -102,7 +102,7 @@ fn argument_files_count_only_for_rustc() {
         classify(&argv(&["/nix/store/x/bin/nu", "@x/foo-link-diag.args"])),
         Some(ActionIdentity {
             argv0: "nu",
-            program: "nu",
+            program: "foo-link-diag.args",
             argument_file: None,
             kind: ActionKind::Other,
         })
@@ -159,8 +159,17 @@ fn everything_else_is_other() {
         ActionKind::Other
     );
     assert_eq!(
-        kind_of(&["/nix/store/x/bin/nu", "--no-config-file", "check.nu"]),
-        ActionKind::Other
+        classify(&argv(&[
+            "/nix/store/x/bin/nu",
+            "--no-config-file",
+            "tools/quint-check.nu"
+        ])),
+        Some(ActionIdentity {
+            argv0: "nu",
+            program: "quint-check.nu",
+            argument_file: None,
+            kind: ActionKind::Other,
+        })
     );
     assert_eq!(
         kind_of(&["buck-out/x/error_types_check", "check"]),

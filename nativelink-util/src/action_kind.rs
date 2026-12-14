@@ -76,6 +76,11 @@ impl RustcArgumentFile {
     }
 }
 
+/// The program basename used to look up a memory reservation.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct ProgramName(pub Box<str>);
+
 /// How an action's arguments were read.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ActionIdentity<'a> {
@@ -137,9 +142,10 @@ pub fn classify(arguments: &[String]) -> Option<ActionIdentity<'_>> {
 /// on the workstation's worker, 2026-12-09 15:00 to 2026-12-10 03:00 PST,
 /// read on 2026-12-12: 39,914 (92%) had a Nix `python3` as `argv[0]`, with
 /// Buck2's prelude scripts (`rustc_action.py`, the libtest runner) as
-/// `argv[1]`. Re-tally before changing; `nu` and `bash` (2,001 and 182)
-/// ran checks we have no kind for, so they are left out.
-pub const INTERPRETER_PROGRAMS: &[&str] = &["python3", "python"];
+/// `argv[1]`.
+/// Nushell scripts such as `quint-check.nu` can have individual reservations
+/// even when their kind is `Other`.
+pub const INTERPRETER_PROGRAMS: &[&str] = &["python3", "python", "nu"];
 
 /// Program basenames with a kind of their own; every other program is
 /// `Other`. Provenance, the same tally (2026-12-12): Buck2 compiles and
