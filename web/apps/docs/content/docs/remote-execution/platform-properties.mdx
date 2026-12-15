@@ -126,8 +126,23 @@ Quote basenames containing dots so TOML treats each name as a single key.
 "quint-check.nu" = 4500000
 ```
 
+To reserve memory for a Buck2 target, append a second optional table.
+Quote the package path and target name together as one key.
+The following example reserves 8 GiB for a target whose compiler and linker share a launcher with other crates.
+
+```toml
+[reservations_by_target_kb]
+"conductor-runtime:offline_admissions" = 8388608
+```
+
+The classifier reads the first target path in the command arguments, skipping the Buck2 rustc and libtest launcher scripts so their own paths do not hide the target.
+For example, `@buck-out/whole-build/art/root/conductor-runtime/__offline_admissions__/offline_admissions-link-diag.args` gives `conductor-runtime:offline_admissions`.
+The worker appends this key as `target` to the `Action finished` record when available.
+
 The scheduler uses the action's explicit `minimum` property (by default `memory_kb`) first.
-Otherwise it looks up the program basename, then falls back to the command kind if the table is absent, empty or has no matching entry.
+Otherwise it looks up the Buck2 target, then the program basename, then the command kind.
+A missing key or table skips that lookup.
+An unclassified command uses the `rust_compile` reservation.
 For `nu`, `python` and `python3`, the classifier uses the basename of the first argument after the interpreter that does not start with a dash.
 For example, `nu --no-config-file tools/quint-check.nu` reserves 4500000 KiB with this table, while an unlisted Nushell script of kind `Other` reserves 146768 KiB.
 

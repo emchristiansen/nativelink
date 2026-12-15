@@ -36,6 +36,7 @@ pub fn record_finished_action(
     resource_usage: Option<&ActionResourceUsage>,
 ) {
     let identity = classify(arguments);
+    let identity = identity.as_ref();
     let kind = identity.map_or(ActionKind::Other, |identity| identity.kind);
     let outcome = resource_usage.map(|usage| {
         ResourceOutcome::try_from(usage.outcome)
@@ -57,6 +58,7 @@ pub fn record_finished_action(
         args_suffix = identity
             .and_then(|identity| identity.argument_file)
             .map(RustcArgumentFile::as_str),
+        target = identity.and_then(|id| id.target.as_ref()).map(|key| key.0.as_ref()),
         "Action finished",
     );
 }

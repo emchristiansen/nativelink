@@ -434,13 +434,40 @@ async fn a_missing_reservation_uses_the_command_kind() -> Result<(), Error> {
 }
 
 #[nativelink_test]
-async fn program_reservations_override_the_kind_but_yield_to_the_action() -> Result<(), Error> {
+async fn reservations_prefer_action_then_target_then_program_then_kind() -> Result<(), Error> {
     let table = r#"
 [reservations_by_program_kb]
 "quint-check.nu" = 4500000
 "rustc_action.py" = 1200000
 "#;
+    let both = format!(
+        r#"{table}
+[reservations_by_target_kb]
+"pkg:bin" = 7500000
+"#
+    );
     for (interpreter, script, settings, explicit, expected) in [
+        (
+            "python3",
+            "tools/rustc_action.py",
+            both.as_str(),
+            None,
+            7_500_000,
+        ),
+        (
+            "python3",
+            "tools/rustc_action.py",
+            both.as_str(),
+            Some(8000),
+            8000,
+        ),
+        (
+            "python3",
+            "tools/rustc_action.py",
+            "[reservations_by_target_kb]\n\"pkg:other\" = 9000",
+            None,
+            926_545,
+        ),
         ("nu", "tools/quint-check.nu", table, None, 4_500_000),
         ("nu", "tools/other.nu", table, None, 146_768),
         ("nu", "tools/quint-check.nu", table, Some(8000), 8000),
@@ -462,7 +489,11 @@ async fn program_reservations_override_the_kind_but_yield_to_the_action() -> Res
         let scheduler = make_scheduler(&configured(&path));
         pass_after(&scheduler, 0).await?;
         let (mut rx, _) = add_worker(&scheduler, REGISTERED_KB).await?;
-        let arguments = [format!("/bin/{interpreter}"), script.to_owned()];
+        let arguments = [
+            format!("/bin/{interpreter}"),
+            script.to_owned(),
+            "buck-out/whole-build/art/root/pkg/__bin__/out".into(),
+        ];
         let identity = classify(&arguments).unwrap();
         let mut action = make_base_action_info(
             UNIX_EPOCH + MockClock::time(),
@@ -471,6 +502,7 @@ async fn program_reservations_override_the_kind_but_yield_to_the_action() -> Res
         let info = Arc::make_mut(&mut action);
         info.action_kind = identity.kind;
         info.program = Some(ProgramName(identity.program.into()));
+        info.target = identity.target;
         if let Some(kb) = explicit {
             info.platform_properties
                 .insert("memory_kb".into(), kb.to_string());

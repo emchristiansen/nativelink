@@ -712,6 +712,7 @@ impl SimpleScheduler {
                 (Some(admission), Some(settings)) => admission.with_default_reservation(
                     action_info.action_kind,
                     action_info.program.as_ref(),
+                    action_info.target.as_ref(),
                     settings,
                     platform_properties,
                 ),

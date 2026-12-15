@@ -32,3 +32,7 @@ pub const CACHE_EVICTED_AGE_BOUNDARIES_SECONDS: [f64; 14] = [
     2_592_000.0, // 30 days
     7_776_000.0, // 90 days
 ];
+
+/// Buck2 writes a configuration ID as sixteen hexadecimal digits before the package.
+/// Only strip components of this width so ordinary package names survive.
+pub const BUCK2_CONFIG_HASH_LEN: usize = 16;
