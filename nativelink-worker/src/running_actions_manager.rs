@@ -73,7 +73,7 @@ use nativelink_util::digest_hasher::{DigestHasher, DigestHasherFunc};
 use nativelink_util::metrics::{INPUT_MOUNT_METRICS, record_input_relink, record_prepare_retry};
 use nativelink_util::metrics_utils::{AsyncCounterWrapper, CounterWithTime};
 use nativelink_util::store_trait::{Store, StoreKey, StoreLike, UploadSizeInfo};
-use nativelink_util::task::JoinHandleDropGuard;
+use nativelink_util::task::{BLOCKING_STATS, BlockingStats, JoinHandleDropGuard};
 use nativelink_util::{background_spawn, spawn, spawn_blocking};
 use parking_lot::{Mutex, RwLock};
 use prost::Message;
@@ -89,7 +89,7 @@ use tonic::Request;
 use tracing::{debug, error, info, trace, warn};
 use uuid::Uuid;
 
-use crate::action_usage::record_finished_action;
+use crate::action_usage::{InputTreeUsage, PrepareUsage, record_finished_action};
 use crate::buck2_file_capture::Buck2FileCapture;
 use crate::input_mounts::{InputMounts, Selection};
 use crate::persistent_worker::{
@@ -1408,6 +1408,7 @@ async fn release_filesystem_stores(
 /// fetched is carried over by `fetch_with_retry`.
 #[derive(Debug, Default)]
 pub struct InputFetchStats {
+    tree: Mutex<InputTreeUsage>,
     total_bytes: AtomicU64,
     cached_bytes: AtomicU64,
 }
@@ -1574,6 +1575,7 @@ fn download_to_directory_with_mounts<'a>(
             downloads,
             private_inode_libraries,
         } = staging;
+        let start = Instant::now();
         let (dirs, files, inline_nodes) = collect_download_links(
             cas_store,
             digest,
@@ -1584,6 +1586,13 @@ fn download_to_directory_with_mounts<'a>(
         )
         .await?;
 
+        let collected = Instant::now();
+        let input_files = files.len()
+            + inline_nodes
+                .iter()
+                .filter(|node| matches!(node, InlineNode::File { .. }))
+                .count();
+        let input_directories = dirs.len();
         // Inputs resolved straight from the fast tier never reach the CAS,
         // which would then see them as idle and evict them first. Mark the
         // whole tree used there, rate-limited and in the background.
@@ -1614,9 +1623,24 @@ fn download_to_directory_with_mounts<'a>(
 
         // Every directory exists before anything is written into one, so no
         // later pass has to create a parent it happens to need.
+        let resolved = Instant::now();
         fs::create_dir_many(dirs).await?;
+        let created = Instant::now();
         materialize_inline_nodes(cas_store, filesystem_store, inline_nodes, downloads).await?;
-        materialize_links(cas_store, filesystem_store, links, downloads).await
+        let inline = Instant::now();
+        materialize_links(cas_store, filesystem_store, links, downloads).await?;
+        let _ = INPUT_FETCH_STATS.try_with(|stats| {
+            *stats.tree.lock() = InputTreeUsage {
+                input_files,
+                input_directories,
+                collect_download_links_ms: (collected - start).as_millis() as u64,
+                resolve_files_ms: (resolved - collected).as_millis() as u64,
+                create_dir_many_ms: (created - resolved).as_millis() as u64,
+                materialize_inline_nodes_ms: (inline - created).as_millis() as u64,
+                materialize_links_ms: inline.elapsed().as_millis() as u64,
+            };
+        });
+        Ok(())
     }
     .boxed()
 }
@@ -3408,8 +3432,7 @@ struct RunningActionImplState {
     execution_result: Option<RunningActionImplExecutionResult>,
     action_result: Option<ActionResult>,
     resource_usage: Option<ActionResourceUsage>,
-    /// Input bytes of the fetch attempt that succeeded, and the cached part.
-    input_bytes: (u64, u64),
+    prepare: PrepareUsage,
     execution_metadata: ExecutionMetadata,
     // If there was an internal error, this will be set.
     // This should NOT be set if everything was fine, but the process had a
@@ -3502,7 +3525,7 @@ impl RunningActionImpl {
                 execution_result: None,
                 action_result: None,
                 resource_usage: None,
-                input_bytes: (0, 0),
+                prepare: PrepareUsage::default(),
                 execution_metadata,
                 error: None,
                 input_mounts: None,
@@ -3573,7 +3596,12 @@ impl RunningActionImpl {
             let (total, cached) = stats.bytes();
             let err = match result {
                 Ok((command, ())) => {
-                    self.state.lock().input_bytes = (total, cached.saturating_sub(fetched_earlier));
+                    {
+                        let mut state = self.state.lock();
+                        state.prepare.input_bytes = total;
+                        state.prepare.input_cached_bytes = cached.saturating_sub(fetched_earlier);
+                        state.prepare.tree = *stats.tree.lock();
+                    }
                     if attempt > 1 {
                         info!(
                             operation_id = %self.operation_id,
@@ -3843,21 +3871,27 @@ impl RunningActionImpl {
             state.execution_metadata.input_fetch_start_timestamp =
                 (self.running_actions_manager.callbacks.now_fn)();
         }
+        let start = Instant::now();
+        let selected;
+        let created;
         let command = {
             let filesystem_store_pin =
                 Pin::new(self.running_actions_manager.filesystem_store.as_ref());
             let prefetched_command = self.select_input_mounts().await;
+            selected = Instant::now();
             fs::create_dir(&self.work_directory)
                 .await
                 .err_tip(|| format!("Error creating work directory {}", self.work_directory))?;
             // Now the work directory has been created, we have to clean up.
             self.did_cleanup.store(false, Ordering::Release);
+            created = Instant::now();
             // Fetch and decode the Command and download the input tree into
             // the work directory, retried together after a store failure.
             self.fetch_with_retry(filesystem_store_pin, download_deadline, prefetched_command)
                 .await
                 .map_err(tag_missing_input)?
         };
+        let fetched = Instant::now();
         {
             // Create all directories needed for our output paths. This is required by the bazel spec.
             let prepare_output_directories = |output_file| {
@@ -3895,6 +3929,7 @@ impl RunningActionImpl {
                 ))
                 .await?;
         }
+        let outputs_ms = fetched.elapsed().as_millis() as u64;
         debug!(?command, "Worker received command");
         if let Some(platform) = command.platform.as_ref()
             && uncacheable_by_platform(
@@ -3911,6 +3946,19 @@ impl RunningActionImpl {
             state.command_proto = Some(command);
             state.execution_metadata.input_fetch_completed_timestamp =
                 (self.running_actions_manager.callbacks.now_fn)();
+            state.prepare.input_fetch_ms = phase_ms(
+                state.execution_metadata.input_fetch_start_timestamp,
+                state.execution_metadata.input_fetch_completed_timestamp,
+            );
+            state.prepare.select_input_mounts_ms = (selected - start).as_millis() as u64;
+            state.prepare.create_work_directory_ms = (created - selected).as_millis() as u64;
+            state.prepare.fetch_with_retry_ms = (fetched - created).as_millis() as u64;
+            state.prepare.prepare_output_directories_ms = outputs_ms;
+            BLOCKING_STATS.with(|stats| {
+                state.prepare.file_permit_wait_ms = stats.file_permit_wait.millis();
+                state.prepare.blocking_queue_wait_ms = stats.blocking_queue_wait.millis();
+                state.prepare.blocking_run_ms = stats.blocking_run.millis();
+            });
         }
         Ok(self)
     }
@@ -4240,7 +4288,7 @@ impl RunningActionImpl {
                                 });
                             let (outcome, enforced) =
                                 classify_outcome(None, None, sampled_usage.last_memory_kb, None);
-                            let fetched_input = self.state.lock().input_bytes;
+                            let fetched_input = self.state.lock().prepare;
                             let resource_usage = Some(ActionResourceUsage {
                                 peak_memory_kb: sampled_usage.peak_memory_kb,
                                 cpu_time_ms: sampled_usage.cpu_time_ms,
@@ -4260,8 +4308,8 @@ impl RunningActionImpl {
                                     memory_property,
                                     disk_property,
                                 ),
-                                input_bytes: fetched_input.0,
-                                input_cached_bytes: fetched_input.1,
+                                input_bytes: fetched_input.input_bytes,
+                                input_cached_bytes: fetched_input.input_cached_bytes,
                                 ..Default::default()
                             });
                             {
@@ -4404,7 +4452,11 @@ impl RunningActionImpl {
         let _owned_child = crate::reaper::OwnedChild::new(child_process.id());
         #[cfg(target_os = "linux")]
         {
-            use crate::constants::{BELOW_LANDING_NICE, LANDING_PRIORITY_THRESHOLD};
+            use nativelink_util::action_kind::{ActionKind, classify};
+
+            use crate::constants::{
+                BELOW_LANDING_NICE, BELOW_LANDING_SCHED_POLICY, LANDING_PRIORITY_THRESHOLD,
+            };
 
             // A pre_exec hook forces fork, letting another action inherit a writable
             // executable until exec and leaving concurrent users exposed to ETXTBSY.
@@ -4416,6 +4468,20 @@ impl RunningActionImpl {
                 if unsafe { libc::setpriority(libc::PRIO_PGRP, pgid, BELOW_LANDING_NICE) } != 0 {
                     let error = std::io::Error::last_os_error();
                     warn!(%error, pgid, "Could not set action group nice, continuing");
+                }
+                // Tests need CPU before their own deadlines expire.
+                if !classify(&command_proto.arguments).is_some_and(|id| id.kind == ActionKind::Test)
+                {
+                    let pid = pgid as libc::pid_t;
+                    let param = libc::sched_param { sched_priority: 0 };
+                    // SAFETY: The child PID names its main thread and param is valid for the call.
+                    // Threads and processes created afterwards inherit its policy.
+                    if unsafe { libc::sched_setscheduler(pid, BELOW_LANDING_SCHED_POLICY, &param) }
+                        != 0
+                    {
+                        let error = std::io::Error::last_os_error();
+                        warn!(%error, pid, "Could not set action scheduling policy, continuing");
+                    }
                 }
             }
             drop(command_builder);
@@ -4849,7 +4915,7 @@ impl RunningActionImpl {
                                 e.disk_property_name.as_deref(),
                             )
                         });
-                    let fetched_input = self.state.lock().input_bytes;
+                    let fetched_input = self.state.lock().prepare;
                     let mut resource_usage = Some(ActionResourceUsage {
                         peak_memory_kb: sampled_usage.peak_memory_kb,
                         cpu_time_ms: sampled_usage.cpu_time_ms,
@@ -4869,8 +4935,8 @@ impl RunningActionImpl {
                             memory_property,
                             disk_property,
                         ),
-                        input_bytes: fetched_input.0,
-                        input_cached_bytes: fetched_input.1,
+                        input_bytes: fetched_input.input_bytes,
+                        input_cached_bytes: fetched_input.input_cached_bytes,
                         // Phases and outputs are known only once the
                         // result is uploaded; `with_phases` fills them.
                         ..Default::default()
@@ -4937,7 +5003,7 @@ impl RunningActionImpl {
             operation_id = ?self.operation_id,
             "Worker uploading results - starting",
         );
-        let (mut command_proto, execution_result, mut execution_metadata) = {
+        let (mut command_proto, execution_result, mut execution_metadata, prepare) = {
             let mut state = self.state.lock();
             state.execution_metadata.output_upload_start_timestamp =
                 (self.running_actions_manager.callbacks.now_fn)();
@@ -4951,6 +5017,7 @@ impl RunningActionImpl {
                     .take()
                     .err_tip(|| "Execution result does not exist at upload_results stage")?,
                 state.execution_metadata.clone(),
+                state.prepare,
             )
         };
         // The action has finished and its usage is final; the record does
@@ -4960,6 +5027,7 @@ impl RunningActionImpl {
             &command_proto.arguments,
             execution_result.exit_code,
             execution_result.resource_usage.as_ref(),
+            &prepare,
         );
         let cas_store = self.running_actions_manager.cas_store.as_ref();
         let hasher = self.action_info.unique_qualifier.digest_function();
@@ -5430,11 +5498,10 @@ impl RunningAction for RunningActionImpl {
         let download_deadline = Instant::now().checked_add(retry_window);
         // Boxed: the prepare state machine is large, and pinning it on the
         // stack next to the select below overflowed a test thread.
-        let mut prepare_fut = Box::pin(
-            metrics
-                .prepare_action
-                .wrap(Self::inner_prepare_action(self, download_deadline)),
-        );
+        let mut prepare_fut = Box::pin(metrics.prepare_action.wrap(BLOCKING_STATS.scope(
+            Arc::new(BlockingStats::default()),
+            Self::inner_prepare_action(self, download_deadline),
+        )));
         // A fetch that never answers would otherwise hold the slot for good
         // while the worker's keepalives say it is fine: name it every minute
         // and give up at the timeout, so the scheduler can retry elsewhere.

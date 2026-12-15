@@ -32,6 +32,7 @@ use tokio::sync::{Semaphore, SemaphorePermit};
 use tracing::{error, info, trace, warn};
 
 use crate::spawn_blocking;
+use crate::task::BLOCKING_STATS;
 
 /// Default read buffer size when reading to/from disk.
 pub const DEFAULT_READ_BUFF_SIZE: usize = 0x4000;
@@ -199,10 +200,12 @@ pub async fn get_permit() -> Result<SemaphorePermit<'static>, Error> {
         available_permits = OPEN_FILE_SEMAPHORE.available_permits(),
         "getting FS permit"
     );
-    OPEN_FILE_SEMAPHORE
-        .acquire()
-        .await
-        .map_err(|e| make_err!(Code::Internal, "Open file semaphore closed {:?}", e))
+    let start = BLOCKING_STATS.try_with(|_| std::time::Instant::now()).ok();
+    let permit = OPEN_FILE_SEMAPHORE.acquire().await;
+    if let Some(start) = start {
+        let _ = BLOCKING_STATS.try_with(|stats| stats.file_permit_wait.add(start.elapsed()));
+    }
+    permit.map_err(|e| make_err!(Code::Internal, "Open file semaphore closed {:?}", e))
 }
 /// Acquire a permit from the open file semaphore and call a raw function.
 ///

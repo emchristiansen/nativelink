@@ -19,7 +19,8 @@ use nativelink_proto::com::github::trace_machina::nativelink::remote_execution::
 use nativelink_util::action_kind::TargetKey;
 use nativelink_util::action_messages::OperationId;
 use nativelink_worker::action_usage::{
-    ActionIdentity, ActionKind, RustcArgumentFile, classify, record_finished_action,
+    ActionIdentity, ActionKind, InputTreeUsage, PrepareUsage, RustcArgumentFile, classify,
+    record_finished_action,
 };
 
 const PYTHON: &str = "/nix/store/lcfvy379m5j0parmzhs1icf6g0prck1q-python3-3.15.0/bin/python3";
@@ -253,6 +254,27 @@ async fn record_names_every_field() -> Result<(), Box<dyn core::error::Error>> {
         &argv(&[PYTHON, "x/rustc_action.py", "@x/__foo__/foo-link-diag.args"]),
         137,
         Some(&usage),
+        &PrepareUsage {
+            tree: InputTreeUsage {
+                input_files: 20,
+                input_directories: 21,
+                collect_download_links_ms: 22,
+                resolve_files_ms: 23,
+                create_dir_many_ms: 24,
+                materialize_inline_nodes_ms: 25,
+                materialize_links_ms: 26,
+            },
+            input_bytes: 27,
+            input_cached_bytes: 28,
+            input_fetch_ms: 29,
+            select_input_mounts_ms: 30,
+            create_work_directory_ms: 31,
+            fetch_with_retry_ms: 32,
+            prepare_output_directories_ms: 33,
+            file_permit_wait_ms: 34,
+            blocking_queue_wait_ms: 35,
+            blocking_run_ms: 36,
+        },
     );
     logs_assert(|lines: &[&str]| {
         let records: Vec<&&str> = lines
@@ -262,7 +284,7 @@ async fn record_names_every_field() -> Result<(), Box<dyn core::error::Error>> {
         if records.len() != 1 {
             return Err(format!("expected one record, got {}", records.len()));
         }
-        let record = records[0];
+        let mut record = *records[0];
         for field in [
             "kind=Link",
             "peak_memory_kb=123456",
@@ -276,10 +298,28 @@ async fn record_names_every_field() -> Result<(), Box<dyn core::error::Error>> {
             "program=\"rustc_action.py\"",
             "args_suffix=\"link-diag\"",
             "target=\"x:foo\"",
+            "input_files=20",
+            "input_directories=21",
+            "input_bytes=27",
+            "input_cached_bytes=28",
+            "input_fetch_ms=29",
+            "select_input_mounts_ms=30",
+            "create_work_directory_ms=31",
+            "fetch_with_retry_ms=32",
+            "collect_download_links_ms=22",
+            "resolve_files_ms=23",
+            "create_dir_many_ms=24",
+            "materialize_inline_nodes_ms=25",
+            "materialize_links_ms=26",
+            "prepare_output_directories_ms=33",
+            "file_permit_wait_ms=34",
+            "blocking_queue_wait_ms=35",
+            "blocking_run_ms=36",
         ] {
-            if !record.contains(field) {
-                return Err(format!("{field} missing from {record}"));
-            }
+            let Some((_, rest)) = record.split_once(field) else {
+                return Err(format!("{field} missing or out of order in {}", records[0]));
+            };
+            record = rest;
         }
         Ok(())
     });
@@ -294,6 +334,10 @@ async fn record_without_an_argument_file_has_no_args_suffix()
         &argv(&["sh", "-c", "true"]),
         0,
         None,
+        &PrepareUsage {
+            input_bytes: 42,
+            ..Default::default()
+        },
     );
     logs_assert(|lines: &[&str]| {
         match lines
@@ -305,7 +349,8 @@ async fn record_without_an_argument_file_has_no_args_suffix()
             [record]
                 if record.contains("kind=Other")
                     && !record.contains("args_suffix=")
-                    && !record.contains("target=") =>
+                    && !record.contains("target=")
+                    && record.contains("input_bytes=42") =>
             {
                 Ok(())
             }
