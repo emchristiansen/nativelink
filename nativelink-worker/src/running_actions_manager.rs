@@ -4485,7 +4485,7 @@ impl RunningActionImpl {
                             libc::SYS_sched_setscheduler,
                             pid as libc::c_long,
                             BELOW_LANDING_SCHED_POLICY as libc::c_long,
-                            &param as *const libc::sched_param,
+                            &raw const param,
                         )
                     } != 0
                     {
