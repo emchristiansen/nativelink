@@ -86,7 +86,12 @@ impl Settings {
         program: Option<&ProgramName>,
         target: Option<&TargetKey>,
     ) -> u64 {
-        if let Some(kb) = target.and_then(|key| self.reservations_by_target_kb.get(key)) {
+        // Explicit reservations bypass this lookup.
+        // Only compiles and links try the target before program and kind.
+        // Tests share the target key but should not reserve the compiler's peak memory.
+        if matches!(kind, ActionKind::RustCompile | ActionKind::Link)
+            && let Some(kb) = target.and_then(|key| self.reservations_by_target_kb.get(key))
+        {
             return *kb;
         }
         if let Some(kb) = program.and_then(|name| self.reservations_by_program_kb.get(name)) {

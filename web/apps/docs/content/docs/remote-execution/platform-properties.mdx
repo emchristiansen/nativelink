@@ -126,7 +126,7 @@ Quote basenames containing dots so TOML treats each name as a single key.
 "quint-check.nu" = 4500000
 ```
 
-To reserve memory for a Buck2 target, append a second optional table.
+To reserve memory for Rust compiles and links of a Buck2 target, append a second optional table.
 Quote the package path and target name together as one key.
 The following example reserves 8 GiB for a target whose compiler and linker share a launcher with other crates.
 
@@ -140,7 +140,9 @@ For example, `@buck-out/whole-build/art/root/conductor-runtime/__offline_admissi
 The worker appends this key as `target` to the `Action finished` record when available.
 
 The scheduler uses the action's explicit `minimum` property (by default `memory_kb`) first.
-Otherwise it looks up the Buck2 target, then the program basename, then the command kind.
+Only `RustCompile` and `Link` actions consult the target table next.
+A test can share its binary’s target key and run for minutes while using a fraction of the compiler’s peak memory.
+If no reservation applies yet, the scheduler checks the program basename and then the command kind.
 A missing key or table skips that lookup.
 An unclassified command uses the `rust_compile` reservation.
 For `nu`, `python` and `python3`, the classifier uses the basename of the first argument after the interpreter that does not start with a dash.
