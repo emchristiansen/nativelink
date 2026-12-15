@@ -5413,31 +5413,45 @@ exit 0
                 .status()?
                 .success()
         );
-        let digest = upload_action(
-            &cas_store,
-            &Command {
-                arguments: vec![
-                    "/bin/sh".into(),
-                    "-c".into(),
-                    // After removing pid and the parenthesized name, field 19 (nice) is word 17.
-                    "read -r _ < \"$1\"; read -r stat < /proc/$$/stat; set -- ${stat##*) }; printf %s \"${17}\""
-                        .into(),
-                    "check-nice".into(),
-                    gate.to_string_lossy().into_owned(),
-                ],
-                working_directory: ".".into(),
-                environment_variables: vec![EnvironmentVariable {
-                    name: "PATH".into(),
-                    value: env::var("PATH")?,
-                }],
-                ..Default::default()
-            },
-        )
-        .await?;
-        let action = get_and_decode_digest::<Action>(slow_store.as_ref(), digest.into()).await?;
         // SAFETY: A zero id reads the calling thread's own nice.
         let inherited = unsafe { libc::getpriority(libc::PRIO_PROCESS, 0) };
-        for (priority, expected) in [(0, 19), (99, 19), (100, inherited), (101, inherited)] {
+        for (program, priority, nice, policy) in [
+            ("rustc", 0, 19, libc::SCHED_IDLE),
+            ("ld.lld", 99, 19, libc::SCHED_IDLE),
+            ("other", 0, 19, libc::SCHED_IDLE),
+            ("libtest_process_runner_main.py", 99, 19, libc::SCHED_OTHER),
+            ("rust-lld", 100, inherited, libc::SCHED_OTHER),
+            ("rustc_action.py", 101, inherited, libc::SCHED_OTHER),
+        ] {
+            // Give the same probe each program basename used by the action classifier.
+            let probe = Path::new(&root).join(program);
+            std::os::unix::fs::symlink("/bin/sh", &probe)?;
+            let digest = upload_action(
+                &cas_store,
+                &Command {
+                    arguments: vec![
+                        probe.to_string_lossy().into_owned(),
+                        "-c".into(),
+                        // After removing pid and the parenthesized name, field 19 (nice) is word 17.
+                        r#"read -r _ < "$1"
+                           read -r stat < /proc/$$/stat
+                           set -- ${stat##*) }
+                           while read -r key colon value; do
+                               if [ "$key" = policy ]; then printf '%s %s' "${17}" "$value"; break; fi
+                           done < /proc/$$/sched"#.into(),
+                        "check-scheduling".into(),
+                        gate.to_string_lossy().into_owned(),
+                    ],
+                    working_directory: ".".into(),
+                    environment_variables: vec![EnvironmentVariable {
+                        name: "PATH".into(),
+                        value: env::var("PATH")?,
+                    }],
+                    ..Default::default()
+                },
+            )
+            .await?;
+            let action = get_and_decode_digest::<Action>(slow_store.as_ref(), digest.into()).await?;
             let mut dispatch = dispatch_with_properties(digest, &[]);
             let mut request = dispatch.execute_request.take().unwrap();
             request.execution_policy = Some(ExecutionPolicy { priority });
@@ -5482,9 +5496,9 @@ exit 0
                 .get_part_unchunked(result.stdout_digest, 0, None)
                 .await?;
             assert_eq!(
-                from_utf8(&stdout)?.parse::<i32>()?,
-                expected,
-                "priority {priority}"
+                from_utf8(&stdout)?,
+                format!("{nice} {policy}"),
+                "{program} at priority {priority}"
             );
         }
         fs::remove_dir_all(root).await?;

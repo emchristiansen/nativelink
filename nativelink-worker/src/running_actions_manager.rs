@@ -4452,7 +4452,11 @@ impl RunningActionImpl {
         let _owned_child = crate::reaper::OwnedChild::new(child_process.id());
         #[cfg(target_os = "linux")]
         {
-            use crate::constants::{BELOW_LANDING_NICE, LANDING_PRIORITY_THRESHOLD};
+            use nativelink_util::action_kind::{ActionKind, classify};
+
+            use crate::constants::{
+                BELOW_LANDING_NICE, BELOW_LANDING_SCHED_POLICY, LANDING_PRIORITY_THRESHOLD,
+            };
 
             // A pre_exec hook forces fork, letting another action inherit a writable
             // executable until exec and leaving concurrent users exposed to ETXTBSY.
@@ -4464,6 +4468,20 @@ impl RunningActionImpl {
                 if unsafe { libc::setpriority(libc::PRIO_PGRP, pgid, BELOW_LANDING_NICE) } != 0 {
                     let error = std::io::Error::last_os_error();
                     warn!(%error, pgid, "Could not set action group nice, continuing");
+                }
+                // Tests need CPU before their own deadlines expire.
+                if !classify(&command_proto.arguments).is_some_and(|id| id.kind == ActionKind::Test)
+                {
+                    let pid = pgid as libc::pid_t;
+                    let param = libc::sched_param { sched_priority: 0 };
+                    // SAFETY: The child PID names its main thread and param is valid for the call.
+                    // Threads and processes created afterwards inherit its policy.
+                    if unsafe { libc::sched_setscheduler(pid, BELOW_LANDING_SCHED_POLICY, &param) }
+                        != 0
+                    {
+                        let error = std::io::Error::last_os_error();
+                        warn!(%error, pid, "Could not set action scheduling policy, continuing");
+                    }
                 }
             }
             drop(command_builder);
