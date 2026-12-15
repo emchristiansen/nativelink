@@ -63,6 +63,7 @@ pub fn record_finished_action(
     prepare: &PrepareUsage,
 ) {
     let identity = classify(arguments);
+    let identity = identity.as_ref();
     let kind = identity.map_or(ActionKind::Other, |identity| identity.kind);
     let outcome = resource_usage.map(|usage| {
         ResourceOutcome::try_from(usage.outcome)
@@ -84,6 +85,7 @@ pub fn record_finished_action(
         args_suffix = identity
             .and_then(|identity| identity.argument_file)
             .map(RustcArgumentFile::as_str),
+        target = identity.and_then(|id| id.target.as_ref()).map(|key| key.0.as_ref()),
         input_files = prepare.tree.input_files,
         input_directories = prepare.tree.input_directories,
         input_bytes = prepare.input_bytes,

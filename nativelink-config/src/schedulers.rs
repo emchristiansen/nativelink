@@ -730,7 +730,8 @@ pub struct MemoryAdmissionSpec {
     /// Path to the TOML file read every five seconds by the scheduler.
     /// It requires enabled, floor_kb and a reservations_kb table with rust_compile, link, test and other in KiB.
     /// The optional reservations_by_program_kb table maps program basenames to KiB.
-    /// An action's explicit reservation takes precedence over its program's entry, which takes precedence over its kind.
+    /// The optional reservations_by_target_kb table maps Buck2 package:target keys to KiB.
+    /// The scheduler checks the explicit action reservation first, then the target, the program and finally the kind.
     /// Missing, unreadable or invalid settings disable admission.
     /// Changes affect new matches and leave running reservations intact.
     #[serde(deserialize_with = "convert_string_with_shellexpand")]

@@ -183,6 +183,7 @@ fn make_awaited_action(operation_id: &str) -> AwaitedAction {
         operation_id.into(),
         Arc::new(ActionInfo {
             action_kind: nativelink_util::action_kind::ActionKind::Other,
+            target: None,
             program: None,
             command_digest: DigestInfo::zero_digest(),
             input_root_digest: DigestInfo::zero_digest(),
@@ -349,6 +350,7 @@ async fn test_multiple_clients_subscribe_to_same_action() -> Result<(), Error> {
 
     let action_info = Arc::new(ActionInfo {
         action_kind: nativelink_util::action_kind::ActionKind::Other,
+        target: None,
         program: None,
         command_digest: DigestInfo::zero_digest(),
         input_root_digest: DigestInfo::zero_digest(),
@@ -654,6 +656,7 @@ async fn add_action_attaches_ttl_to_cid_mapping() -> Result<(), Error> {
 
     let action_info = Arc::new(ActionInfo {
         action_kind: nativelink_util::action_kind::ActionKind::Other,
+        target: None,
         program: None,
         command_digest: DigestInfo::zero_digest(),
         input_root_digest: DigestInfo::zero_digest(),

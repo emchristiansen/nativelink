@@ -151,6 +151,7 @@ async fn test_inner_update_awaited_action() -> Result<(), Error> {
     let action_digest = DigestInfo::new([3u8; 32], 10);
     let action_info = ActionInfo {
         action_kind: nativelink_util::action_kind::ActionKind::Other,
+        target: None,
         program: Some(nativelink_util::action_kind::ProgramName(
             "quint-check.nu".into(),
         )),
@@ -196,6 +197,7 @@ async fn test_inner_update_awaited_action() -> Result<(), Error> {
 fn make_cacheable_action_info() -> Arc<ActionInfo> {
     Arc::new(ActionInfo {
         action_kind: nativelink_util::action_kind::ActionKind::Other,
+        target: None,
         program: None,
         command_digest: DigestInfo::zero_digest(),
         input_root_digest: DigestInfo::zero_digest(),

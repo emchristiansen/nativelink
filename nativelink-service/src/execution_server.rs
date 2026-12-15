@@ -321,11 +321,11 @@ impl InstanceInfo {
         }
 
         let classification = |command: &Command| {
-            classify(&command.arguments).map_or((ActionKind::Other, None), |id| {
-                (id.kind, Some(ProgramName(id.program.into())))
+            classify(&command.arguments).map_or((ActionKind::Other, None, None), |id| {
+                (id.kind, Some(ProgramName(id.program.into())), id.target)
             })
         };
-        let (action_kind, program) = if platform_properties.is_empty() {
+        let (action_kind, program, target) = if platform_properties.is_empty() {
             // Goma puts the properties on the Command instead of the Action.
             let command =
                 get_and_decode_digest::<Command>(&self.cas_store, command_digest.into()).await?;
@@ -354,7 +354,7 @@ impl InstanceInfo {
                         %error,
                         "Execute could not read the Command for classification, using the rust_compile memory reservation"
                     );
-                    (ActionKind::Unclassified, None)
+                    (ActionKind::Unclassified, None, None)
                 }
                 Err(_) => {
                     warn!(
@@ -362,11 +362,11 @@ impl InstanceInfo {
                         %command_digest,
                         "Command classification deadline expired, using the rust_compile memory reservation"
                     );
-                    (ActionKind::Unclassified, None)
+                    (ActionKind::Unclassified, None, None)
                 }
             }
         } else {
-            (ActionKind::Unclassified, None)
+            (ActionKind::Unclassified, None, None)
         };
 
         let action_key = ActionUniqueKey {
@@ -394,6 +394,7 @@ impl InstanceInfo {
         Ok(ActionInfo {
             action_kind,
             program,
+            target,
             command_digest,
             input_root_digest,
             timeout,

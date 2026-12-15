@@ -38,6 +38,7 @@ use tokio::sync::Notify;
 fn action(seed: u8) -> Arc<ActionInfo> {
     Arc::new(ActionInfo {
         action_kind: nativelink_util::action_kind::ActionKind::Other,
+        target: None,
         program: None,
         command_digest: DigestInfo::new([seed; 32], 1),
         input_root_digest: DigestInfo::new([seed; 32], 2),
