@@ -13,7 +13,10 @@
 // limitations under the License.
 
 use core::pin::Pin;
+use core::sync::atomic::{AtomicU64, Ordering};
 use core::task::{Context as TaskContext, Poll};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use futures::Future;
 use hyper::rt::Executor;
@@ -48,13 +51,56 @@ where
     __spawn_with_span_and_context(f, span, Some(current_ctx))
 }
 
+/// Sum before rounding so thousands of short waits remain visible.
+#[derive(Debug, Default)]
+pub struct Elapsed(AtomicU64);
+
+impl Elapsed {
+    pub(crate) fn add(&self, duration: Duration) {
+        self.0
+            .fetch_add(duration.as_nanos() as u64, Ordering::Relaxed);
+    }
+
+    pub fn millis(&self) -> u64 {
+        Duration::from_nanos(self.0.load(Ordering::Relaxed)).as_millis() as u64
+    }
+}
+
+/// Concurrent calls overlap, so these totals can exceed wall time.
+#[derive(Debug, Default)]
+pub struct BlockingStats {
+    pub file_permit_wait: Elapsed,
+    pub blocking_queue_wait: Elapsed,
+    pub blocking_run: Elapsed,
+}
+
+tokio::task_local! {
+    pub static BLOCKING_STATS: Arc<BlockingStats>;
+}
+
 pub fn __spawn_blocking<F, T>(f: F, span: Span) -> JoinHandle<T>
 where
     F: FnOnce() -> T + Send + 'static,
     T: Send + 'static,
 {
     #[expect(clippy::disallowed_methods, reason = "purpose of the method")]
-    spawn_blocking(move || span.in_scope(f))
+    {
+        let timing = BLOCKING_STATS
+            .try_with(|stats| (stats.clone(), Instant::now()))
+            .ok();
+        spawn_blocking(move || {
+            let Some((stats, queued)) = timing else {
+                return span.in_scope(f);
+            };
+            let started = Instant::now();
+            let result = span.in_scope(f);
+            stats.blocking_run.add(started.elapsed());
+            stats
+                .blocking_queue_wait
+                .add(started.duration_since(queued));
+            result
+        })
+    }
 }
 
 #[macro_export]
