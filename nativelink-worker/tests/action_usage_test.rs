@@ -230,7 +230,7 @@ async fn record_names_every_field() -> Result<(), Box<dyn core::error::Error>> {
         if records.len() != 1 {
             return Err(format!("expected one record, got {}", records.len()));
         }
-        let mut record = records[0];
+        let mut record = *records[0];
         for field in [
             "kind=Link",
             "peak_memory_kb=123456",
