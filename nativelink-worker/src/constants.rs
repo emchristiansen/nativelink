@@ -57,3 +57,8 @@ pub const BELOW_LANDING_NICE: i32 = 19;
 /// The worker calls Linux directly because musl’s sched_setscheduler wrapper returns ENOSYS (io-investigator, 2026-12-14 21:30 PST).
 #[cfg(target_os = "linux")]
 pub const BELOW_LANDING_SCHED_POLICY: libc::c_int = libc::SCHED_IDLE;
+
+/// Read the ZFS ARC size and minimum here to credit reclaimable bytes that MemAvailable omits.
+/// On 2026-12-15 at 12:27 PST the gate saw 6.9 MiB of room with 62 GiB reclaimable.
+/// The io-investigator chose this source on 2026-12-15 under ruling n2064.
+pub const ZFS_ARCSTATS_PATH: &str = "/proc/spl/kstat/zfs/arcstats";

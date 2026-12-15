@@ -528,7 +528,10 @@ impl WorkerConnection {
     /// The worker's memory capacity for the Memory-Admission.
     async fn memory_capacity(&self, memory_capacity: MemoryCapacity) -> Result<(), Error> {
         let reported = match memory_capacity.reading {
-            Some(memory_capacity::Reading::CapacityKb(kb)) => ReportedMemory::CapacityKb(kb),
+            Some(memory_capacity::Reading::CapacityKb(kb)) => ReportedMemory::Capacity {
+                capacity_kb: kb,
+                arc_reclaimable_kb: memory_capacity.arc_reclaimable_kb,
+            },
             Some(memory_capacity::Reading::Unreadable(_)) => ReportedMemory::Unreadable,
             None => {
                 return Err(make_input_err!(

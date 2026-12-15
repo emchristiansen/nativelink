@@ -23,10 +23,11 @@ use nativelink_error::Code;
 #[cfg(target_family = "unix")]
 use nativelink_worker::capacity::find_limit;
 use nativelink_worker::capacity::{
-    ObservedCapacity, advertised, advertised_memory_kb, free_memory_kb_from, free_memory_kb_with,
-    memory_headroom_percent, own_memory_limit_in, parse_cpu_max, parse_meminfo_available_kb,
-    parse_meminfo_total_kb, parse_memory_current_kb, parse_memory_max,
-    parse_memory_stat_reclaimable_kb, parse_self_cgroup, resolve_cgroup_dir, without_cgroup,
+    AdmissionCapacity, ArcStats, ObservedCapacity, advertised, advertised_memory_kb,
+    free_memory_kb_from, free_memory_kb_with, memory_headroom_percent, own_memory_limit_in,
+    parse_cpu_max, parse_meminfo_available_kb, parse_meminfo_total_kb, parse_memory_current_kb,
+    parse_memory_max, parse_memory_stat_reclaimable_kb, parse_self_cgroup, resolve_cgroup_dir,
+    without_cgroup,
 };
 use pretty_assertions::assert_eq;
 
@@ -578,6 +579,9 @@ fn admission_capacity_reads_meminfo_and_reports_the_error_path() {
     use nativelink_worker::capacity::admission_capacity_kb_with;
     let meminfo = |text: Option<&'static str>| {
         move |path: &Path| {
+            if path == Path::new(nativelink_worker::constants::ZFS_ARCSTATS_PATH) {
+                return None;
+            }
             assert_eq!(path, Path::new("/proc/meminfo"));
             text.map(str::to_string)
         }
@@ -587,7 +591,10 @@ fn admission_capacity_reads_meminfo_and_reports_the_error_path() {
             meminfo(Some("MemTotal: 500000 kB\nMemAvailable:   300000 kB\n")),
             || 50_000,
         ),
-        Some(350_000)
+        Some(AdmissionCapacity {
+            capacity_kb: 350_000,
+            arc_reclaimable_kb: 0
+        })
     );
     assert_eq!(
         admission_capacity_kb_with(meminfo(None), || 50_000),
@@ -616,6 +623,9 @@ fn admission_capacity_reads_mem_available_before_what_is_held() {
     let exited = RefCell::new(false);
     let capacity = admission_capacity_kb_with(
         |path: &Path| {
+            if path == Path::new(nativelink_worker::constants::ZFS_ARCSTATS_PATH) {
+                return None;
+            }
             assert_eq!(path, Path::new("/proc/meminfo"));
             order.borrow_mut().push("MemAvailable");
             let available_kb = if *exited.borrow() { 350_000 } else { 300_000 };
@@ -629,5 +639,53 @@ fn admission_capacity_reads_mem_available_before_what_is_held() {
     );
     assert_eq!(*order.borrow(), vec!["MemAvailable", "held"]);
     // Only the earlier reading survives because the action has already exited.
-    assert_eq!(capacity, Some(300_000));
+    assert_eq!(capacity.unwrap().capacity_kb, 300_000);
+}
+
+#[test]
+fn admission_credits_only_whole_kib_above_the_arc_minimum() {
+    use nativelink_worker::capacity::admission_capacity_kb_with;
+    let sample = "35 1 0x01 148 40256 1249435196 5272773931359
+name                            type data
+hits                            4    2042779526
+c_min                           4    103079215104
+size                            4    169651208193
+";
+    let stats = ArcStats::parse(sample).unwrap();
+    assert_eq!(stats.c_min, 96 << 30);
+    assert_eq!(stats.size, (158 << 30) + 1);
+    assert_eq!(stats.reclaimable_kb(), 62 << 20);
+    let report = |arc: &str| {
+        admission_capacity_kb_with(
+            |path| match path.to_str()? {
+                "/proc/meminfo" => Some("MemAvailable: 300000 kB".to_owned()),
+                "/proc/spl/kstat/zfs/arcstats" => Some(arc.to_owned()),
+                _ => None,
+            },
+            || 50_000,
+        )
+        .unwrap()
+    };
+    assert_eq!(
+        report(sample),
+        AdmissionCapacity {
+            capacity_kb: 350_000 + (62 << 20),
+            arc_reclaimable_kb: 62 << 20
+        }
+    );
+    for invalid in [
+        "size 4 9999",
+        "size 4 invalid\nc_min 4 0",
+        "size 4 9999\nc_min 4 0\nsize 4 9999",
+    ] {
+        assert_eq!(ArcStats::parse(invalid), None);
+        assert_eq!(
+            report(invalid),
+            AdmissionCapacity {
+                capacity_kb: 350_000,
+                arc_reclaimable_kb: 0
+            }
+        );
+    }
+    assert_eq!(report("size 4 512\nc_min 4 4096").capacity_kb, 350_000);
 }

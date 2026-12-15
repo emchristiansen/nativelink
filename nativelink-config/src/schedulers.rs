@@ -340,7 +340,8 @@ pub struct SimpleSpec {
 
     /// The Memory-Admission (gate-363 in Blackboard's `docs/gates.md`;
     /// the design is Blackboard's `docs/design/memory-admission.md`).
-    /// Workers report MemAvailable plus the memory held against running reservations every second.
+    /// Workers report MemAvailable plus reclaimable ZFS ARC and memory held against running reservations every second.
+    /// The ARC credit is the number of whole KiB above `c_min`, or zero if the counters are unavailable or malformed.
     /// The scheduler subtracts the current floor and the running reservations from this report.
     /// An action waits in the queue until its reservation fits or the wait bound applies.
     /// When enabled, the scheduler supplies a missing reservation based on the command kind.
