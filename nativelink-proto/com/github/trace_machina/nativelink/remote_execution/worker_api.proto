@@ -379,8 +379,7 @@ message MemoryAdmission {
 /// second so the scheduler can subtract its current floor and running reservations.
 message MemoryCapacity {
     oneof reading {
-        /// `MemAvailable` plus what the running actions
-        /// hold now of their reservations, in KiB.
+        /// MemAvailable plus reclaimable ARC and held reservations, in KiB.
         uint64 capacity_kb = 1;
 
         /// The worker could not read its memory. The scheduler goes back to
@@ -389,7 +388,10 @@ message MemoryCapacity {
         MemoryUnreadable unreadable = 2;
     }
 
-    reserved 3; // NextId.
+    /// Reclaimable ARC already included in capacity_kb, for diagnostics only.
+    uint64 arc_reclaimable_kb = 3;
+
+    reserved 4; // NextId.
 }
 
 /// The worker could not read `MemAvailable`.

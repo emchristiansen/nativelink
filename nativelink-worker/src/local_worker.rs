@@ -544,10 +544,8 @@ impl<'a, T: WorkerApiClientTrait + 'static, U: RunningActionsManager> LocalWorke
                 interval.tick().await;
                 let property = reports.property.clone();
                 let held_from = running_actions_manager.clone();
-                // Reading `/proc/meminfo` is file I/O; it stays off the
-                // async workers. `MemAvailable` is read first and the held
-                // memory after it (`admission_capacity_kb_with` says why).
-                let capacity_kb = spawn_blocking!("read MemAvailable", move || {
+                // Keep the meminfo and optional ARC reads off the async workers.
+                let capacity = spawn_blocking!("read MemAvailable", move || {
                     crate::capacity::admission_capacity_kb_now(
                         move || held_from.memory_held_kb(&property),
                     )
@@ -557,13 +555,13 @@ impl<'a, T: WorkerApiClientTrait + 'static, U: RunningActionsManager> LocalWorke
                     warn!(?err, "Memory-Admission: the MemAvailable read did not finish");
                     None
                 });
-                let reading = match capacity_kb {
-                    Some(capacity_kb) => {
+                let reading = match capacity {
+                    Some(sample) => {
                         if unreadable {
                             info!("Memory-Admission: MemAvailable is readable again");
                         }
                         unreadable = false;
-                        memory_capacity::Reading::CapacityKb(capacity_kb)
+                        memory_capacity::Reading::CapacityKb(sample.capacity_kb)
                     }
                     None => {
                         if !unreadable {
@@ -576,13 +574,14 @@ impl<'a, T: WorkerApiClientTrait + 'static, U: RunningActionsManager> LocalWorke
                     }
                 };
                 let request = MemoryCapacity {
+                    arc_reclaimable_kb: capacity.map_or(0, |sample| sample.arc_reclaimable_kb),
                     reading: Some(reading),
                 };
                 if let Err(e) = grpc_client.memory_capacity(request).await {
                     error!(?e, "Failed to send MemoryCapacity in LocalWorker");
                     return Err(e.append("MemoryCapacity failed; reconnecting to the scheduler"));
                 }
-                trace!(?capacity_kb, "Sent MemoryCapacity");
+                trace!(?capacity, "Sent MemoryCapacity");
             }
         })
         .await

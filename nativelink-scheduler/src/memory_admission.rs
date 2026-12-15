@@ -12,14 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! The Memory-Admission (gate-363): a NativeLink action starts only when its
-//! Memory-Reservation fits in the room, where the room is the worker's
-//! reported memory capacity (`MemAvailable` plus what
-//! its running actions hold of their reservations) less the floor and the running
-//! actions' reservations. That subtraction is the scheduler's existing
-//! `minimum` ledger; this module holds what is new: the configuration as the
-//! scheduler uses it, and the release of the head of the waiting queue once
-//! it has waited the bound, one at a time.
+//! Memory-Admission (gate-363) starts an action when its reservation fits in the worker's room.
+//! Room is MemAvailable plus reclaimable ZFS ARC and held reservations, less the floor and all running reservations.
+//! The worker credits only ARC bytes above c_min, rounded down to KiB, or zero if arcstats is unavailable or invalid.
+//! The scheduler's minimum ledger subtracts reservations and never adds the reported ARC credit again.
 //!
 //! The rules, from Blackboard's `docs/design/memory-admission.md`:
 //! an action that does not fit waits in the queue, in the queue's order;
@@ -254,9 +250,11 @@ impl MemoryAdmission {
 /// What a worker reported of its memory for the Memory-Admission.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReportedMemory {
-    /// `MemAvailable` plus what its running actions
-    /// hold now of their reservations, in KiB.
-    CapacityKb(u64),
+    /// The reported capacity includes the ARC credit from this same sample.
+    Capacity {
+        capacity_kb: u64,
+        arc_reclaimable_kb: u64,
+    },
     /// The worker could not read its memory; admission falls back to the
     /// capacity it registered with.
     Unreadable,
