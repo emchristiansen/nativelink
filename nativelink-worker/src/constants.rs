@@ -54,5 +54,6 @@ pub const BELOW_LANDING_NICE: i32 = 19;
 /// The I/O investigator chose idle scheduling for non-landing work on 2026-12-14 at 20:10 PST under Eric's 2026-12-13 11:09 landing-rate ruling (n1938).
 /// At load 947, non-landing threads outnumbered landing threads three or four to one and nice 19 left landing actions about 60% of CPU time.
 /// Tests keep normal scheduling because starvation can exhaust their own timeouts (n2034).
+/// The worker calls Linux directly because musl’s sched_setscheduler wrapper returns ENOSYS (io-investigator, 2026-12-14 21:30 PST).
 #[cfg(target_os = "linux")]
 pub const BELOW_LANDING_SCHED_POLICY: libc::c_int = libc::SCHED_IDLE;

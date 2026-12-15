@@ -4479,8 +4479,15 @@ impl RunningActionImpl {
                     param.sched_priority = 0;
                     // SAFETY: The child PID names its main thread and param is valid for the call.
                     // Threads and processes created afterwards inherit its policy.
-                    if unsafe { libc::sched_setscheduler(pid, BELOW_LANDING_SCHED_POLICY, &param) }
-                        != 0
+                    // Call Linux directly because musl’s sched_setscheduler wrapper returns ENOSYS.
+                    if unsafe {
+                        libc::syscall(
+                            libc::SYS_sched_setscheduler,
+                            pid as libc::c_long,
+                            BELOW_LANDING_SCHED_POLICY as libc::c_long,
+                            &param as *const libc::sched_param,
+                        )
+                    } != 0
                     {
                         let error = std::io::Error::last_os_error();
                         warn!(%error, pid, "Could not set action scheduling policy, continuing");
