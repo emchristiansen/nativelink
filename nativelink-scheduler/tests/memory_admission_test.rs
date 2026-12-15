@@ -447,6 +447,15 @@ async fn reservations_prefer_action_then_target_then_program_then_kind() -> Resu
 "#
     );
     for (interpreter, script, settings, explicit, expected) in [
+        ("ld.lld", "input.o", both.as_str(), None, 7_500_000),
+        (
+            "python3",
+            "tools/libtest_process_runner_main.py",
+            both.as_str(),
+            None,
+            580_392,
+        ),
+        ("nu", "tools/quint-check.nu", both.as_str(), None, 4_500_000),
         (
             "python3",
             "tools/rustc_action.py",
@@ -495,6 +504,10 @@ async fn reservations_prefer_action_then_target_then_program_then_kind() -> Resu
             "buck-out/whole-build/art/root/pkg/__bin__/out".into(),
         ];
         let identity = classify(&arguments).unwrap();
+        assert_eq!(
+            identity.target.as_ref().map(|key| key.0.as_ref()),
+            Some("pkg:bin")
+        );
         let mut action = make_base_action_info(
             UNIX_EPOCH + MockClock::time(),
             DigestInfo::new([1; 32], 512),
