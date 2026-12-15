@@ -26,14 +26,41 @@ pub use nativelink_util::action_kind::{ActionIdentity, ActionKind, RustcArgument
 
 use crate::constants::ACTION_USAGE_LOG_TARGET;
 
-/// Logs the one record of a finished action. Usage fields are left out when
-/// the action carried no usage, and `args_suffix` when no rustc argument
-/// file matched.
+/// Work in the successful input-tree walk, excluding the work root.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct InputTreeUsage {
+    pub input_files: usize,
+    pub input_directories: usize,
+    pub collect_download_links_ms: u64,
+    pub resolve_files_ms: u64,
+    pub create_dir_many_ms: u64,
+    pub materialize_inline_nodes_ms: u64,
+    pub materialize_links_ms: u64,
+}
+
+/// Preparation is measured even when command resource sampling is off.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct PrepareUsage {
+    pub tree: InputTreeUsage,
+    pub input_bytes: u64,
+    pub input_cached_bytes: u64,
+    pub input_fetch_ms: u64,
+    pub select_input_mounts_ms: u64,
+    pub create_work_directory_ms: u64,
+    pub fetch_with_retry_ms: u64,
+    pub prepare_output_directories_ms: u64,
+    pub file_permit_wait_ms: u64,
+    pub blocking_queue_wait_ms: u64,
+    pub blocking_run_ms: u64,
+}
+
+/// Logs the one record of a finished action.
 pub fn record_finished_action(
     operation_id: &OperationId,
     arguments: &[String],
     exit_code: i32,
     resource_usage: Option<&ActionResourceUsage>,
+    prepare: &PrepareUsage,
 ) {
     let identity = classify(arguments);
     let kind = identity.map_or(ActionKind::Other, |identity| identity.kind);
@@ -57,6 +84,23 @@ pub fn record_finished_action(
         args_suffix = identity
             .and_then(|identity| identity.argument_file)
             .map(RustcArgumentFile::as_str),
+        input_files = prepare.tree.input_files,
+        input_directories = prepare.tree.input_directories,
+        input_bytes = prepare.input_bytes,
+        input_cached_bytes = prepare.input_cached_bytes,
+        input_fetch_ms = prepare.input_fetch_ms,
+        select_input_mounts_ms = prepare.select_input_mounts_ms,
+        create_work_directory_ms = prepare.create_work_directory_ms,
+        fetch_with_retry_ms = prepare.fetch_with_retry_ms,
+        collect_download_links_ms = prepare.tree.collect_download_links_ms,
+        resolve_files_ms = prepare.tree.resolve_files_ms,
+        create_dir_many_ms = prepare.tree.create_dir_many_ms,
+        materialize_inline_nodes_ms = prepare.tree.materialize_inline_nodes_ms,
+        materialize_links_ms = prepare.tree.materialize_links_ms,
+        prepare_output_directories_ms = prepare.prepare_output_directories_ms,
+        file_permit_wait_ms = prepare.file_permit_wait_ms,
+        blocking_queue_wait_ms = prepare.blocking_queue_wait_ms,
+        blocking_run_ms = prepare.blocking_run_ms,
         "Action finished",
     );
 }

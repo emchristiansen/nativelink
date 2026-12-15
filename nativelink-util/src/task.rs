@@ -13,7 +13,10 @@
 // limitations under the License.
 
 use core::pin::Pin;
+use core::sync::atomic::{AtomicU64, Ordering};
 use core::task::{Context as TaskContext, Poll};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use futures::Future;
 use hyper::rt::Executor;
@@ -36,7 +39,10 @@ where
     };
 
     #[expect(clippy::disallowed_methods, reason = "purpose of the method")]
-    tokio::spawn(future)
+    match BLOCKING_STATS.try_with(Arc::clone) {
+        Ok(stats) => tokio::spawn(BLOCKING_STATS.scope(stats, future)),
+        Err(_) => tokio::spawn(future),
+    }
 }
 
 pub fn __spawn_with_span<F, T>(f: F, span: Span) -> JoinHandle<T>
@@ -48,13 +54,56 @@ where
     __spawn_with_span_and_context(f, span, Some(current_ctx))
 }
 
+/// Sum before rounding so thousands of short waits remain visible.
+#[derive(Debug, Default)]
+pub struct Elapsed(AtomicU64);
+
+impl Elapsed {
+    pub(crate) fn add(&self, duration: Duration) {
+        self.0
+            .fetch_add(duration.as_nanos() as u64, Ordering::Relaxed);
+    }
+
+    pub fn millis(&self) -> u64 {
+        Duration::from_nanos(self.0.load(Ordering::Relaxed)).as_millis() as u64
+    }
+}
+
+/// Concurrent calls overlap, so these totals can exceed wall time.
+#[derive(Debug, Default)]
+pub struct BlockingStats {
+    pub file_permit_wait: Elapsed,
+    pub blocking_queue_wait: Elapsed,
+    pub blocking_run: Elapsed,
+}
+
+tokio::task_local! {
+    pub static BLOCKING_STATS: Arc<BlockingStats>;
+}
+
 pub fn __spawn_blocking<F, T>(f: F, span: Span) -> JoinHandle<T>
 where
     F: FnOnce() -> T + Send + 'static,
     T: Send + 'static,
 {
     #[expect(clippy::disallowed_methods, reason = "purpose of the method")]
-    spawn_blocking(move || span.in_scope(f))
+    {
+        let timing = BLOCKING_STATS
+            .try_with(|stats| (stats.clone(), Instant::now()))
+            .ok();
+        spawn_blocking(move || {
+            let Some((stats, queued)) = timing else {
+                return span.in_scope(f);
+            };
+            let started = Instant::now();
+            let result = span.in_scope(f);
+            stats.blocking_run.add(started.elapsed());
+            stats
+                .blocking_queue_wait
+                .add(started.duration_since(queued));
+            result
+        })
+    }
 }
 
 #[macro_export]
@@ -161,5 +210,32 @@ where
 {
     fn execute(&self, fut: F) {
         background_spawn!("http_executor", fut);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use core::sync::atomic::Ordering;
+    use std::sync::Arc;
+
+    use nativelink_macro::nativelink_test;
+
+    use super::{BLOCKING_STATS, BlockingStats};
+
+    #[nativelink_test("crate")]
+    async fn spawned_child_charges_blocking_io_to_parent() -> Result<(), Box<dyn core::error::Error>>
+    {
+        let stats = Arc::new(BlockingStats::default());
+        let child = BLOCKING_STATS
+            .scope(stats.clone(), async {
+                crate::spawn!("child_metadata", crate::fs::metadata("."))
+            })
+            .await;
+        assert!(child.await??.is_dir());
+
+        // A single metadata call can finish before the first whole millisecond.
+        assert!(stats.blocking_queue_wait.0.load(Ordering::Relaxed) > 0);
+        assert!(stats.blocking_run.0.load(Ordering::Relaxed) > 0);
+        Ok(())
     }
 }
