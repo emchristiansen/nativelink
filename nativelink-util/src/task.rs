@@ -39,7 +39,10 @@ where
     };
 
     #[expect(clippy::disallowed_methods, reason = "purpose of the method")]
-    tokio::spawn(future)
+    match BLOCKING_STATS.try_with(Arc::clone) {
+        Ok(stats) => tokio::spawn(BLOCKING_STATS.scope(stats, future)),
+        Err(_) => tokio::spawn(future),
+    }
 }
 
 pub fn __spawn_with_span<F, T>(f: F, span: Span) -> JoinHandle<T>
@@ -207,5 +210,32 @@ where
 {
     fn execute(&self, fut: F) {
         background_spawn!("http_executor", fut);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use core::sync::atomic::Ordering;
+    use std::sync::Arc;
+
+    use nativelink_macro::nativelink_test;
+
+    use super::{BLOCKING_STATS, BlockingStats};
+
+    #[nativelink_test("crate")]
+    async fn spawned_child_charges_blocking_io_to_parent() -> Result<(), Box<dyn core::error::Error>>
+    {
+        let stats = Arc::new(BlockingStats::default());
+        let child = BLOCKING_STATS
+            .scope(stats.clone(), async {
+                crate::spawn!("child_metadata", crate::fs::metadata("."))
+            })
+            .await;
+        assert!(child.await??.is_dir());
+
+        // A single metadata call can finish before the first whole millisecond.
+        assert!(stats.blocking_queue_wait.0.load(Ordering::Relaxed) > 0);
+        assert!(stats.blocking_run.0.load(Ordering::Relaxed) > 0);
+        Ok(())
     }
 }
