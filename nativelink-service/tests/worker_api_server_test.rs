@@ -1072,6 +1072,7 @@ fn next_update_case(update: &Update) -> Option<Update> {
             operation_id: "started".to_string(),
         })),
         Update::ExecuteStarted(_) => Some(Update::MemoryCapacity(MemoryCapacity {
+            arc_reclaimable_kb: 65_536,
             reading: Some(memory_capacity::Reading::CapacityKb(1_048_576)),
         })),
         Update::MemoryCapacity(_) => None,
@@ -1092,6 +1093,7 @@ fn every_update_for_scheduler_survives_the_wire() {
     // The other reading of `MemoryCapacity`, whose own oneof is decoded by
     // the same generated code.
     updates.push(Update::MemoryCapacity(MemoryCapacity {
+        arc_reclaimable_kb: 0,
         reading: Some(memory_capacity::Reading::Unreadable(MemoryUnreadable {})),
     }));
     for update in updates {

@@ -306,6 +306,9 @@ pub struct MemoryAdmission {
 /// / second so the scheduler can subtract its current floor and running reservations.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct MemoryCapacity {
+    /// / Reclaimable ARC already included in capacity_kb, for diagnostics only.
+    #[prost(uint64, tag = "3")]
+    pub arc_reclaimable_kb: u64,
     #[prost(oneof = "memory_capacity::Reading", tags = "1, 2")]
     pub reading: ::core::option::Option<memory_capacity::Reading>,
 }
@@ -313,8 +316,7 @@ pub struct MemoryCapacity {
 pub mod memory_capacity {
     #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Oneof)]
     pub enum Reading {
-        /// / `MemAvailable` plus what the running actions
-        /// / hold now of their reservations, in KiB.
+        /// / MemAvailable plus reclaimable ARC and held reservations, in KiB.
         #[prost(uint64, tag = "1")]
         CapacityKb(u64),
         /// / The worker could not read its memory. The scheduler goes back to

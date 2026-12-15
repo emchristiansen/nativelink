@@ -343,14 +343,12 @@ fn reduce_platform_properties(
     }
 }
 
-/// A worker's memory capacity as it last reported it for the
-/// Memory-Admission: `MemAvailable` plus what its
-/// running actions hold now of their reservations, in KiB, under the
-/// admission's `property`.
+/// The last reported capacity includes reclaimable ARC and held reservations, in KiB.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReportedMemoryCapacity {
     pub property: String,
     pub capacity_kb: u64,
+    pub arc_reclaimable_kb: u64,
     floor_kb: u64,
 }
 
@@ -725,6 +723,7 @@ impl Worker {
         &mut self,
         property: &str,
         capacity_kb: Option<u64>,
+        arc_reclaimable_kb: u64,
         floor_kb: u64,
     ) {
         if !matches!(
@@ -737,6 +736,7 @@ impl Worker {
         self.reported_memory_capacity = capacity_kb.map(|capacity_kb| ReportedMemoryCapacity {
             property: property.to_string(),
             capacity_kb,
+            arc_reclaimable_kb,
             floor_kb,
         });
         if had_report || self.reported_memory_capacity.is_some() {

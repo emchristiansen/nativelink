@@ -169,6 +169,13 @@ async fn add_action(scheduler: &SimpleScheduler, digest_byte: u8, kb: u64) -> Re
     Ok(())
 }
 
+fn capacity(capacity_kb: u64) -> ReportedMemory {
+    ReportedMemory::Capacity {
+        capacity_kb,
+        arc_reclaimable_kb: 0,
+    }
+}
+
 async fn report(scheduler: &SimpleScheduler, reported: ReportedMemory) -> Result<(), Error> {
     scheduler
         .worker_memory_capacity_reported(&worker_id(), reported)
@@ -229,12 +236,20 @@ async fn the_connection_result_carries_the_admission_only_when_on() -> Result<()
 async fn a_capacity_report_changes_matching() -> Result<(), Error> {
     let (scheduler, _settings) = admission_on().await?;
     let (mut rx, _) = add_worker(&scheduler, REGISTERED_KB).await?;
-    report(&scheduler, ReportedMemory::CapacityKb(1_000)).await?;
+    report(&scheduler, capacity(1_000)).await?;
 
     add_action(&scheduler, 1, 2_000).await?;
     assert_eq!(started(&mut rx).len(), 0, "2 MB does not fit 1 MB of room");
 
-    report(&scheduler, ReportedMemory::CapacityKb(5_000)).await?;
+    // The reported 5,000 KiB already includes the ARC credit.
+    report(
+        &scheduler,
+        ReportedMemory::Capacity {
+            capacity_kb: 5_000,
+            arc_reclaimable_kb: 4_000,
+        },
+    )
+    .await?;
     assert_eq!(
         started(&mut rx).len(),
         1,
@@ -261,7 +276,7 @@ async fn a_capacity_report_changes_matching() -> Result<(), Error> {
 async fn the_head_starts_at_the_bound_one_at_a_time() -> Result<(), Error> {
     let (scheduler, _settings) = admission_on().await?;
     let (mut rx, _) = add_worker(&scheduler, REGISTERED_KB).await?;
-    report(&scheduler, ReportedMemory::CapacityKb(1_000)).await?;
+    report(&scheduler, capacity(1_000)).await?;
 
     add_action(&scheduler, 1, 2_000).await?;
     MockClock::advance(Duration::from_secs(1));
@@ -310,7 +325,7 @@ async fn the_head_starts_at_the_bound_one_at_a_time() -> Result<(), Error> {
 async fn off_nothing_changes() -> Result<(), Error> {
     let scheduler = make_scheduler(&spec(None));
     let (mut rx, _) = add_worker(&scheduler, 3_000).await?;
-    report(&scheduler, ReportedMemory::CapacityKb(1_000)).await?;
+    report(&scheduler, capacity(1_000)).await?;
 
     add_action(&scheduler, 1, 2_000).await?;
     assert_eq!(
@@ -365,14 +380,14 @@ async fn a_restore_after_a_lowering_report_gives_back_no_more_than_the_capacity(
 -> Result<(), Error> {
     let (scheduler, _settings) = admission_on().await?;
     let (mut rx, _) = add_worker(&scheduler, 10_000).await?;
-    report(&scheduler, ReportedMemory::CapacityKb(5_000)).await?;
+    report(&scheduler, capacity(5_000)).await?;
     add_action(&scheduler, 1, 2_000).await?;
     let first = started(&mut rx);
     assert_eq!(first.len(), 1);
     assert_eq!(left_kb(&scheduler).await, 3_000);
 
     // The capacity falls below the 2 MB the running action reserves.
-    report(&scheduler, ReportedMemory::CapacityKb(1_000)).await?;
+    report(&scheduler, capacity(1_000)).await?;
     assert_eq!(left_kb(&scheduler).await, 0, "no room, not a wrapped count");
 
     // The action ends: the room is the capacity, not the capacity plus
@@ -416,7 +431,7 @@ async fn a_missing_reservation_uses_the_command_kind() -> Result<(), Error> {
     ] {
         let (scheduler, _settings) = admission_on().await?;
         let (mut rx, _) = add_worker(&scheduler, REGISTERED_KB).await?;
-        report(&scheduler, ReportedMemory::CapacityKb(expected_kb + 1_000)).await?;
+        report(&scheduler, capacity(expected_kb + 1_000)).await?;
         add_action_without_reservation(&scheduler, 1, kind).await?;
         let Some(update_for_worker::Update::StartAction(start)) = rx.try_recv().unwrap().update
         else {
@@ -589,7 +604,7 @@ async fn a_small_rise_wakes_the_matcher_only_for_the_oldest_waiter() -> Result<(
     assert!(100_000 < MEMORY_ADMISSION_WAKE_RISE_KB);
     let (scheduler, _settings) = admission_on().await?;
     let (mut rx, _) = add_worker(&scheduler, REGISTERED_KB).await?;
-    report(&scheduler, ReportedMemory::CapacityKb(0)).await?;
+    report(&scheduler, capacity(0)).await?;
     add_action(&scheduler, 1, HEAD_KB).await?;
     MockClock::advance(Duration::from_secs(1));
     add_action(&scheduler, 2, SMALL_KB).await?;
@@ -600,8 +615,8 @@ async fn a_small_rise_wakes_the_matcher_only_for_the_oldest_waiter() -> Result<(
 
     // 100,000 then 200,000 KiB: the small action fits the second, but
     // neither rise is the threshold nor reaches the head's 1,000,000.
-    report(&scheduler, ReportedMemory::CapacityKb(100_000)).await?;
-    report(&scheduler, ReportedMemory::CapacityKb(200_000)).await?;
+    report(&scheduler, capacity(100_000)).await?;
+    report(&scheduler, capacity(200_000)).await?;
     assert_eq!(started(&mut rx).len(), 0, "no pass for a small rise");
     // The next pass, whatever starts it, places it.
     scheduler.do_try_match_for_test().await?;
@@ -609,11 +624,11 @@ async fn a_small_rise_wakes_the_matcher_only_for_the_oldest_waiter() -> Result<(
 
     // 150,000 runs. A capacity of 1,100,000 leaves 950,000: a large rise
     // wakes a pass, but the head does not fit yet.
-    report(&scheduler, ReportedMemory::CapacityKb(1_100_000)).await?;
+    report(&scheduler, capacity(1_100_000)).await?;
     assert_eq!(started(&mut rx).len(), 0);
     // 1,150,000 leaves exactly the head's 1,000,000: a rise of 50,000 that
     // reaches it wakes the matcher on its own.
-    report(&scheduler, ReportedMemory::CapacityKb(1_150_000)).await?;
+    report(&scheduler, capacity(1_150_000)).await?;
     assert_eq!(
         started(&mut rx).len(),
         1,
@@ -641,7 +656,7 @@ async fn missing_unreadable_disabled_and_invalid_settings_leave_admission_off() 
         pass_after(&scheduler, 0).await?;
         assert_eq!(scheduler.memory_reservation_property(), None);
         let (mut rx, _) = add_worker(&scheduler, REGISTERED_KB).await?;
-        report(&scheduler, ReportedMemory::CapacityKb(0)).await?;
+        report(&scheduler, capacity(0)).await?;
         add_action_without_reservation(&scheduler, 1, ActionKind::RustCompile).await?;
         let Some(update_for_worker::Update::StartAction(start)) = rx.try_recv().unwrap().update
         else {
@@ -673,7 +688,7 @@ async fn switching_off_wakes_the_queue_and_keeps_running_charges() -> Result<(),
     pass_after(&scheduler, 0).await?;
     assert_eq!(scheduler.memory_reservation_property(), Some("memory_kb"));
     let (mut rx, _) = add_worker(&scheduler, REGISTERED_KB).await?;
-    report(&scheduler, ReportedMemory::CapacityKb(3_000)).await?;
+    report(&scheduler, capacity(3_000)).await?;
     add_action(&scheduler, 1, 2_000).await?;
     assert_eq!(started(&mut rx).len(), 1);
     add_action(&scheduler, 2, 2_000).await?;
@@ -698,7 +713,7 @@ async fn switching_off_wakes_the_queue_and_keeps_running_charges() -> Result<(),
     assert_eq!(scheduler.next_wake_for_test(), None);
 
     // The worker continues to report while admission is off.
-    report(&scheduler, ReportedMemory::CapacityKb(4_000)).await?;
+    report(&scheduler, capacity(4_000)).await?;
     replace_settings(&path, ENABLED).await;
     tokio::time::timeout(Duration::from_secs(60), async {
         while scheduler.memory_reservation_property().is_none() {
@@ -715,7 +730,7 @@ async fn switching_off_wakes_the_queue_and_keeps_running_charges() -> Result<(),
         scheduler.next_wake_for_test(),
         Some(Duration::from_secs(MAX_WAIT_S))
     );
-    report(&scheduler, ReportedMemory::CapacityKb(REGISTERED_KB)).await?;
+    report(&scheduler, capacity(REGISTERED_KB)).await?;
     assert_eq!(started(&mut rx).len(), 1);
     assert_eq!(left_kb(&scheduler).await, REGISTERED_KB - 2_000 - 926_545);
     tokio::fs::remove_file(path).await.unwrap();
@@ -731,7 +746,7 @@ async fn a_new_floor_and_prices_wake_waiters_without_repricing_running_actions()
     let scheduler = make_scheduler(&configured(&path));
     pass_after(&scheduler, 0).await?;
     let (mut rx, _) = add_worker(&scheduler, REGISTERED_KB).await?;
-    report(&scheduler, ReportedMemory::CapacityKb(1_100_000)).await?;
+    report(&scheduler, capacity(1_100_000)).await?;
     assert_eq!(left_kb(&scheduler).await, 0);
     add_action_without_reservation(&scheduler, 1, ActionKind::Unclassified).await?;
     assert!(started(&mut rx).is_empty());

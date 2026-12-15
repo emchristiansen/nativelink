@@ -2430,10 +2430,11 @@ impl ApiWorkerSchedulerImpl {
             Some(action.unique_qualifier),
             avoidance,
         )?;
-        let room_kb = self
-            .workers
-            .peek(&worker_id)
-            .and_then(|worker| worker.available_memory_kb(&property));
+        let worker = self.workers.peek(&worker_id);
+        let room_kb = worker.and_then(|worker| worker.available_memory_kb(&property));
+        let arc_reclaimable_kb = worker
+            .and_then(|worker| worker.reported_memory_capacity.as_ref())
+            .map_or(0, |report| report.arc_reclaimable_kb);
         let waited_s = now
             .duration_since(action.queued_since)
             .map_or(0, |waited| waited.as_secs());
@@ -2443,6 +2444,7 @@ impl ApiWorkerSchedulerImpl {
             %worker_id,
             reservation_kb,
             room_kb = ?room_kb,
+            arc_reclaimable_kb,
             waited_s,
             max_wait_s = max_wait.as_secs(),
             "Memory-Admission: the head of the waiting queue waited the bound and starts without room; the gate's picture is wrong"
@@ -2470,9 +2472,12 @@ impl ApiWorkerSchedulerImpl {
         };
         let before_kb = worker.available_memory_kb(&property);
         let was_read = worker.reported_memory_capacity.is_some();
-        let capacity_kb = match reported {
-            ReportedMemory::CapacityKb(kb) => Some(kb),
-            ReportedMemory::Unreadable => None,
+        let (capacity_kb, arc_reclaimable_kb) = match reported {
+            ReportedMemory::Capacity {
+                capacity_kb,
+                arc_reclaimable_kb,
+            } => (Some(capacity_kb), arc_reclaimable_kb),
+            ReportedMemory::Unreadable => (None, 0),
         };
         if was_read && capacity_kb.is_none() {
             warn!(
@@ -2483,6 +2488,7 @@ impl ApiWorkerSchedulerImpl {
         worker.set_reported_memory_capacity(
             &property,
             capacity_kb,
+            arc_reclaimable_kb,
             self.admission_floor_kb.unwrap_or_default(),
         );
         let after_kb = worker.available_memory_kb(&property);
