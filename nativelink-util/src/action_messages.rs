@@ -43,7 +43,7 @@ use serde::{Deserialize, Serialize};
 use tonic::Code;
 use uuid::Uuid;
 
-use crate::action_kind::{ActionKind, ProgramName};
+use crate::action_kind::{ActionKind, ProgramName, TargetKey};
 use crate::common::{self, DigestInfo, HashMapExt, VecExt};
 use crate::digest_hasher::DigestHasherFunc;
 
@@ -329,6 +329,9 @@ pub struct ActionInfo {
     /// Absent on older actions and when the server did not read a program.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub program: Option<ProgramName>,
+    /// Absent on older actions and commands without a Buck2 target path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<TargetKey>,
     /// Digest of the underlying `Command`.
     #[metric(help = "Digest of the underlying Command.")]
     pub command_digest: DigestInfo,
@@ -400,6 +403,7 @@ impl ActionInfo {
             // This constructor has no Command arguments.
             action_kind: ActionKind::Other,
             program: None,
+            target: None,
             command_digest: action
                 .command_digest
                 .err_tip(|| "Expected command_digest to exist on Action")?

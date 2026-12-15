@@ -35,7 +35,7 @@ use std::time::SystemTime;
 use nativelink_config::constants::MIN_MEMORY_ADMISSION_MAX_WAIT_S;
 use nativelink_config::schedulers::MemoryAdmissionSpec;
 use nativelink_proto::com::github::trace_machina::nativelink::remote_execution::MemoryAdmission as MemoryAdmissionProto;
-use nativelink_util::action_kind::{ActionKind, ProgramName};
+use nativelink_util::action_kind::{ActionKind, ProgramName, TargetKey};
 use nativelink_util::action_messages::{ActionUniqueQualifier, WorkerId};
 use nativelink_util::platform_properties::{PlatformProperties, PlatformPropertyValue};
 use nativelink_util::task::JoinHandleDropGuard;
@@ -56,6 +56,8 @@ pub(crate) struct Settings {
     reservations_kb: Reservations,
     #[serde(default)]
     reservations_by_program_kb: HashMap<ProgramName, u64>,
+    #[serde(default)]
+    reservations_by_target_kb: HashMap<TargetKey, u64>,
 }
 
 #[derive(Debug, PartialEq, Eq, serde::Deserialize)]
@@ -78,7 +80,15 @@ enum SettingsError {
 }
 
 impl Settings {
-    fn reservation_kb(&self, kind: ActionKind, program: Option<&ProgramName>) -> u64 {
+    fn reservation_kb(
+        &self,
+        kind: ActionKind,
+        program: Option<&ProgramName>,
+        target: Option<&TargetKey>,
+    ) -> u64 {
+        if let Some(kb) = target.and_then(|key| self.reservations_by_target_kb.get(key)) {
+            return *kb;
+        }
         if let Some(kb) = program.and_then(|name| self.reservations_by_program_kb.get(name)) {
             return *kb;
         }
@@ -210,6 +220,7 @@ impl MemoryAdmission {
         &self,
         kind: ActionKind,
         program: Option<&ProgramName>,
+        target: Option<&TargetKey>,
         settings: &Settings,
         mut platform_properties: PlatformProperties,
     ) -> PlatformProperties {
@@ -217,7 +228,7 @@ impl MemoryAdmission {
             .properties
             .entry(self.property.clone())
             .or_insert_with(|| {
-                PlatformPropertyValue::Minimum(settings.reservation_kb(kind, program))
+                PlatformPropertyValue::Minimum(settings.reservation_kb(kind, program, target))
             });
         platform_properties
     }

@@ -81,8 +81,53 @@ impl RustcArgumentFile {
 #[serde(transparent)]
 pub struct ProgramName(pub Box<str>);
 
+/// Buck2 package and target name, independent of the build configuration.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct TargetKey(pub Box<str>);
+
+impl TargetKey {
+    fn from_argument(argument: &str) -> Option<Self> {
+        let path = argument.strip_prefix('@').unwrap_or(argument);
+        // Buck2 puts the cell and sometimes a configuration hash before the package.
+        let path = if let Some((_, artifact)) = path.split_once("/art/") {
+            let (cell, package) = artifact.split_once('/')?;
+            // Buck2's compiler and test launchers are artifacts too.
+            // Their paths precede the project's target in the same command.
+            if matches!(
+                (cell, basename(package)),
+                ("prelude", "rustc_action.py") | ("toolchains", "libtest_process_runner_main.py")
+            ) {
+                return None;
+            }
+            match package.split_once('/') {
+                Some((hash, rest))
+                    if hash.len() == crate::constants::BUCK2_CONFIG_HASH_LEN
+                        && hash.bytes().all(|byte| byte.is_ascii_hexdigit()) =>
+                {
+                    rest
+                }
+                _ => package,
+            }
+        } else {
+            path.trim_start_matches('/')
+        };
+        for (end, _) in path.match_indices('/') {
+            let (package, segment) = path[..end].rsplit_once('/').unwrap_or(("", &path[..end]));
+            if let Some(name) = segment
+                .strip_prefix("__")
+                .and_then(|s| s.strip_suffix("__"))
+                && !name.is_empty()
+            {
+                return Some(Self(format!("{package}:{name}").into()));
+            }
+        }
+        None
+    }
+}
+
 /// How an action's arguments were read.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ActionIdentity<'a> {
     /// Basename of `argv[0]`.
     pub argv0: &'a str,
@@ -92,6 +137,7 @@ pub struct ActionIdentity<'a> {
     /// For a rustc run, the argument file that matched a known suffix.
     pub argument_file: Option<RustcArgumentFile>,
     pub kind: ActionKind,
+    pub target: Option<TargetKey>,
 }
 
 fn basename(argument: &str) -> &str {
@@ -131,6 +177,9 @@ pub fn classify(arguments: &[String]) -> Option<ActionIdentity<'_>> {
     Some(ActionIdentity {
         argv0,
         program,
+        target: arguments
+            .iter()
+            .find_map(|arg| TargetKey::from_argument(arg)),
         argument_file,
         kind: argument_file.map_or(program_kind, RustcArgumentFile::kind),
     })

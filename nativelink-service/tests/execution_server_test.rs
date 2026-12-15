@@ -41,7 +41,7 @@ use nativelink_service::execution_server::ExecutionServer;
 use nativelink_store::ac_utils::serialize_and_upload_message;
 use nativelink_store::default_store_factory::store_factory;
 use nativelink_store::store_manager::StoreManager;
-use nativelink_util::action_kind::{ActionKind, ProgramName};
+use nativelink_util::action_kind::{ActionKind, ProgramName, TargetKey};
 use nativelink_util::action_messages::{
     ActionInfo, ActionResult, ActionStage, ActionState, ActionUniqueQualifier, OperationId,
     TypeUrl, UNCACHEABLE_PLATFORM_PROPERTY,
@@ -726,7 +726,7 @@ async fn uncacheable_platform_property_is_scheduled_uncacheable() -> Result<(), 
                 arguments: vec![
                     "python3".into(),
                     "tools/rustc_action.py".into(),
-                    "@bin-link-diag.args".into(),
+                    "@buck-out/whole-build/art/root/pkg/__bin__/bin-link-diag.args".into(),
                 ],
                 platform: command_platform.clone(),
                 ..Default::default()
@@ -762,6 +762,7 @@ async fn uncacheable_platform_property_is_scheduled_uncacheable() -> Result<(), 
         assert!(response.is_ok());
         assert_eq!(info.action_kind, ActionKind::Link);
         assert_eq!(info.program, Some(ProgramName("rustc_action.py".into())));
+        assert_eq!(info.target, Some(TargetKey("pkg:bin".into())));
         assert_eq!(info.digest(), action_digest);
         assert_eq!(
             matches!(info.unique_qualifier, ActionUniqueQualifier::Uncacheable(_)),
