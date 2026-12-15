@@ -4473,7 +4473,10 @@ impl RunningActionImpl {
                 if !classify(&command_proto.arguments).is_some_and(|id| id.kind == ActionKind::Test)
                 {
                     let pid = pgid as libc::pid_t;
-                    let param = libc::sched_param { sched_priority: 0 };
+                    // SAFETY: sched_param is plain data on glibc and musl, and all-zero is valid.
+                    // SCHED_IDLE requires priority zero.
+                    let mut param: libc::sched_param = unsafe { core::mem::zeroed() };
+                    param.sched_priority = 0;
                     // SAFETY: The child PID names its main thread and param is valid for the call.
                     // Threads and processes created afterwards inherit its policy.
                     if unsafe { libc::sched_setscheduler(pid, BELOW_LANDING_SCHED_POLICY, &param) }
