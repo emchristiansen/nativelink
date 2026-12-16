@@ -72,7 +72,7 @@ The contents of the object here must include `content_path`, `temp_path`, and an
         temp_path: "/tmp/nativelink/data/tmp_path-index",
         eviction_policy: {
           // 500mb.
-          max_bytes: 500000000,
+          max_disk_bytes: 500000000,
         },
       },
     },
@@ -428,7 +428,7 @@ Below, you will find a fully tested example that you can also find in [basic_cas
         temp_path: "/tmp/nativelink/data-worker-test/tmp_path-ac",
         eviction_policy: {
           // 1gb.
-          max_bytes: 1000000000,
+          max_disk_bytes: 1000000000,
         },
       },
     },
@@ -443,7 +443,7 @@ Below, you will find a fully tested example that you can also find in [basic_cas
             temp_path: "/tmp/nativelink/data-worker-test/tmp_path-cas",
             eviction_policy: {
               // 10gb.
-              max_bytes: 10000000000,
+              max_disk_bytes: 10000000000,
             },
           },
         },

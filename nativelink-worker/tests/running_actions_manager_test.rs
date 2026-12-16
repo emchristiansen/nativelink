@@ -46,8 +46,21 @@ mod tests {
         UploadActionResultConfig, UploadCacheResultsStrategy,
     };
     use nativelink_config::stores::{
-        EvictionPolicy, FastSlowSpec, FilesystemSpec, MemorySpec, StoreDirection, StoreSpec,
+        FastSlowSpec, FilesystemEvictionPolicy, FilesystemSpec, MemorySpec, StoreDirection,
+        StoreSpec,
     };
+    use nativelink_store::constants::MIN_FILE_DISK_BYTES;
+
+    /// A fast-store eviction policy that holds `files` small files (an
+    /// executable variant is one) and evicts the oldest blob when one more
+    /// arrives: a file of a few bytes counts `MIN_FILE_DISK_BYTES` on any
+    /// filesystem.
+    fn holds_small_files(files: u64) -> Option<FilesystemEvictionPolicy> {
+        Some(FilesystemEvictionPolicy {
+            max_disk_bytes: (files + 1) * MIN_FILE_DISK_BYTES,
+            ..Default::default()
+        })
+    }
     #[cfg(any(target_family = "unix", target_os = "windows"))]
     use nativelink_error::make_err;
     use nativelink_error::{Code, Error, ResultExt, make_input_err};
@@ -150,7 +163,7 @@ mod tests {
     }
 
     async fn setup_stores_with_eviction_policy(
-        eviction_policy: Option<EvictionPolicy>,
+        eviction_policy: Option<FilesystemEvictionPolicy>,
     ) -> Result<
         (
             Arc<FilesystemStore>,
@@ -166,7 +179,7 @@ mod tests {
     /// Same, with the fast store's content directory chosen by the test.
     async fn setup_stores_at(
         content_path: String,
-        eviction_policy: Option<EvictionPolicy>,
+        eviction_policy: Option<FilesystemEvictionPolicy>,
     ) -> Result<
         (
             Arc<FilesystemStore>,
@@ -961,10 +974,7 @@ mod tests {
         const PRESSURE_CONTENT: &[u8] = b"pressure";
 
         let (fast_store, slow_store, cas_store, _ac_store) =
-            setup_stores_with_eviction_policy(Some(EvictionPolicy {
-                max_count: 1,
-                ..Default::default()
-            }))
+            setup_stores_with_eviction_policy(holds_small_files(1))
             .await?;
 
         let file_digest = DigestInfo::new([7u8; 32], FILE_CONTENT.len() as u64);
@@ -1159,9 +1169,28 @@ mod tests {
     async fn leased_executable_input_survives_old_variant_cleanup_before_hardlink()
     -> Result<(), Box<dyn core::error::Error>> {
         use std::os::unix::fs::PermissionsExt;
+        /// Counts each file at its length (at least the floor), at write,
+        /// whatever the filesystem the test runs on compresses.
+        #[derive(Debug)]
+        struct LengthProbe;
+        impl nativelink_store::filesystem_store::DiskProbe for LengthProbe {
+            fn allocation_timing(&self) -> nativelink_store::filesystem_store::AllocationTiming {
+                nativelink_store::filesystem_store::AllocationTiming::AtWrite
+            }
+            fn allocated_bytes(&self, _path: &Path, metadata: &std::fs::Metadata) -> u64 {
+                metadata.len()
+            }
+            fn transaction_groups(
+                &self,
+            ) -> Option<nativelink_store::filesystem_store::TransactionGroups> {
+                None
+            }
+        }
         const EARLIER: &[u8] = b"earlier-01";
         const EXECUTABLE: &[u8] = b"executable";
-        const NEWCOMER: &[u8] = b"newcomer-entry";
+        // Two floors: it displaces both the earlier entry and the executable
+        // with its variant.
+        const NEWCOMER: &[u8] = &[b'n'; 2 * MIN_FILE_DISK_BYTES as usize];
         const INLINE: &[u8] = b"inline-mt1";
 
         let earlier = DigestInfo::new([31u8; 32], EARLIER.len() as u64);
@@ -1194,29 +1223,33 @@ mod tests {
             ],
             ..Default::default()
         };
-        // Learn the protos' sizes first: the fast store's byte limit counts
-        // them, and they stay resident (leased) throughout.
+        // Learn the protos first: the fast store's byte limit counts each of
+        // them (a few bytes, so at the floor), and they stay resident
+        // (leased) throughout.
         let sizing = MemoryStore::new(&MemorySpec::default());
         let proto_digests = upload_action_protos(&input_root, sizing.as_pin()).await?;
-        let proto_bytes: u64 = proto_digests
-            .iter()
-            .map(DigestInfo::size_bytes)
-            .sum::<u64>();
 
-        // The store charges both the executable blob and its variant.
-        // Leave one byte below the eviction threshold until the newcomer displaces both entries.
-        let max_bytes = proto_bytes + (EARLIER.len() + 2 * EXECUTABLE.len() + 1) as u64;
+        // The store charges both the executable blob and its variant, each
+        // file of a few bytes at the floor. Leave one byte below the
+        // eviction threshold until the newcomer displaces both entries.
+        // An empty proto is the zero digest, which the store holds no file for.
+        let stored_protos = proto_digests
+            .iter()
+            .filter(|digest| digest.size_bytes() > 0)
+            .count() as u64;
+        let max_disk_bytes = (stored_protos + 3) * MIN_FILE_DISK_BYTES + 1;
         let fast_config = FilesystemSpec {
             content_path: make_temp_path("content_path"),
             temp_path: make_temp_path("temp_path"),
-            block_size: 1,
-            eviction_policy: Some(EvictionPolicy {
-                max_bytes: usize::try_from(max_bytes)?,
+            eviction_policy: Some(FilesystemEvictionPolicy {
+                max_disk_bytes,
                 ..Default::default()
             }),
             ..Default::default()
         };
-        let fast_store: Arc<FilesystemStore> = FilesystemStore::new(&fast_config).await?;
+        let fast_store: Arc<FilesystemStore> =
+            FilesystemStore::new_with_disk_probe_for_test(&fast_config, Arc::new(LengthProbe))
+                .await?;
         let slow_store = MeteredSlowStore::new();
         let cas_store = FastSlowStore::new(
             &FastSlowSpec {
@@ -1424,10 +1457,7 @@ mod tests {
         const MAX_COUNT: u64 = 10;
 
         let (fast_store, slow_store, cas_store, _ac_store) =
-            setup_stores_with_eviction_policy(Some(EvictionPolicy {
-                max_count: MAX_COUNT,
-                ..Default::default()
-            }))
+            setup_stores_with_eviction_policy(holds_small_files(MAX_COUNT))
             .await?;
 
         let file_digest = DigestInfo::new([7u8; 32], FILE_CONTENT.len() as u64);
@@ -1677,10 +1707,7 @@ mod tests {
         const EXEC_CONTENT: &str = "#!/bin/sh\nexit 0\n";
 
         let (fast_store, slow_store, cas_store, _ac_store) =
-            setup_stores_with_eviction_policy(Some(EvictionPolicy {
-                max_count: 1,
-                ..Default::default()
-            }))
+            setup_stores_with_eviction_policy(holds_small_files(1))
             .await?;
         let plain_digest = DigestInfo::new([31u8; 32], PLAIN_CONTENT.len() as u64);
         slow_store
@@ -1736,10 +1763,8 @@ mod tests {
         const STAMPED_MODE: u32 = 0o640;
 
         let (fast_store, slow_store, cas_store, _ac_store) =
-            setup_stores_with_eviction_policy(Some(EvictionPolicy {
-                max_count: 1,
-                ..Default::default()
-            }))
+            // One blob and its executable variant.
+            setup_stores_with_eviction_policy(holds_small_files(2))
             .await?;
         let exec_digest = DigestInfo::new([33u8; 32], EXEC_CONTENT.len() as u64);
         slow_store
@@ -1925,10 +1950,8 @@ mod tests {
         const STAMPED_CONTENT: &str = "stamped";
 
         let (fast_store, slow_store, cas_store, _ac_store) =
-            setup_stores_with_eviction_policy(Some(EvictionPolicy {
-                max_count: 1,
-                ..Default::default()
-            }))
+            // One blob and its executable variant.
+            setup_stores_with_eviction_policy(holds_small_files(2))
             .await?;
         let tool_digest = DigestInfo::new([39u8; 32], 64);
         slow_store
@@ -2133,10 +2156,8 @@ mod tests {
         const STAMPED_CONTENT: &str = "stamped";
 
         let (fast_store, slow_store, cas_store, _ac_store) =
-            setup_stores_with_eviction_policy(Some(EvictionPolicy {
-                max_count: 1,
-                ..Default::default()
-            }))
+            // One blob and its executable variant.
+            setup_stores_with_eviction_policy(holds_small_files(2))
             .await?;
         let library_digest = DigestInfo::new([44u8; 32], 64);
         slow_store
@@ -2196,10 +2217,8 @@ mod tests {
         const EXEC_CONTENT: &str = "#!/bin/sh\nexit 0\n";
 
         let (fast_store, slow_store, cas_store, _ac_store) =
-            setup_stores_with_eviction_policy(Some(EvictionPolicy {
-                max_count: 1,
-                ..Default::default()
-            }))
+            // One blob and its executable variant.
+            setup_stores_with_eviction_policy(holds_small_files(2))
             .await?;
         let library_digest = DigestInfo::new([46u8; 32], 64);
         slow_store
@@ -3417,6 +3436,29 @@ mod tests {
 
             run_action(running_action_impl.clone()).await?
         };
+        // The finished action left exactly one usage record, read from its
+        // own argv.
+        logs_assert(|lines: &[&str]| {
+            let records: Vec<&&str> = lines
+                .iter()
+                .filter(|line| line.contains("nativelink_worker::action_usage"))
+                .collect();
+            match records.as_slice() {
+                [record]
+                    if record.contains("kind=Other")
+                        && record.contains("exit_code=0")
+                        && record.contains("outcome=\"COMPLETED\"")
+                        && record.contains("argv0=\"sh\"")
+                        && record.contains("peak_memory_kb=")
+                        && record.contains("cpu_time_ms=")
+                        && record.contains("wall_time_ms=")
+                        && record.contains("operation_id=") =>
+                {
+                    Ok(())
+                }
+                other => Err(format!("expected one full usage record, got {other:?}")),
+            }
+        });
         let file_content = slow_store
             .as_ref()
             .get_part_unchunked(action_result.output_files[0].digest, 0, None)
@@ -5247,6 +5289,23 @@ exit 0
         cas_store: &Arc<FastSlowStore>,
         execution_configuration: ExecutionConfiguration,
     ) -> Result<Arc<RunningActionsManagerImpl>, Error> {
+        manager_for_execution(
+            root_action_directory,
+            cas_store,
+            execution_configuration,
+            #[cfg(target_os = "linux")]
+            use_namespaces(),
+        )
+    }
+
+    #[cfg(target_family = "unix")]
+    fn manager_for_execution(
+        root_action_directory: &str,
+        cas_store: &Arc<FastSlowStore>,
+        execution_configuration: ExecutionConfiguration,
+        #[cfg(target_os = "linux")]
+        namespaces: nativelink_worker::running_actions_manager::UseNamespaces,
+    ) -> Result<Arc<RunningActionsManagerImpl>, Error> {
         Ok(Arc::new(RunningActionsManagerImpl::new(
             RunningActionsManagerArgs {
                 root_action_directory: root_action_directory.to_string(),
@@ -5269,7 +5328,7 @@ exit 0
                 readonly_input_mounts: Vec::new(),
                 directory_cache: None,
                 #[cfg(target_os = "linux")]
-                use_namespaces: use_namespaces(),
+                use_namespaces: namespaces,
             },
         )?))
     }
@@ -5330,6 +5389,120 @@ exit 0
             }),
             worker_id: "foo_worker_id".to_string(),
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[nativelink_test]
+    async fn action_nice_follows_dispatched_priority() -> Result<(), Box<dyn core::error::Error>> {
+        use nativelink_proto::build::bazel::remote::execution::v2::ExecutionPolicy;
+        use nativelink_util::action_messages::ActionInfo;
+
+        let (_, slow_store, cas_store, _ac_store) = setup_stores().await?;
+        let root = make_temp_path("root_action_directory");
+        fs::create_dir_all(&root).await?;
+        let manager = manager_for_execution(
+            &root,
+            &cas_store,
+            ExecutionConfiguration::default(),
+            nativelink_worker::running_actions_manager::UseNamespaces::No,
+        )?;
+        let gate = Path::new(&root).join("read-nice");
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&gate)
+                .status()?
+                .success()
+        );
+        // SAFETY: A zero id reads the calling thread's own nice.
+        let inherited = unsafe { libc::getpriority(libc::PRIO_PROCESS, 0) };
+        for (program, priority, nice, policy) in [
+            ("rustc", 0, 19, libc::SCHED_IDLE),
+            ("ld.lld", 99, 19, libc::SCHED_IDLE),
+            ("other", 0, 19, libc::SCHED_IDLE),
+            ("libtest_process_runner_main.py", 99, 19, libc::SCHED_OTHER),
+            ("rust-lld", 100, inherited, libc::SCHED_OTHER),
+            ("rustc_action.py", 101, inherited, libc::SCHED_OTHER),
+        ] {
+            // Give the same probe each program basename used by the action classifier.
+            let probe = Path::new(&root).join(program);
+            std::os::unix::fs::symlink("/bin/sh", &probe)?;
+            let digest = upload_action(
+                &cas_store,
+                &Command {
+                    arguments: vec![
+                        probe.to_string_lossy().into_owned(),
+                        "-c".into(),
+                        // After removing pid and the parenthesized name, field 19 (nice) is word 17.
+                        r#"read -r _ < "$1"
+                           read -r stat < /proc/$$/stat
+                           set -- ${stat##*) }
+                           while read -r key colon value; do
+                               if [ "$key" = policy ]; then printf '%s %s' "${17}" "$value"; break; fi
+                           done < /proc/$$/sched"#.into(),
+                        "check-scheduling".into(),
+                        gate.to_string_lossy().into_owned(),
+                    ],
+                    working_directory: ".".into(),
+                    environment_variables: vec![EnvironmentVariable {
+                        name: "PATH".into(),
+                        value: env::var("PATH")?,
+                    }],
+                    ..Default::default()
+                },
+            )
+            .await?;
+            let action = get_and_decode_digest::<Action>(slow_store.as_ref(), digest.into()).await?;
+            let mut dispatch = dispatch_with_properties(digest, &[]);
+            let mut request = dispatch.execute_request.take().unwrap();
+            request.execution_policy = Some(ExecutionPolicy { priority });
+            // Exercise the scheduler's conversion back into a worker request.
+            let info = ActionInfo::try_from_action_and_execute_request(
+                request,
+                action.clone(),
+                UNIX_EPOCH,
+                UNIX_EPOCH,
+            )?;
+            dispatch.execute_request = Some((&info).into());
+            let running = manager
+                .create_and_add_action(dispatch.worker_id.clone(), dispatch)
+                .await?;
+            // Poll both futures on one task so the shell reads its nice only after
+            // the synchronous spawn and group adjustment have returned.
+            let release = async {
+                use std::os::unix::fs::OpenOptionsExt;
+                loop {
+                    match std::fs::OpenOptions::new()
+                        .write(true)
+                        .custom_flags(libc::O_NONBLOCK)
+                        .open(&gate)
+                    {
+                        Ok(writer) => break drop(writer),
+                        Err(e) if e.raw_os_error() == Some(libc::ENXIO) => {
+                            tokio::task::yield_now().await;
+                        }
+                        Err(e) => panic!("opening action gate: {e}"),
+                    }
+                }
+            };
+            let action = run_action(running);
+            tokio::pin!(action);
+            let result = tokio::select! {
+                result = &mut action => result?,
+                () = release => action.await?,
+            };
+            assert_eq!(result.exit_code, 0);
+            let stdout = slow_store
+                .as_ref()
+                .get_part_unchunked(result.stdout_digest, 0, None)
+                .await?;
+            assert_eq!(
+                from_utf8(&stdout)?,
+                format!("{nice} {policy}"),
+                "{program} at priority {priority}"
+            );
+        }
+        fs::remove_dir_all(root).await?;
+        Ok(())
     }
 
     /// The guard counts what the admitted actions reserved: with almost all
@@ -5886,7 +6059,7 @@ exit 0
     /// is laid out.
     #[cfg(target_family = "unix")]
     async fn metered_cas(
-        eviction_policy: Option<EvictionPolicy>,
+        eviction_policy: Option<FilesystemEvictionPolicy>,
     ) -> Result<
         (
             Arc<FilesystemStore>,
@@ -6014,11 +6187,8 @@ exit 0
     #[nativelink_test]
     async fn competing_action_cannot_evict_a_resolved_link_source()
     -> Result<(), Box<dyn core::error::Error>> {
-        let (fast, slow, cas) = metered_cas(Some(EvictionPolicy {
-            max_count: 1,
-            ..Default::default()
-        }))
-        .await?;
+        // One blob and its executable variant.
+        let (fast, slow, cas) = metered_cas(holds_small_files(2)).await?;
         let blob = |byte| DigestInfo::new([byte; 32], 1);
         let node = |byte, name: &str, executable| FileNode {
             name: name.into(),

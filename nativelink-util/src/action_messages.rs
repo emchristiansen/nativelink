@@ -29,8 +29,8 @@ use nativelink_metric::{
 };
 use nativelink_proto::build::bazel::remote::execution::v2::{
     Action, ActionResult as ProtoActionResult, ExecuteOperationMetadata, ExecuteRequest,
-    ExecuteResponse, ExecutedActionMetadata, FileNode, LogFile, OutputDirectory, OutputFile,
-    OutputSymlink, SymlinkNode, execution_stage,
+    ExecuteResponse, ExecutedActionMetadata, ExecutionPolicy, FileNode, LogFile, OutputDirectory,
+    OutputFile, OutputSymlink, SymlinkNode, execution_stage,
 };
 use nativelink_proto::google::longrunning::Operation;
 use nativelink_proto::google::longrunning::operation::Result as LongRunningResult;
@@ -43,6 +43,7 @@ use serde::{Deserialize, Serialize};
 use tonic::Code;
 use uuid::Uuid;
 
+use crate::action_kind::{ActionKind, ProgramName, TargetKey};
 use crate::common::{self, DigestInfo, HashMapExt, VecExt};
 use crate::digest_hasher::DigestHasherFunc;
 
@@ -322,6 +323,15 @@ impl Display for ActionUniqueKey {
 /// except for the salt field.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, MetricsComponent)]
 pub struct ActionInfo {
+    /// Older scheduler records have no command classification.
+    #[serde(default)]
+    pub action_kind: ActionKind,
+    /// Absent on older actions and when the server did not read a program.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub program: Option<ProgramName>,
+    /// Absent on older actions and commands without a Buck2 target path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<TargetKey>,
     /// Digest of the underlying `Command`.
     #[metric(help = "Digest of the underlying Command.")]
     pub command_digest: DigestInfo,
@@ -390,6 +400,10 @@ impl ActionInfo {
         }
 
         Ok(Self {
+            // This constructor has no Command arguments.
+            action_kind: ActionKind::Other,
+            program: None,
+            target: None,
             command_digest: action
                 .command_digest
                 .err_tip(|| "Expected command_digest to exist on Action")?
@@ -429,7 +443,11 @@ impl From<&ActionInfo> for ExecuteRequest {
             instance_name: unique_qualifier.instance_name.clone(),
             action_digest: Some(digest),
             skip_cache_lookup,
-            execution_policy: None,     // Not used in the worker.
+            execution_policy: (val.priority != DEFAULT_EXECUTION_PRIORITY).then_some(
+                ExecutionPolicy {
+                    priority: val.priority,
+                },
+            ),
             results_cache_policy: None, // Not used in the worker.
             digest_function: unique_qualifier.digest_function.proto_digest_func().into(),
             // Hints only (REAPI v2.9), and `ActionInfo` does not carry them.

@@ -28,7 +28,7 @@ than the diagnosis, go to [Runbooks](/operate/runbooks).
 | Build hangs, no action ever starts, no error | Platform property *value* mismatch | [Actions queue forever](#actions-queue-forever-and-workers-sit-idle) |
 | `Unknown platform property '<name>'` immediately | Property *name* missing from the scheduler's `supported_platform_properties` | [The name/value asymmetry](#actions-queue-forever-and-workers-sit-idle) |
 | `FAILED_PRECONDITION` mentioning fast or slow store | Workers do not share CAS storage | [Actions fail with a CAS miss](#actions-fail-with-a-cas-miss) |
-| `not found in filesystem store ... evicted due to cache pressure` | `max_bytes` too small | [Actions fail with a CAS miss](#actions-fail-with-a-cas-miss) |
+| `not found in filesystem store ... evicted due to cache pressure` | `max_disk_bytes` too small | [Actions fail with a CAS miss](#actions-fail-with-a-cas-miss) |
 | Action fails with exit code 9 | Child process killed by a signal, usually the OOM killer | [Runbooks: OOM](/operate/runbooks#a-worker-is-oom-killed) |
 | `Worker disconnected repeatedly while executing this action` | The worker *process* is dying, not the action | [Runbooks: OOM](/operate/runbooks#a-worker-is-oom-killed) |
 | `Failed to write data into filesystem store` | Disk full; there is no ENOSPC-specific error | [Runbooks: disk](/operate/runbooks#the-disk-fills-up) |
@@ -172,13 +172,13 @@ helpful one:
 
 ```text
 <digest> not found in filesystem store. This may indicate the file was evicted
-due to cache pressure. Consider increasing 'max_bytes' in your filesystem
+due to cache pressure. Consider increasing 'max_disk_bytes' in your filesystem
 store's eviction_policy configuration.
 ```
 
 Take that advice literally, and read
 [the disk runbook](/operate/runbooks#the-disk-fills-up) before you pick a
-number; the store can reach roughly twice `max_bytes` on disk.
+number; the store can reach roughly twice `max_disk_bytes` on disk.
 
 ### A near-miss worth knowing [#a-near-miss-worth-knowing]
 

@@ -26,6 +26,8 @@ use crate::constants::CACHE_EVICTED_AGE_BOUNDARIES_SECONDS;
 pub const CACHE_TYPE: &str = "cache.type";
 pub const CACHE_OPERATION: &str = "cache.operation.name";
 pub const CACHE_RESULT: &str = "cache.operation.result";
+/// The retirement lane of a filesystem store a deletion-backlog figure is for.
+pub const CACHE_RETIREMENT_LANE: &str = "cache.retirement.lane";
 
 // Metric attribute keys for remote execution operations.
 pub const EXECUTION_STAGE: &str = "execution.stage";
@@ -521,6 +523,134 @@ pub static CACHE_METRICS: LazyLock<CacheMetrics> = LazyLock::new(|| {
             .with_unit("s")
             .with_boundaries(CACHE_EVICTED_AGE_BOUNDARIES_SECONDS.to_vec())
             .build(),
+
+        content_files: meter
+            .u64_gauge("cache.content.files")
+            .with_description(
+                "Files in a filesystem store's content directories at its last census, upload and retired temporary files excluded",
+            )
+            .with_unit("{file}")
+            .build(),
+
+        content_temp_files: meter
+            .u64_gauge("cache.content.temp_files")
+            .with_description(
+                "Temporary files (uploads in progress and retired files awaiting deletion) in a filesystem store's content directories at its last census",
+            )
+            .with_unit("{file}")
+            .build(),
+
+        content_unindexed_files: meter
+            .u64_gauge("cache.content.unindexed_files")
+            .with_description(
+                "Files counted by cache.content.files whose key had no entry in the store's map at its last census",
+            )
+            .with_unit("{file}")
+            .build(),
+
+        content_superseded_files: meter
+            .u64_gauge("cache.content.superseded_files")
+            .with_description(
+                "Files counted by cache.content.files whose key's entry in the store's map is another generation, at its last census",
+            )
+            .with_unit("{file}")
+            .build(),
+
+        content_entries: meter
+            .u64_gauge("cache.content.entries")
+            .with_description(
+                "Entries in a filesystem store's map when its last census finished, to compare with cache.content.files",
+            )
+            .with_unit("{entry}")
+            .build(),
+
+        retirement_queued: meter
+            .u64_gauge("cache.retirement.queued")
+            .with_description(
+                "Units waiting in a filesystem store's retirement queue (entries that left its map, and remove callbacks), not counting those a drain is running",
+            )
+            .with_unit("{unit}")
+            .build(),
+
+        retirement_queued_size: meter
+            .u64_gauge("cache.retirement.queued.size")
+            .with_description(
+                "Bytes of the entries waiting in or being run by a filesystem store's retirement queue, as its map counted them; their files are still on disk",
+            )
+            .with_unit("By")
+            .build(),
+
+        retirement_detached: meter
+            .u64_gauge("cache.retirement.detached")
+            .with_description(
+                "Retirements of a filesystem store waiting for a reader to release the entry",
+            )
+            .with_unit("{entry}")
+            .build(),
+
+        deletion_queued: meter
+            .u64_gauge("cache.deletion.queued")
+            .with_description(
+                "Retired files of a filesystem store waiting to be deleted, by retirement lane",
+            )
+            .with_unit("{file}")
+            .build(),
+
+        deletion_queued_size: meter
+            .u64_gauge("cache.deletion.queued.size")
+            .with_description(
+                "Bytes of the retired files of a filesystem store waiting to be deleted, by retirement lane, as its map counted them; a temporary upload file counts 0",
+            )
+            .with_unit("By")
+            .build(),
+
+        retiring_files: meter
+            .u64_gauge("cache.retiring.files")
+            .with_description(
+                "Files out of a store's map (entries, or refused entry, and companions of keys not resident) whose unlink has not been reported: for a filesystem store, files still on disk outside its resident bound",
+            )
+            .with_unit("{entry}")
+            .build(),
+
+        retiring_size: meter
+            .u64_gauge("cache.retiring.size")
+            .with_description(
+                "Bytes of the entries counted by cache.retiring.files, as the store's map counted them",
+            )
+            .with_unit("By")
+            .build(),
+
+        unsettled_files: meter
+            .u64_gauge("cache.unsettled.files")
+            .with_description(
+                "Files of a filesystem store on ZFS whose first disk reading has not yet been re-read: their counted size may under-count them until their transaction group syncs",
+            )
+            .with_unit("{file}")
+            .build(),
+
+        unsettled_size: meter
+            .u64_gauge("cache.unsettled.size")
+            .with_description(
+                "Logical bytes of the files counted by cache.unsettled.files",
+            )
+            .with_unit("By")
+            .build(),
+
+        settle_ended_at_max_reads: meter
+            .u64_gauge("cache.settle.ended_at_max_reads")
+            .with_description(
+                "Files of a filesystem store whose settling ended at its most re-readings without two agreeing, since the store started",
+            )
+            .with_unit("{file}")
+            .build(),
+
+        deletion_failures: meter
+            .u64_counter("cache.deletion.failures")
+            .with_description(
+                "Unlinks of a filesystem store's retired files that failed, other than a file already gone; each one's bytes stay in cache.retiring.size",
+            )
+            .with_unit("{file}")
+            .build(),
     }
 });
 
@@ -541,6 +671,40 @@ pub struct CacheMetrics {
     pub cache_entry_size: metrics::Histogram<u64>,
     /// Histogram of how long an evicted entry had gone unaccessed, in seconds
     pub cache_evicted_age: metrics::Histogram<u64>,
+    /// Content files of a filesystem store at its last census.
+    pub content_files: metrics::Gauge<u64>,
+    /// Temporary files of a filesystem store at its last census.
+    pub content_temp_files: metrics::Gauge<u64>,
+    /// Content files with no map entry for their key at the last census.
+    pub content_unindexed_files: metrics::Gauge<u64>,
+    /// Content files whose key's map entry is another generation.
+    pub content_superseded_files: metrics::Gauge<u64>,
+    /// Map entries when the last census finished.
+    pub content_entries: metrics::Gauge<u64>,
+    /// Units in a filesystem store's retirement queue.
+    pub retirement_queued: metrics::Gauge<u64>,
+    /// Bytes of the entries in a filesystem store's retirement queue.
+    pub retirement_queued_size: metrics::Gauge<u64>,
+    /// Retirements waiting for a reader to release the entry.
+    pub retirement_detached: metrics::Gauge<u64>,
+    /// Retired files waiting to be deleted, by lane.
+    pub deletion_queued: metrics::Gauge<u64>,
+    /// Bytes of retired files waiting to be deleted, by lane.
+    pub deletion_queued_size: metrics::Gauge<u64>,
+    /// Entries out of a store's map whose unlink has not been reported.
+    pub retiring_files: metrics::Gauge<u64>,
+    /// Bytes of the entries counted by `retiring_files`.
+    pub retiring_size: metrics::Gauge<u64>,
+    /// Files of a filesystem store on ZFS not yet re-read since their first
+    /// disk reading.
+    pub unsettled_files: metrics::Gauge<u64>,
+    /// Logical bytes of the files counted by `unsettled_files`.
+    pub unsettled_size: metrics::Gauge<u64>,
+    /// Files whose settling ended at its most re-readings without two
+    /// agreeing.
+    pub settle_ended_at_max_reads: metrics::Gauge<u64>,
+    /// Failed unlinks of a filesystem store's retired files.
+    pub deletion_failures: metrics::Counter<u64>,
 }
 
 /// One entry an evicting map removed for space or age.

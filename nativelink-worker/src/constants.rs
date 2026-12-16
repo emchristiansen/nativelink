@@ -17,3 +17,48 @@
 /// still materializing their inputs, so a burst of slow input fetches
 /// cannot leave its execution slots idle.
 pub const DEFAULT_FETCHING_TASKS_PER_INFLIGHT_TASK: u64 = 2;
+
+/// The `tracing` target of the one record each finished action logs
+/// (`crate::action_usage`). A name, not a tuning: the workstation's
+/// `RUST_LOG` names it (`nativelink_worker::action_usage=info`) to let the
+/// record through a `warn` default. Chosen by the build master on
+/// 2026-12-12 for step 0 of the memory-admission proposal (Blackboard
+/// #8921); renaming it means changing nix-config's `RUST_LOG` with it.
+pub const ACTION_USAGE_LOG_TARGET: &str = "nativelink_worker::action_usage";
+
+/// How often the worker reports its memory capacity while the scheduler runs
+/// the Memory-Admission (gate-363).
+///
+/// Provenance: the build master's design of 2026-12-12 for the proposal in
+/// Blackboard's `docs/design/memory-admission.md`, approved by Eric as
+/// gate-363 (MG 0, 16:02 PST 2026-12-12). Available memory fell by up to
+/// 97 GiB between two samples 30 s apart on 2026-12-12, and a Rust compile
+/// grows to 3 to 6 GiB within about half a minute of starting, so the room
+/// has to be read far more often than that; one reading of `/proc/meminfo`
+/// and one small message a second cost nothing measurable. Before changing
+/// it, measure how fast available memory moves at one-second resolution.
+pub const MEMORY_CAPACITY_REPORT_INTERVAL: core::time::Duration =
+    core::time::Duration::from_secs(1);
+
+/// The landing service sends this REAPI priority through `slot_re_priority`.
+/// The I/O investigator chose the boundary on 2026-12-13 to preserve landing CPU share after dispatch.
+/// Revisit it if the service changes the priority it sends.
+pub const LANDING_PRIORITY_THRESHOLD: i32 = 100;
+
+/// The I/O investigator chose Linux's largest nice on 2026-12-13.
+/// With a nice 10 worker this gives landing actions about seven times the CPU weight under contention.
+/// All actions can still use idle CPU.
+/// Recheck execution_stage_duration_seconds by execution_priority on :9464 before changing it.
+pub const BELOW_LANDING_NICE: i32 = 19;
+
+/// The I/O investigator chose idle scheduling for non-landing work on 2026-12-14 at 20:10 PST under Eric's 2026-12-13 11:09 landing-rate ruling (n1938).
+/// At load 947, non-landing threads outnumbered landing threads three or four to one and nice 19 left landing actions about 60% of CPU time.
+/// Tests keep normal scheduling because starvation can exhaust their own timeouts (n2034).
+/// The worker calls Linux directly because musl’s sched_setscheduler wrapper returns ENOSYS (io-investigator, 2026-12-14 21:30 PST).
+#[cfg(target_os = "linux")]
+pub const BELOW_LANDING_SCHED_POLICY: libc::c_int = libc::SCHED_IDLE;
+
+/// Read the ZFS ARC size and minimum here to credit reclaimable bytes that MemAvailable omits.
+/// On 2026-12-15 at 12:27 PST the gate saw 6.9 MiB of room with 62 GiB reclaimable.
+/// The io-investigator chose this source on 2026-12-15 under ruling n2064.
+pub const ZFS_ARCSTATS_PATH: &str = "/proc/spl/kstat/zfs/arcstats";

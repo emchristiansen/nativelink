@@ -20,11 +20,12 @@ use core::hash::Hash;
 use core::marker::PhantomData;
 use core::ops::RangeBounds;
 use core::pin::Pin;
+use core::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::collections::{BTreeSet, HashMap};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, Weak};
 
 use lru::LruCache;
-use nativelink_config::stores::EvictionPolicy;
+use nativelink_config::stores::{EvictionPolicy, FilesystemEvictionPolicy};
 use nativelink_metric::MetricsComponent;
 use opentelemetry::KeyValue;
 use parking_lot::Mutex;
@@ -74,9 +75,265 @@ struct EvictionItem<T: LenEntry + Debug> {
     data: T,
 }
 
+/// Where an entry stands in its map's counts. Written only under the map's
+/// lock; read without it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum ResidenceState {
+    /// Not yet offered to a map, or offered and not yet decided: counted in
+    /// none of the map's sums.
+    InFlight = 0,
+    /// In the map, counted in its resident sum.
+    Resident = 1,
+    /// Out of the map, or refused entry, and not yet unlinked: counted in the
+    /// map's retiring sums.
+    Retiring = 2,
+    /// Its unlink has been reported: counted nowhere, and never again.
+    Unlinked = 3,
+}
+
+impl ResidenceState {
+    const fn from_u8(value: u8) -> Self {
+        match value {
+            0 => Self::InFlight,
+            1 => Self::Resident,
+            2 => Self::Retiring,
+            _ => Self::Unlinked,
+        }
+    }
+}
+
+/// Who reports that an entry's retiring bytes are gone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnlinkReport {
+    /// The entry holds a file. Its store reports the file's unlink with
+    /// [`Residence::report_unlinked`] where the unlink returns; dropping the
+    /// entry reports nothing, since its file may still be on disk.
+    ByStore,
+    /// The entry holds nothing outside its own memory: the drop of the last
+    /// holder of its cell is its unlink, and reports it.
+    ///
+    /// The report takes the map's lock, which is not reentrant, so the
+    /// invariant every map path keeps is: the last copy of an `AtDrop` value
+    /// never drops while its map's lock is held. A path that takes such a
+    /// value out of the map under the lock hands a copy out of the lock for
+    /// its cleanup (see `State::remove`) or lets the value drop after the
+    /// lock is released.
+    AtDrop,
+}
+
+/// The counts an entry's unlink report changes: its map's retiring sums,
+/// under the map's lock. Each map hands a weak handle of itself to the cells
+/// of the entries it inserts or refuses.
+trait RetiringLedger: Send + Sync {
+    /// Moves `residence` from retiring to unlinked and lowers the retiring
+    /// sums by its stored size, in one step under the map's lock; changes
+    /// nothing if `residence` is not retiring.
+    fn report_unlinked(&self, residence: &Residence);
+}
+
+/// An entry's state and counted size in its map (the design's `Residence`
+/// cell, `cas-disk-bound/design.md`, R1 and R3).
+///
+/// The counted size is stored in the cell when the entry is first counted:
+/// at construction, or for a file at its first reading, while it is in
+/// flight and no map counts it. From then on the state and the stored size
+/// are written only under the map's synchronous lock, by the map: a step that
+/// takes an entry out of the map (or refuses it entry) marks it retiring in
+/// that same step, every change of the size is a delta applied to the stored
+/// size and to its state's sum together ([`EvictingMap::correct_size`]), and
+/// a sum is lowered only by the stored size, never by a re-read of `len()`.
+/// The retiring sums are lowered only once, in the step from retiring to
+/// unlinked. A filesystem entry shares its cell with its path, so the path's
+/// `Drop` can tell a retired entry from a resident one without the path's own
+/// lock.
+pub struct Residence {
+    state: AtomicU8,
+    /// The size the map counts for the entry: added to its resident sum at
+    /// insert (or to its retiring sums at a refusal), moved by every
+    /// correction, and what its sums are lowered by when it leaves them.
+    stored_size: AtomicU64,
+    unlink_report: UnlinkReport,
+    /// The map whose counts this cell is in, set when the map first inserts
+    /// or refuses the entry. Weak: the map holds its entries, not the other
+    /// way round.
+    ledger: OnceLock<Weak<dyn RetiringLedger>>,
+}
+
+impl Debug for Residence {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Residence")
+            .field("state", &self.state())
+            .field("stored_size", &self.stored_size())
+            .field("unlink_report", &self.unlink_report)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Residence {
+    /// A cell in flight, holding `counted_size` as its stored size: counted
+    /// nowhere until a map inserts or refuses its entry, which then counts
+    /// the stored size as it is at that moment.
+    pub const fn new(unlink_report: UnlinkReport, counted_size: u64) -> Self {
+        Self {
+            state: AtomicU8::new(ResidenceState::InFlight as u8),
+            stored_size: AtomicU64::new(counted_size),
+            unlink_report,
+            ledger: OnceLock::new(),
+        }
+    }
+
+    /// Stores a file's first reading in a cell still in flight, before its
+    /// entry is offered to any map: no map counts it yet, so no sum moves.
+    /// Later readings are corrections, applied by the map under its lock
+    /// ([`EvictingMap::correct_size`]). A cell no longer in flight is left
+    /// unchanged: its size belongs to a map's sums.
+    pub fn record_first_reading(&self, counted_size: u64) {
+        if self.state() != ResidenceState::InFlight {
+            debug_assert!(false, "a first reading must precede the entry's insert");
+            return;
+        }
+        self.stored_size.store(counted_size, Ordering::Release);
+    }
+
+    pub fn state(&self) -> ResidenceState {
+        ResidenceState::from_u8(self.state.load(Ordering::Acquire))
+    }
+
+    /// Whether the entry has left its map (or was refused entry) and its
+    /// unlink has not been reported.
+    pub fn is_retiring(&self) -> bool {
+        self.state() == ResidenceState::Retiring
+    }
+
+    /// The size the map counted for the entry; 0 while in flight.
+    pub fn stored_size(&self) -> u64 {
+        self.stored_size.load(Ordering::Acquire)
+    }
+
+    /// Reports that the entry's file is gone (unlinked, or found already
+    /// gone). Only a retiring cell changes: it becomes unlinked and its map's
+    /// retiring sums fall by its stored size. A second report, or a report for
+    /// a cell that was never an entry of a map (a temporary file of a failed
+    /// publication), changes nothing.
+    pub fn report_unlinked(&self) {
+        if self.state() != ResidenceState::Retiring {
+            return;
+        }
+        if let Some(ledger) = self.ledger.get().and_then(Weak::upgrade) {
+            ledger.report_unlinked(self);
+        }
+    }
+
+    fn set_state(&self, state: ResidenceState) {
+        self.state.store(state as u8, Ordering::Release);
+    }
+
+    fn attach(&self, ledger: &Weak<dyn RetiringLedger>) {
+        // A cell belongs to one map: the first map to count it keeps it.
+        drop(self.ledger.set(ledger.clone()));
+    }
+
+    /// Whether a map may make this entry resident. An entry without a file
+    /// may come back after it left (the scheduler re-inserts a client entry
+    /// on a keep-alive). An entry with a file never does once it is retiring
+    /// or unlinked: its file may already be renamed, queued for deletion or
+    /// gone, and its unlink report would no longer reach the retiring sums.
+    fn may_enter(&self) -> bool {
+        match (self.unlink_report, self.state()) {
+            (
+                UnlinkReport::ByStore,
+                ResidenceState::Retiring | ResidenceState::Unlinked,
+            ) => false,
+            (UnlinkReport::ByStore | UnlinkReport::AtDrop, _) => true,
+        }
+    }
+
+    /// Under the map's lock: the entry enters the map, counted at its stored
+    /// size. Returns the stored size it was retiring at, if it was retiring
+    /// (an entry without a file inserted again), for the caller to take out
+    /// of the retiring sums. A cell that may not enter ([`Self::may_enter`])
+    /// is left unchanged: the map refuses such an entry before inserting it,
+    /// so reaching here with one is a defect.
+    fn enter(&self, ledger: &Weak<dyn RetiringLedger>) -> Option<u64> {
+        if !self.may_enter() {
+            debug_assert!(false, "a retired file entry must never become resident again");
+            return None;
+        }
+        self.attach(ledger);
+        let was_retiring = (self.state() == ResidenceState::Retiring).then(|| self.stored_size());
+        self.set_state(ResidenceState::Resident);
+        was_retiring
+    }
+
+    /// Under the map's lock: replaces the stored size by `size`, returning
+    /// the size it replaces, for the caller to move its state's sum by the
+    /// difference in the same step.
+    fn replace_stored_size(&self, size: u64) -> u64 {
+        self.stored_size.swap(size, Ordering::AcqRel)
+    }
+
+    /// Under the map's lock: the entry leaves the map. Returns its stored
+    /// size, for the caller to add to the retiring sums, if it was resident.
+    fn leave(&self) -> Option<u64> {
+        if self.state() != ResidenceState::Resident {
+            return None;
+        }
+        self.set_state(ResidenceState::Retiring);
+        Some(self.stored_size())
+    }
+
+    /// Under the map's lock: the entry is refused entry, counted at its
+    /// stored size. Returns its stored size, for the caller to add to the
+    /// retiring sums, if it was in flight.
+    fn refuse(&self, ledger: &Weak<dyn RetiringLedger>) -> Option<u64> {
+        if self.state() != ResidenceState::InFlight {
+            return None;
+        }
+        self.attach(ledger);
+        self.set_state(ResidenceState::Retiring);
+        Some(self.stored_size())
+    }
+
+    /// Under the map's lock: the entry's unlink is reported. Returns its
+    /// stored size, for the caller to take out of the retiring sums, if it was
+    /// retiring.
+    fn unlink(&self) -> Option<u64> {
+        if self.state() != ResidenceState::Retiring {
+            return None;
+        }
+        self.set_state(ResidenceState::Unlinked);
+        Some(self.stored_size())
+    }
+}
+
+impl Drop for Residence {
+    fn drop(&mut self) {
+        if self.unlink_report == UnlinkReport::AtDrop {
+            self.report_unlinked();
+        }
+    }
+}
+
+/// A map's retiring sums: the files out of the map whose unlink has not been
+/// reported (entries, or refused entry, and companions of keys not resident), and their sizes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RetiringCount {
+    pub files: u64,
+    pub bytes: u64,
+}
+
 pub trait LenEntry: 'static {
-    /// Length of referenced data.
+    /// Length of referenced data. The map counts the stored size of
+    /// [`Self::residence`], which the entry sets to this length when it is
+    /// first counted; a file entry returns its stored size here.
     fn len(&self) -> u64;
+
+    /// The entry's cell in its map's counts. It has no default body: every
+    /// entry type states its own cell, so that the map's mark reaches the cell
+    /// its store reads (with a default, a wrapped entry would show the map a
+    /// cell nobody else reads, and a retired entry would look resident).
+    fn residence(&self) -> &Residence;
 
     /// Length of the content a read of the entry returns. This, not `len()`,
     /// is the size `sizes_for_keys` reports, since callers size reads by it.
@@ -111,6 +368,11 @@ impl<T: LenEntry + Send + Sync> LenEntry for Arc<T> {
     #[inline]
     fn len(&self) -> u64 {
         T::len(self.as_ref())
+    }
+
+    #[inline]
+    fn residence(&self) -> &Residence {
+        T::residence(self.as_ref())
     }
 
     #[inline]
@@ -154,6 +416,10 @@ struct State<
     /// which closes the admission-to-insert race for cache populations.
     leases: HashMap<K, u32>,
     /// On-disk companions can outlive a resident generation until its deferred removal runs.
+    /// Every recorded companion is counted in exactly one sum: the resident
+    /// sum while its key is resident, the retiring sums (as one file) while
+    /// it is not, until its unlink is recorded. So the two sums together
+    /// cover every byte the store holds on disk, companions included.
     companion_sizes: HashMap<K, u64>,
     #[metric(help = "Total size of all items in the store")]
     sum_store_size: u64,
@@ -172,6 +438,17 @@ struct State<
     replaced_items: CounterWithTime,
     #[metric(help = "Number of bytes inserted into the store since it was created")]
     lifetime_inserted_bytes: Counter,
+    #[metric(
+        help = "Number of files out of the store (entries, or refused entry, and the companions of keys not resident) whose unlink has not been reported"
+    )]
+    retiring_files: u64,
+    #[metric(
+        help = "Bytes of the files out of the store (entries, or refused entry, and the companions of keys not resident) whose unlink has not been reported, as the store counted them"
+    )]
+    retiring_bytes: u64,
+    /// This state's own lock, handed to the cells of the entries it counts so
+    /// that their unlink reports reach these sums (see [`Residence`]).
+    ledger: Weak<dyn RetiringLedger>,
 
     _key_type: PhantomData<Q>,
     remove_callbacks: Vec<C>,
@@ -292,8 +569,10 @@ impl<
     C: RemoveItemCallback<Q>,
 > State<K, Q, T, C>
 {
+    /// The bytes `data` adds to the resident sum as `key`'s value: its
+    /// stored size, plus the size of the key's companion.
     fn resident_size(&self, key: &Q, data: &T) -> u64 {
-        data.len() + self.companion_sizes.get(key).copied().unwrap_or(0)
+        data.residence().stored_size() + self.companion_sizes.get(key).copied().unwrap_or(0)
     }
 
     fn is_leased(&self, key: &Q) -> bool {
@@ -380,6 +659,12 @@ impl<
 
     /// Removes an item from the cache and returns the data for deferred cleanup.
     /// The caller is responsible for calling `unref()` on the returned data outside of the lock.
+    ///
+    /// The returned copy is also what keeps the invariant of
+    /// [`UnlinkReport::AtDrop`]: the last copy of such a value never drops
+    /// while this map's lock is held, since its drop reports its unlink under
+    /// that lock. `eviction_item`, which the caller drops under the lock, is
+    /// never the last copy while the returned one lives.
     #[must_use]
     fn remove(
         &mut self,
@@ -400,6 +685,18 @@ impl<
             self.leased_bytes -= bytes;
         }
         self.sum_store_size -= bytes;
+        // The entry leaves the resident sum and enters the retiring sums in
+        // this one step, under this lock: whatever happens to its cleanup
+        // afterwards, it is counted until its unlink is reported.
+        if let Some(stored) = eviction_item.data.residence().leave() {
+            self.add_retiring(stored);
+        }
+        // The key's companion leaves the resident sum with it and is retiring
+        // until its unlink is recorded (`change_companion_size`), or until the
+        // key is resident again (`enter`).
+        if let Some(companion) = self.companion_sizes.get(key).copied() {
+            self.add_retiring(companion);
+        }
         self.pending_size_delta -= saturating_i64(bytes);
         self.pending_entries_delta -= 1;
         match removal {
@@ -471,6 +768,148 @@ impl<
     fn add_remove_callback(&mut self, callback: C) {
         self.remove_callbacks.push(callback);
     }
+
+    fn add_retiring(&mut self, stored: u64) {
+        self.retiring_files += 1;
+        self.retiring_bytes += stored;
+    }
+
+    fn remove_retiring(&mut self, stored: u64) {
+        self.retiring_files -= 1;
+        self.retiring_bytes -= stored;
+    }
+
+    /// Whether `data` may be inserted for `key`. A retired file entry
+    /// ([`Residence::may_enter`]) may not; nor may a file entry that is already
+    /// the resident value of `key`, since replacing it by itself would retire
+    /// it and so forbid it to enter again.
+    fn admits(&self, key: &Q, data: &T) -> bool {
+        let residence = data.residence();
+        if !residence.may_enter() {
+            return false;
+        }
+        residence.unlink_report == UnlinkReport::AtDrop
+            || self
+                .lru
+                .peek(key)
+                .is_none_or(|item| !core::ptr::eq(item.data.residence(), residence))
+    }
+
+    /// Marks the entry just inserted for `key` resident, counted at its
+    /// stored size. An entry inserted again while retiring (the same value
+    /// put back) leaves the retiring sums, and so does the key's companion,
+    /// which the resident sum counts again from here on.
+    fn enter(&mut self, key: &Q) {
+        let retiring = self
+            .lru
+            .peek(key)
+            .and_then(|item| item.data.residence().enter(&self.ledger));
+        if let Some(retiring) = retiring {
+            self.remove_retiring(retiring);
+        }
+        if let Some(companion) = self.companion_sizes.get(key).copied() {
+            self.remove_retiring(companion);
+        }
+    }
+
+    /// Under this lock: sets `data`'s stored size to `size` and moves the sum
+    /// of its state by the difference in the same step (lattice rule 1 of
+    /// `cas-disk-bound/design.md`). One case per state:
+    /// - in flight: the stored size only, which the insert then counts (or a
+    ///   refusal moves to the retiring sums);
+    /// - resident, as `key`'s value: the stored size, the resident sum, the
+    ///   pending `cache.size` delta and, if `key` is leased, the leased bytes;
+    /// - retiring: the stored size and the retiring bytes;
+    /// - unlinked: nothing.
+    ///
+    /// Returns whether the resident sum grew, for the caller to evict.
+    fn correct_size(&mut self, key: &Q, data: &T, size: u64) -> bool {
+        let residence = data.residence();
+        match residence.state() {
+            ResidenceState::InFlight => {
+                residence.replace_stored_size(size);
+                false
+            }
+            ResidenceState::Resident => {
+                let is_keys_value = self
+                    .lru
+                    .peek(key)
+                    .is_some_and(|item| core::ptr::eq(item.data.residence(), residence));
+                if !is_keys_value {
+                    debug_assert!(false, "a resident entry is corrected under its own key");
+                    return false;
+                }
+                let old = residence.replace_stored_size(size);
+                self.sum_store_size = self.sum_store_size - old + size;
+                self.pending_size_delta += saturating_i64(size) - saturating_i64(old);
+                if self.is_leased(key) {
+                    self.leased_bytes = self.leased_bytes - old + size;
+                }
+                size > old
+            }
+            ResidenceState::Retiring => {
+                let old = residence.replace_stored_size(size);
+                self.retiring_bytes = self.retiring_bytes - old + size;
+                false
+            }
+            ResidenceState::Unlinked => false,
+        }
+    }
+
+    /// Under this lock: records `key`'s companion size (`None`: its companion
+    /// is unlinked), moving the resident sum by the difference if the key is
+    /// resident, and the retiring sums if it is not. Returns whether the
+    /// resident sum grew.
+    fn change_companion_size(&mut self, key: K, size: Option<u64>) -> bool {
+        let old = match size {
+            Some(bytes) => self.companion_sizes.insert(key.clone(), bytes),
+            None => self.companion_sizes.remove(key.borrow()),
+        };
+        if old == size {
+            return false;
+        }
+        if !self.lru.contains(key.borrow()) {
+            if let Some(old) = old {
+                self.remove_retiring(old);
+            }
+            if let Some(new) = size {
+                self.add_retiring(new);
+            }
+            return false;
+        }
+        let old = old.unwrap_or_default();
+        let new = size.unwrap_or_default();
+        self.sum_store_size = self.sum_store_size - old + new;
+        self.pending_size_delta += saturating_i64(new) - saturating_i64(old);
+        if self.is_leased(key.borrow()) {
+            self.leased_bytes = self.leased_bytes - old + new;
+        }
+        new > old
+    }
+
+    /// Marks an entry the map refused retiring, counted at its stored size.
+    fn refuse(&mut self, data: &T) {
+        if let Some(stored) = data.residence().refuse(&self.ledger) {
+            self.add_retiring(stored);
+        }
+    }
+}
+
+impl<
+    K: Ord + Hash + Eq + Clone + Debug + Send + Sync + Borrow<Q>,
+    Q: Ord + Hash + Eq + Debug + Sync,
+    T: LenEntry + Debug + Sync + Send,
+    C: RemoveItemCallback<Q>,
+> RetiringLedger for Mutex<State<K, Q, T, C>>
+where
+    State<K, Q, T, C>: Send,
+{
+    fn report_unlinked(&self, residence: &Residence) {
+        let mut state = self.lock();
+        if let Some(stored) = residence.unlink() {
+            state.remove_retiring(stored);
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -479,6 +918,45 @@ pub struct NoopRemove;
 impl<Q> RemoveItemCallback<Q> for NoopRemove {
     fn callback(&self, _store_key: &Q) -> Pin<Box<dyn Future<Output = ()> + Send>> {
         Box::pin(async {})
+    }
+}
+
+/// What an [`EvictingMap`] evicts against. The map compares its resident sum
+/// with `bound` in whatever unit its entries' stored sizes are in, which each
+/// store states in its own policy type: logical bytes for an
+/// [`EvictionPolicy`], bytes on disk for a [`FilesystemEvictionPolicy`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct EvictionBounds {
+    /// The resident sum at which eviction starts. Zero: never by size.
+    pub bound: u64,
+    /// Once eviction starts at `bound`, it continues until the resident sum
+    /// is under `bound - evict_step`, a low watermark.
+    pub evict_step: u64,
+    /// Seconds an entry may stay unread before it expires. Zero: never.
+    pub max_seconds: u32,
+    /// Entries before eviction starts. Zero: never by count.
+    pub max_count: u64,
+}
+
+impl From<&EvictionPolicy> for EvictionBounds {
+    fn from(policy: &EvictionPolicy) -> Self {
+        Self {
+            bound: policy.max_bytes as u64,
+            evict_step: policy.evict_bytes as u64,
+            max_seconds: policy.max_seconds,
+            max_count: policy.max_count,
+        }
+    }
+}
+
+impl From<&FilesystemEvictionPolicy> for EvictionBounds {
+    fn from(policy: &FilesystemEvictionPolicy) -> Self {
+        Self {
+            bound: policy.max_disk_bytes,
+            evict_step: policy.evict_disk_bytes,
+            max_seconds: 0,
+            max_count: 0,
+        }
     }
 }
 
@@ -491,12 +969,12 @@ pub struct EvictingMap<
     C: RemoveItemCallback<Q> = NoopRemove,
 > {
     #[metric]
-    state: Mutex<State<K, Q, T, C>>,
+    state: Arc<Mutex<State<K, Q, T, C>>>,
     anchor_time: I,
-    #[metric(help = "Maximum size of the store in bytes")]
-    max_bytes: u64,
-    #[metric(help = "Number of bytes to evict when the store is full")]
-    evict_bytes: u64,
+    #[metric(help = "Resident sum at which eviction starts, in the unit of the store's policy")]
+    bound: u64,
+    #[metric(help = "How far below the bound eviction continues once it starts, in the unit of the store's policy")]
+    evict_step: u64,
     #[metric(help = "Maximum number of seconds to keep an item in the store")]
     max_seconds: i32,
     #[metric(help = "Maximum number of items to keep in the store")]
@@ -510,7 +988,7 @@ pub struct EvictingMap<
 // debugging helper used mostly to get a snapshot of what eviction threshold might be causing issues
 #[derive(Debug, Copy, Clone)]
 pub struct EvictionSnapshot {
-    max_bytes: u64,
+    bound: u64,
     current_bytes: u64,
     max_items: u64,
     current_items: usize,
@@ -519,13 +997,13 @@ pub struct EvictionSnapshot {
 
 impl Display for EvictionSnapshot {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        if self.max_bytes != 0 {
+        if self.bound != 0 {
             write!(
                 f,
                 "Bytes: {} of {} ({:.3}%); ",
                 self.current_bytes,
-                self.max_bytes,
-                (self.current_bytes as f64 * 100.0) / (self.max_bytes as f64)
+                self.bound,
+                (self.current_bytes as f64 * 100.0) / (self.bound as f64)
             )?;
         } else {
             write!(f, "Bytes: {} of unlimited; ", self.current_bytes)?;
@@ -558,11 +1036,17 @@ where
     I: InstantWrapper,
     C: RemoveItemCallback<Q>,
 {
-    pub fn new(config: &EvictionPolicy, anchor_time: I) -> Self {
+    pub fn new(bounds: impl Into<EvictionBounds>, anchor_time: I) -> Self
+    where
+        K: 'static,
+        Q: Send + 'static,
+        C: 'static,
+    {
+        let bounds = bounds.into();
         Self {
             // We use unbounded because if we use the bounded version we can't call the delete
             // function on the LenEntry properly.
-            state: Mutex::new(State {
+            state: Arc::new_cyclic(|ledger: &Weak<Mutex<State<K, Q, T, C>>>| Mutex::new(State {
                 lru: LruCache::unbounded(),
                 btree: None,
                 evictable_lru: LruCache::unbounded(),
@@ -576,18 +1060,21 @@ where
                 replaced_bytes: Counter::default(),
                 replaced_items: CounterWithTime::default(),
                 lifetime_inserted_bytes: Counter::default(),
+                retiring_files: 0,
+                retiring_bytes: 0,
+                ledger: ledger.clone(),
                 _key_type: PhantomData,
                 remove_callbacks: Vec::new(),
                 pending_size_delta: 0,
                 pending_entries_delta: 0,
                 pending_evictions: Vec::new(),
                 eviction_metrics_enabled: false,
-            }),
+            })),
             anchor_time,
-            max_bytes: config.max_bytes as u64,
-            evict_bytes: config.evict_bytes as u64,
-            max_seconds: config.max_seconds.try_into().unwrap_or(i32::MAX),
-            max_count: config.max_count,
+            bound: bounds.bound,
+            evict_step: bounds.evict_step,
+            max_seconds: bounds.max_seconds.try_into().unwrap_or(i32::MAX),
+            max_count: bounds.max_count,
             cache_size_attrs: OnceLock::new(),
         }
     }
@@ -703,9 +1190,9 @@ where
         lru_len: usize,
         peek_entry: &EvictionItem<T>,
         sum_store_size: u64,
-        max_bytes: u64,
+        bound: u64,
     ) -> Option<CacheEvictionCause> {
-        let is_over_size = max_bytes != 0 && sum_store_size >= max_bytes;
+        let is_over_size = bound != 0 && sum_store_size >= bound;
 
         let elapsed_seconds = self.elapsed_seconds();
         let evict_older_than_seconds = elapsed_seconds.saturating_sub(self.max_seconds);
@@ -728,24 +1215,12 @@ where
         i32::try_from(self.anchor_time.elapsed().as_secs()).unwrap_or(i32::MAX)
     }
 
-    /// Captures resident entries in eviction order with their original age anchor.
-    pub fn checkpoint_entries(&self) -> (u64, Vec<(K, T, i32)>) {
-        let state = self.state.lock();
-        let entries = state
-            .lru
-            .iter()
-            .rev()
-            .map(|(key, item)| (key.clone(), item.data.clone(), item.seconds_since_anchor))
-            .collect();
-        (self.anchor_time.unix_timestamp(), entries)
-    }
-
     // Gets a debugging snapshot of the state of the map. It's inevitably out of date by the time it gets sent to the user
-    // but does provide a momentary glimpse into possible issues e.g. if current_bytes is close to max_bytes
+    // but does provide a momentary glimpse into possible issues e.g. if current_bytes is close to bound
     pub fn get_snapshot(&self) -> EvictionSnapshot {
         let state = self.state.lock();
         EvictionSnapshot {
-            max_bytes: self.max_bytes,
+            bound: self.bound,
             current_bytes: state.sum_store_size,
             max_items: self.max_count,
             current_items: state.lru.len(),
@@ -753,6 +1228,12 @@ where
         }
     }
 
+    /// Evicts least recently used entries while the resident sum is at or
+    /// over the bound (`cas-disk-bound/design.md`, R0). Only the resident sum
+    /// is compared: evicting an entry moves its bytes to the retiring sums,
+    /// so each eviction lowers the sum tested and the loop ends, however far
+    /// deletion lags. The retiring bytes are overshoot, exported as
+    /// [`Self::retiring`], never evicted against.
     #[must_use]
     fn evict_items(&self, state: &mut State<K, Q, T, C>) -> (Vec<T>, Vec<RemoveFuture>) {
         let Some(first_entry) = state.peek_evictable() else {
@@ -771,21 +1252,21 @@ where
         };
 
         // Preserve the configured low-watermark behavior: once pressure is
-        // detected, keep evicting until `evict_bytes` is reclaimed.
-        let max_bytes = if self.max_bytes != 0
-            && self.evict_bytes != 0
+        // detected, keep evicting until `evict_step` is reclaimed.
+        let bound = if self.bound != 0
+            && self.evict_step != 0
             && self
                 .should_evict(
                     state.lru.len(),
                     first_entry,
                     state.sum_store_size,
-                    self.max_bytes,
+                    self.bound,
                 )
                 .is_some()
         {
-            self.max_bytes.saturating_sub(self.evict_bytes)
+            self.bound.saturating_sub(self.evict_step)
         } else {
-            self.max_bytes
+            self.bound
         };
 
         let mut items_to_unref = Vec::new();
@@ -796,7 +1277,7 @@ where
         let now_seconds = self.elapsed_seconds();
         while let Some(entry) = state.peek_evictable() {
             let Some(cause) =
-                self.should_evict(state.lru.len(), entry, state.sum_store_size, max_bytes)
+                self.should_evict(state.lru.len(), entry, state.sum_store_size, bound)
             else {
                 break;
             };
@@ -828,21 +1309,54 @@ where
     pub fn set_companion_size(&self, key: K, size: Option<u64>) -> InsertCleanup<T> {
         let (items_to_unref, removal_futures) = {
             let mut state = self.state.lock();
-            let old = match size {
-                Some(bytes) => state.companion_sizes.insert(key.clone(), bytes),
-                None => state.companion_sizes.remove(key.borrow()),
-            };
-            if old == size || !state.lru.contains(key.borrow()) {
+            if state.change_companion_size(key, size) {
+                self.evict_items(&mut state)
+            } else {
+                (Vec::new(), Vec::new())
+            }
+        };
+        self.flush_cache_size_metrics();
+        InsertCleanup {
+            items_to_unref,
+            removal_futures,
+        }
+    }
+
+    /// A correction of `key`'s companion to `size`, through the same delta
+    /// as [`Self::set_companion_size`], applied only while a companion is
+    /// recorded for `key`: a correction that arrives after the companion's
+    /// unlink was recorded changes nothing, so it cannot count a companion
+    /// that is gone.
+    pub fn correct_companion_size(&self, key: K, size: u64) -> InsertCleanup<T> {
+        let (items_to_unref, removal_futures) = {
+            let mut state = self.state.lock();
+            if !state.companion_sizes.contains_key(key.borrow()) {
                 return InsertCleanup::default();
             }
-            let old = old.unwrap_or_default();
-            let new = size.unwrap_or_default();
-            state.sum_store_size = state.sum_store_size - old + new;
-            state.pending_size_delta += saturating_i64(new) - saturating_i64(old);
-            if state.is_leased(key.borrow()) {
-                state.leased_bytes = state.leased_bytes - old + new;
+            if state.change_companion_size(key, Some(size)) {
+                self.evict_items(&mut state)
+            } else {
+                (Vec::new(), Vec::new())
             }
-            if new > old {
+        };
+        self.flush_cache_size_metrics();
+        InsertCleanup {
+            items_to_unref,
+            removal_futures,
+        }
+    }
+
+    /// Corrects `data`'s counted size to `size`, as one operation under the
+    /// map's lock: the delta goes to its stored size and to the sum of its
+    /// state together (see `cas-disk-bound/design.md`, R1, point 0 to 3). A
+    /// correction that grows a resident entry runs eviction, and like
+    /// [`Self::set_companion_size`] returns the cleanup that eviction owes,
+    /// for the caller to run or queue. `key` is the key `data` is, or will
+    /// be, inserted under; it finds a resident entry's lease.
+    pub fn correct_size(&self, key: &Q, data: &T, size: u64) -> InsertCleanup<T> {
+        let (items_to_unref, removal_futures) = {
+            let mut state = self.state.lock();
+            if state.correct_size(key, data, size) {
                 self.evict_items(&mut state)
             } else {
                 (Vec::new(), Vec::new())
@@ -993,6 +1507,59 @@ where
         self.state.lock().lru.peek(key).is_some()
     }
 
+    /// `project` of the value of each of `keys`, expired or not, as
+    /// [`Self::is_resident`] finds it: without promoting, refreshing or
+    /// reaping anything, under one hold of the map's lock for the whole batch.
+    /// For measurements that must not change the eviction order they observe.
+    ///
+    /// `project` runs under the lock and returns what the caller needs copied
+    /// out of the value. No value is cloned, so a measurement holds no
+    /// reference to an entry: an `Arc` value's strong count, which retirement
+    /// reads to choose between deleting and renaming, is unchanged.
+    pub fn peek_projections<'b, It, R>(
+        &self,
+        keys: It,
+        mut project: impl FnMut(&T) -> R,
+    ) -> Vec<Option<R>>
+    where
+        It: IntoIterator<Item = &'b Q>,
+        Q: 'b,
+    {
+        let state = self.state.lock();
+        keys.into_iter()
+            .map(|key| state.lru.peek(key).map(|item| project(&item.data)))
+            .collect()
+    }
+
+    /// The resident sum now: what eviction compares with the bound.
+    pub fn resident_bytes(&self) -> u64 {
+        self.state.lock().sum_store_size
+    }
+
+    /// The number of entries in the map now.
+    pub fn entry_count(&self) -> usize {
+        self.state.lock().lru.len()
+    }
+
+    /// The entries out of the map, or refused entry, whose unlink has not
+    /// been reported, and their stored sizes.
+    pub fn retiring(&self) -> RetiringCount {
+        let state = self.state.lock();
+        RetiringCount {
+            files: state.retiring_files,
+            bytes: state.retiring_bytes,
+        }
+    }
+
+    /// Refuses `data` entry without offering it to the map: it is marked
+    /// retiring and counted in the retiring sums, under the map's lock, as an
+    /// insert whose condition refuses it is. For a store that decides on its
+    /// own not to insert an entry it has made (a file older than another
+    /// generation of its key on disk).
+    pub fn refuse(&self, data: &T) {
+        self.state.lock().refuse(data);
+    }
+
     /// Returns the value for `key` if present and not expired, refreshing
     /// its LRU/atime position. If the entry is present but TTL- or
     /// count-expired, it is reaped and `None` is returned.
@@ -1010,7 +1577,7 @@ where
             let lru_len = state.lru.len();
             let is_leased = state.touch_evictable(key.borrow());
             let entry = state.lru.get_mut(key.borrow())?;
-            // Pass `sum_store_size=0` and `max_bytes=u64::MAX` so we only
+            // Pass `sum_store_size=0` and `bound=u64::MAX` so we only
             // consult TTL / count predicates — never the global byte budget.
             // Mirrors the per-key reap path in `sizes_for_keys`.
             if !is_leased && let Some(cause) = self.should_evict(lru_len, entry, 0, u64::MAX) {
@@ -1119,9 +1686,17 @@ where
             let mut state = self.state.lock();
 
             state.touch_evictable(key.borrow());
+            if !state.admits(key.borrow(), &data) {
+                // Already retiring, or already this key's resident value: the
+                // map neither counts it again nor makes it resident.
+                return (false, InsertCleanup::default());
+            }
             if let Some(old_entry) = state.lru.get(key.borrow())
                 && !cond(&old_entry.data, &data)
             {
+                // Refused entry: retiring from this step, as an entry that
+                // leaves the map is. `data` drops after the lock is released.
+                state.refuse(&data);
                 return (false, InsertCleanup::default());
             }
 
@@ -1249,6 +1824,14 @@ where
         let mut replaced_items = Vec::new();
         let mut removal_futures = Vec::new();
         for (key, data) in inserts {
+            if !state.admits(key.borrow(), &data) {
+                // Refused, and counted as it already is. Only a file entry is
+                // refused here, and a file entry's drop takes no map lock, so
+                // dropping it under the lock keeps the `AtDrop` invariant.
+                debug!(?key, "Refusing a retired or already resident file entry");
+                drop(data);
+                continue;
+            }
             let new_item_size = state.resident_size(key.borrow(), &data);
             let eviction_item = EvictionItem {
                 seconds_since_anchor,
@@ -1260,6 +1843,9 @@ where
                 debug!(?key, "Evicting old item");
                 replaced_items.push(old_item);
             }
+            // Marked after `put`, which retires the value it replaces: if
+            // that is this same value, it ends resident.
+            state.enter(key.borrow());
             state.sum_store_size += new_item_size;
             state.lifetime_inserted_bytes.add(new_item_size);
             state.pending_size_delta += saturating_i64(new_item_size);
@@ -1372,15 +1958,34 @@ mod tests {
     use nativelink_macro::nativelink_test;
     use pretty_assertions::assert_eq;
 
-    use super::{EvictingMap, EvictionItem, LenEntry};
+    use std::sync::Arc;
+
+    use super::{EvictingMap, EvictionItem, LenEntry, Residence, UnlinkReport};
     use crate::instant_wrapper::MockInstantWrapped;
 
-    #[derive(Clone, Debug, PartialEq, Eq)]
-    struct TestEntry(u64);
+    #[derive(Clone, Debug)]
+    struct TestEntry(u64, Arc<Residence>);
+
+    impl TestEntry {
+        fn new(size: u64) -> Self {
+            Self(size, Arc::new(Residence::new(UnlinkReport::AtDrop, size)))
+        }
+    }
+
+    impl PartialEq for TestEntry {
+        fn eq(&self, other: &Self) -> bool {
+            self.0 == other.0
+        }
+    }
+
+    impl Eq for TestEntry {}
 
     impl LenEntry for TestEntry {
         fn len(&self) -> u64 {
             self.0
+        }
+        fn residence(&self) -> &Residence {
+            &self.1
         }
         fn is_empty(&self) -> bool {
             self.0 == 0
@@ -1392,7 +1997,7 @@ mod tests {
         let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
         let (stage_tx, mut stage_rx) = tokio::sync::mpsc::unbounded_channel();
         let cleanup = super::InsertCleanup {
-            items_to_unref: vec![TestEntry(3), TestEntry(4)],
+            items_to_unref: vec![TestEntry::new(3), TestEntry::new(4)],
             removal_futures: vec![Box::pin(async move {
                 release_rx.await.unwrap();
             })],
@@ -1430,7 +2035,7 @@ mod tests {
                 .await
                 .unwrap()
                 .unwrap(),
-            Some(TestEntry(3))
+            Some(TestEntry::new(3))
         );
     }
 
@@ -1461,9 +2066,9 @@ mod tests {
             MockInstantWrapped::default(),
         );
 
-        map.insert("k1".to_string(), TestEntry(10)).await;
-        map.insert("k2".to_string(), TestEntry(20)).await;
-        map.insert("k3".to_string(), TestEntry(30)).await;
+        map.insert("k1".to_string(), TestEntry::new(10)).await;
+        map.insert("k2".to_string(), TestEntry::new(20)).await;
+        map.insert("k3".to_string(), TestEntry::new(30)).await;
 
         // Pin the map one over `max_count` with a leased entry, bypassing the
         // insert-time eviction pass exactly as an already-held lease does.
@@ -1474,7 +2079,7 @@ mod tests {
                 &"pinned".to_string(),
                 EvictionItem {
                     seconds_since_anchor: 0,
-                    data: TestEntry(1),
+                    data: TestEntry::new(1),
                 },
             );
             assert!(replaced.is_none());

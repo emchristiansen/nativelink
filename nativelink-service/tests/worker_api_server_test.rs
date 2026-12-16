@@ -32,7 +32,7 @@ use nativelink_proto::build::bazel::remote::execution::v2::{
 use nativelink_proto::build::bazel::remote::execution::v2::platform::Property;
 use nativelink_proto::com::github::trace_machina::nativelink::remote_execution::update_for_scheduler::Update;
 use nativelink_proto::com::github::trace_machina::nativelink::remote_execution::{
-    execute_declined, execute_result, update_for_worker, ConnectWorkerRequest, ExecuteAccepted, ExecuteComplete, ExecuteDeclined, ExecuteResult, ExecuteResultAccepted, GoingAwayRequest, KeepAliveRequest, OperationMemory, RunningOperations, UpdateForScheduler, WorkerLoad
+    execute_declined, execute_result, memory_capacity, update_for_worker, ConnectWorkerRequest, ExecuteAccepted, ExecuteComplete, ExecuteDeclined, ExecuteResult, ExecuteResultAccepted, ExecuteStarted, GoingAwayRequest, KeepAliveRequest, MemoryCapacity, MemoryUnreadable, OperationMemory, RunningOperations, UpdateForScheduler, WorkerLoad
 };
 use nativelink_proto::google::rpc::Status as ProtoStatus;
 use nativelink_scheduler::api_worker_scheduler::ApiWorkerScheduler;
@@ -48,6 +48,7 @@ use nativelink_util::operation_state_manager::{UpdateOperationType, WorkerStateM
 use nativelink_util::origin_event::OriginMetadata;
 use nativelink_util::platform_properties::PlatformProperties;
 use pretty_assertions::assert_eq;
+use prost::Message;
 use tokio::join;
 use tokio::sync::{Notify, mpsc};
 use tokio_stream::StreamExt;
@@ -160,6 +161,16 @@ const fn static_now_fn() -> Result<Duration, Error> {
     Ok(Duration::from_secs(BASE_NOW_S))
 }
 
+/// `update` as the server receives it from a worker: encoded, then decoded.
+fn over_the_wire(update: Update) -> Result<UpdateForScheduler, tonic::Status> {
+    let bytes = UpdateForScheduler {
+        update: Some(update),
+    }
+    .encode_to_vec();
+    UpdateForScheduler::decode(bytes.as_slice())
+        .map_err(|err| tonic::Status::internal(format!("decoding an UpdateForScheduler: {err}")))
+}
+
 async fn setup_api_server(worker_timeout: u64, now_fn: NowFn) -> Result<TestContext, Error> {
     setup_api_server_with_task_limit(worker_timeout, now_fn, 0).await
 }
@@ -223,6 +234,7 @@ async fn setup_api_server_full(
         platform_property_manager,
         WorkerAllocationStrategy::default(),
         None,
+        None,
         memory_escalation,
         None,
         None, // worker_outcome_tripwire
@@ -268,13 +280,11 @@ async fn setup_api_server_full(
     tx.send(Update::ConnectWorkerRequest(connect_worker_request))
         .await
         .unwrap();
+    // Every update crosses the wire codec, as it does between a real worker
+    // and this server: a message type the decoder does not know arrives as
+    // an empty update, which a typed hand-over would hide.
     let update_stream = Box::pin(futures::stream::unfold(rx, |mut rx| async move {
-        rx.recv().await.map(|update| {
-            let update = Ok(UpdateForScheduler {
-                update: Some(update),
-            });
-            (update, rx)
-        })
+        rx.recv().await.map(|update| (over_the_wire(update), rx))
     }));
     let mut connection_worker_stream = worker_api_server
         .inner_connect_worker_for_testing(update_stream)
@@ -386,6 +396,9 @@ pub async fn server_does_not_timeout_if_execute_complete_test()
     // Give the worker an action so it has something to report on.
     let action_digest = DigestInfo::new([7u8; 32], 123);
     let action_info = Arc::new(ActionInfo {
+        action_kind: nativelink_util::action_kind::ActionKind::Other,
+        target: None,
+        program: None,
         command_digest: DigestInfo::new([0u8; 32], 0),
         input_root_digest: DigestInfo::new([0u8; 32], 0),
         timeout: Duration::MAX,
@@ -488,6 +501,9 @@ pub async fn stream_end_requeues_running_actions_as_disconnect_test()
 
     let action_digest = DigestInfo::new([8u8; 32], 123);
     let action_info = Arc::new(ActionInfo {
+        action_kind: nativelink_util::action_kind::ActionKind::Other,
+        target: None,
+        program: None,
         command_digest: DigestInfo::new([0u8; 32], 0),
         input_root_digest: DigestInfo::new([0u8; 32], 0),
         timeout: Duration::MAX,
@@ -803,6 +819,9 @@ pub async fn execution_response_success_test() -> Result<(), Box<dyn core::error
         digest: action_digest,
     });
     let action_info = Arc::new(ActionInfo {
+        action_kind: nativelink_util::action_kind::ActionKind::Other,
+        target: None,
+        program: None,
         command_digest: DigestInfo::new([0u8; 32], 0),
         input_root_digest: DigestInfo::new([0u8; 32], 0),
         timeout: Duration::MAX,
@@ -1002,6 +1021,164 @@ pub async fn execution_response_lands_when_clock_steps_backwards_test()
     Ok(())
 }
 
+/// `ExecuteStarted` is the worker's update on the operation at its command
+/// start: it reaches the state manager as that worker's keepalive on the
+/// operation, which stamps the record's last worker update, the moment the
+/// scheduler's `Action.timeout` backstop counts from. It ends no attempt.
+#[nativelink_test]
+pub async fn execute_started_stamps_the_operation_for_the_worker_test()
+-> Result<(), Box<dyn core::error::Error>> {
+    let test_context = setup_api_server(BASE_WORKER_TIMEOUT_S, Box::new(static_now_fn)).await?;
+    let operation_id = dispatch(&test_context, 12).await?;
+
+    let (sent, (updated_operation_id, updated_worker_id, update)) = join!(
+        test_context
+            .worker_stream
+            .send(Update::ExecuteStarted(ExecuteStarted {
+                operation_id: operation_id.to_string(),
+            })),
+        test_context.state_manager.expect_update_operation(Ok(())),
+    );
+    sent.map_err(|e| make_err!(tonic::Code::Internal, "Error sending ExecuteStarted {e}"))?;
+    assert_eq!(updated_operation_id, operation_id);
+    assert_eq!(updated_worker_id, test_context.worker_id);
+    assert!(
+        matches!(update, UpdateOperationType::KeepAlive),
+        "{update:?}"
+    );
+    Ok(())
+}
+
+/// The case of `Update` that follows `update`'s in the round trip below, or
+/// `None` after the last. The match has no wildcard arm, so a new case of
+/// `Update` does not compile here until it is given a place in the chain:
+/// `MemoryCapacity` was added after the fixed list this replaced, and was
+/// left out of it.
+fn next_update_case(update: &Update) -> Option<Update> {
+    match update {
+        Update::ConnectWorkerRequest(_) => {
+            Some(Update::KeepAliveRequest(KeepAliveRequest::default()))
+        }
+        Update::KeepAliveRequest(_) => Some(Update::GoingAwayRequest(GoingAwayRequest::default())),
+        Update::GoingAwayRequest(_) => Some(Update::ExecuteResult(ExecuteResult::default())),
+        Update::ExecuteResult(_) => Some(Update::ExecuteComplete(ExecuteComplete {
+            operation_id: "complete".to_string(),
+        })),
+        Update::ExecuteComplete(_) => Some(Update::ExecuteAccepted(ExecuteAccepted {
+            operation_id: "accepted".to_string(),
+        })),
+        Update::ExecuteAccepted(_) => Some(Update::ExecuteDeclined(ExecuteDeclined::default())),
+        Update::ExecuteDeclined(_) => Some(Update::ExecuteStarted(ExecuteStarted {
+            operation_id: "started".to_string(),
+        })),
+        Update::ExecuteStarted(_) => Some(Update::MemoryCapacity(MemoryCapacity {
+            arc_reclaimable_kb: 65_536,
+            reading: Some(memory_capacity::Reading::CapacityKb(1_048_576)),
+        })),
+        Update::MemoryCapacity(_) => None,
+    }
+}
+
+/// Every update a worker sends survives the wire codec as itself. The
+/// `ExecuteStarted` case was added to the oneof without its tag in the
+/// message's `tags` list, so it decoded as an empty update and the server
+/// dropped every one (2026-12-12). The cases come from `next_update_case`,
+/// whose match covers every case of `Update`.
+#[test]
+fn every_update_for_scheduler_survives_the_wire() {
+    let mut updates = vec![Update::ConnectWorkerRequest(ConnectWorkerRequest::default())];
+    while let Some(next) = updates.last().and_then(next_update_case) {
+        updates.push(next);
+    }
+    // The other reading of `MemoryCapacity`, whose own oneof is decoded by
+    // the same generated code.
+    updates.push(Update::MemoryCapacity(MemoryCapacity {
+        arc_reclaimable_kb: 0,
+        reading: Some(memory_capacity::Reading::Unreadable(MemoryUnreadable {})),
+    }));
+    for update in updates {
+        let received = over_the_wire(update.clone())
+            .expect("an UpdateForScheduler decodes")
+            .update;
+        assert_eq!(received, Some(update));
+    }
+}
+
+/// A worker running actions for longer than `worker_timeout_s` stays in the
+/// pool while it talks, and what it says reaches the scheduler. On
+/// 2026-12-12 the in-process worker's traffic was mostly `ExecuteStarted`,
+/// one per command start; the server decoded each as an empty update,
+/// dropped it and did not count it as word from the worker, and the
+/// scheduler evicted its own worker, requeuing everything it ran, from
+/// about every 20 s at the worst.
+#[nativelink_test]
+pub async fn a_worker_reporting_command_starts_past_the_timeout_is_not_evicted_test()
+-> Result<(), Box<dyn core::error::Error>> {
+    let now_timestamp = Arc::new(Mutex::new(BASE_NOW_S));
+    let now_timestamp_clone = now_timestamp.clone();
+    let advance = move |by: u64| -> u64 {
+        let mut now = now_timestamp.lock().unwrap();
+        *now += by;
+        *now
+    };
+    let test_context = setup_api_server(
+        BASE_WORKER_TIMEOUT_S,
+        Box::new(move || Ok(Duration::from_secs(*now_timestamp_clone.lock().unwrap()))),
+    )
+    .await?;
+    let operation_id = dispatch(&test_context, 13).await?;
+
+    // The inputs took most of the window; the command starts just before
+    // the worker would time out, with no keepalive since the connect.
+    let _ = advance(BASE_WORKER_TIMEOUT_S - 1);
+    test_context
+        .worker_stream
+        .send(Update::ExecuteStarted(ExecuteStarted {
+            operation_id: operation_id.to_string(),
+        }))
+        .await
+        .map_err(|e| make_err!(tonic::Code::Internal, "Error sending ExecuteStarted {e}"))?;
+    // Bounded so that a dropped message fails the test instead of hanging
+    // it; 60 s is the floor for any timeout we set, and a delivered message
+    // arrives in milliseconds.
+    let (updated_operation_id, updated_worker_id, update) = tokio::time::timeout(
+        Duration::from_secs(60),
+        test_context.state_manager.expect_update_operation(Ok(())),
+    )
+    .await
+    .map_err(|_| {
+        make_err!(
+            tonic::Code::DeadlineExceeded,
+            "the server dropped the worker's ExecuteStarted"
+        )
+    })?;
+    assert_eq!(updated_operation_id, operation_id);
+    assert_eq!(updated_worker_id, test_context.worker_id);
+    assert!(
+        matches!(update, UpdateOperationType::KeepAlive),
+        "{update:?}"
+    );
+
+    // Past the deadline counted from the connect the worker is still in the
+    // pool. An eviction would requeue the running action through the state
+    // manager, so race the sweep against that call.
+    let timestamp = advance(2);
+    tokio::select! {
+        sweep_result = test_context.scheduler.remove_timedout_workers(timestamp) => sweep_result?,
+        _ = test_context.state_manager.expect_update_operation(Ok(())) => {
+            panic!("the worker was evicted although it had just reported a command start");
+        }
+    }
+    assert!(
+        test_context
+            .scheduler
+            .contains_worker_for_test(&test_context.worker_id)
+            .await,
+        "the worker was evicted although it had just reported a command start"
+    );
+    Ok(())
+}
+
 /// The liveness refresh being best-effort must not widen what an evicted
 /// worker can do: its late `ExecuteResult` is refused by the ownership
 /// check in `ApiWorkerScheduler::update_action` and never reaches the
@@ -1100,6 +1277,9 @@ pub async fn workers_only_allow_max_tasks() -> Result<(), Box<dyn core::error::E
     });
 
     let action_info = Arc::new(ActionInfo {
+        action_kind: nativelink_util::action_kind::ActionKind::Other,
+        target: None,
+        program: None,
         command_digest: DigestInfo::new([0u8; 32], 0),
         input_root_digest: DigestInfo::new([0u8; 32], 0),
         timeout: Duration::MAX,
@@ -1173,6 +1353,9 @@ pub async fn acknowledgement_is_recorded_before_the_sweep_it_carries_test()
 
     let action_digest = DigestInfo::new([8u8; 32], 123);
     let action_info = Arc::new(ActionInfo {
+        action_kind: nativelink_util::action_kind::ActionKind::Other,
+        target: None,
+        program: None,
         command_digest: DigestInfo::new([0u8; 32], 0),
         input_root_digest: DigestInfo::new([0u8; 32], 0),
         timeout: Duration::MAX,
@@ -1239,6 +1422,9 @@ pub async fn acknowledgement_is_recorded_before_the_sweep_it_carries_test()
 
 fn uncacheable_action(seed: u8) -> Arc<ActionInfo> {
     Arc::new(ActionInfo {
+        action_kind: nativelink_util::action_kind::ActionKind::Other,
+        target: None,
+        program: None,
         command_digest: DigestInfo::new([0u8; 32], 0),
         input_root_digest: DigestInfo::new([0u8; 32], 0),
         timeout: Duration::MAX,
@@ -1511,6 +1697,7 @@ fn plain_scheduler(
         None,
         None,
         None,
+        None,
         None, // worker_outcome_tripwire
         Arc::new(Notify::new()),
         worker_timeout,
@@ -1697,6 +1884,7 @@ fn answered_server() -> Result<
         state_manager.clone(),
         Arc::new(PlatformPropertyManager::new(HashMap::new())),
         WorkerAllocationStrategy::default(),
+        None,
         None,
         None,
         None,

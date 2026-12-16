@@ -34,7 +34,7 @@
         temp_path: "/mnt/tmpfs/nativelink/tmp-ac",
         eviction_policy: {
           // 2GB for action cache
-          max_bytes: 2000000000,
+          max_disk_bytes: 2000000000,
         },
       },
     },
@@ -50,7 +50,7 @@
             temp_path: "/mnt/tmpfs/nativelink/tmp-cas",
             eviction_policy: {
               // 30GB for CAS - adjust based on your tmpfs size and workload
-              max_bytes: 30000000000,
+              max_disk_bytes: 30000000000,
             },
           },
         },

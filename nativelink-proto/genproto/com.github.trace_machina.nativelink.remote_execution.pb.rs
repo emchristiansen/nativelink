@@ -148,6 +148,16 @@ pub mod execute_result {
         InternalError(super::super::super::super::super::super::google::rpc::Status),
     }
 }
+/// / The action's command has started: its inputs are in place and the
+/// / worker's clock for `Action.timeout` starts now. The scheduler measures
+/// / its own `Action.timeout` backstop from this message, so a slow input
+/// / fetch does not make it pre-empt the worker's own timeout result.
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct ExecuteStarted {
+    /// / The operation whose command started.
+    #[prost(string, tag = "1")]
+    pub operation_id: ::prost::alloc::string::String,
+}
 /// / The result of an ExecutionComplete.
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct ExecuteComplete {
@@ -276,7 +286,49 @@ pub struct ConnectionResult {
     /// / declines for load.
     #[prost(string, tag = "3")]
     pub memory_property: ::prost::alloc::string::String,
+    /// / Present when the scheduler runs the Memory-Admission: the worker then
+    /// / sends a `MemoryCapacity` every second. Absent (the default) and the
+    /// / worker sends none, as before.
+    #[prost(message, optional, tag = "4")]
+    pub memory_admission: ::core::option::Option<MemoryAdmission>,
 }
+/// / What the worker needs to report its memory capacity for the
+/// / Memory-Admission.
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct MemoryAdmission {
+    /// / The `minimum` platform property the scheduler reads an action's
+    /// / Memory-Reservation from, usually `memory_kb`. The worker counts what
+    /// / each running action holds of its reservation under it.
+    #[prost(string, tag = "1")]
+    pub property: ::prost::alloc::string::String,
+}
+/// / The worker's memory capacity for the Memory-Admission, sent every
+/// / second so the scheduler can subtract its current floor and running reservations.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct MemoryCapacity {
+    /// / Reclaimable ARC already included in capacity_kb, for diagnostics only.
+    #[prost(uint64, tag = "3")]
+    pub arc_reclaimable_kb: u64,
+    #[prost(oneof = "memory_capacity::Reading", tags = "1, 2")]
+    pub reading: ::core::option::Option<memory_capacity::Reading>,
+}
+/// Nested message and enum types in `MemoryCapacity`.
+pub mod memory_capacity {
+    #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Oneof)]
+    pub enum Reading {
+        /// / MemAvailable plus reclaimable ARC and held reservations, in KiB.
+        #[prost(uint64, tag = "1")]
+        CapacityKb(u64),
+        /// / The worker could not read its memory. The scheduler goes back to
+        /// / the capacity the worker registered with, so admission is by count
+        /// / as without the gate: the gate fails open.
+        #[prost(message, tag = "2")]
+        Unreadable(super::MemoryUnreadable),
+    }
+}
+/// / The worker could not read `MemAvailable`.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct MemoryUnreadable {}
 /// / The worker took the action it was sent and is about to run it. Until
 /// / this arrives the scheduler has only charged its ledger on the send.
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
@@ -407,7 +459,7 @@ pub mod update_for_worker {
 /// / Communication from the worker to the scheduler.
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct UpdateForScheduler {
-    #[prost(oneof = "update_for_scheduler::Update", tags = "1, 2, 3, 4, 5, 6, 7")]
+    #[prost(oneof = "update_for_scheduler::Update", tags = "1, 2, 3, 4, 5, 6, 7, 8, 9")]
     pub update: ::core::option::Option<update_for_scheduler::Update>,
 }
 /// Nested message and enum types in `UpdateForScheduler`.
@@ -450,6 +502,12 @@ pub mod update_for_scheduler {
         /// / The worker will not run the action.
         #[prost(message, tag = "7")]
         ExecuteDeclined(super::ExecuteDeclined),
+        /// / The action's command has started on the worker.
+        #[prost(message, tag = "8")]
+        ExecuteStarted(super::ExecuteStarted),
+        /// / The worker's memory capacity, for the Memory-Admission.
+        #[prost(message, tag = "9")]
+        MemoryCapacity(super::MemoryCapacity),
     }
 }
 #[derive(Clone, PartialEq, ::prost::Message)]

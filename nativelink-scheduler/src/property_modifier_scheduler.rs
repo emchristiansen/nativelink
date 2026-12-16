@@ -152,6 +152,10 @@ impl PropertyModifierScheduler {
 
 #[async_trait]
 impl KnownPlatformPropertyProvider for PropertyModifierScheduler {
+    fn memory_reservation_property(&self) -> Option<&str> {
+        self.scheduler.as_ref()?.memory_reservation_property()
+    }
+
     async fn get_known_properties(&self, instance_name: &str) -> Result<Vec<String>, Error> {
         self.inner_get_known_properties(instance_name).await
     }

@@ -26,7 +26,8 @@ use async_lock::Mutex;
 use futures::{StreamExt, future};
 use lru::LruCache;
 use nativelink_config::schedulers::{
-    MemoryEscalationSpec, ReservationHoldSpec, WorkerAllocationStrategy, WorkerOutcomeTripwireSpec,
+    MemoryAdmissionSpec, MemoryEscalationSpec, ReservationHoldSpec, WorkerAllocationStrategy,
+    WorkerOutcomeTripwireSpec,
 };
 use nativelink_error::{Code, Error, ResultExt, make_err, make_input_err};
 use nativelink_metric::{
@@ -568,6 +569,7 @@ use crate::awaited_action_db::PeerScheduler;
 use crate::match_outcome::{
     MatchOutcome, PropertyShape, UnsatisfiableReason, explain_unsatisfiable,
 };
+use crate::memory_admission::{MemoryAdmission, MemoryRelease, ReportedMemory};
 use crate::platform_property_manager::PlatformPropertyManager;
 use crate::resource_sketch::{Observation, ResourceSketch, SketchKey};
 use crate::simple_scheduler_state_manager::OnWorker;
@@ -941,6 +943,14 @@ struct ApiWorkerSchedulerImpl {
     /// The `minimum` property compared against each worker's reported free
     /// memory before placement; unset means no veto.
     live_memory_veto: Option<String>,
+    /// The Memory-Admission (gate-363); unset means it is off and nothing
+    /// below runs.
+    memory_admission: Option<MemoryAdmission>,
+    /// The active floor for this pass, or None when admission is disabled.
+    admission_floor_kb: Option<u64>,
+    /// The release of the head of the waiting queue at the Memory-Admission's
+    /// bound; idle while it is off.
+    memory_release: MemoryRelease,
     /// How a memory kill is turned into a retry with a larger reservation;
     /// unset means the kill fails the action.
     memory_escalation: Option<MemoryEscalationSpec>,
@@ -1212,7 +1222,11 @@ impl ApiWorkerSchedulerImpl {
 
     /// Adds a worker to the pool.
     /// Note: This function will not do any task matching.
-    fn add_worker(&mut self, worker: Worker) -> Result<(), Error> {
+    fn add_worker(&mut self, mut worker: Worker) -> Result<(), Error> {
+        worker.memory_admission_property = self
+            .memory_admission
+            .as_ref()
+            .map(|admission| admission.property.clone());
         let worker_id = worker.id.clone();
         let platform_properties = worker.platform_properties.clone();
         // A replacement is one out and one in, so the gauge only moves for a
@@ -1230,7 +1244,12 @@ impl ApiWorkerSchedulerImpl {
         // the multi-threaded runtime works.
         let worker = self.workers.peek_mut(&worker_id).unwrap();
         let res = worker
-            .send_initial_connection_result(self.live_memory_veto.as_deref())
+            .send_initial_connection_result(
+                self.live_memory_veto.as_deref(),
+                self.memory_admission
+                    .as_ref()
+                    .map(MemoryAdmission::for_worker),
+            )
             .err_tip(|| "Failed to send initial connection result to worker");
         if let Err(err) = &res {
             error!(
@@ -1910,11 +1929,26 @@ impl ApiWorkerSchedulerImpl {
 
     /// A matching pass begins; returns its generation, which the holds it
     /// meets record and `end_pass_holds` compares against.
-    fn begin_pass_holds(&mut self) -> u64 {
+    fn begin_pass_holds(&mut self, admission_floor_kb: Option<u64>) -> u64 {
         self.pass_generation += 1;
         self.turn_watch.counting_for = self.pass_generation;
         self.turn_watch.waiting.clear();
         self.turn_watch.waiting_ages = AgeBuckets::default();
+        if self.admission_floor_kb != admission_floor_kb {
+            self.admission_floor_kb = admission_floor_kb;
+            // A lower floor can invalidate cached misses even without a worker report.
+            self.capacity_generation.fetch_add(1, Ordering::Relaxed);
+            // Reprice the latest raw report immediately, even if no new report arrives.
+            // Running actions retain their original charges in the worker ledger.
+            for (_, worker) in self.workers.0.iter_mut() {
+                worker.set_admission_floor(admission_floor_kb.unwrap_or_default());
+            }
+        }
+        if admission_floor_kb.is_some() {
+            let workers = &self.workers;
+            self.memory_release
+                .begin_pass(|worker_id| workers.peek(worker_id));
+        }
         self.pass_generation
     }
 
@@ -2319,23 +2353,153 @@ impl ApiWorkerSchedulerImpl {
         if let Some(action) = asking {
             self.note_held_action_seen(action.unique_qualifier, action.operation_id);
         }
+        let avoidance = asking.map_or(Avoidance::NONE, |action| Avoidance {
+            workers: action.avoid,
+            nodes: action.avoid_nodes,
+            fallback_ok: now
+                .duration_since(action.queued_since)
+                .is_ok_and(|waited| waited >= AVOID_FALLBACK_AFTER),
+        });
         let outcome = self.match_worker_for_action(
             platform_properties,
             full_worker_logging,
             now,
             asking.map(|action| action.unique_qualifier),
-            asking.map_or(Avoidance::NONE, |action| Avoidance {
-                workers: action.avoid,
-                nodes: action.avoid_nodes,
-                fallback_ok: now
-                    .duration_since(action.queued_since)
-                    .is_ok_and(|waited| waited >= AVOID_FALLBACK_AFTER),
-            }),
+            avoidance,
         );
         if matches!(outcome, MatchOutcome::WaitingForCapacity) {
+            if let Some(action) = asking
+                && let Some(worker_id) = self.release_at_memory_bound(
+                    platform_properties,
+                    action,
+                    avoidance,
+                    now,
+                    full_worker_logging,
+                )
+            {
+                return MatchOutcome::Matched(worker_id);
+            }
             self.consider_hold(asking, platform_properties, now, full_worker_logging);
         }
         outcome
+    }
+
+    /// The Memory-Admission's bound: `action` found no room and is waiting.
+    /// If it is the head of the waiting queue, carries a Memory-Reservation,
+    /// has waited the bound, and no earlier start at the bound still holds
+    /// back the next, it starts on a worker that fits everything it asks but
+    /// memory. Each such start is logged as the gate being wrong. Nothing
+    /// while the Memory-Admission is off.
+    fn release_at_memory_bound(
+        &mut self,
+        platform_properties: &PlatformProperties,
+        action: QueuedAction<'_>,
+        avoidance: Avoidance<'_>,
+        now: SystemTime,
+        full_worker_logging: bool,
+    ) -> Option<WorkerId> {
+        let admission = self
+            .memory_admission
+            .as_ref()
+            .filter(|_| self.admission_floor_kb.is_some())?;
+        let reservation_kb = admission.reservation_kb(platform_properties)?;
+        if !self
+            .memory_release
+            .is_pass_head(action.unique_qualifier, reservation_kb)
+            || !crate::memory_admission::waited_the_bound(admission, action.queued_since, now)
+        {
+            return None;
+        }
+        let without_memory = admission.without_reservation(platform_properties);
+        let property = admission.property.clone();
+        let max_wait = admission.max_wait;
+        let workers = &self.workers;
+        if self
+            .memory_release
+            .outstanding(|worker_id| workers.peek(worker_id))
+        {
+            return None;
+        }
+        let candidates = self
+            .capability_index
+            .find_matching_workers(platform_properties, full_worker_logging);
+        let worker_id = self.find_available_worker(
+            &without_memory,
+            &candidates,
+            full_worker_logging,
+            Some(action.unique_qualifier),
+            avoidance,
+        )?;
+        let worker = self.workers.peek(&worker_id);
+        let room_kb = worker.and_then(|worker| worker.available_memory_kb(&property));
+        let arc_reclaimable_kb = worker
+            .and_then(|worker| worker.reported_memory_capacity.as_ref())
+            .map_or(0, |report| report.arc_reclaimable_kb);
+        let waited_s = now
+            .duration_since(action.queued_since)
+            .map_or(0, |waited| waited.as_secs());
+        warn!(
+            action = ?action.unique_qualifier,
+            operation_id = ?action.operation_id,
+            %worker_id,
+            reservation_kb,
+            room_kb = ?room_kb,
+            arc_reclaimable_kb,
+            waited_s,
+            max_wait_s = max_wait.as_secs(),
+            "Memory-Admission: the head of the waiting queue waited the bound and starts without room; the gate's picture is wrong"
+        );
+        self.memory_release.started(
+            action.unique_qualifier.clone(),
+            worker_id.clone(),
+            reservation_kb,
+        );
+        Some(worker_id)
+    }
+
+    /// A worker's report of its memory for the Memory-Admission replaces its
+    /// capacity under the admission's property. Enough more room wakes the
+    /// matcher (`memory_admission::wakes_matcher`); less never makes anything
+    /// eligible.
+    /// Retain reports while disabled so re-enabling can use the most recent sample.
+    fn memory_capacity_reported(&mut self, worker_id: &WorkerId, reported: ReportedMemory) {
+        let Some(admission) = self.memory_admission.as_ref() else {
+            return;
+        };
+        let property = admission.property.clone();
+        let Some(worker) = self.workers.peek_mut(worker_id) else {
+            return;
+        };
+        let before_kb = worker.available_memory_kb(&property);
+        let was_read = worker.reported_memory_capacity.is_some();
+        let (capacity_kb, arc_reclaimable_kb) = match reported {
+            ReportedMemory::Capacity {
+                capacity_kb,
+                arc_reclaimable_kb,
+            } => (Some(capacity_kb), arc_reclaimable_kb),
+            ReportedMemory::Unreadable => (None, 0),
+        };
+        if was_read && capacity_kb.is_none() {
+            warn!(
+                %worker_id,
+                "Memory-Admission: the worker cannot read its memory; admitting by its registered capacity until it can"
+            );
+        }
+        worker.set_reported_memory_capacity(
+            &property,
+            capacity_kb,
+            arc_reclaimable_kb,
+            self.admission_floor_kb.unwrap_or_default(),
+        );
+        let after_kb = worker.available_memory_kb(&property);
+        if self.admission_floor_kb.is_some()
+            && let (Some(before_kb), Some(after_kb)) = (before_kb, after_kb)
+            && self
+                .memory_release
+                .report_wakes_matcher(before_kb, after_kb)
+        {
+            self.capacity_changed();
+        }
     }
 
     /// The match itself; `inner_find_worker_for_action` adds the hold.
@@ -2546,6 +2710,12 @@ impl ApiWorkerSchedulerImpl {
             if let Some(pending) = worker.running_action_infos.get_mut(&operation_id) {
                 pending.reported_peak_memory_kb = pending.reported_peak_memory_kb.max(peak_kb);
             }
+        }
+        // The action the Memory-Admission last started at its bound has
+        // reached its reservation here: the next start at the bound may go,
+        // so the matcher looks again.
+        if self.admission_floor_kb.is_some() && self.memory_release.reached_by(worker) {
+            self.capacity_changed();
         }
     }
 
@@ -3157,18 +3327,27 @@ impl ApiWorkerSchedulerImpl {
         &mut self,
         worker_id: &WorkerId,
         reported: &HashSet<OperationId>,
+        kill_timeout_s: u64,
     ) {
         let Some(worker) = self.workers.0.peek_mut(worker_id) else {
             return;
         };
-        let lost = worker.unreported_operations(reported);
+        let lost = worker.unreported_operations(reported, kill_timeout_s);
         for operation_id in lost {
-            warn!(
-                ?worker_id,
-                %operation_id,
-                "Worker no longer reports an operation it acknowledged and sent no result for; requeuing"
-            );
-            record_dispatch_requeue("unreported");
+            if self
+                .workers
+                .peek(worker_id)
+                .is_some_and(|worker| worker.is_kill_requested(&operation_id))
+            {
+                debug!(?worker_id, %operation_id, "Worker stopped reporting the cancelled operation");
+            } else {
+                warn!(
+                    ?worker_id,
+                    %operation_id,
+                    "Worker no longer reports an operation it acknowledged and sent no result for; requeuing"
+                );
+                record_dispatch_requeue("unreported");
+            }
             if let Err(err) = self
                 .update_action(
                     worker_id,
@@ -3180,7 +3359,7 @@ impl ApiWorkerSchedulerImpl {
                 )
                 .await
             {
-                warn!(?worker_id, %operation_id, ?err, "Could not requeue an operation the worker dropped");
+                warn!(?worker_id, %operation_id, ?err, "Could not reconcile an operation the worker dropped");
             }
         }
     }
@@ -3361,7 +3540,7 @@ pub struct ApiWorkerScheduler {
     )]
     worker_timeout_s: u64,
     #[metric(
-        help = "How long a sent kill may go unacknowledged before the worker is evicted, in seconds."
+        help = "Minimum age of a kill request before missing operation reports can release its reservation, in seconds."
     )]
     unacknowledged_kill_timeout_s: u64,
     #[metric(
@@ -3497,6 +3676,7 @@ impl ApiWorkerScheduler {
         platform_property_manager: Arc<PlatformPropertyManager>,
         allocation_strategy: WorkerAllocationStrategy,
         live_memory_veto: Option<String>,
+        memory_admission: Option<MemoryAdmissionSpec>,
         memory_escalation: Option<MemoryEscalationSpec>,
         reservation_hold: Option<ReservationHoldSpec>,
         outcome_tripwire: Option<WorkerOutcomeTripwireSpec>,
@@ -3530,6 +3710,9 @@ impl ApiWorkerScheduler {
                 worker_state_manager,
                 allocation_strategy,
                 live_memory_veto,
+                admission_floor_kb: None,
+                memory_admission: memory_admission.as_ref().map(MemoryAdmission::from_spec),
+                memory_release: MemoryRelease::default(),
                 memory_escalation,
                 reservation_hold,
                 outcome_tripwire,
@@ -3811,8 +3994,8 @@ impl ApiWorkerScheduler {
 
     /// A matching pass is about to read the queue; returns the pass, for
     /// `end_pass_holds`.
-    pub async fn begin_pass_holds(&self) -> u64 {
-        self.inner.lock().await.begin_pass_holds()
+    pub async fn begin_pass_holds(&self, admission_floor_kb: Option<u64>) -> u64 {
+        self.inner.lock().await.begin_pass_holds(admission_floor_kb)
     }
 
     /// Unexpired, non-dispatched holds that no pass since `pass` began has met.
@@ -4249,8 +4432,20 @@ impl WorkerScheduler for ApiWorkerScheduler {
         let reported: HashSet<OperationId> = operation_ids.into_iter().collect();
         let mut inner = self.inner.lock().await;
         inner
-            .running_operations_reported(worker_id, &reported)
+            .running_operations_reported(worker_id, &reported, self.unacknowledged_kill_timeout_s)
             .await;
+        Ok(())
+    }
+
+    async fn worker_memory_capacity_reported(
+        &self,
+        worker_id: &WorkerId,
+        reported: ReportedMemory,
+    ) -> Result<(), Error> {
+        self.inner
+            .lock()
+            .await
+            .memory_capacity_reported(worker_id, reported);
         Ok(())
     }
 
@@ -4386,44 +4581,18 @@ impl WorkerScheduler for ApiWorkerScheduler {
             .renew_leases(&self.scheduler_id, timeout, now)
             .await;
 
-        let workers_to_check: Vec<(WorkerId, bool, bool)> = {
+        let workers_to_check: Vec<WorkerId> = {
             let inner = self.inner.lock().await;
             inner
                 .workers
                 .iter()
-                .map(|(worker_id, worker)| {
-                    let local_alive = worker.last_update_timestamp > timeout_threshold;
-                    let kill_overdue = worker.running_action_infos.values().any(|info| {
-                        info.kill_requested_at.is_some_and(|at| {
-                            now_timestamp.saturating_sub(at) > self.unacknowledged_kill_timeout_s
-                        })
-                    });
-                    (worker_id.clone(), local_alive, kill_overdue)
-                })
+                .filter(|(_, worker)| worker.last_update_timestamp <= timeout_threshold)
+                .map(|(worker_id, _)| worker_id.clone())
                 .collect()
         };
 
         let mut worker_ids_to_remove = Vec::new();
-        for (worker_id, local_alive, kill_overdue) in workers_to_check {
-            // A healthy worker acknowledges a kill in moments; one that
-            // cannot is wedged, and its keepalives keep the liveness checks
-            // below from ever firing while the dead operation holds its
-            // slot (the nativelink#2672 symptom). Evicting requeues its
-            // other operations.
-            if kill_overdue {
-                warn!(
-                    ?worker_id,
-                    unacknowledged_kill_timeout_s = self.unacknowledged_kill_timeout_s,
-                    "Worker did not acknowledge a kill in time, removing from pool"
-                );
-                worker_ids_to_remove.push((worker_id, true));
-                continue;
-            }
-
-            if local_alive {
-                continue;
-            }
-
+        for worker_id in workers_to_check {
             let registry_alive = self
                 .worker_registry
                 .is_worker_alive(&worker_id, timeout, now)
@@ -4432,12 +4601,11 @@ impl WorkerScheduler for ApiWorkerScheduler {
             if !registry_alive {
                 trace!(
                     ?worker_id,
-                    local_alive,
                     registry_alive,
                     timeout_threshold,
                     "Worker timed out - neither local nor registry shows alive"
                 );
-                worker_ids_to_remove.push((worker_id, false));
+                worker_ids_to_remove.push(worker_id);
             }
         }
 
@@ -4448,28 +4616,15 @@ impl WorkerScheduler for ApiWorkerScheduler {
         let mut inner = self.inner.lock().await;
         let mut result = Ok(());
 
-        for (worker_id, kill_overdue) in &worker_ids_to_remove {
-            let err = if *kill_overdue {
-                make_err!(
-                    Code::Internal,
-                    "Worker {worker_id} did not acknowledge a kill within {}s, removing from pool",
-                    self.unacknowledged_kill_timeout_s
-                )
-            } else {
-                warn!(?worker_id, "Worker timed out, removing from pool");
-                make_err!(
-                    Code::Internal,
-                    "Worker {worker_id} timed out, removing from pool"
-                )
-            };
-            let reason = if *kill_overdue {
-                WorkerDisconnectReason::KillUnacknowledged
-            } else {
-                WorkerDisconnectReason::Timeout
-            };
+        for worker_id in &worker_ids_to_remove {
+            warn!(?worker_id, "Worker timed out, removing from pool");
+            let err = make_err!(
+                Code::Internal,
+                "Worker {worker_id} timed out, removing from pool"
+            );
             result = result.merge(
                 inner
-                    .immediate_evict_worker(worker_id, err, false, reason)
+                    .immediate_evict_worker(worker_id, err, false, WorkerDisconnectReason::Timeout)
                     .await,
             );
         }
@@ -4528,13 +4683,7 @@ impl WorkerScheduler for ApiWorkerScheduler {
                     worker
                         .running_action_infos
                         .iter()
-                        // An operation already told to die is never swept
-                        // again; the kill itself is not re-sent. A worker
-                        // that received the kill but never reports back is
-                        // evicted by remove_timedout_workers once the kill
-                        // has gone unacknowledged longer than
-                        // `unacknowledged_kill_timeout_s`; a dead worker by
-                        // the ordinary keepalive timeout.
+                        // A pending kill is reconciled by the result or running-operation reports.
                         .filter(|(_, pending_action_info)| {
                             pending_action_info.kill_requested_at.is_none()
                         })
@@ -4774,6 +4923,7 @@ mod peer_census_trusted_tests {
                 PropertyType::Minimum,
             )]))),
             WorkerAllocationStrategy::default(),
+            None,
             None,
             None,
             None,

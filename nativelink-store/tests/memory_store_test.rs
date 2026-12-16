@@ -569,3 +569,30 @@ async fn list_test() -> Result<(), Error> {
 
     Ok(())
 }
+
+/// A store with no files (design `cas-disk-bound` R1, point 4): its entries'
+/// drop is their unlink, so its retiring count rises when an entry leaves its
+/// map and returns to zero once the entry has dropped, whether it was
+/// replaced, removed or evicted.
+#[nativelink_test]
+async fn retiring_count_returns_to_zero_when_removed_entries_drop() -> Result<(), Error> {
+    const VALUE: &str = "0123456789";
+    let store = MemoryStore::new(&MemorySpec {
+        eviction_policy: Some(nativelink_config::stores::EvictionPolicy {
+            max_bytes: 2 * VALUE.len(),
+            ..Default::default()
+        }),
+    });
+    let digest = |hash| DigestInfo::try_new(hash, VALUE.len() as u64);
+    store.update_oneshot(digest(VALID_HASH1)?, VALUE.into()).await?;
+    // Replaced.
+    store.update_oneshot(digest(VALID_HASH1)?, VALUE.into()).await?;
+    store.update_oneshot(digest(VALID_HASH2)?, VALUE.into()).await?;
+    // Evicted: two values fill the store.
+    store.update_oneshot(digest(VALID_HASH3)?, VALUE.into()).await?;
+    // Removed.
+    assert!(store.remove_entry(digest(VALID_HASH3)?.into()).await);
+    let retiring = store.retiring_for_test();
+    assert_eq!((retiring.files, retiring.bytes), (0, 0));
+    Ok(())
+}

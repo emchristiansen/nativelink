@@ -210,8 +210,12 @@ pub struct Server {
 }
 
 impl Server {
-    /// Stop local actions and checkpoint the stores before returning the signal exit code.
-    pub async fn finish_signal_shutdown(
+    /// Kill local actions, refuse new filesystem store work and return the
+    /// signal exit code at once, waiting for nothing: no client, read, write,
+    /// retirement or deletion. The caller exits the process with the code, so
+    /// every connection drops. Nothing is written for the next start, which
+    /// scans the content directories (see `FilesystemStore::new`).
+    pub fn finish_signal_shutdown(
         &mut self,
         shutdown_tx: &broadcast::Sender<ShutdownGuard>,
         code: i32,
@@ -221,14 +225,7 @@ impl Server {
         }
         self.store_manager.stop_filesystems();
         drop(shutdown_tx.send(ShutdownGuard::default()));
-        if let Err(error) = self.store_manager.checkpoint_filesystems().await {
-            warn!(
-                ?error,
-                "Shutdown completed with filesystem checkpoint errors"
-            );
-        } else {
-            warn!("Successfully shut down nativelink.");
-        }
+        warn!(code, "Shutting down nativelink at once");
         code
     }
 }
@@ -1230,7 +1227,7 @@ mod tests {
         use std::path::Path;
         use std::time::Duration;
 
-        // Leaves room for process delivery and two temporary-store checkpoints on a loaded runner.
+        // Leaves room for process delivery on a loaded runner; the stop itself waits for nothing.
         const TEST_BOUND: Duration = Duration::from_secs(10);
         // Poll at a small fraction of the bound so the test normally returns as soon as the kernel acts.
         const POLL_INTERVAL: Duration = Duration::from_millis(10);
@@ -1338,11 +1335,25 @@ wait"#;
         .await
         .expect("action and grandchild did not start");
 
+        // A download whose client stopped reading is work in flight that the
+        // stop must not wait for: it holds the stores' disk admission.
+        let blob = bytes::Bytes::from(vec![7u8; 4 * 1024 * 1024]);
+        let blob_digest = nativelink_util::common::DigestInfo::new(
+            [3u8; 32],
+            u64::try_from(blob.len()).unwrap(),
+        );
+        cas.update_oneshot(blob_digest, blob).await?;
+        let (mut writer, stalled_reader) = nativelink_util::buf_channel::make_buf_channel_pair();
+        let download_cas = cas.clone();
+        let download = spawn!("shutdown_test_stalled_download", async move {
+            drop(download_cas.get_part(blob_digest, &mut writer, 0, None).await);
+        });
+        tokio::time::sleep(POLL_INTERVAL).await;
+
         tokio::time::timeout(TEST_BOUND, async {
             assert_eq!(
                 server
-                    .finish_signal_shutdown(&shutdown_tx, SIGTERM_EXIT_CODE)
-                    .await,
+                    .finish_signal_shutdown(&shutdown_tx, SIGTERM_EXIT_CODE),
                 SIGTERM_EXIT_CODE
             );
             for pid in pids {
@@ -1364,14 +1375,12 @@ wait"#;
         })
         .await
         .expect("signal shutdown waited for an action or left it running");
+        // The stop wrote nothing for the next start, which scans.
         for tier in ["fast", "slow"] {
-            assert!(
-                Path::new(&root)
-                    .join(tier)
-                    .join(".nativelink-index/clean")
-                    .is_file()
-            );
+            assert!(!Path::new(&root).join(tier).join(".nativelink-index").exists());
         }
+        drop(stalled_reader);
+        drop(download);
         assert_eq!(
             manager
                 .create_and_add_action("test-worker".into(), start)

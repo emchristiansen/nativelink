@@ -6,7 +6,7 @@
         content_path: "/tmp/nativelink/data-worker-test/content_path-ac",
         temp_path: "/tmp/nativelink/data-worker-test/tmp_path-ac",
         eviction_policy: {
-          max_bytes: "1gb",
+          max_disk_bytes: "1gb",
         },
       },
     },
@@ -20,7 +20,7 @@
             content_path: "/tmp/nativelink/data-worker-test/content_path-cas",
             temp_path: "/tmp/nativelink/data-worker-test/tmp_path-cas",
             eviction_policy: {
-              max_bytes: "10gb",
+              max_disk_bytes: "10gb",
             },
           },
         },

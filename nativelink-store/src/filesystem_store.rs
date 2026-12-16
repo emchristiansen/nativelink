@@ -18,7 +18,7 @@ use core::pin::Pin;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use core::time::Duration;
 use std::borrow::Cow;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ffi::{OsStr, OsString};
 use std::io::SeekFrom;
 use std::panic::AssertUnwindSafe;
@@ -31,9 +31,10 @@ use async_lock::RwLock;
 use async_lock::{Mutex, MutexGuardArc};
 use async_trait::async_trait;
 use bytes::{Bytes, BytesMut};
-use futures::stream::{StreamExt, TryStreamExt};
+use futures::stream::{FuturesUnordered, StreamExt, TryStreamExt};
 use futures::{Future, FutureExt, TryFutureExt};
 use jiff::Timestamp;
+use opentelemetry::KeyValue;
 use nativelink_config::stores::FilesystemSpec;
 use nativelink_error::{Code, Error, ResultExt, make_err};
 use nativelink_metric::MetricsComponent;
@@ -42,10 +43,12 @@ use nativelink_util::buf_channel::{
 };
 use nativelink_util::common::{DigestInfo, fs};
 use nativelink_util::evicting_map::{
-    EvictingMap, EvictionSnapshot, InsertCleanup, LenEntry, RemoveFuture,
+    EvictingMap, EvictionBounds, EvictionSnapshot, InsertCleanup, LenEntry, RemoveFuture, Residence,
+    ResidenceState, RetiringCount, UnlinkReport,
 };
 use nativelink_util::fs::FileSlot;
 use nativelink_util::health_utils::{HealthRegistryBuilder, HealthStatus, HealthStatusIndicator};
+use nativelink_util::metrics::{CACHE_METRICS, CACHE_RETIREMENT_LANE};
 #[cfg(unix)]
 use nativelink_util::mach_o;
 #[cfg(unix)]
@@ -63,8 +66,12 @@ use tracing::{debug, error, info, trace, warn};
 use crate::callback_utils::RemoveCallbackHolder;
 use crate::cas_utils::is_zero_digest;
 use crate::constants::{
-    ATIME_TOUCH_QUEUE_CAPACITY, FILESYSTEM_ATIME_TOUCH_INTERVAL, FILESYSTEM_RETIREMENT_PARALLELISM,
-    READY_RETIREMENT_JOBS,
+    ATIME_TOUCH_QUEUE_CAPACITY, FILESYSTEM_ATIME_TOUCH_INTERVAL, FILESYSTEM_CONTENT_CENSUS_EVERY,
+    FILESYSTEM_CONTENT_CENSUS_LOOKUP_BATCH, FILESYSTEM_CONTENT_CENSUS_SAMPLE,
+    FILESYSTEM_RETIREMENT_BACKLOG_SAMPLE_EVERY, FILESYSTEM_RETIREMENT_PARALLELISM,
+    MIN_FILE_DISK_BYTES, READY_RETIREMENT_JOBS, RETIREMENT_BACKGROUND_UNITS,
+    RETIREMENT_DRAIN_BATCH, SETTLE_MAX_READS, SETTLE_PASS_PERIOD,
+    SETTLE_REREAD_INTERVAL, SETTLE_TIME, ZFS_SUPER_MAGIC,
 };
 
 /// Once all input is available the store may finish its write without the client.
@@ -103,8 +110,6 @@ async fn finish_accepted_write<T: Send + 'static>(
 
 // Default size to allocate memory of the buffer when reading files.
 const DEFAULT_BUFF_SIZE: usize = 32 * 1024;
-// Default block size of all major filesystems is 4KB
-const DEFAULT_BLOCK_SIZE: u64 = 4 * 1024;
 
 pub const STR_FOLDER_V1: &str = "s";
 pub const DIGEST_FOLDER_V1: &str = "d";
@@ -322,6 +327,11 @@ pub struct SharedContext {
     pub active_drop_spawns: AtomicU64,
     deletions_changed: tokio::sync::Notify,
     deletion_failed: AtomicBool,
+    /// Unlinks of retired files that failed, other than a file already gone.
+    /// Their entries stay retiring, so their bytes stay in the map's retiring
+    /// sums until a later unlink (their last reference's drop) or a restart.
+    #[metric(help = "Number of failed unlinks of retired files")]
+    unlink_failures: AtomicU64,
     #[metric(help = "Path to the configured temp path")]
     temp_path: String,
     #[metric(help = "Path to the configured content path")]
@@ -336,6 +346,10 @@ pub struct SharedContext {
     lanes: RetirementLanes,
     directory_lanes: HashMap<PathBuf, usize>,
     retirement_capacity: Arc<Semaphore>,
+    /// Operations waiting for `retirement_capacity`. A deletion batch reads it
+    /// after each file and yields its permit when it is not zero (see
+    /// [`RetiredFileDrain::delete_batch`]).
+    capacity_waiting: AtomicUsize,
     interrupted_deletions: AtomicBool,
     /// Retirements waiting for their lane's admission, and when the waiting
     /// warning is due. Diagnostic only: see [`RetirementWaiters`].
@@ -381,6 +395,10 @@ struct RetirementLane {
     /// Files of this lane's retired entries waiting to be deleted. See
     /// [`SharedContext::retire_file`].
     retired_files: parking_lot::Mutex<RetiredFiles>,
+    /// Operations waiting for `admission`. A deletion batch reads it after
+    /// each file and yields the lane when it is not zero (see
+    /// [`RetiredFileDrain::delete_batch`]).
+    waiting: AtomicUsize,
 }
 
 impl Default for RetirementLane {
@@ -389,7 +407,26 @@ impl Default for RetirementLane {
             admission: Arc::new(Semaphore::new(1)),
             holder: Arc::default(),
             retired_files: parking_lot::Mutex::default(),
+            waiting: AtomicUsize::new(0),
         }
+    }
+}
+
+/// Counts one operation in a waiting count ([`RetirementLane::waiting`] or
+/// `SharedContext::capacity_waiting`) until it has the permit or its wait is
+/// cancelled.
+struct WaitingForPermit<'a>(&'a AtomicUsize);
+
+impl<'a> WaitingForPermit<'a> {
+    fn enter(waiting: &'a AtomicUsize) -> Self {
+        waiting.fetch_add(1, Ordering::AcqRel);
+        Self(waiting)
+    }
+}
+
+impl Drop for WaitingForPermit<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -720,8 +757,22 @@ impl Debug for RetireRenameHook {
 /// drain task is deleting them.
 #[derive(Debug, Default)]
 struct RetiredFiles {
-    paths: VecDeque<OsString>,
+    paths: VecDeque<RetiredFile>,
+    /// The sum of the bytes in `paths`.
+    bytes: u64,
     draining: bool,
+}
+
+/// A file waiting in a lane's deletion queue.
+#[derive(Debug)]
+struct RetiredFile {
+    path: OsString,
+    /// The bytes its entry counted in the map when it was queued: its
+    /// cell's stored size, 0 for a temporary upload file, which was never
+    /// counted.
+    bytes: u64,
+    /// The cell of its entry, which its unlink is reported to.
+    residence: Arc<Residence>,
 }
 
 impl SharedContext {
@@ -746,11 +797,13 @@ impl SharedContext {
             active_drop_spawns: AtomicU64::new(0),
             deletions_changed: Default::default(),
             deletion_failed: AtomicBool::new(false),
+            unlink_failures: AtomicU64::new(0),
             temp_path,
             content_path,
             lanes: (0..lane_count).map(|_| RetirementLane::default()).collect(),
             directory_lanes,
             retirement_capacity: Arc::new(Semaphore::new(parallelism.max(1))),
+            capacity_waiting: AtomicUsize::new(0),
             interrupted_deletions: AtomicBool::new(false),
             retirement_waiters: Arc::default(),
             after_retire_file: RetireRenameHook::default(),
@@ -841,19 +894,27 @@ impl SharedContext {
     /// The wake-up is registered before the check, so an end between the two
     /// is not missed. The same acquire future is kept throughout, so the
     /// waiter keeps its place in the lane's queue; dropping this future drops
-    /// it, as before.
+    /// it, as before. `admitted`, permits the caller already holds (the
+    /// lane's admission and a capacity permit, taken without waiting), is
+    /// returned as it is.
     async fn acquire_retirement_admission(
         self: &Arc<Self>,
         lane: usize,
-        directory: Option<tokio::sync::OwnedSemaphorePermit>,
+        admitted: Option<RetirementPermits>,
     ) -> Result<RetirementPermits, Error> {
+        if let Some(admitted) = admitted {
+            return Ok(admitted);
+        }
         let acquire = async {
             // Join the directory queue first so a busy shard cannot reserve capacity needed by unrelated shards.
-            let directory = match directory {
-                Some(permit) => permit,
-                None => self.lanes[lane].admission.clone().acquire_owned().await?,
+            let directory = {
+                let _waiting = WaitingForPermit::enter(&self.lanes[lane].waiting);
+                self.lanes[lane].admission.clone().acquire_owned().await?
             };
-            let capacity = self.retirement_capacity.clone().acquire_owned().await?;
+            let capacity = {
+                let _waiting = WaitingForPermit::enter(&self.capacity_waiting);
+                self.retirement_capacity.clone().acquire_owned().await?
+            };
             Ok(RetirementPermits {
                 _directory: directory,
                 _capacity: capacity,
@@ -902,8 +963,9 @@ impl SharedContext {
     /// waiting for one while admitted could hold every retirement of the
     /// lane behind the writers whose files it retires.
     ///
-    /// One operation may rename several entries' files in a row (up to
-    /// [`RETIREMENT_RENAME_BATCH`], see [`FileEntry::try_unref_batch`]): it
+    /// One operation may rename several entries' files in a row (a job of a
+    /// batch of up to [`RETIREMENT_DRAIN_BATCH`], see
+    /// [`FileEntry::try_unref_batch`]): it
     /// still holds one thread and one admission, so the protections above
     /// are unchanged, and the wait for the admission and for a blocking-pool
     /// thread is paid once per batch instead of once per file.
@@ -921,7 +983,7 @@ impl SharedContext {
         self: &Arc<Self>,
         kind: RetirementKind,
         lane: usize,
-        directory: Option<tokio::sync::OwnedSemaphorePermit>,
+        admitted: Option<RetirementPermits>,
         operation: impl FnOnce() -> T + Send + 'static,
     ) -> Result<T, Error> {
         let trace = RETIRE_TRACE.try_with(Arc::clone).ok();
@@ -942,7 +1004,7 @@ impl SharedContext {
                 since: Instant::now(),
             },
         );
-        let permit = self.acquire_retirement_admission(lane, directory).await?;
+        let permit = self.acquire_retirement_admission(lane, admitted).await?;
         drop(waiting);
         let holder = &self.lanes[lane].holder;
         *holder.lock() = Some(RetirementHolder {
@@ -1005,7 +1067,10 @@ impl SharedContext {
     ///
     /// Retired files are deleted in the lane of their directory
     /// ([`Self::lane_of`]): one at a time per lane, in the order they were
-    /// retired, by at most one drain task per lane. An eviction retires
+    /// retired, by at most one drain task per lane. A drain's batch yields its
+    /// lane and its capacity permit after any file while another operation
+    /// waits for either, so that operation waits for one unlink, not a batch.
+    /// An eviction retires
     /// thousands of files at once, and the kernel performs only one unlink
     /// at a time in a directory: each holds the directory's inode lock. A
     /// task per file, as before the drains, put one blocking-pool thread per
@@ -1014,13 +1079,20 @@ impl SharedContext {
     /// store and the worker), while deleting no faster than one thread does.
     /// The lanes delete in parallel, so a store holds at most
     /// [`FILESYSTEM_RETIREMENT_PARALLELISM`] threads deleting.
-    fn retire_file(self: &Arc<Self>, file_path: OsString) {
+    /// Its unlink, or finding it already gone, is reported to `residence`,
+    /// which lowers the map's retiring sums if the entry was retiring.
+    fn retire_file(self: &Arc<Self>, file_path: OsString, residence: Arc<Residence>) {
         let lane = self.lane_of_file(&file_path);
-        self.lanes[lane]
-            .retired_files
-            .lock()
-            .paths
-            .push_back(file_path);
+        let bytes = residence.stored_size();
+        {
+            let mut retired_files = self.lanes[lane].retired_files.lock();
+            retired_files.paths.push_back(RetiredFile {
+                path: file_path,
+                bytes,
+                residence,
+            });
+            retired_files.bytes = retired_files.bytes.saturating_add(bytes);
+        }
         if self.interrupted_deletions.swap(false, Ordering::AcqRel) {
             // The old runtime may have dropped a drain for a different shard.
             for lane in 0..self.lanes.len() {
@@ -1082,15 +1154,20 @@ impl RetiredFileDrain {
     }
 
     fn delete_batch(&mut self) {
-        for _ in 0..RETIREMENT_RENAME_BATCH {
-            let file_path = {
+        for _ in 0..RETIRED_FILE_DELETION_BATCH {
+            let RetiredFile {
+                path: file_path,
+                residence,
+                ..
+            } = {
                 let mut retired_files = self.shared_context.lanes[self.lane].retired_files.lock();
-                let Some(file_path) = retired_files.paths.pop_front() else {
+                let Some(retired_file) = retired_files.paths.pop_front() else {
                     retired_files.draining = false;
                     self.finished = true;
                     return;
                 };
-                file_path
+                retired_files.bytes = retired_files.bytes.saturating_sub(retired_file.bytes);
+                retired_file
             };
             let before_deletion = self.shared_context.before_file_deletion.0.lock().clone();
             if let Some(before_deletion) = before_deletion {
@@ -1100,17 +1177,26 @@ impl RetiredFileDrain {
             // it needs no open-file permit, and waiting for one here could
             // hold the drain behind the writers whose files it is deleting.
             match std::fs::remove_file(&file_path) {
-                Ok(()) => debug!(?file_path, "File deleted"),
+                Ok(()) => {
+                    debug!(?file_path, "File deleted");
+                    residence.report_unlinked();
+                }
                 // The file already being gone is the desired end state of a
                 // delete, not a failure — e.g. an entry marked Temp after an
                 // already-gone unref points at a path that was never created.
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
                     debug!(?file_path, "File already gone, nothing to delete");
+                    residence.report_unlinked();
                 }
+                // Nothing is reported: the entry stays retiring, its bytes
+                // counted, until a later unlink of the file.
                 Err(err) => {
                     self.shared_context
                         .deletion_failed
                         .store(true, Ordering::Release);
+                    self.shared_context
+                        .unlink_failures
+                        .fetch_add(1, Ordering::Relaxed);
                     error!(?file_path, ?err, "Failed to delete file");
                 }
             }
@@ -1128,6 +1214,19 @@ impl RetiredFileDrain {
                 ?file_path,
                 "Dropped a filesystem_delete_file"
             );
+            // Yield the lane and the capacity permit to an operation waiting
+            // for either. The retirement drain waits for every lane of its
+            // batch, so a rename queued behind a whole batch of unlinks held
+            // all of the store's retirement for that batch: on 2026-12-11
+            // deletion batches held one lane for 10 to 55 s each while the
+            // retirement queue grew to 895,035 units. This drain queues again
+            // behind the waiter.
+            let context = &self.shared_context;
+            if context.lanes[self.lane].waiting.load(Ordering::Acquire) > 0
+                || context.capacity_waiting.load(Ordering::Acquire) > 0
+            {
+                break;
+            }
         }
         let mut retired_files = self.shared_context.lanes[self.lane].retired_files.lock();
         if retired_files.paths.is_empty() {
@@ -1156,12 +1255,22 @@ enum RetirementUnit<Fe> {
     /// variant). It runs as returned by the map.
     Callback(RemoveFuture),
     /// An entry to `unref()`: its file is renamed into the temp directory and
-    /// deleted once the last reader drops it.
-    Unref(Arc<Fe>),
+    /// deleted once the last reader drops it. `bytes` is what the unit added
+    /// to `queued_bytes` when it was queued, which every site that lowers
+    /// `queued_bytes` for it subtracts: the entry's counted size can be
+    /// corrected while it waits, so it is never read again for this.
+    Unref { entry: Arc<Fe>, bytes: u64 },
 }
 
+/// Two independent queues: a remove callback and an unref touch different
+/// files (for the CAS, an executable variant and the entry's own file), so
+/// neither waits for the other. Callbacks run one at a time in queue order;
+/// unrefs run in batches.
 struct RetirementState<Fe> {
-    units: VecDeque<RetirementUnit<Fe>>,
+    /// Only [`RetirementUnit::Callback`] units.
+    callbacks: VecDeque<RetirementUnit<Fe>>,
+    /// Only [`RetirementUnit::Unref`] units.
+    unrefs: VecDeque<RetirementUnit<Fe>>,
     /// Whether a [`RetirementDrain`] is running.
     draining: bool,
     /// Bytes (as the map counts them) of the `Unref` units queued or in
@@ -1210,15 +1319,36 @@ impl<Fe> RetirementState<Fe> {
     }
 
     fn settled(&self) -> bool {
-        self.units.is_empty() && !self.draining && self.detached_in_flight == 0
+        self.queued_units() == 0 && !self.draining && self.detached_in_flight == 0
+    }
+
+    fn queued_units(&self) -> usize {
+        self.callbacks.len() + self.unrefs.len()
+    }
+
+    /// The queue `unit` belongs on.
+    fn queue_of(&mut self, unit: &RetirementUnit<Fe>) -> &mut VecDeque<RetirementUnit<Fe>> {
+        match unit {
+            RetirementUnit::Callback(_) => &mut self.callbacks,
+            RetirementUnit::Unref { .. } => &mut self.unrefs,
+        }
+    }
+
+    fn push_back(&mut self, unit: RetirementUnit<Fe>) {
+        self.queue_of(&unit).push_back(unit);
+    }
+
+    /// Puts `unit` back at the head of its queue: it was taken and not run.
+    fn push_front(&mut self, unit: RetirementUnit<Fe>) {
+        self.queue_of(&unit).push_front(unit);
     }
 }
 
 /// The retirement of entries that left a filesystem store's map, kept off the
 /// paths that evicted them.
 ///
-/// An insertion that crosses `max_bytes` evicts down to `max_bytes -
-/// evict_bytes`, and the release of an action's input leases can evict an
+/// An insertion that crosses the bound (`max_disk_bytes`) evicts down to
+/// `max_disk_bytes - evict_disk_bytes`, and the release of an action's input leases can evict an
 /// even larger batch (a leased entry cannot be evicted, so the map can be
 /// over its limit when the leases end). Each evicted entry's file has to be
 /// renamed to a temporary name, one rename at a time in each retirement lane
@@ -1228,9 +1358,10 @@ impl<Fe> RetirementState<Fe> {
 /// it for the retirement admission. Here the cleanup is queued instead, and
 /// one drain task per store runs it, in order: each cleanup's remove
 /// callbacks, then its unrefs, as [`InsertCleanup`] runs them. Consecutive
-/// unrefs run in batches of up to `RETIREMENT_RENAME_BATCH`.
+/// unrefs run in batches of up to [`RETIREMENT_DRAIN_BATCH`].
 /// Available lanes share up to `READY_RETIREMENT_JOBS` parallel operations per store and busy lanes wait independently.
-/// Each lane keeps its queue order, a batch ends before a remove callback, and the drain waits for the whole batch before starting the next unit.
+/// Remove callbacks run one at a time in queue order, beside the unrefs and never in a batch. Of a batch, the drain waits only for the jobs that hold their lanes' admissions and a capacity permit; the other jobs run behind it, up to [`RETIREMENT_BACKGROUND_UNITS`] units (see [`RetirementDrain::run`]).
+/// Units start in queue order and may finish in any order; the jobs of one lane are admitted in the order they ask.
 ///
 /// Contracts:
 /// - Enqueueing cannot fail and does not wait. An entry is out of the map
@@ -1244,10 +1375,11 @@ impl<Fe> RetirementState<Fe> {
 /// - A drain dropped unfinished (its task was cancelled, e.g. at runtime
 ///   shutdown) puts the unit it was running back at the head of the queue, so
 ///   no unit is silently lost; the next enqueue starts a new drain. Units
-///   still queued when the store is dropped are never run: their files stay
-///   at their content paths and are indexed again at the next startup, and
-///   files already renamed into the temp directory are deleted by the startup
-///   prune of that directory.
+///   still queued when the store is dropped are never run: their entries are
+///   retiring, so dropping them queues their files for deletion, and a file
+///   that deletion does not reach stays at its content path and is indexed
+///   again at the next startup; files already renamed into the temp
+///   directory are deleted by the startup prune of that directory.
 pub struct RetirementQueue<Fe> {
     state: parking_lot::Mutex<RetirementState<Fe>>,
     /// The store's content path, naming the store in backlog reports.
@@ -1262,13 +1394,16 @@ pub struct RetirementQueue<Fe> {
     space_freed: tokio::sync::Notify,
     /// Woken whenever the queue may have become settled.
     settled: tokio::sync::Notify,
+    /// Woken whenever units are queued, so that a running drain waiting on
+    /// its pieces with nothing queued starts them.
+    units_added: tokio::sync::Notify,
 }
 
 impl<Fe> Debug for RetirementQueue<Fe> {
     fn fmt(&self, f: &mut Formatter<'_>) -> core::fmt::Result {
         let state = self.state.lock();
         f.debug_struct("RetirementQueue")
-            .field("units", &state.units.len())
+            .field("units", &state.queued_units())
             .field("draining", &state.draining)
             .field("queued_bytes", &state.queued_bytes)
             .field("reserved_bytes", &state.reserved_bytes)
@@ -1301,18 +1436,16 @@ pub struct RetirementAccounting {
 /// nothing above debug.
 const RETIREMENT_REPORT_EVERY: Duration = Duration::from_secs(10);
 
-/// The most consecutive `Unref` units a retirement drain passes to [`FileEntry::try_unref_batch`].
+/// The most retired files one deletion operation of a lane unlinks
+/// ([`RetiredFileDrain::delete_batch`]) before it gives way.
 ///
-/// One operation per unit made the drain pay a blocking-pool round trip per
-/// evicted file. On a busy worker (256 actions at once, all using the
-/// blocking pool) each submission waits behind other file operations, and
-/// the drain retired about 1,800 files a second, slower than they were
-/// inserted, while the renames themselves take microseconds. A batch pays
-/// that wait once for this many files. It also bounds how many evicted
-/// entries' path locks one operation holds, and so how long a reader of an
-/// evicted entry can wait behind the renames before its own: at most this
-/// many renames.
-const RETIREMENT_RENAME_BATCH: usize = 256;
+/// One operation per file made the deletion pay a blocking-pool round trip
+/// per file. On a busy worker (256 actions at once, all using the
+/// blocking pool) each submission waits behind other file operations, while
+/// the unlinks themselves take microseconds to milliseconds. A batch pays
+/// that wait once for this many files, and yields its lane after any file
+/// to an operation waiting for it.
+const RETIRED_FILE_DELETION_BATCH: usize = 256;
 
 impl<Fe: FileEntry> RetirementQueue<Fe> {
     fn new(content_path: String, lanes: RetirementLanes) -> Self {
@@ -1323,7 +1456,8 @@ impl<Fe: FileEntry> RetirementQueue<Fe> {
                 u64::try_from(RETIREMENT_REPORT_EVERY.as_millis()).unwrap_or(u64::MAX),
             ),
             state: parking_lot::Mutex::new(RetirementState {
-                units: VecDeque::new(),
+                callbacks: VecDeque::new(),
+                unrefs: VecDeque::new(),
                 draining: false,
                 queued_bytes: 0,
                 reserved_bytes: 0,
@@ -1338,25 +1472,30 @@ impl<Fe: FileEntry> RetirementQueue<Fe> {
             }),
             space_freed: tokio::sync::Notify::new(),
             settled: tokio::sync::Notify::new(),
+            units_added: tokio::sync::Notify::new(),
         }
     }
 
-    /// Queues `callbacks`, then the unrefs of `entries`, and starts a drain if
+    /// Queues `callbacks` and the unrefs of `entries`, each on its own queue, and starts a drain if
     /// none is running and anything is queued, including units an earlier
     /// drain left when it was dropped.
     fn enqueue(self: &Arc<Self>, callbacks: Vec<RemoveFuture>, entries: Vec<Arc<Fe>>) {
         let mut state = self.state.lock();
         state
-            .units
+            .callbacks
             .extend(callbacks.into_iter().map(RetirementUnit::Callback));
         for entry in entries {
-            state.queued_bytes = state.queued_bytes.saturating_add(entry.len());
-            state.units.push_back(RetirementUnit::Unref(entry));
+            let bytes = entry.residence().stored_size();
+            state.queued_bytes = state.queued_bytes.saturating_add(bytes);
+            state.unrefs.push_back(RetirementUnit::Unref { entry, bytes });
         }
         state.note_peak();
-        if state.draining || state.units.is_empty() {
+        if state.draining || state.queued_units() == 0 {
             // The running drain takes these units before it can find the
-            // queue empty: both happen under this lock.
+            // queue empty: both happen under this lock. It may be waiting
+            // on its pieces meanwhile: wake it to start them.
+            drop(state);
+            self.units_added.notify_waiters();
             return;
         }
         state.draining = true;
@@ -1368,7 +1507,7 @@ impl<Fe: FileEntry> RetirementQueue<Fe> {
     fn spawn_drain(self: &Arc<Self>) {
         let drain = RetirementDrain {
             queue: self.clone(),
-            current: Vec::new(),
+            pieces: FuturesUnordered::new(),
             finished: false,
         };
         background_spawn!("filesystem_store_retirement_drain", drain.run());
@@ -1415,7 +1554,7 @@ impl<Fe: FileEntry> RetirementQueue<Fe> {
                 // The queued bytes this write waits for may belong to units
                 // an earlier drain left when it was dropped. No write that
                 // waits here can enqueue and restart one, so start it here.
-                let restart = !state.draining && !state.units.is_empty();
+                let restart = !state.draining && state.queued_units() != 0;
                 if restart {
                     state.draining = true;
                 }
@@ -1443,6 +1582,7 @@ impl<Fe: FileEntry> RetirementQueue<Fe> {
         started: Instant,
         units_run: u64,
         unref_bytes: u64,
+        background_units: usize,
         pending: Option<(&'static str, Instant)>,
     ) {
         let backlog = self.accounting();
@@ -1469,6 +1609,7 @@ impl<Fe: FileEntry> RetirementQueue<Fe> {
             pending_ms,
             queued_units = backlog.queued_units,
             queued_bytes = backlog.queued_bytes,
+            background_units,
             detached_in_flight = backlog.detached_in_flight,
             holder = ?holder,
             "Filesystem store retirement backlog"
@@ -1478,7 +1619,7 @@ impl<Fe: FileEntry> RetirementQueue<Fe> {
     fn accounting(&self) -> RetirementAccounting {
         let state = self.state.lock();
         RetirementAccounting {
-            queued_units: state.units.len(),
+            queued_units: state.queued_units(),
             queued_bytes: state.queued_bytes,
             reserved_bytes: state.reserved_bytes,
             peak_bytes: state.peak_bytes,
@@ -1514,7 +1655,7 @@ impl<Fe: FileEntry> RetirementQueue<Fe> {
     /// first poll or while waiting, e.g. because its runtime shut down — it
     /// puts the entry back on the queue with its bytes, so neither the count
     /// nor the unref is lost; the next enqueue starts a drain to run it.
-    fn detach_unref(self: &Arc<Self>, entry: Arc<Fe>) {
+    fn detach_unref(self: &Arc<Self>, entry: Arc<Fe>, bytes: u64) {
         {
             let mut state = self.state.lock();
             state.detached_in_flight += 1;
@@ -1522,7 +1663,7 @@ impl<Fe: FileEntry> RetirementQueue<Fe> {
         }
         let detached = DetachedUnref {
             queue: self.clone(),
-            bytes: entry.len(),
+            bytes,
             entry: Some(entry),
         };
         background_spawn!("filesystem_store_detached_unref", detached.run());
@@ -1533,7 +1674,7 @@ impl<Fe: FileEntry> RetirementQueue<Fe> {
 /// [`RetirementQueue::detach_unref`].
 struct DetachedUnref<Fe> {
     queue: Arc<RetirementQueue<Fe>>,
-    /// The entry's size as the map counts it.
+    /// The bytes its unit added to `queued_bytes` when it was queued.
     bytes: u64,
     /// Taken once the unref has finished.
     entry: Option<Arc<Fe>>,
@@ -1558,12 +1699,18 @@ impl<Fe> Drop for DetachedUnref<Fe> {
             // again: it either renamed and recorded the new path, or did
             // neither (see `unref_locked`).
             state.queued_bytes = state.queued_bytes.saturating_add(self.bytes);
-            state.units.push_back(RetirementUnit::Unref(entry));
+            state.unrefs.push_back(RetirementUnit::Unref {
+                entry,
+                bytes: self.bytes,
+            });
             state.requeued_detached_total += 1;
             state.note_peak();
         }
         drop(state);
         self.queue.settled.notify_waiters();
+        // A running drain may be waiting on its pieces with nothing queued:
+        // wake it to take the requeued unref.
+        self.queue.units_added.notify_waiters();
         // A requeued unref is owed by no running drain until one starts; wake
         // waiting reservations so one can start it.
         self.queue.space_freed.notify_waiters();
@@ -1599,197 +1746,440 @@ impl<Fe> Drop for SpaceReservation<Fe> {
 /// The one task allowed to run a store's queued retirement, while it exists.
 struct RetirementDrain<Fe> {
     queue: Arc<RetirementQueue<Fe>>,
-    /// The units being run: one callback, or a batch of up to
-    /// [`RETIREMENT_RENAME_BATCH`] consecutive unrefs. Taken off the queue,
-    /// but put back at its head, in order, if the drain is dropped before
-    /// they have finished.
-    current: Vec<RetirementUnit<Fe>>,
+    /// The pieces of work it has started and not finished: remove callbacks,
+    /// and the [`UnrefJob`]s of its batches. Each owns its units
+    /// ([`OwedUnits`]), which go back at the queue's head, in order, if the
+    /// drain is dropped before they have finished.
+    pieces: FuturesUnordered<PieceFuture<Fe>>,
     finished: bool,
 }
 
+/// A piece of a drain's work in flight. See [`RetirementDrain::pieces`].
+type PieceFuture<Fe> = Pin<Box<dyn Future<Output = PieceDone<Fe>> + Send>>;
+
+/// What a piece of a drain's work is, for its backlog reports.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PieceKind {
+    /// One remove callback.
+    Callback,
+    /// One [`UnrefJob`] of a batch.
+    Unref,
+}
+
+impl PieceKind {
+    /// Its name in a backlog report's `pending_unit` field.
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Callback => "callback",
+            Self::Unref => "unref",
+        }
+    }
+}
+
+/// A finished piece of a drain's work, with the units it ran.
+struct PieceDone<Fe> {
+    /// The drain's number for the piece.
+    id: u64,
+    /// Whether the drain waited for it before starting its next batch (an
+    /// admitted [`UnrefJob`]), rather than running it behind (a job waiting
+    /// for a busy lane, or a callback, which only the next callback waits
+    /// for).
+    foreground: bool,
+    units: Vec<RetirementUnit<Fe>>,
+    /// `Ok(None)`: the callback finished. `Ok(Some(outcomes))`: the job
+    /// finished, with one outcome per unit. `Err`: its future panicked.
+    outcome: Result<Option<Vec<UnrefOutcome>>, Box<dyn core::any::Any + Send>>,
+}
+
+/// Units a drain has taken off its queue and not yet finished. Dropped while
+/// still owed (the drain was dropped with their piece in flight), it puts
+/// them back at the queue's head, in order, with their bytes still counted,
+/// so no unit is silently lost, and wakes whatever may start a drain for
+/// them.
+struct OwedUnits<Fe> {
+    queue: Arc<RetirementQueue<Fe>>,
+    units: Vec<RetirementUnit<Fe>>,
+    owed: bool,
+}
+
+impl<Fe> OwedUnits<Fe> {
+    /// The units, no longer owed: their piece has finished.
+    fn settle(mut self) -> Vec<RetirementUnit<Fe>> {
+        self.owed = false;
+        core::mem::take(&mut self.units)
+    }
+}
+
+impl<Fe> Drop for OwedUnits<Fe> {
+    fn drop(&mut self) {
+        if !self.owed || self.units.is_empty() {
+            return;
+        }
+        let mut state = self.queue.state.lock();
+        for unit in self.units.drain(..).rev() {
+            state.push_front(unit);
+        }
+        drop(state);
+        self.queue.units_added.notify_waiters();
+        self.queue.space_freed.notify_waiters();
+    }
+}
+
+/// A piece running one remove callback, in place in its [`OwedUnits`], so a
+/// callback cancelled part-way is put back as it is and resumed by a later
+/// drain.
+fn callback_piece<Fe: FileEntry>(
+    queue: Arc<RetirementQueue<Fe>>,
+    id: u64,
+    unit: RetirementUnit<Fe>,
+) -> PieceFuture<Fe> {
+    let mut owed = OwedUnits {
+        queue,
+        units: vec![unit],
+        owed: true,
+    };
+    Box::pin(async move {
+        // A unit whose future panics can never be polled again. Caught here,
+        // the drain abandons it and goes on to the units behind it; uncaught,
+        // the drain's `Drop` would put the panicked unit back at the queue's
+        // head, and every later drain would panic on it and never reach the
+        // rest. Unwind safety: the abandoned future is dropped, never
+        // observed again, and the state it shares with the store is behind
+        // locks that do not poison.
+        let outcome = match owed.units.as_mut_slice() {
+            [RetirementUnit::Callback(callback)] => AssertUnwindSafe(callback.as_mut())
+                .catch_unwind()
+                .await
+                .map(|()| None),
+            _ => unreachable!("a callback piece holds one callback"),
+        };
+        PieceDone {
+            id,
+            foreground: false,
+            units: owed.settle(),
+            outcome,
+        }
+    })
+}
+
+/// A piece running one [`UnrefJob`] for `units`, the units at its indices.
+fn unref_piece<Fe: FileEntry>(
+    queue: Arc<RetirementQueue<Fe>>,
+    id: u64,
+    units: Vec<RetirementUnit<Fe>>,
+    job: UnrefJob,
+) -> PieceFuture<Fe> {
+    let owed = OwedUnits {
+        queue,
+        units,
+        owed: true,
+    };
+    let foreground = job.admitted;
+    let run = job.run;
+    Box::pin(async move {
+        // See `callback_piece` for why a panic is caught here.
+        let outcome = AssertUnwindSafe(run).catch_unwind().await.map(Some);
+        PieceDone {
+            id,
+            foreground,
+            units: owed.settle(),
+            outcome,
+        }
+    })
+}
+
+/// What woke a drain waiting on its pieces.
+enum DrainWake<Fe> {
+    Finished(PieceDone<Fe>),
+    UnitsAdded,
+    ReportDue,
+}
+
 impl<Fe: FileEntry> RetirementDrain<Fe> {
-    /// Runs queued units until the queue is empty.
+    /// Runs queued units until the queue is empty and every piece it started
+    /// has finished.
+    ///
+    /// Callbacks and unrefs are two streams that never wait for each other
+    /// (see [`RetirementState`]). Callbacks run one at a time, in queue order:
+    /// the next starts when the one before it has finished. A callback runs
+    /// behind the unrefs, so a callback waiting seconds for a lane (for the
+    /// CAS, every executable variant is in the one `content.exec` lane) holds
+    /// back only the callbacks after it, not the unrefs, and consecutive
+    /// unrefs form full batches however the two kinds were interleaved when
+    /// they were queued.
+    /// A batch of unrefs is split into [`UnrefJob`]s. The drain waits for the
+    /// jobs that already hold their lanes' admissions and a capacity permit,
+    /// which wait only for a blocking thread, and runs the other jobs (of a
+    /// busy lane, or of a free lane when no capacity permit was free) behind
+    /// it, so a lane held for seconds, or capacity taken by other
+    /// retirements, delays only those units, not the batch and every batch
+    /// after it. At most [`RETIREMENT_BACKGROUND_UNITS`]
+    /// units run behind; at that many it waits for one of them first.
     ///
     /// A run that lasts longer than the queue's report interval
     /// ([`RETIREMENT_REPORT_EVERY`] by default) logs the backlog at info level
     /// once per interval while it runs, and a summary when it catches up, so
     /// a drain that has fallen behind is visible in the journal before it
-    /// shows as disk use. The interval is timed while a unit is pending, not
-    /// only between units: a unit stalled in the retirement admission, a
+    /// shows as disk use. The interval is timed while pieces are pending, not
+    /// only between them: a piece stalled in the retirement admission, a
     /// rename or a remove callback still produces a report per interval,
-    /// naming the pending unit's kind and how long it has been pending.
-    /// Reporting never cancels or restarts the unit. Shorter runs log their
-    /// summary at debug level.
+    /// naming the oldest pending piece's kind and how long it has been
+    /// pending. Reporting never cancels or restarts a piece. Shorter runs log
+    /// their summary at debug level.
     ///
-    /// "Caught up" means the drain's queue is empty. Unrefs handed to
-    /// detached tasks may still be pending, and deleting renamed files is a
-    /// separate queue: it is not a receipt that the store's files are gone.
+    /// "Caught up" means the drain's queue is empty and its pieces have
+    /// finished. Unrefs handed to detached tasks may still be pending, and
+    /// deleting renamed files is a separate queue: it is not a receipt that
+    /// the store's files are gone.
     async fn run(mut self) {
         let started = Instant::now();
         let mut last_report = started;
         let mut units_run: u64 = 0;
         let mut unref_bytes: u64 = 0;
+        let mut next_id: u64 = 0;
+        // The pieces in flight, by id (so in the order they started), with
+        // their kind and start, for the backlog report's pending piece.
+        let mut in_flight: BTreeMap<u64, (PieceKind, Instant)> = BTreeMap::new();
+        // The admitted jobs of the current batch, which the drain waits for
+        // before its next batch.
+        let mut foreground: usize = 0;
+        // Whether a callback is running: the next waits for it.
+        let mut callback_running = false;
+        // Units of the pieces running behind the drain.
+        let mut background_units: usize = 0;
         loop {
-            {
+            // Registered before the queue is checked, so a unit queued
+            // between the check and the wait still wakes the drain.
+            let units_added = self.queue.units_added.notified();
+            tokio::pin!(units_added);
+            units_added.as_mut().enable();
+            let may_start_unrefs =
+                foreground == 0 && background_units < RETIREMENT_BACKGROUND_UNITS;
+            let may_start = may_start_unrefs || !callback_running;
+            if may_start {
                 let mut state = self.queue.state.lock();
-                let Some(unit) = state.units.pop_front() else {
+                if !callback_running && let Some(unit) = state.callbacks.pop_front() {
+                    drop(state);
+                    let id = next_id;
+                    next_id += 1;
+                    in_flight.insert(id, (PieceKind::Callback, Instant::now()));
+                    callback_running = true;
+                    self.pieces
+                        .push(callback_piece(self.queue.clone(), id, unit));
+                    continue;
+                }
+                if may_start_unrefs && let Some(unit) = state.unrefs.pop_front() {
+                    let mut units = vec![unit];
+                    while Fe::BATCHES_UNREFS && units.len() < RETIREMENT_DRAIN_BATCH {
+                        let Some(unit) = state.unrefs.pop_front() else {
+                            break;
+                        };
+                        units.push(unit);
+                    }
+                    drop(state);
+                    let unit_started = Instant::now();
+                    let entries: Vec<Arc<Fe>> = units
+                        .iter()
+                        .map(|unit| match unit {
+                            RetirementUnit::Unref { entry, .. } => entry.clone(),
+                            RetirementUnit::Callback(_) => {
+                                unreachable!("a batch holds only unrefs")
+                            }
+                        })
+                        .collect();
+                    // The units and `entries` are exactly the drain's
+                    // references (`RETIREMENT_DRAIN_REFERENCES`).
+                    let jobs = Fe::try_unref_batch(&entries);
+                    drop(entries);
+                    let mut slots: Vec<Option<RetirementUnit<Fe>>> =
+                        units.into_iter().map(Some).collect();
+                    for job in jobs {
+                        let job_units: Vec<RetirementUnit<Fe>> = job
+                            .indices
+                            .iter()
+                            .map(|&index| {
+                                slots[index]
+                                    .take()
+                                    .expect("each index of a batch is in one job")
+                            })
+                            .collect();
+                        let id = next_id;
+                        next_id += 1;
+                        in_flight.insert(id, (PieceKind::Unref, unit_started));
+                        if job.admitted {
+                            foreground += 1;
+                        } else {
+                            background_units += job_units.len();
+                        }
+                        self.pieces
+                            .push(unref_piece(self.queue.clone(), id, job_units, job));
+                    }
+                    debug_assert!(
+                        slots.iter().all(Option::is_none),
+                        "every index of a batch is in a job"
+                    );
+                    continue;
+                }
+                if self.pieces.is_empty() {
                     state.draining = false;
                     self.finished = true;
                     drop(state);
                     self.queue.settled.notify_waiters();
                     self.report_caught_up(started, units_run, unref_bytes);
                     return;
-                };
-                let batch = Fe::BATCHES_UNREFS && matches!(unit, RetirementUnit::Unref(_));
-                self.current.push(unit);
-                // Consecutive unrefs run as one batch; a callback runs alone,
-                // so the queue's order is kept.
-                while batch
-                    && self.current.len() < RETIREMENT_RENAME_BATCH
-                    && matches!(state.units.front(), Some(RetirementUnit::Unref(_)))
-                {
-                    self.current.extend(state.units.pop_front());
                 }
             }
-            let unit_started = Instant::now();
-            let outcome = {
-                // `self.current` stays in place while its units run, so a
-                // drain dropped meanwhile puts them back on the queue (see
-                // `Drop`).
-                let (pending_unit, unit) = match self.current.as_mut_slice() {
-                    [RetirementUnit::Callback(callback)] => (
-                        "callback",
-                        futures::future::Either::Left(async move {
-                            callback.as_mut().await;
-                            None
-                        }),
-                    ),
-                    units => {
-                        let entries: Vec<Arc<Fe>> = units
-                            .iter()
-                            .map(|unit| match unit {
-                                RetirementUnit::Unref(entry) => entry.clone(),
-                                RetirementUnit::Callback(_) => {
-                                    unreachable!("a batch holds only unrefs")
-                                }
-                            })
-                            .collect();
-                        (
-                            "unref",
-                            futures::future::Either::Right(async move {
-                                Some(Fe::try_unref_batch(&entries).await)
-                            }),
-                        )
-                    }
-                };
-                // A unit whose future panics can never be polled again. Caught
-                // here, the drain abandons it and goes on to the units behind
-                // it; uncaught, the drain's `Drop` would put the panicked unit
-                // back at the queue's head, and every later drain would panic
-                // on it and never reach the rest. Unwind safety: the abandoned
-                // future is dropped, never observed again, and the state it
-                // shares with the store is behind locks that do not poison.
-                let unit = AssertUnwindSafe(unit).catch_unwind();
-                tokio::pin!(unit);
-                loop {
-                    let next_report =
-                        tokio::time::Instant::from_std(last_report + self.queue.report_every());
-                    tokio::select! {
-                        biased;
-                        outcome = &mut unit => break outcome,
-                        () = tokio::time::sleep_until(next_report) => {
-                            last_report = Instant::now();
-                            self.queue.report_backlog(
-                                started,
-                                units_run,
-                                unref_bytes,
-                                Some((pending_unit, unit_started)),
-                            );
-                        }
-                    }
-                }
+            let next_report =
+                tokio::time::Instant::from_std(last_report + self.queue.report_every());
+            let wake = tokio::select! {
+                biased;
+                Some(done) = self.pieces.next() => DrainWake::Finished(done),
+                () = &mut units_added, if may_start => DrainWake::UnitsAdded,
+                () = tokio::time::sleep_until(next_report) => DrainWake::ReportDue,
             };
-            let units = core::mem::take(&mut self.current);
-            let mut count = units.len() as u64;
-            match outcome {
-                Ok(Some(outcomes)) => {
-                    let mut bytes: u64 = 0;
-                    let mut not_run = Vec::new();
-                    for (unit, outcome) in units.into_iter().zip(outcomes) {
-                        let RetirementUnit::Unref(entry) = unit else {
-                            continue;
-                        };
-                        match outcome {
-                            UnrefOutcome::Retired => {
-                                bytes = bytes.saturating_add(entry.len());
-                            }
-                            UnrefOutcome::Busy => {
-                                bytes = bytes.saturating_add(entry.len());
-                                self.queue.detach_unref(entry);
-                            }
-                            UnrefOutcome::Panicked(message) => {
-                                // Its bytes are released there, once.
-                                self.abandon_panicked(
-                                    Some(&RetirementUnit::Unref(entry)),
-                                    Some(message.as_str()),
-                                    unit_started,
-                                );
-                            }
-                            UnrefOutcome::NotRun => not_run.push(RetirementUnit::Unref(entry)),
-                        }
+            let pending = |in_flight: &BTreeMap<u64, (PieceKind, Instant)>| {
+                in_flight
+                    .first_key_value()
+                    .map(|(_, (kind, since))| (kind.name(), *since))
+            };
+            match wake {
+                DrainWake::Finished(done) => {
+                    let Some((kind, piece_started)) = in_flight.remove(&done.id) else {
+                        unreachable!("every piece is recorded when it starts");
+                    };
+                    if kind == PieceKind::Callback {
+                        callback_running = false;
+                    } else if done.foreground {
+                        foreground -= 1;
+                    } else {
+                        background_units -= done.units.len();
                     }
-                    self.queue.release_queued(bytes);
-                    unref_bytes = unref_bytes.saturating_add(bytes);
-                    if !not_run.is_empty() {
-                        // Never attempted: still owed, with their bytes, at
-                        // the head of the queue in their order.
-                        let requeued = not_run.len();
-                        count -= requeued as u64;
-                        let stalled = count == 0;
-                        {
-                            let mut state = self.queue.state.lock();
-                            for unit in not_run.into_iter().rev() {
-                                state.units.push_front(unit);
-                            }
-                        }
-                        if stalled {
-                            // Nothing in the batch ran (its blocking task
-                            // never started, e.g. at runtime shutdown).
-                            // Stop as a dropped drain does, so the next
-                            // enqueue or reservation starts a new one,
-                            // instead of retrying at once.
-                            warn!(
-                                store = %self.queue.content_path,
-                                requeued,
-                                "Filesystem store retirement batch did not run; its unrefs are queued again"
-                            );
-                            return;
-                        }
-                        warn!(
-                            store = %self.queue.content_path,
-                            requeued,
-                            "Filesystem store retirement batch stopped early; its remaining unrefs are queued again"
+                    if self.finish_piece(done, piece_started, &mut units_run, &mut unref_bytes)
+                        == PieceEnd::Stalled
+                    {
+                        return;
+                    }
+                    if last_report.elapsed() >= self.queue.report_every() {
+                        last_report = Instant::now();
+                        self.queue.report_backlog(
+                            started,
+                            units_run,
+                            unref_bytes,
+                            background_units,
+                            pending(&in_flight),
                         );
                     }
                 }
-                Err(panic) => {
-                    let message = panic
-                        .downcast_ref::<&str>()
-                        .map(|message| (*message).to_string())
-                        .or_else(|| panic.downcast_ref::<String>().cloned());
-                    for unit in &units {
-                        self.abandon_panicked(Some(unit), message.as_deref(), unit_started);
-                    }
+                DrainWake::UnitsAdded => {}
+                DrainWake::ReportDue => {
+                    last_report = Instant::now();
+                    self.queue.report_backlog(
+                        started,
+                        units_run,
+                        unref_bytes,
+                        background_units,
+                        pending(&in_flight),
+                    );
                 }
-                Ok(None) => {}
-            }
-            units_run += count;
-            if last_report.elapsed() >= self.queue.report_every() {
-                last_report = Instant::now();
-                self.queue
-                    .report_backlog(started, units_run, unref_bytes, None);
             }
         }
+    }
+
+    /// Accounts for a finished piece: releases the bytes of its retired and
+    /// detached units, abandons its panicked ones, and puts the ones never
+    /// attempted back at the queue's head. Returns [`PieceEnd::Stalled`] if
+    /// none of its units ran (its blocking task never started, e.g. at
+    /// runtime shutdown): the drain then stops as a dropped drain does, so
+    /// the next enqueue or reservation starts a new one, instead of retrying
+    /// at once.
+    fn finish_piece(
+        &self,
+        done: PieceDone<Fe>,
+        piece_started: Instant,
+        units_run: &mut u64,
+        unref_bytes: &mut u64,
+    ) -> PieceEnd {
+        let PieceDone { units, outcome, .. } = done;
+        let mut count = units.len() as u64;
+        match outcome {
+            Ok(Some(outcomes)) => {
+                let mut bytes: u64 = 0;
+                let mut not_run = Vec::new();
+                for (unit, outcome) in units.into_iter().zip(outcomes) {
+                    let RetirementUnit::Unref {
+                        entry,
+                        bytes: unit_bytes,
+                    } = unit
+                    else {
+                        continue;
+                    };
+                    match outcome {
+                        UnrefOutcome::Retired => {
+                            bytes = bytes.saturating_add(unit_bytes);
+                        }
+                        UnrefOutcome::Busy => {
+                            bytes = bytes.saturating_add(unit_bytes);
+                            self.queue.detach_unref(entry, unit_bytes);
+                        }
+                        UnrefOutcome::Panicked(message) => {
+                            // Its bytes are released there, once.
+                            self.abandon_panicked(
+                                Some(&RetirementUnit::Unref {
+                                    entry,
+                                    bytes: unit_bytes,
+                                }),
+                                Some(message.as_str()),
+                                piece_started,
+                            );
+                        }
+                        UnrefOutcome::NotRun => not_run.push(RetirementUnit::Unref {
+                            entry,
+                            bytes: unit_bytes,
+                        }),
+                    }
+                }
+                self.queue.release_queued(bytes);
+                *unref_bytes = unref_bytes.saturating_add(bytes);
+                if !not_run.is_empty() {
+                    // Never attempted: still owed, with their bytes, at the
+                    // head of the queue in their order.
+                    let requeued = not_run.len();
+                    count -= requeued as u64;
+                    {
+                        let mut state = self.queue.state.lock();
+                        for unit in not_run.into_iter().rev() {
+                            state.unrefs.push_front(unit);
+                        }
+                    }
+                    if count == 0 {
+                        warn!(
+                            store = %self.queue.content_path,
+                            requeued,
+                            "Filesystem store retirement batch did not run; its unrefs are queued again"
+                        );
+                        *units_run += count;
+                        return PieceEnd::Stalled;
+                    }
+                    warn!(
+                        store = %self.queue.content_path,
+                        requeued,
+                        "Filesystem store retirement batch stopped early; its remaining unrefs are queued again"
+                    );
+                }
+            }
+            Err(panic) => {
+                let message = panic
+                    .downcast_ref::<&str>()
+                    .map(|message| (*message).to_string())
+                    .or_else(|| panic.downcast_ref::<String>().cloned());
+                for unit in &units {
+                    self.abandon_panicked(Some(unit), message.as_deref(), piece_started);
+                }
+            }
+            Ok(None) => {}
+        }
+        *units_run += count;
+        PieceEnd::Ran
     }
 
     /// Accounts for a unit whose future panicked, which the drain abandons.
@@ -1799,8 +2189,10 @@ impl<Fe: FileEntry> RetirementDrain<Fe> {
     /// a later drain resumes), so the work it still owed (for the CAS, deleting
     /// an executable variant) is not done. An unref's file is not retired by
     /// this drain: the entry has already left the map, so its file stays where
-    /// the panic left it, in the content directory (which the store loads
-    /// again when it next starts) or in the temp directory (which it clears).
+    /// the panic left it, in the content directory or in the temp directory,
+    /// until the entry is dropped: the entry is retiring, so its drop deletes
+    /// the file either way, and its bytes stay in the map's retiring count
+    /// until then.
     /// Either way the unit is counted in
     /// [`RetirementAccounting::panicked_units_total`] and named in an error,
     /// and an unref's bytes are released so the queue does not count them as
@@ -1813,9 +2205,9 @@ impl<Fe: FileEntry> RetirementDrain<Fe> {
     ) {
         let (pending_unit, abandoned_bytes, unref_key) = match unit {
             Some(RetirementUnit::Callback(_)) => ("callback", 0, None),
-            Some(RetirementUnit::Unref(entry)) => (
+            Some(RetirementUnit::Unref { entry, bytes }) => (
                 "unref",
-                entry.len(),
+                *bytes,
                 entry
                     .get_encoded_file_path()
                     .try_read()
@@ -1863,15 +2255,24 @@ impl<Fe: FileEntry> RetirementDrain<Fe> {
     }
 }
 
+/// How a finished piece left its drain. See [`RetirementDrain::finish_piece`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PieceEnd {
+    /// At least one of its units ran; the drain goes on.
+    Ran,
+    /// None of its units ran; the drain stops.
+    Stalled,
+}
+
 impl<Fe> Drop for RetirementDrain<Fe> {
     fn drop(&mut self) {
         if self.finished {
             return;
         }
+        // The pieces in flight put their units back first, so that a
+        // reservation woken below finds them queued.
+        drop(core::mem::take(&mut self.pieces));
         let mut state = self.queue.state.lock();
-        for unit in self.current.drain(..).rev() {
-            state.units.push_front(unit);
-        }
         state.draining = false;
         drop(state);
         // A reservation may be asleep waiting for this drain to free space,
@@ -1925,6 +2326,33 @@ pub struct EncodedFilePath {
     key: StoreKey<'static>,
     generation: Generation,
     version: Version,
+    /// Its entry's cell in the store's map, shared with the entry (see
+    /// [`FileEntry::create`]). It says, without this path's lock, whether the
+    /// entry has left the map, which decides whether dropping the path deletes
+    /// a content file, and its file's unlink is reported to it.
+    residence: Arc<Residence>,
+}
+
+impl EncodedFilePath {
+    /// A path whose entry is in flight: not yet in the store's map.
+    fn new(
+        shared_context: Arc<SharedContext>,
+        path_type: PathType,
+        key: StoreKey<'static>,
+        generation: Generation,
+        version: Version,
+    ) -> Self {
+        Self {
+            shared_context,
+            path_type,
+            key,
+            generation,
+            version,
+            // Counted nowhere until its first reading, which the store
+            // takes once the file is written or found.
+            residence: Arc::new(Residence::new(UnlinkReport::ByStore, 0)),
+        }
+    }
 }
 
 impl EncodedFilePath {
@@ -1967,10 +2395,18 @@ fn get_file_path_raw<'a>(
 
 impl Drop for EncodedFilePath {
     fn drop(&mut self) {
-        // `drop()` can be called during shutdown, so we use `path_type` flag to know if the
-        // file actually needs to be deleted.
-        if matches!(self.path_type, PathType::Content | PathType::Deleted) {
-            return;
+        // `drop()` can be called during shutdown, when every resident entry
+        // drops, so a content file is deleted only for an entry its map has
+        // retired (left the map, or refused entry) and whose file has not been
+        // unlinked. That mark is set under the map's lock in the step that
+        // takes the entry out, so a resident entry never deletes its file,
+        // whatever the order of drops; a retired one whose retirement was
+        // abandoned (a failed rename or delete, a panicked or cancelled
+        // unref, a queue dropped with the store) deletes it here.
+        match self.path_type {
+            PathType::Deleted => return,
+            PathType::Content if !self.residence.is_retiring() => return,
+            PathType::Content | PathType::Temp | PathType::Custom(_) => {}
         }
 
         let file_path = self.get_file_path().to_os_string();
@@ -1985,7 +2421,8 @@ impl Drop for EncodedFilePath {
             ?file_path,
             "Spawned a filesystem_delete_file"
         );
-        self.shared_context.retire_file(file_path);
+        self.shared_context
+            .retire_file(file_path, self.residence.clone());
     }
 }
 
@@ -2113,15 +2550,8 @@ pub struct AtimeTouchStats {
 /// keeps an evicted entry, or its file, alive.
 #[derive(Debug)]
 struct AtimeWriter<Fe> {
-    queue: tokio::sync::mpsc::Sender<AtimeRequest<Fe>>,
-    finished: tokio_util::sync::CancellationToken,
+    queue: tokio::sync::mpsc::Sender<Vec<Weak<Fe>>>,
     stats: Arc<AtimeTouchStats>,
-}
-
-#[derive(Debug)]
-enum AtimeRequest<Fe> {
-    Touch(Vec<Weak<Fe>>),
-    Finish,
 }
 
 impl<Fe: FileEntry> AtimeWriter<Fe> {
@@ -2130,25 +2560,18 @@ impl<Fe: FileEntry> AtimeWriter<Fe> {
     fn start() -> Self {
         let (queue, receiver) = tokio::sync::mpsc::channel(ATIME_TOUCH_QUEUE_CAPACITY);
         let stats = Arc::new(AtimeTouchStats::default());
-        let finished = tokio_util::sync::CancellationToken::new();
-        let done = finished.clone().drop_guard();
         let worker_stats = stats.clone();
         background_spawn!("filesystem_store_atime_writer", async move {
-            let _done = done;
             run_atime_writer(receiver, worker_stats).await;
         });
-        Self {
-            queue,
-            stats,
-            finished,
-        }
+        Self { queue, stats }
     }
 
     /// Queues `entries` for an access-time write, or drops them if the queue
     /// is full.
     fn offer(&self, entries: Vec<Weak<Fe>>) {
         let count = entries.len() as u64;
-        if let Err(err) = self.queue.try_send(AtimeRequest::Touch(entries)) {
+        if let Err(err) = self.queue.try_send(entries) {
             self.stats.dropped.fetch_add(count, Ordering::Relaxed);
             debug!(
                 files = count,
@@ -2169,7 +2592,7 @@ impl<Fe: FileEntry> AtimeWriter<Fe> {
 /// access time needs the file's owner (or `CAP_FOWNER`), which holds while
 /// nativelink writes its own files.
 async fn run_atime_writer<Fe: FileEntry>(
-    mut receiver: tokio::sync::mpsc::Receiver<AtimeRequest<Fe>>,
+    mut receiver: tokio::sync::mpsc::Receiver<Vec<Weak<Fe>>>,
     stats: Arc<AtimeTouchStats>,
 ) {
     let mut batches = Vec::new();
@@ -2179,11 +2602,7 @@ async fn run_atime_writer<Fe: FileEntry>(
         > 0
     {
         let mut paths = Vec::new();
-        for batch in batches.drain(..) {
-            let AtimeRequest::Touch(entries) = batch else {
-                receiver.close();
-                continue;
-            };
+        for entries in batches.drain(..) {
             for entry in entries {
                 let Some(entry) = entry.upgrade() else {
                     continue;
@@ -2234,6 +2653,696 @@ async fn run_atime_writer<Fe: FileEntry>(
     }
 }
 
+/// The bytes in one unit of `st_blocks`: Linux reports a file's allocation in
+/// 512-byte blocks, whatever the filesystem's own block size.
+const ST_BLOCK_BYTES: u64 = 512;
+
+/// A file's counted size from a reading of its allocated bytes: at least
+/// [`MIN_FILE_DISK_BYTES`] (lattice rule 2 of `cas-disk-bound/design.md`).
+pub const fn counted_disk_size(allocated_bytes: u64) -> u64 {
+    if allocated_bytes > MIN_FILE_DISK_BYTES {
+        allocated_bytes
+    } else {
+        MIN_FILE_DISK_BYTES
+    }
+}
+
+/// A pool's transaction groups at one reading of its `txgs` kstat.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TransactionGroups {
+    /// The group open for new writes: every write already made is in it or
+    /// in an earlier group.
+    pub open: u64,
+    /// The last group whose sync has finished, if any row shows one.
+    pub synced: Option<u64>,
+}
+
+/// Reads the rows of a ZFS pool's `txgs` kstat
+/// (`/proc/spl/kstat/zfs/<pool>/txgs`): a header line, then one row per
+/// recent transaction group, its number first and its state (`O` open, `Q`
+/// quiescing, `W` waiting for sync, `S` syncing, `C` committed) third.
+/// `None` when it has no rows (`zfs_txg_history` 0). The open group is the
+/// row in state `O`, or the newest row if none is open.
+pub fn parse_transaction_groups(kstat: &str) -> Option<TransactionGroups> {
+    let mut newest: Option<u64> = None;
+    let mut open: Option<u64> = None;
+    let mut synced: Option<u64> = None;
+    for row in kstat.lines().skip(1) {
+        let mut fields = row.split_whitespace();
+        let Some(Ok(group)) = fields.next().map(str::parse::<u64>) else {
+            continue;
+        };
+        let state = fields.nth(1);
+        newest = newest.max(Some(group));
+        match state {
+            Some("O") => open = open.max(Some(group)),
+            Some("C") => synced = synced.max(Some(group)),
+            _ => {}
+        }
+    }
+    let open = open.or(newest)?;
+    Some(TransactionGroups { open, synced })
+}
+
+/// When a filesystem's reading of a file's allocated blocks is final.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AllocationTiming {
+    /// It allocates at write (tmpfs, ext4 and the like): a file's first
+    /// reading is final, and its store runs no settle pass.
+    AtWrite,
+    /// ZFS: a file's blocks are allocated when the transaction group holding
+    /// its writes syncs, and until then `st_blocks` reads about 1 KiB. Its
+    /// store re-reads each file once it is due (see [`SettleQueue`]).
+    AtGroupSync,
+}
+
+/// What a filesystem store reads of its disk to count its files
+/// (`cas-disk-bound/design.md`, R1). The store uses [`KernelDiskProbe`];
+/// tests inject one that answers unsettled first.
+pub trait DiskProbe: Debug + Send + Sync + 'static {
+    /// When this store's readings are final, decided once at its start.
+    fn allocation_timing(&self) -> AllocationTiming;
+
+    /// The bytes allocated to the file at `path`, which `metadata` describes:
+    /// its `st_blocks` × 512. Called on the blocking pool.
+    fn allocated_bytes(&self, path: &Path, metadata: &std::fs::Metadata) -> u64;
+
+    /// The pool's transaction groups, read fresh at every call: `None` when
+    /// its `txgs` kstat has no rows (`zfs_txg_history` 0) or cannot be read.
+    /// Called on the blocking pool.
+    fn transaction_groups(&self) -> Option<TransactionGroups>;
+}
+
+/// Why [`KernelDiskProbe::for_content_path`] could not find the pool of a
+/// content directory on ZFS. The store still settles its readings, on the
+/// time signal (see [`SettleSignal`]).
+#[derive(Debug)]
+#[allow(dead_code, reason = "its cause is read through its Debug form, in the warning")]
+enum PoolLookupFault {
+    /// `/proc/self/mountinfo` could not be read.
+    MountInfo(std::io::Error),
+    /// No mount in `/proc/self/mountinfo` holds the content directory.
+    NoMount,
+}
+
+/// Why [`KernelDiskProbe::for_content_path`] could not tell the content
+/// directory's filesystem. The store then settles its readings, the side
+/// that never leaves a file at an unsettled reading.
+#[derive(Debug)]
+#[allow(dead_code, reason = "its cause is read through its Debug form, in the warning")]
+enum FilesystemTypeFault {
+    /// `statfs` of the content directory failed.
+    #[cfg(target_os = "linux")]
+    Statfs(std::io::Error),
+    /// The platform has no `statfs` filesystem type to read.
+    #[cfg(not(target_os = "linux"))]
+    Unsupported,
+}
+
+/// The [`DiskProbe`] of a running store: `st_blocks` from the kernel, and the
+/// transaction groups from the ZFS pool's kstat.
+#[derive(Debug)]
+pub struct KernelDiskProbe {
+    timing: AllocationTiming,
+    /// The pool's `txgs` kstat, if its pool was found.
+    kstat_path: Option<PathBuf>,
+}
+
+impl KernelDiskProbe {
+    /// The probe for a store whose content directory is `content_path`. Its
+    /// timing is decided by the filesystem of that directory, its `statfs`
+    /// type, not by whether a kstat exists: ZFS settles, anything else
+    /// allocates at write. The pool is the first component of the dataset
+    /// mounted at the directory (`rpool/cache` gives `rpool`).
+    pub fn for_content_path(content_path: &str) -> Self {
+        let on_zfs = match Self::is_zfs(Path::new(content_path)) {
+            Ok(on_zfs) => on_zfs,
+            Err(fault) => {
+                warn!(
+                    %content_path,
+                    ?fault,
+                    "Cannot tell the filesystem of the content directory; settling its readings on the time signal"
+                );
+                true
+            }
+        };
+        if !on_zfs {
+            return Self {
+                timing: AllocationTiming::AtWrite,
+                kstat_path: None,
+            };
+        }
+        let kstat_path = match Self::zfs_pool(Path::new(content_path)) {
+            Ok(pool) => Some(PathBuf::from(format!("/proc/spl/kstat/zfs/{pool}/txgs"))),
+            Err(fault) => {
+                warn!(
+                    %content_path,
+                    ?fault,
+                    "Cannot find the ZFS pool of the content directory; settling its readings on the time signal"
+                );
+                None
+            }
+        };
+        Self {
+            timing: AllocationTiming::AtGroupSync,
+            kstat_path,
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn is_zfs(path: &Path) -> Result<bool, FilesystemTypeFault> {
+        let stat = rustix::fs::statfs(path)
+            .map_err(|errno| FilesystemTypeFault::Statfs(std::io::Error::from(errno)))?;
+        #[allow(
+            clippy::useless_conversion,
+            reason = "the type of `f_type` differs between architectures"
+        )]
+        let filesystem_type = i64::try_from(stat.f_type).ok();
+        Ok(filesystem_type == Some(ZFS_SUPER_MAGIC))
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn is_zfs(_path: &Path) -> Result<bool, FilesystemTypeFault> {
+        Err(FilesystemTypeFault::Unsupported)
+    }
+
+    /// The pool of the ZFS dataset mounted at the deepest mount point that
+    /// holds `path`, from `/proc/self/mountinfo`: each line is the mount's
+    /// fields, ` - `, then its filesystem type, its source (the dataset) and
+    /// its options; the mount point is the fifth field.
+    fn zfs_pool(path: &Path) -> Result<String, PoolLookupFault> {
+        let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        let mountinfo =
+            std::fs::read_to_string("/proc/self/mountinfo").map_err(PoolLookupFault::MountInfo)?;
+        mountinfo
+            .lines()
+            .filter_map(|line| {
+                let (mount, filesystem) = line.split_once(" - ")?;
+                let mount_point = Path::new(mount.split_whitespace().nth(4)?);
+                let source = filesystem.split_whitespace().nth(1)?;
+                path.starts_with(mount_point)
+                    .then(|| (mount_point.as_os_str().len(), source))
+            })
+            .max_by_key(|(depth, _)| *depth)
+            .and_then(|(_, source)| source.split('/').next())
+            .map(str::to_string)
+            .ok_or(PoolLookupFault::NoMount)
+    }
+}
+
+impl DiskProbe for KernelDiskProbe {
+    fn allocation_timing(&self) -> AllocationTiming {
+        self.timing
+    }
+
+    #[cfg(unix)]
+    fn allocated_bytes(&self, _path: &Path, metadata: &std::fs::Metadata) -> u64 {
+        use std::os::unix::fs::MetadataExt;
+        metadata.blocks().saturating_mul(ST_BLOCK_BYTES)
+    }
+
+    /// No `st_blocks` here: the length, the only size the platform reports.
+    #[cfg(not(unix))]
+    fn allocated_bytes(&self, _path: &Path, metadata: &std::fs::Metadata) -> u64 {
+        metadata.len()
+    }
+
+    fn transaction_groups(&self) -> Option<TransactionGroups> {
+        let kstat = std::fs::read_to_string(self.kstat_path.as_ref()?).ok()?;
+        parse_transaction_groups(&kstat)
+    }
+}
+
+/// A file's first reading (lattice rule 2 of `cas-disk-bound/design.md`):
+/// its counted size, and what the settle pass needs to know when it is due.
+#[derive(Debug, Clone, Copy)]
+struct FirstReading {
+    /// `st_blocks` × 512, at least [`MIN_FILE_DISK_BYTES`].
+    counted_size: u64,
+    /// The pool's open transaction group when it was taken, read fresh;
+    /// `None` when the kstat had no rows.
+    open_group: Option<u64>,
+    taken_at: Instant,
+}
+
+impl FirstReading {
+    /// Takes a reading of the file at `path` that `metadata` describes. On
+    /// the blocking pool.
+    fn take(probe: &dyn DiskProbe, path: &Path, metadata: &std::fs::Metadata) -> Self {
+        let open_group = match probe.allocation_timing() {
+            AllocationTiming::AtWrite => None,
+            AllocationTiming::AtGroupSync => probe.transaction_groups().map(|groups| groups.open),
+        };
+        Self {
+            counted_size: counted_disk_size(probe.allocated_bytes(path, metadata)),
+            open_group,
+            taken_at: Instant::now(),
+        }
+    }
+}
+
+/// What a re-reading of an unsettled file corrects.
+enum SettleTarget<Fe> {
+    /// An entry, under `key`, whose file is the content file of `generation`
+    /// in `version`'s layout. Held weakly: a record never keeps an entry
+    /// alive, nor counts as a holder when retirement decides between
+    /// deleting and renaming its file.
+    Entry {
+        key: StoreKey<'static>,
+        entry: Weak<Fe>,
+        generation: Generation,
+        version: Version,
+    },
+    /// The companion of `key`: its executable variant, at `path`.
+    Companion {
+        key: StoreKey<'static>,
+        path: OsString,
+    },
+}
+
+/// How far an unsettled file's settling has gone.
+#[derive(Debug, Clone, Copy)]
+enum SettleProgress {
+    /// Waiting for its signal: not yet re-read.
+    AwaitingSignal,
+    /// Re-read `reads` times, the last re-reading giving `last` (`None` if
+    /// the file could not be read then); re-read again at `next_due`.
+    Rereading {
+        reads: u32,
+        last: Option<u64>,
+        next_due: Instant,
+    },
+}
+
+/// A file whose disk reading may not be final yet.
+struct UnsettledFile<Fe> {
+    target: SettleTarget<Fe>,
+    reading: FirstReading,
+    /// Its logical length: what it holds while its first reading may
+    /// under-count it.
+    logical_size: u64,
+    progress: SettleProgress,
+}
+
+/// Which signal a settle pass used, chosen afresh at each pass
+/// (`cas-disk-bound/design.md`, R1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SettleSignal {
+    /// The pool's `txgs` kstat has rows: a file is due once the group open at
+    /// its first reading has synced, at or below `synced`.
+    GroupSynced { synced: Option<u64> },
+    /// The kstat has no rows: a file is due once [`SETTLE_TIME`] has passed
+    /// since its first reading.
+    Time,
+}
+
+impl SettleSignal {
+    fn kind(self) -> &'static str {
+        match self {
+            Self::GroupSynced { .. } => "group synced",
+            Self::Time => "time",
+        }
+    }
+
+    /// Whether a file not yet re-read is due at `now`. A file read while the
+    /// kstat had no rows has no group, and is due by time whatever the
+    /// signal.
+    fn is_due(self, reading: &FirstReading, now: Instant) -> bool {
+        let by_time = now.saturating_duration_since(reading.taken_at) >= SETTLE_TIME;
+        match (self, reading.open_group) {
+            (Self::GroupSynced { synced }, Some(group)) => synced.is_some_and(|synced| group <= synced),
+            (Self::GroupSynced { .. }, None) | (Self::Time, _) => by_time,
+        }
+    }
+}
+
+/// The files of a store on ZFS whose disk readings may not be final, and the
+/// settle pass that re-reads them (`cas-disk-bound/design.md`, R1).
+///
+/// A file is due for its first re-reading once its signal says so; each
+/// re-reading is applied at once as a correction through the map
+/// ([`EvictingMap::correct_size`], or for a companion
+/// [`EvictingMap::correct_companion_size`]), whatever the entry's state, so
+/// a correction for an entry not yet inserted is held in its cell and counted
+/// at its insert. The file is re-read every [`SETTLE_REREAD_INTERVAL`] until
+/// two consecutive re-readings agree or it has been re-read
+/// [`SETTLE_MAX_READS`] times; its last re-reading then stands. The pass
+/// opens no file and takes no entry lock: it stats the file's content path
+/// and updates one counted size under the map's lock.
+pub struct SettleQueue<Fe> {
+    state: parking_lot::Mutex<SettleState<Fe>>,
+}
+
+struct SettleState<Fe> {
+    /// Files not yet re-read, in the order of their first readings.
+    awaiting_signal: VecDeque<UnsettledFile<Fe>>,
+    /// Files re-read at least once, in the order of their next re-reading.
+    rereading: VecDeque<UnsettledFile<Fe>>,
+    /// The logical bytes of the files in `awaiting_signal`.
+    awaiting_logical_bytes: u64,
+    /// The signal of the last pass, to log when it changes.
+    last_signal: Option<&'static str>,
+    /// Files whose settling ended at [`SETTLE_MAX_READS`] without two
+    /// agreeing re-readings.
+    ended_at_max_reads: u64,
+}
+
+/// A snapshot of a store's settling, for metrics and tests.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SettleAccounting {
+    /// Files whose first reading has not yet been re-read: their counted
+    /// size may under-count them.
+    pub unsettled_files: u64,
+    /// The logical bytes of those files.
+    pub unsettled_logical_bytes: u64,
+    /// Files re-read at least once, waiting to be re-read again.
+    pub rereading_files: u64,
+    /// Files whose settling ended at [`SETTLE_MAX_READS`] without two
+    /// agreeing re-readings.
+    pub ended_at_max_reads: u64,
+}
+
+/// One re-reading of an unsettled file.
+enum Rereading {
+    /// Its counted size now.
+    Read(u64),
+    /// Its file is not at its path.
+    NotFound,
+    /// Its file could not be stat'ed for another reason.
+    Failed(std::io::Error),
+}
+
+impl<Fe> Debug for SettleQueue<Fe> {
+    fn fmt(&self, f: &mut Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("SettleQueue")
+            .field("accounting", &self.accounting())
+            .finish()
+    }
+}
+
+impl<Fe> SettleQueue<Fe> {
+    fn new() -> Self {
+        Self {
+            state: parking_lot::Mutex::new(SettleState {
+                awaiting_signal: VecDeque::new(),
+                rereading: VecDeque::new(),
+                awaiting_logical_bytes: 0,
+                last_signal: None,
+                ended_at_max_reads: 0,
+            }),
+        }
+    }
+
+    fn accounting(&self) -> SettleAccounting {
+        let state = self.state.lock();
+        SettleAccounting {
+            unsettled_files: state.awaiting_signal.len() as u64,
+            unsettled_logical_bytes: state.awaiting_logical_bytes,
+            rereading_files: state.rereading.len() as u64,
+            ended_at_max_reads: state.ended_at_max_reads,
+        }
+    }
+
+    fn push_awaiting(state: &mut SettleState<Fe>, file: UnsettledFile<Fe>) {
+        state.awaiting_logical_bytes = state.awaiting_logical_bytes.saturating_add(file.logical_size);
+        state.awaiting_signal.push_back(file);
+    }
+
+    /// Enrolls a file at its first reading, on a store whose readings settle
+    /// at group sync; on any other store the first reading is final and
+    /// nothing is enrolled.
+    fn enroll(
+        &self,
+        timing: AllocationTiming,
+        target: SettleTarget<Fe>,
+        reading: FirstReading,
+        logical_size: u64,
+    ) {
+        if timing == AllocationTiming::AtWrite {
+            return;
+        }
+        Self::push_awaiting(
+            &mut self.state.lock(),
+            UnsettledFile {
+                target,
+                reading,
+                logical_size,
+                progress: SettleProgress::AwaitingSignal,
+            },
+        );
+    }
+
+    /// Takes the files due at `now` under `signal`, logging the signal if it
+    /// differs from the last pass's.
+    fn take_due(&self, signal: SettleSignal, now: Instant, content_path: &str) -> Vec<UnsettledFile<Fe>> {
+        let mut state = self.state.lock();
+        match state.last_signal {
+            Some(last) if last == signal.kind() => {}
+            Some(last) => warn!(
+                store = %content_path,
+                signal = signal.kind(),
+                previous = last,
+                "Filesystem store settle pass signal changed"
+            ),
+            None => info!(
+                store = %content_path,
+                signal = signal.kind(),
+                "Filesystem store settle pass signal"
+            ),
+        }
+        state.last_signal = Some(signal.kind());
+        let mut due = Vec::new();
+        while state
+            .awaiting_signal
+            .front()
+            .is_some_and(|file| signal.is_due(&file.reading, now))
+        {
+            let file = state.awaiting_signal.pop_front().expect("front was just seen");
+            state.awaiting_logical_bytes = state.awaiting_logical_bytes.saturating_sub(file.logical_size);
+            due.push(file);
+        }
+        while state.rereading.front().is_some_and(|file| match file.progress {
+            SettleProgress::Rereading { next_due, .. } => next_due <= now,
+            SettleProgress::AwaitingSignal => true,
+        }) {
+            due.extend(state.rereading.pop_front());
+        }
+        due
+    }
+}
+
+impl<Fe: FileEntry> SettleQueue<Fe> {
+    /// The path a re-reading of `target` stats.
+    fn path_of(target: &SettleTarget<Fe>, shared_context: &SharedContext) -> OsString {
+        match target {
+            SettleTarget::Entry {
+                key,
+                generation,
+                version,
+                ..
+            } => get_file_path_raw(&PathType::Content, shared_context, key, *generation, *version)
+                .into_owned(),
+            SettleTarget::Companion { path, .. } => path.clone(),
+        }
+    }
+
+    /// One settle pass at `now`, on the blocking pool: reads the signal,
+    /// re-reads every due file, applies each re-reading as a correction, and
+    /// hands the cleanup the corrections' evictions owe to `retirement`.
+    async fn pass(
+        self: &Arc<Self>,
+        now: Instant,
+        probe: &Arc<dyn DiskProbe>,
+        shared_context: &Arc<SharedContext>,
+        evicting_map: &Arc<FsEvictingMap<'static, Fe>>,
+        retirement: &Arc<RetirementQueue<Fe>>,
+    ) -> Result<(), Error> {
+        let (settle, probe, shared_context, evicting_map, retirement) = (
+            self.clone(),
+            probe.clone(),
+            shared_context.clone(),
+            evicting_map.clone(),
+            retirement.clone(),
+        );
+        spawn_blocking!("filesystem_store_settle_pass", move || {
+            settle.pass_blocking(
+                now,
+                probe.as_ref(),
+                &shared_context,
+                &evicting_map,
+                &retirement,
+            );
+        })
+        .await
+        .map_err(Error::from)
+    }
+
+    fn pass_blocking(
+        &self,
+        now: Instant,
+        probe: &dyn DiskProbe,
+        shared_context: &SharedContext,
+        evicting_map: &FsEvictingMap<'static, Fe>,
+        retirement: &Arc<RetirementQueue<Fe>>,
+    ) {
+        let signal = probe
+            .transaction_groups()
+            .map_or(SettleSignal::Time, |groups| SettleSignal::GroupSynced {
+                synced: groups.synced,
+            });
+        // A pass can run for minutes (a start re-reads every scanned file),
+        // so each re-reading is timed by the clock at its stat: `now` plus
+        // the time the pass has run, which keeps `now` an injected clock.
+        let started = Instant::now();
+        for file in self.take_due(signal, now, &shared_context.content_path) {
+            let path = Self::path_of(&file.target, shared_context);
+            let read_at = now + started.elapsed();
+            let rereading = match std::fs::metadata(&path) {
+                Ok(metadata) => {
+                    Rereading::Read(counted_disk_size(probe.allocated_bytes(Path::new(&path), &metadata)))
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => Rereading::NotFound,
+                Err(err) => Rereading::Failed(err),
+            };
+            self.apply(file, rereading, read_at, &shared_context.content_path, evicting_map, retirement);
+        }
+    }
+
+    /// Applies one re-reading of `file`, taken at `read_at`, and requeues it
+    /// if it is not settled: its next re-reading is due an interval after
+    /// this one.
+    fn apply(
+        &self,
+        mut file: UnsettledFile<Fe>,
+        rereading: Rereading,
+        read_at: Instant,
+        content_path: &str,
+        evicting_map: &FsEvictingMap<'static, Fe>,
+        retirement: &Arc<RetirementQueue<Fe>>,
+    ) {
+        let reading = match rereading {
+            Rereading::Read(size) => Some(size),
+            Rereading::NotFound => {
+                // A published file not yet renamed to its content path is
+                // still in flight: it is re-read at a later pass. Any other
+                // entry or companion whose file is gone has nothing left to
+                // count; its sums are its unlink's to lower.
+                let in_flight = match &file.target {
+                    SettleTarget::Entry { entry, .. } => entry
+                        .upgrade()
+                        .is_some_and(|entry| entry.residence().state() == ResidenceState::InFlight),
+                    SettleTarget::Companion { .. } => false,
+                };
+                if in_flight {
+                    Self::push_awaiting(&mut self.state.lock(), file);
+                }
+                return;
+            }
+            Rereading::Failed(err) => {
+                warn!(
+                    store = %content_path,
+                    ?err,
+                    "Filesystem store settle pass could not re-read a file; it is re-read later"
+                );
+                None
+            }
+        };
+        if let Some(size) = reading {
+            let cleanup = match &file.target {
+                SettleTarget::Entry { key, entry, .. } => {
+                    let Some(entry) = entry.upgrade() else {
+                        return;
+                    };
+                    evicting_map.correct_size(key, &entry, size)
+                }
+                SettleTarget::Companion { key, .. } => {
+                    evicting_map.correct_companion_size(key.clone().into(), size)
+                }
+            };
+            if !cleanup.is_empty() {
+                retirement.enqueue_cleanup(cleanup);
+            }
+        }
+        let reads = match file.progress {
+            SettleProgress::AwaitingSignal => 1,
+            SettleProgress::Rereading { reads, last, .. } => {
+                if reading.is_some() && reading == last {
+                    // Two consecutive re-readings agree: settled.
+                    return;
+                }
+                reads + 1
+            }
+        };
+        if reads >= SETTLE_MAX_READS {
+            // Its last re-reading stands.
+            self.state.lock().ended_at_max_reads += 1;
+            return;
+        }
+        file.progress = SettleProgress::Rereading {
+            reads,
+            last: reading,
+            next_due: read_at + SETTLE_REREAD_INTERVAL,
+        };
+        self.state.lock().rereading.push_back(file);
+    }
+}
+
+/// Where a store's [`DiskProbe`] comes from.
+enum DiskProbeChoice {
+    /// The kernel's, for the store's content directory, made once the
+    /// directory exists.
+    Kernel,
+    /// One a test injects.
+    Given(Arc<dyn DiskProbe>),
+}
+
+/// Who runs a store's settle passes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SettlePassRunner {
+    /// A background task, every [`SETTLE_PASS_PERIOD`], while the store's
+    /// map lives.
+    Background,
+    /// The caller, through [`FilesystemStore::settle_pass_for_test`].
+    Caller,
+}
+
+/// Starts the settle pass of a store on ZFS: every [`SETTLE_PASS_PERIOD`]
+/// until the store's map is dropped.
+fn start_settle_pass<Fe: FileEntry>(
+    evicting_map: Weak<FsEvictingMap<'static, Fe>>,
+    settle: Arc<SettleQueue<Fe>>,
+    probe: Arc<dyn DiskProbe>,
+    shared_context: Arc<SharedContext>,
+    retirement: Arc<RetirementQueue<Fe>>,
+) {
+    background_spawn!("filesystem_store_settle_pass", async move {
+        let mut every = tokio::time::interval(SETTLE_PASS_PERIOD);
+        every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            every.tick().await;
+            let Some(evicting_map) = evicting_map.upgrade() else {
+                return;
+            };
+            if let Err(err) = settle
+                .pass(
+                    Instant::now(),
+                    &probe,
+                    &shared_context,
+                    &evicting_map,
+                    &retirement,
+                )
+                .await
+            {
+                warn!(
+                    store = %shared_context.content_path,
+                    ?err,
+                    "Filesystem store settle pass failed; the next pass tries again"
+                );
+            }
+        }
+    });
+}
+
 /// What [`FileEntry::try_unref_batch`] did with one entry.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UnrefOutcome {
@@ -2251,18 +3360,47 @@ pub enum UnrefOutcome {
     NotRun,
 }
 
+/// One independent part of a batch of unrefs (see
+/// [`FileEntry::try_unref_batch`]): the entries at `indices` in the batch, in
+/// order, retired by `run`, which returns one [`UnrefOutcome`] per index.
+/// The jobs of a batch finish independently, so the retirement drain does not
+/// wait for a slow one to go on with the others.
+pub struct UnrefJob {
+    /// Positions in the batch of the entries this job retires, in order.
+    pub indices: Vec<usize>,
+    /// Whether the job already holds every permit it needs (its lanes'
+    /// admissions and a capacity permit), so that it waits only for a
+    /// blocking thread, never for a permit another retirement holds. A job
+    /// that is not admitted holds no permit and waits for its lane and then
+    /// for capacity; the drain runs it behind its batch instead of waiting
+    /// for it.
+    pub admitted: bool,
+    /// Retires the entries and returns their outcomes, in `indices` order.
+    pub run: Pin<Box<dyn Future<Output = Vec<UnrefOutcome>> + Send>>,
+}
+
+impl Debug for UnrefJob {
+    fn fmt(&self, f: &mut Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("UnrefJob")
+            .field("indices", &self.indices)
+            .field("admitted", &self.admitted)
+            .finish_non_exhaustive()
+    }
+}
+
 pub trait FileEntry: LenEntry + Send + Sync + Debug + 'static {
-    /// Responsible for creating the underlying `FileEntry`.
+    /// Responsible for creating the underlying `FileEntry`. `data_size` is
+    /// the file's logical length; its counted size is its first reading,
+    /// stored in its path's [`Residence`] cell (see
+    /// [`Residence::record_first_reading`]).
     fn create(
         data_size: u64,
-        block_size: u64,
         generation: Generation,
         encoded_file_path: RwLock<EncodedFilePath>,
     ) -> Self;
 
     /// Creates a (usually) temp file, opens it and returns the path to the temp file.
     fn make_and_open_file(
-        block_size: u64,
         generation: Generation,
         encoded_file_path: EncodedFilePath,
     ) -> impl Future<Output = Result<(Self, FileSlot, OsString), Error>> + Send
@@ -2277,9 +3415,6 @@ pub trait FileEntry: LenEntry + Send + Sync + Debug + 'static {
 
     /// Returns the underlying reference to the size of the data in bytes
     fn data_size_mut(&mut self) -> &mut u64;
-
-    /// Returns the actual size of the underlying file on the disk after accounting for filesystem block size.
-    fn size_on_disk(&self) -> u64;
 
     /// Gets the underlying `EncodedfilePath`.
     fn get_encoded_file_path(&self) -> &RwLock<EncodedFilePath>;
@@ -2302,33 +3437,43 @@ pub trait FileEntry: LenEntry + Send + Sync + Debug + 'static {
 
     /// Whether the retirement drain hands this type's consecutive unrefs to
     /// [`Self::try_unref_batch`] in batches of up to
-    /// `RETIREMENT_RENAME_BATCH` (256). If not (the default), it runs each one
+    /// [`RETIREMENT_DRAIN_BATCH`]. If not (the default), it runs each one
     /// alone with [`Self::try_unref`], so a unit whose future panics is
     /// abandoned alone (see [`RetirementQueue`]).
     /// [`FileEntryImpl`] batches: its batch does its fallible work on the
     /// blocking pool, where a panic is reported as a failed join instead.
     const BATCHES_UNREFS: bool = false;
 
-    /// [`Self::try_unref`] for each of `entries`, all of one store, in order,
-    /// returning one [`UnrefOutcome`] per entry. The retirement drain uses it
-    /// for a batch of consecutive unrefs when [`Self::BATCHES_UNREFS`] is set.
-    /// The default runs them one after another.
-    /// [`FileEntryImpl`] retires the entries it can lock in parallel across lanes.
-    fn try_unref_batch(entries: &[Arc<Self>]) -> impl Future<Output = Vec<UnrefOutcome>> + Send
+    /// [`Self::try_unref`] for each of `entries`, all of one store, split
+    /// into [`UnrefJob`]s that together cover every index of `entries` once
+    /// and each return one [`UnrefOutcome`] per entry. The retirement drain
+    /// uses it for a batch of consecutive unrefs when [`Self::BATCHES_UNREFS`]
+    /// is set. It is called with exactly the drain's references to the
+    /// entries ([`RETIREMENT_DRAIN_REFERENCES`]) and returns at once; the
+    /// jobs hold no reference to `entries` beyond what they clone.
+    /// The default is one admitted job that runs them one after another.
+    /// [`FileEntryImpl`] makes one job per group of lanes, each running in
+    /// parallel with the others.
+    fn try_unref_batch(entries: &[Arc<Self>]) -> Vec<UnrefJob>
     where
         Self: Sized,
     {
-        async move {
-            let mut outcomes = Vec::with_capacity(entries.len());
-            for entry in entries {
-                outcomes.push(if entry.try_unref().await {
-                    UnrefOutcome::Retired
-                } else {
-                    UnrefOutcome::Busy
-                });
-            }
-            outcomes
-        }
+        let entries: Vec<Arc<Self>> = entries.to_vec();
+        vec![UnrefJob {
+            indices: (0..entries.len()).collect(),
+            admitted: true,
+            run: Box::pin(async move {
+                let mut outcomes = Vec::with_capacity(entries.len());
+                for entry in &entries {
+                    outcomes.push(if entry.try_unref().await {
+                        UnrefOutcome::Retired
+                    } else {
+                        UnrefOutcome::Busy
+                    });
+                }
+                outcomes
+            }),
+        }]
     }
 
     /// Returns a reader that will read part of the underlying file.
@@ -2355,12 +3500,15 @@ pub trait FileEntry: LenEntry + Send + Sync + Debug + 'static {
 }
 
 pub struct FileEntryImpl {
+    /// The file's logical length, which reads and `has` report.
     data_size: u64,
-    block_size: u64,
     // We lock around this as it gets rewritten when we move between temp and content types.
     // Shared so that a retirement rename can own the write guard until it has
     // recorded the file's new path (see `unref_locked`).
     encoded_file_path: Arc<RwLock<EncodedFilePath>>,
+    /// Its cell in the store's map: the same cell as its path's. Its stored
+    /// size is the file's counted size on disk, which `len()` returns.
+    residence: Arc<Residence>,
     generation: Generation,
     atime_touch: AtimeTouchRecord,
 }
@@ -2379,14 +3527,14 @@ impl FileEntry for FileEntryImpl {
 
     fn create(
         data_size: u64,
-        block_size: u64,
         generation: Generation,
-        encoded_file_path: RwLock<EncodedFilePath>,
+        mut encoded_file_path: RwLock<EncodedFilePath>,
     ) -> Self {
+        let residence = encoded_file_path.get_mut().residence.clone();
         Self {
             data_size,
-            block_size,
             encoded_file_path: Arc::new(encoded_file_path),
+            residence,
             generation,
             atime_touch: AtimeTouchRecord::default(),
         }
@@ -2396,7 +3544,6 @@ impl FileEntry for FileEntryImpl {
     /// the cleanup of the file is handled without creating a `FileEntry`, which would
     /// try to cleanup the file as well during `drop()`.
     async fn make_and_open_file(
-        block_size: u64,
         generation: Generation,
         encoded_file_path: EncodedFilePath,
     ) -> Result<(Self, FileSlot, OsString), Error> {
@@ -2418,7 +3565,7 @@ impl FileEntry for FileEntryImpl {
                 if let Err(remove_err) = remove_result {
                     err = err.merge(remove_err);
                 }
-                warn!(?err, ?block_size, ?temp_full_path, "Failed to create file",);
+                warn!(?err, ?temp_full_path, "Failed to create file",);
                 Err(err).err_tip(|| {
                     format!(
                         "Failed to create {} in filesystem store",
@@ -2430,7 +3577,6 @@ impl FileEntry for FileEntryImpl {
 
         let mut entry = <Self as FileEntry>::create(
             0, /* Unknown yet, we will fill it in later */
-            block_size,
             generation,
             RwLock::new(encoded_file_path),
         );
@@ -2449,10 +3595,6 @@ impl FileEntry for FileEntryImpl {
 
     fn data_size_mut(&mut self) -> &mut u64 {
         &mut self.data_size
-    }
-
-    fn size_on_disk(&self) -> u64 {
-        self.data_size.div_ceil(self.block_size) * self.block_size
     }
 
     fn get_encoded_file_path(&self) -> &RwLock<EncodedFilePath> {
@@ -2482,9 +3624,15 @@ impl FileEntry for FileEntryImpl {
     /// [`Self::try_unref`], and an operation that never starts locks nothing
     /// (each of its entries is `NotRun`). An entry whose path lock is held for
     /// writing when its lane is chosen (by a retirement of its own) is `Busy`
-    /// too, and goes to no lane.
-    async fn try_unref_batch(entries: &[Arc<Self>]) -> Vec<UnrefOutcome> {
-        let mut outcomes = vec![UnrefOutcome::Busy; entries.len()];
+    /// too, and goes to no lane (its job returns at once).
+    /// Each job is independent: a job whose lanes and a capacity permit were
+    /// free when the batch was split already holds them and is `admitted`; a
+    /// job of a busy lane, or of a free lane when no capacity permit was free
+    /// and no admitted job could take the lane in, holds nothing and waits
+    /// for its lane and then for capacity, and its batch's other jobs do not
+    /// wait for it.
+    fn try_unref_batch(entries: &[Arc<Self>]) -> Vec<UnrefJob> {
+        let mut unplaced = Vec::new();
         // The entries of each lane, by their index in `entries`, in order.
         // The lane is read under a shared lock taken and dropped at once: it
         // never waits.
@@ -2495,6 +3643,7 @@ impl FileEntry for FileEntryImpl {
                 .try_read()
                 .map(|path| (retirement_lane(&path), path.shared_context.clone()))
             else {
+                unplaced.push(index);
                 continue;
             };
             match lanes
@@ -2508,45 +3657,78 @@ impl FileEntry for FileEntryImpl {
         // Place the largest directories first so the smallest job can absorb each remaining directory.
         lanes.sort_unstable_by_key(|(_, _, indices)| cmp::Reverse(indices.len()));
         // Contended directories still wait independently, without holding any other permit.
+        // An admitted job holds its lanes' admissions and a capacity permit,
+        // all taken here without waiting, so it waits only for a blocking
+        // thread: it never holds a lane while it waits for capacity.
         let mut jobs: Vec<RenameJob> = Vec::new();
         for (lane, context, indices) in lanes {
-            let directory = context.lanes[lane]
-                .admission
-                .clone()
-                .try_acquire_owned()
-                .ok();
-            if directory.is_some() {
-                let ready = jobs.iter().enumerate().filter(|(_, job)| {
-                    job.directory.is_some() && Arc::ptr_eq(&job.context, &context)
-                });
-                if ready.clone().count() == READY_RETIREMENT_JOBS {
-                    let (index, _) = ready
-                        .min_by_key(|(_, job)| job.indices.len())
-                        .expect("the non-zero ready retirement job limit has been reached");
-                    let job = &mut jobs[index];
-                    job.extra_directories.extend(directory);
-                    job.indices.extend(indices);
-                    continue;
-                }
-            }
-            jobs.push(RenameJob {
+            let busy = |lane, context, indices| RenameJob {
                 lane,
                 context,
                 indices,
-                directory,
+                admission: None,
                 extra_directories: Vec::new(),
+            };
+            let Ok(directory) = context.lanes[lane].admission.clone().try_acquire_owned() else {
+                jobs.push(busy(lane, context, indices));
+                continue;
+            };
+            let ready = jobs.iter().enumerate().filter(|(_, job)| {
+                job.admission.is_some() && Arc::ptr_eq(&job.context, &context)
+            });
+            let smallest = ready.clone().min_by_key(|(_, job)| job.indices.len()).map(|(index, _)| index);
+            // A new admitted job needs a capacity permit now. Without one,
+            // the lane joins the smallest admitted job, whose permit covers
+            // it; with no admitted job, the lane's admission is released and
+            // its entries wait like a busy lane's, holding nothing.
+            let capacity = if ready.count() == READY_RETIREMENT_JOBS {
+                None
+            } else {
+                context.retirement_capacity.clone().try_acquire_owned().ok()
+            };
+            match (capacity, smallest) {
+                (Some(capacity), _) => jobs.push(RenameJob {
+                    lane,
+                    context,
+                    indices,
+                    admission: Some(RetirementPermits {
+                        _directory: directory,
+                        _capacity: capacity,
+                    }),
+                    extra_directories: Vec::new(),
+                }),
+                (None, Some(index)) => {
+                    let job = &mut jobs[index];
+                    job.extra_directories.push(directory);
+                    job.indices.extend(indices);
+                }
+                (None, None) => {
+                    drop(directory);
+                    jobs.push(busy(lane, context, indices));
+                }
+            }
+        }
+        let mut unref_jobs: Vec<UnrefJob> = Vec::with_capacity(jobs.len() + 1);
+        if !unplaced.is_empty() {
+            let busy = vec![UnrefOutcome::Busy; unplaced.len()];
+            unref_jobs.push(UnrefJob {
+                indices: unplaced,
+                admitted: true,
+                run: Box::pin(futures::future::ready(busy)),
             });
         }
-        let renamed = futures::future::join_all(jobs.into_iter().map(
+        unref_jobs.extend(jobs.into_iter().map(
             |RenameJob {
                  lane,
                  context,
                  indices,
-                 directory,
+                 admission,
                  extra_directories,
              }| {
                 // Once the entry leaves the map, new readers cannot acquire it.
                 // The access-time writer may upgrade its weak reference, but only updates the timestamp and tolerates NotFound.
+                // The method is chosen here, while the caller holds exactly
+                // its own references to the entries; the job holds none.
                 let locks: Vec<_> = indices
                     .iter()
                     .map(|&index| {
@@ -2559,45 +3741,44 @@ impl FileEntry for FileEntryImpl {
                         (entry.encoded_file_path.clone(), method)
                     })
                     .collect();
-                async move {
-                    let progress = Arc::new(BatchProgress::default());
-                    let renamed = context
-                        .retire_with_directory(RetirementKind::Rename, lane, directory, {
-                            let progress = progress.clone();
-                            move || {
-                                let _directories = extra_directories;
-                                unref_batch_blocking(&locks, &progress)
+                let admitted = admission.is_some();
+                let count = indices.len();
+                UnrefJob {
+                    indices,
+                    admitted,
+                    run: Box::pin(async move {
+                        let progress = Arc::new(BatchProgress::default());
+                        let renamed = context
+                            .retire_with_directory(RetirementKind::Rename, lane, admission, {
+                                let progress = progress.clone();
+                                move || {
+                                    let _directories = extra_directories;
+                                    unref_batch_blocking(&locks, &progress)
+                                }
+                            })
+                            .await;
+                        retirement_detail("entry_after_rename");
+                        match renamed {
+                            Ok(outcomes) => outcomes,
+                            Err(err) => {
+                                // The operation panicked part-way, or never ran.
+                                // The entries it finished are retired; the one it
+                                // had started panicked; the rest were never
+                                // touched.
+                                let mut outcomes = progress.done.lock().clone();
+                                let started = progress.started.load(Ordering::Acquire);
+                                if started > outcomes.len() {
+                                    outcomes.push(UnrefOutcome::Panicked(format!("{err:?}")));
+                                }
+                                outcomes.resize(count, UnrefOutcome::NotRun);
+                                outcomes
                             }
-                        })
-                        .await;
-                    let outcomes = match renamed {
-                        Ok(outcomes) => outcomes,
-                        Err(err) => {
-                            // The operation panicked part-way, or never ran.
-                            // The entries it finished are retired; the one it
-                            // had started panicked; the rest were never
-                            // touched.
-                            let mut outcomes = progress.done.lock().clone();
-                            let started = progress.started.load(Ordering::Acquire);
-                            if started > outcomes.len() {
-                                outcomes.push(UnrefOutcome::Panicked(format!("{err:?}")));
-                            }
-                            outcomes.resize(indices.len(), UnrefOutcome::NotRun);
-                            outcomes
                         }
-                    };
-                    (indices, outcomes)
+                    }),
                 }
             },
-        ))
-        .await;
-        retirement_detail("entry_after_rename");
-        for (indices, lane_outcomes) in renamed {
-            for (index, outcome) in indices.into_iter().zip(lane_outcomes) {
-                outcomes[index] = outcome;
-            }
-        }
-        outcomes
+        ));
+        unref_jobs
     }
 
     fn read_file_part(
@@ -2930,15 +4111,22 @@ async fn prepare_executable_dir(content_path: &str) -> Result<bool, Error> {
 }
 
 impl LenEntry for FileEntryImpl {
+    /// The file's counted size on disk: its stored size (lattice rule 2 of
+    /// `cas-disk-bound/design.md`), its allocated blocks, at least
+    /// [`MIN_FILE_DISK_BYTES`].
     #[inline]
     fn len(&self) -> u64 {
-        self.size_on_disk()
+        self.residence.stored_size()
     }
 
-    /// The file's actual length; `len()` is rounded up to whole blocks.
+    /// The file's actual length; `len()` is its size on disk.
     #[inline]
     fn content_len(&self) -> u64 {
         self.data_size
+    }
+
+    fn residence(&self) -> &Residence {
+        &self.residence
     }
 
     fn is_empty(&self) -> bool {
@@ -2998,12 +4186,14 @@ async fn unref_locked(encoded_file_path: async_lock::RwLockWriteGuardArc<Encoded
     }
 }
 
-/// All directories in a job are already admitted, or it waits for its single directory.
+/// A job either already holds the admissions of all its directories and a
+/// capacity permit (`admission` and `extra_directories`), or holds nothing
+/// and waits for its single directory and then for capacity.
 struct RenameJob {
     lane: usize,
     context: Arc<SharedContext>,
     indices: Vec<usize>,
-    directory: Option<tokio::sync::OwnedSemaphorePermit>,
+    admission: Option<RetirementPermits>,
     extra_directories: Vec<tokio::sync::OwnedSemaphorePermit>,
 }
 
@@ -3087,9 +4277,12 @@ fn unref_batch_blocking(
 /// [`rename_and_record`]; for a sharded file that lane is its own shard, the
 /// directory the unlink acts in.
 ///
-/// A file already gone is recorded as deleted. Any other failure leaves the
-/// entry naming its content file, which is still there, and is logged, as a
-/// failed rename is.
+/// A file already gone is recorded as deleted. Either way its unlink is
+/// reported to the entry's cell, which lowers the map's retiring sums. Any
+/// other failure leaves the entry naming its content file, which is still
+/// there, and retiring, so its bytes stay counted and the last reference's
+/// drop tries the unlink again; it is logged and counted in
+/// `unlink_failures`.
 fn delete_and_record(mut encoded_file_path: async_lock::RwLockWriteGuardArc<EncodedFilePath>) {
     let path = encoded_file_path.get_file_path().into_owned();
     match std::fs::remove_file(&path) {
@@ -3097,6 +4290,7 @@ fn delete_and_record(mut encoded_file_path: async_lock::RwLockWriteGuardArc<Enco
             encoded_file_path.shared_context.after_retire_file();
             debug!(key = ?encoded_file_path.key, ?path, "Deleted file (unref)");
             encoded_file_path.path_type = PathType::Deleted;
+            encoded_file_path.residence.report_unlinked();
         }
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             debug!(
@@ -3105,8 +4299,13 @@ fn delete_and_record(mut encoded_file_path: async_lock::RwLockWriteGuardArc<Enco
                 "File to delete was already gone (unref)"
             );
             encoded_file_path.path_type = PathType::Deleted;
+            encoded_file_path.residence.report_unlinked();
         }
         Err(err) => {
+            encoded_file_path
+                .shared_context
+                .unlink_failures
+                .fetch_add(1, Ordering::Relaxed);
             warn!(key = ?encoded_file_path.key, ?path, ?err, "Failed to delete file");
         }
     }
@@ -3212,7 +4411,8 @@ fn rename_and_record(mut encoded_file_path: async_lock::RwLockWriteGuardArc<Enco
             } else {
                 // Either a non-ENOENT failure (EACCES, EXDEV, EBUSY, …) or
                 // ENOENT with the source still present (missing temp dir).
-                // The content file is intact; leave the entry as Content.
+                // The content file is intact; leave the entry as Content. It
+                // is retiring, so the last reference's drop deletes it.
                 warn!(
                     key = ?encoded_file_path.key,
                     ?from_path,
@@ -3254,9 +4454,10 @@ pub fn key_and_generation_from_file_v2(
     Ok((key, generation))
 }
 
-/// One content file found at startup: its name, last access time, length
-/// and whether it is a file (rather than a per-version folder).
-type ScannedFile = (String, SystemTime, u64, bool);
+/// One content file found at startup: its name, last access time, length,
+/// allocated bytes (`st_blocks` × 512, from the same metadata) and whether it
+/// is a file (rather than a per-version folder).
+type ScannedFile = (String, SystemTime, u64, u64, bool);
 
 /// A [`ScannedFile`] tagged with the index of the folder it was found in.
 type FolderScannedFile = (usize, ScannedFile);
@@ -3376,10 +4577,13 @@ fn remove_stray_shard_file(path: &Path, why: StrayShardFile) {
 }
 
 /// Reads every regular file of each shard folder in `batch` (folder index,
-/// full path) on one blocking task: its name, access time and length. A
-/// missing shard folder holds nothing. Anything in a shard that is not a
-/// regular file is left alone.
-async fn scan_shard_batch(batch: Vec<(usize, String)>) -> Result<Vec<FolderScannedFile>, Error> {
+/// full path) on one blocking task: its name, access time, length and
+/// allocated bytes. A missing shard folder holds nothing. Anything in a shard
+/// that is not a regular file is left alone.
+async fn scan_shard_batch(
+    batch: Vec<(usize, String)>,
+    probe: Arc<dyn DiskProbe>,
+) -> Result<Vec<FolderScannedFile>, Error> {
     fs::call_with_permit(move |_permit| {
         let mut found = Vec::new();
         for (folder_index, path) in batch {
@@ -3416,7 +4620,11 @@ async fn scan_shard_batch(batch: Vec<(usize, String)>) -> Result<Vec<FolderScann
                     .accessed()
                     .or_else(|_| metadata.modified())
                     .unwrap_or(SystemTime::UNIX_EPOCH);
-                found.push((folder_index, (file_name, atime, metadata.len(), true)));
+                let allocated = probe.allocated_bytes(&entry.path(), &metadata);
+                found.push((
+                    folder_index,
+                    (file_name, atime, metadata.len(), allocated, true),
+                ));
             }
         }
         Ok(found)
@@ -3431,80 +4639,61 @@ const SIMULTANEOUS_METADATA_READS: usize = 200;
 type FsEvictingMap<'a, Fe> =
     EvictingMap<StoreKeyBorrow, StoreKey<'a>, Arc<Fe>, SystemTime, RemoveCallbackHolder>;
 
-/// Reconcile directory entries before admitting any checkpoint entries to the map.
-fn reconcile_checkpoint_files(
-    checkpoint: &crate::filesystem_checkpoint::Checkpoint,
-) -> Result<usize, crate::filesystem_checkpoint::Refusal> {
-    use crate::filesystem_checkpoint::{DIRECTORY, Refusal};
-    use std::collections::HashSet;
-    let content = &checkpoint.identity.content_path;
-    let root = Path::new(content);
-    let mut listed: HashSet<PathBuf> = checkpoint
-        .entries
-        .iter()
-        .map(|entry| {
-            to_full_path_from_key(content, &entry.key, entry.generation, entry.layout).into()
-        })
-        .collect();
-    let mut dirs = vec![root.to_owned()];
-    let mut strays = Vec::new();
-    let io_error = |err: std::io::Error| Refusal::Unreadable(err.kind());
-    while let Some(dir) = dirs.pop() {
-        for entry in std::fs::read_dir(&dir).map_err(io_error)? {
-            let entry = entry.map_err(io_error)?;
-            let path = entry.path();
-            let name = entry.file_name();
-            if dir == root && name == DIRECTORY {
-                continue;
+/// The directory in a content path where earlier builds wrote the index
+/// checkpoint of a clean stop. Nothing writes it now.
+const LEFTOVER_CHECKPOINT_DIRECTORY: &str = ".nativelink-index";
+
+/// Removes the index checkpoint an earlier build left in `content_path`, so
+/// the start-up scan neither trips over it nor leaves it on disk uncounted.
+/// A failure is logged and the scan goes on; the next start tries again.
+async fn remove_leftover_checkpoint(content_path: &str) {
+    let directory = Path::new(content_path).join(LEFTOVER_CHECKPOINT_DIRECTORY);
+    let removed = fs::call_with_permit(move |_| {
+        match std::fs::remove_dir_all(&directory) {
+            Ok(()) => {
+                info!(?directory, "Removed a leftover filesystem store checkpoint");
+                Ok(())
             }
-            let kind = entry.file_type().map_err(io_error)?;
-            if kind.is_dir() {
-                let version_folder = dir == root
-                    && [
-                        DIGEST_FOLDER_V2,
-                        STR_FOLDER_V2,
-                        DIGEST_FOLDER_V1,
-                        STR_FOLDER_V1,
-                    ]
-                    .iter()
-                    .any(|folder| name == *folder);
-                let shard = dir == root.join(DIGEST_FOLDER_V2)
-                    && name.to_str().is_some_and(is_digest_shard_name);
-                if version_folder || shard {
-                    dirs.push(path);
-                }
-            } else if !kind.is_file() || !listed.remove(&path) {
-                strays.push(path);
-            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(Error::from(err)
+                .append(format!("Removing leftover checkpoint {}", directory.display()))),
         }
+    })
+    .await;
+    if let Err(err) = removed {
+        warn!(?err, "Could not remove a leftover filesystem store checkpoint");
     }
-    if !listed.is_empty() {
-        return Err(Refusal::MissingContent);
-    }
-    let unlisted_files_removed = strays.len();
-    for path in strays {
-        std::fs::remove_file(path).map_err(io_error)?;
-    }
-    Ok(unlisted_files_removed)
+}
+
+/// The scan's own reading of the files it finds: the pool's open group and
+/// the time when it started, which every file it finds stores as its first
+/// reading's (`cas-disk-bound/design.md`, R1, "The scan").
+struct ScanReading<'a, Fe> {
+    probe: &'a Arc<dyn DiskProbe>,
+    settle: &'a SettleQueue<Fe>,
+    open_group: Option<u64>,
+    started: Instant,
 }
 
 async fn add_files_to_cache<Fe: FileEntry>(
-    evicting_map: &FsEvictingMap<'_, Fe>,
+    evicting_map: &FsEvictingMap<'static, Fe>,
     anchor_time: &SystemTime,
     shared_context: &Arc<SharedContext>,
-    block_size: u64,
+    probe: &Arc<dyn DiskProbe>,
+    settle: &SettleQueue<Fe>,
     rename_fn: fn(&OsStr, &OsStr) -> Result<(), std::io::Error>,
     migrate: bool,
 ) -> Result<Generation, Error> {
     #[expect(clippy::too_many_arguments)]
     async fn process_entry<Fe: FileEntry>(
-        evicting_map: &FsEvictingMap<'_, Fe>,
+        evicting_map: &FsEvictingMap<'static, Fe>,
         file_name: &str,
         file_type: FileType,
         version: Version,
         atime: SystemTime,
         data_size: u64,
-        block_size: u64,
+        allocated_bytes: u64,
+        scan: &ScanReading<'_, Fe>,
         anchor_time: &SystemTime,
         shared_context: &Arc<SharedContext>,
         retire: bool,
@@ -3520,20 +4709,44 @@ async fn add_files_to_cache<Fe: FileEntry>(
 
         let file_entry = Arc::new(Fe::create(
             data_size,
-            block_size,
             generation,
-            RwLock::new(EncodedFilePath {
-                shared_context: shared_context.clone(),
-                path_type: PathType::Content,
-                key: key.borrow().into_owned(),
+            RwLock::new(EncodedFilePath::new(
+                shared_context.clone(),
+                PathType::Content,
+                key.borrow().into_owned(),
                 generation,
                 version,
-            }),
+                )),
         ));
+        // A found file follows the rule of a written one: it counts its
+        // reading at once, and the settle pass corrects it, whether or not it
+        // is in the map yet (lattice rule 2).
+        let reading = FirstReading {
+            counted_size: counted_disk_size(allocated_bytes),
+            open_group: scan.open_group,
+            taken_at: scan.started,
+        };
+        file_entry
+            .residence()
+            .record_first_reading(reading.counted_size);
+        scan.settle.enroll(
+            scan.probe.allocation_timing(),
+            SettleTarget::Entry {
+                key: key.borrow().into_owned(),
+                entry: Arc::downgrade(&file_entry),
+                generation,
+                version,
+            },
+            reading,
+            data_size,
+        );
         if retire {
             // A newer generation of this key is on disk: drop this file
             // without letting it into the map, where it could only add
             // eviction pressure until that newer generation replaced it.
+            // Refused through the map, so it is retiring, and counted, until
+            // its file is unlinked.
+            evicting_map.refuse(&file_entry);
             file_entry.unref().await;
             return Ok(generation);
         }
@@ -3549,6 +4762,7 @@ async fn add_files_to_cache<Fe: FileEntry>(
         if !inserted {
             // Older generations can survive a crash before deferred cleanup.
             // Retire rejected files too so the next restart cannot revive them.
+            // The map marked it retiring when it refused it.
             file_entry.unref().await;
         }
         Ok(generation)
@@ -3557,7 +4771,8 @@ async fn add_files_to_cache<Fe: FileEntry>(
     async fn read_files(
         folder: Option<&str>,
         shared_context: &SharedContext,
-    ) -> Result<Vec<(String, SystemTime, u64, bool)>, Error> {
+        probe: &Arc<dyn DiskProbe>,
+    ) -> Result<Vec<ScannedFile>, Error> {
         // Note: In Dec 2024 this is for backwards compatibility with the old
         // way files were stored on disk. Previously all files were in a single
         // folder regardless of the StoreKey type. This allows old versions of
@@ -3590,8 +4805,7 @@ async fn add_files_to_cache<Fe: FileEntry>(
                 // We need to filter out folders - we do not want to try to cache
                 // the per-version key folders, nor the shard folders under
                 // `d2`, which the loader reads as folders of their own.
-                let is_file = !(folder.is_none()
-                    && file_name == crate::filesystem_checkpoint::DIRECTORY)
+                let is_file = !(folder.is_none() && file_name == LEFTOVER_CHECKPOINT_DIRECTORY)
                     && (metadata.is_file()
                         || !([
                             STR_FOLDER_V2,
@@ -3608,10 +4822,12 @@ async fn add_files_to_cache<Fe: FileEntry>(
                     .accessed()
                     .or_else(|_| metadata.modified())
                     .unwrap_or(SystemTime::UNIX_EPOCH);
-                Result::<(String, SystemTime, u64, bool), Error>::Ok((
+                let allocated = probe.allocated_bytes(&dir_entry.path(), &metadata);
+                Result::<ScannedFile, Error>::Ok((
                     file_name,
                     atime,
                     metadata.len(),
+                    allocated,
                     is_file,
                 ))
             })
@@ -3639,13 +4855,14 @@ async fn add_files_to_cache<Fe: FileEntry>(
     /// folder regardless of the [`StoreKey`] type.
     async fn migrate_old_cache_1(
         shared_context: &Arc<SharedContext>,
+        probe: &Arc<dyn DiskProbe>,
         rename_fn: fn(&OsStr, &OsStr) -> Result<(), std::io::Error>,
     ) -> Result<(), Error> {
-        let file_infos = read_files(None, shared_context).await?;
+        let file_infos = read_files(None, shared_context, probe).await?;
         let from_path = &shared_context.content_path;
         let to_path = format!("{}/{DIGEST_FOLDER_V2}", shared_context.content_path);
 
-        for (file_name, _, _, _) in file_infos.into_iter().filter(|x| x.3) {
+        for (file_name, ..) in file_infos.into_iter().filter(|x| x.4) {
             migrate_file(
                 &OsString::from(format!("{from_path}/{file_name}")),
                 &OsString::from(format!("{to_path}/{file_name}-0")),
@@ -3658,17 +4875,18 @@ async fn add_files_to_cache<Fe: FileEntry>(
     /// Moves [`Version::V1`] folders into [`Version::V2`].
     async fn migrate_old_cache_2(
         shared_context: &Arc<SharedContext>,
+        probe: &Arc<dyn DiskProbe>,
         rename_fn: fn(&OsStr, &OsStr) -> Result<(), std::io::Error>,
     ) -> Result<(), Error> {
         for (legacy_folder, folder) in [
             (DIGEST_FOLDER_V1, DIGEST_FOLDER_V2),
             (STR_FOLDER_V1, STR_FOLDER_V2),
         ] {
-            let file_infos = read_files(Some(legacy_folder), shared_context).await?;
+            let file_infos = read_files(Some(legacy_folder), shared_context, probe).await?;
             let from_path = format!("{}/{legacy_folder}", shared_context.content_path);
             let to_path = format!("{}/{folder}", shared_context.content_path);
 
-            for (file_name, _, _, _) in file_infos.into_iter().filter(|x| x.3) {
+            for (file_name, ..) in file_infos.into_iter().filter(|x| x.4) {
                 migrate_file(
                     &OsString::from(format!("{from_path}/{file_name}")),
                     &OsString::from(format!("{to_path}/{file_name}-0")),
@@ -3679,9 +4897,29 @@ async fn add_files_to_cache<Fe: FileEntry>(
         Ok(())
     }
 
+    // The pool's open group and the time, before any file is read: every
+    // write to a file found here is in this group or an earlier one.
+    let scan = ScanReading {
+        probe,
+        settle,
+        open_group: match probe.allocation_timing() {
+            AllocationTiming::AtWrite => None,
+            AllocationTiming::AtGroupSync => {
+                let group_probe = probe.clone();
+                spawn_blocking!("filesystem_store_scan_group", move || {
+                    group_probe.transaction_groups()
+                })
+                .await
+                .map_err(Error::from)?
+                .map(|groups| groups.open)
+            }
+        },
+        started: Instant::now(),
+    };
+
     if migrate {
-        migrate_old_cache_1(shared_context, rename_fn).await?;
-        migrate_old_cache_2(shared_context, rename_fn).await?;
+        migrate_old_cache_1(shared_context, probe, rename_fn).await?;
+        migrate_old_cache_2(shared_context, probe, rename_fn).await?;
     }
 
     // The flat `d2` folder, then its 256 shards: files written before the
@@ -3719,10 +4957,10 @@ async fn add_files_to_cache<Fe: FileEntry>(
             ));
             continue;
         }
-        let file_infos = read_files(Some(folder), shared_context)
+        let file_infos = read_files(Some(folder), shared_context, probe)
             .await?
             .into_iter()
-            .filter(|x| x.3)
+            .filter(|x| x.4)
             .map(|info| (folder_index, info));
         match (version, file_type) {
             (Version::V2 | Version::V2Sharded, FileType::Digest) => {
@@ -3742,7 +4980,7 @@ async fn add_files_to_cache<Fe: FileEntry>(
         .map(<[_]>::to_vec)
         .collect();
     let scanned: Vec<Vec<FolderScannedFile>> = futures::stream::iter(shard_batches)
-        .map(scan_shard_batch)
+        .map(|batch| scan_shard_batch(batch, probe.clone()))
         .buffer_unordered(SHARD_SCAN_PARALLELISM)
         .try_collect()
         .await?;
@@ -3766,7 +5004,7 @@ async fn add_files_to_cache<Fe: FileEntry>(
     });
 
     let mut max_generation = 0;
-    for (retire, (folder_index, (file_name, atime, data_size, _))) in superseded
+    for (retire, (folder_index, (file_name, atime, data_size, allocated_bytes, _))) in superseded
         .into_iter()
         .map(|entry| (true, entry))
         .chain(live.into_iter().map(|entry| (false, entry)))
@@ -3779,7 +5017,8 @@ async fn add_files_to_cache<Fe: FileEntry>(
             *version,
             atime,
             data_size,
-            block_size,
+            allocated_bytes,
+            &scan,
             anchor_time,
             shared_context,
             retire,
@@ -3881,7 +5120,9 @@ where
             warn!("Tried to check duplicate of an entry we already have!");
             return Ok(true);
         }
-        let existing_item_encoded_file_path = existing_item.get_encoded_file_path().write().await;
+        // A published generation is immutable.
+        // Share its path with reads and other comparisons while excluding a retirement rename.
+        let existing_item_encoded_file_path = existing_item.get_encoded_file_path().read().await;
         if entry.data_size() == existing_item.data_size() {
             const CHUNK_SIZE: usize = 16 * 1024; // 16kb chunks, kinda picked out of the air
             let file_length = entry.data_size();
@@ -4434,10 +5675,11 @@ async fn publish_file<Fe: FileEntry>(
 /// Deletes a digest's `.exec` variant (see
 /// [`FilesystemStore::get_executable_source`]) when that digest is
 /// evicted or replaced in the primary CAS `evicting_map`. Without this, the
-/// `.exec` directory is invisible to `max_bytes` and is only ever cleared by
+/// `.exec` directory is invisible to the bound and is only ever cleared by
 /// the startup `remove_dir_all`, so it grows without bound at runtime (#2474).
-/// Tying its lifetime to the primary entry instead bounds total disk use to
-/// roughly `2 * max_bytes` in the worst case (every blob also executable).
+/// Tying its lifetime to the primary entry instead counts every variant on
+/// disk as its digest's companion: in the resident sum (against the bound)
+/// while the digest is resident, in the retiring sums until this unlink after.
 ///
 /// A variant is named by its digest alone and serves whichever generation of
 /// the digest is resident, while a callback names only the key it was
@@ -4580,14 +5822,248 @@ impl<Fe: FileEntry> Drop for DigestPins<'_, Fe> {
     }
 }
 
+/// Why a content census counts a file in the content directories as one the
+/// store's map does not index.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExtraContentReason {
+    /// The map has no entry for the file's key.
+    NoEntry,
+    /// The map's entry for the file's key is another generation.
+    OtherGeneration { resident: Generation },
+    /// The file's name is no key of the folder it is in.
+    UnparsableName,
+}
+
+/// One file a content census found that the store's map does not index.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExtraContentFile {
+    pub path: PathBuf,
+    pub reason: ExtraContentReason,
+}
+
+/// The files in a filesystem store's content directories, counted against
+/// the entries of its map, by [`FilesystemStore::content_census`].
+///
+/// The count is a measurement, not a repair: it changes nothing on disk or in
+/// the map. Files move while it runs, so a few files in flight are expected
+/// on either side: a published file is renamed into place just before its
+/// entry is inserted, and an evicted entry leaves the map before its
+/// retirement renames or deletes its file, so every entry waiting in the
+/// retirement queue still has its content file and counts as
+/// [`ExtraContentReason::NoEntry`] until it is retired.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ContentCensus {
+    /// Regular files in the content folders, temporary files excluded.
+    pub files: u64,
+    /// Temporary files ([`SHARD_TEMP_PREFIX`]) in the content folders:
+    /// uploads in progress, and retired files waiting to be deleted.
+    pub temp_files: u64,
+    /// Files counted in `files` whose key has no entry in the map, or whose
+    /// name is no key at all.
+    pub unindexed_files: u64,
+    /// Files counted in `files` whose key's entry in the map is another
+    /// generation.
+    pub superseded_files: u64,
+    /// Entries in the map when the census finished.
+    pub entries: u64,
+    /// Up to [`FILESYSTEM_CONTENT_CENSUS_SAMPLE`] of the files counted in
+    /// `unindexed_files` and `superseded_files`, in the order found.
+    pub sample: Vec<ExtraContentFile>,
+}
+
+/// The deletion backlog of one retirement lane: retired files waiting to be
+/// deleted.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DeletionLaneBacklog {
+    pub files: usize,
+    /// The bytes their entries counted in the map (0 for a temporary upload
+    /// file, whose length is not tracked).
+    pub bytes: u64,
+}
+
+/// What a filesystem store has taken out of its map but not yet removed from
+/// disk, by [`FilesystemStore::retirement_backlog`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RetirementBacklog {
+    /// Units waiting in the retirement queue; the units a drain has taken
+    /// and is running are not counted.
+    pub queued_units: usize,
+    /// Bytes of the entries waiting in the queue or being retired by a
+    /// drain, as the map counted them.
+    pub queued_bytes: u64,
+    /// Retirements handed to a task that waits for a reader to release the
+    /// entry.
+    pub detached_in_flight: u64,
+    /// The deletion queue of each retirement lane, by lane index.
+    pub deletion_lanes: Vec<DeletionLaneBacklog>,
+    /// Entries out of the map, or refused entry, whose files have not been
+    /// unlinked: every retired file still on disk, wherever it waits.
+    pub retiring: RetiringCount,
+    /// Unlinks of retired files that have failed since the store started.
+    pub unlink_failures: u64,
+}
+
+impl RetirementBacklog {
+    /// Files waiting in every lane's deletion queue.
+    pub fn deletion_files(&self) -> usize {
+        self.deletion_lanes.iter().map(|lane| lane.files).sum()
+    }
+
+    /// Bytes waiting in every lane's deletion queue.
+    pub fn deletion_bytes(&self) -> u64 {
+        self.deletion_lanes
+            .iter()
+            .fold(0, |sum, lane| sum.saturating_add(lane.bytes))
+    }
+}
+
+/// The content folders a census reads: every folder the startup scan loads
+/// from (see [`add_files_to_cache`]), with the key type and layout of its
+/// file names.
+fn census_folders(content_path: &str) -> Vec<(PathBuf, FileType, Version)> {
+    let root = Path::new(content_path);
+    [
+        (root.to_path_buf(), FileType::Digest, Version::Flat),
+        (root.join(DIGEST_FOLDER_V1), FileType::Digest, Version::V1),
+        (root.join(STR_FOLDER_V1), FileType::String, Version::V1),
+        (root.join(DIGEST_FOLDER_V2), FileType::Digest, Version::V2),
+        (root.join(STR_FOLDER_V2), FileType::String, Version::V2),
+    ]
+    .into_iter()
+    .chain(all_digest_shards().map(|shard| {
+        (
+            root.join(DIGEST_FOLDER_V2).join(shard),
+            FileType::Digest,
+            Version::V2Sharded,
+        )
+    }))
+    .collect()
+}
+
+/// The key and generation a content file's name stands for in `version`.
+fn census_key(
+    file_name: &str,
+    file_type: FileType,
+    version: Version,
+) -> Option<(StoreKey<'static>, Generation)> {
+    let (key, generation) = match version {
+        Version::Flat | Version::V1 => (
+            key_from_file_v1(file_name, file_type).ok()?,
+            Generation::new(0),
+        ),
+        Version::V2 | Version::V2Sharded => {
+            key_and_generation_from_file_v2(file_name, file_type).ok()?
+        }
+    };
+    Some((key.into_owned(), generation))
+}
+
+impl ContentCensus {
+    fn note_extra(&mut self, path: PathBuf, reason: ExtraContentReason) {
+        match reason {
+            ExtraContentReason::OtherGeneration { .. } => self.superseded_files += 1,
+            ExtraContentReason::NoEntry | ExtraContentReason::UnparsableName => {
+                self.unindexed_files += 1;
+            }
+        }
+        if self.sample.len() < FILESYSTEM_CONTENT_CENSUS_SAMPLE {
+            self.sample.push(ExtraContentFile { path, reason });
+        }
+    }
+
+    /// Looks the files of `batch` up in `evicting_map`, without changing it,
+    /// and counts each one it does not index.
+    fn look_up<Fe: FileEntry>(
+        &mut self,
+        evicting_map: &FsEvictingMap<'static, Fe>,
+        batch: &mut Vec<(PathBuf, StoreKey<'static>, Generation)>,
+    ) {
+        // Only each entry's generation is copied out: the census holds no
+        // reference to an entry, which would make a retirement racing with it
+        // rename the entry's file instead of deleting it.
+        let found = evicting_map.peek_projections(
+            batch.iter().map(|(_, key, _)| key),
+            |entry| entry.generation(),
+        );
+        for ((path, _, generation), resident) in batch.drain(..).zip(found) {
+            match resident {
+                None => self.note_extra(path, ExtraContentReason::NoEntry),
+                Some(resident) if resident != generation => {
+                    self.note_extra(path, ExtraContentReason::OtherGeneration { resident });
+                }
+                Some(_) => {}
+            }
+        }
+    }
+
+    /// Reads the folders of a store's content path and counts its files
+    /// against `evicting_map`. Blocking: it reads directories and takes the
+    /// map's lock once per [`FILESYSTEM_CONTENT_CENSUS_LOOKUP_BATCH`] files.
+    /// Only directory entries are read, never a file's metadata, so a census
+    /// costs about what listing the folders does.
+    fn take<Fe: FileEntry>(
+        content_path: &str,
+        evicting_map: &FsEvictingMap<'static, Fe>,
+    ) -> Result<Self, Error> {
+        let mut census = Self::default();
+        let mut batch = Vec::with_capacity(FILESYSTEM_CONTENT_CENSUS_LOOKUP_BATCH);
+        for (folder, file_type, version) in census_folders(content_path) {
+            let entries = match std::fs::read_dir(&folder) {
+                Ok(entries) => entries,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(err) => {
+                    return Err(Error::from(err).append(format!(
+                        "Content census could not read {}",
+                        folder.display()
+                    )));
+                }
+            };
+            for entry in entries {
+                let entry = entry.map_err(Error::from)?;
+                if !entry.file_type().map_err(Error::from)?.is_file() {
+                    continue;
+                }
+                let file_name = entry.file_name();
+                let path = entry.path();
+                let Some(file_name) = file_name.to_str() else {
+                    census.files += 1;
+                    census.note_extra(path, ExtraContentReason::UnparsableName);
+                    continue;
+                };
+                if file_name.starts_with(SHARD_TEMP_PREFIX) {
+                    census.temp_files += 1;
+                    continue;
+                }
+                census.files += 1;
+                match census_key(file_name, file_type, version) {
+                    None => census.note_extra(path, ExtraContentReason::UnparsableName),
+                    Some((key, generation)) => {
+                        batch.push((path, key, generation));
+                        if batch.len() == FILESYSTEM_CONTENT_CENSUS_LOOKUP_BATCH {
+                            census.look_up(evicting_map, &mut batch);
+                        }
+                    }
+                }
+            }
+        }
+        census.look_up(evicting_map, &mut batch);
+        census.entries = u64::try_from(evicting_map.entry_count()).unwrap_or(u64::MAX);
+        Ok(census)
+    }
+}
+
 #[derive(Debug, MetricsComponent)]
 pub struct FilesystemStore<Fe: FileEntry = FileEntryImpl> {
     #[metric]
     shared_context: Arc<SharedContext>,
     #[metric(group = "evicting_map")]
     evicting_map: Arc<FsEvictingMap<'static, Fe>>,
-    #[metric(help = "Block size of the configured filesystem")]
-    block_size: u64,
+    /// Reads the disk to count the store's files (lattice rule 2 of
+    /// `cas-disk-bound/design.md`).
+    disk_probe: Arc<dyn DiskProbe>,
+    /// The files whose disk readings may not be final yet. See
+    /// [`SettleQueue`].
+    settle: Arc<SettleQueue<Fe>>,
     #[metric(help = "Size of the configured read buffer size")]
     read_buffer_size: usize,
     /// See [`FilesystemSpec::evict_page_cache`]. When false (the default) the
@@ -4781,21 +6257,56 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
         spec: &FilesystemSpec,
         rename_fn: fn(&OsStr, &OsStr) -> Result<(), std::io::Error>,
     ) -> Result<Arc<Self>, Error> {
-        Self::new_with_retirement_lanes(spec, rename_fn, FILESYSTEM_RETIREMENT_PARALLELISM).await
+        Self::new_with_retirement_lanes(
+            spec,
+            rename_fn,
+            FILESYSTEM_RETIREMENT_PARALLELISM,
+            DiskProbeChoice::Kernel,
+            SettlePassRunner::Background,
+        )
+        .await
     }
 
-    /// Tests may pass one to put every retirement in the same directory queue.
+    /// Tests may pass one to put every retirement in the same directory
+    /// queue. The store reads its disk through `probe`, and its settle passes
+    /// run only when the test calls [`Self::settle_pass_for_test`].
     pub async fn new_with_retirement_lanes_for_test(
         spec: &FilesystemSpec,
         lanes: usize,
+        probe: Arc<dyn DiskProbe>,
     ) -> Result<Arc<Self>, Error> {
-        Self::new_with_retirement_lanes(spec, |from, to| std::fs::rename(from, to), lanes).await
+        Self::new_with_retirement_lanes(
+            spec,
+            |from, to| std::fs::rename(from, to),
+            lanes,
+            DiskProbeChoice::Given(probe),
+            SettlePassRunner::Caller,
+        )
+        .await
+    }
+
+    /// A store that reads its disk through `probe`, whose settle passes run
+    /// only when the test calls [`Self::settle_pass_for_test`].
+    pub async fn new_with_disk_probe_for_test(
+        spec: &FilesystemSpec,
+        probe: Arc<dyn DiskProbe>,
+    ) -> Result<Arc<Self>, Error> {
+        Self::new_with_retirement_lanes(
+            spec,
+            |from, to| std::fs::rename(from, to),
+            FILESYSTEM_RETIREMENT_PARALLELISM,
+            DiskProbeChoice::Given(probe),
+            SettlePassRunner::Caller,
+        )
+        .await
     }
 
     async fn new_with_retirement_lanes(
         spec: &FilesystemSpec,
         rename_fn: fn(&OsStr, &OsStr) -> Result<(), std::io::Error>,
         lanes: usize,
+        disk_probe: DiskProbeChoice,
+        settle_runner: SettlePassRunner,
     ) -> Result<Arc<Self>, Error> {
         /// Makes every folder of `folders` under `path` on one blocking task.
         async fn create_subdirs(
@@ -4823,44 +6334,18 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
             .await
         }
 
-        use crate::filesystem_checkpoint::{
-            Refusal, StoreIdentity, invalidate_on_startup, read_clean,
-        };
-        let identity = StoreIdentity {
-            content_path: spec.content_path.clone(),
-            digest_layout: Version::V2Sharded,
-        };
-        let restore_started = Instant::now();
-        let candidate = fs::call_with_permit(move |_| {
-            let candidate = read_clean(&identity).and_then(|checkpoint| {
-                let anchor = SystemTime::UNIX_EPOCH
-                    .checked_add(Duration::from_secs(checkpoint.anchor_unix_seconds))
-                    .filter(|anchor| *anchor <= SystemTime::now())
-                    .ok_or(Refusal::InvalidAnchor)?;
-                Ok((anchor, checkpoint))
-            });
-            invalidate_on_startup(Path::new(&identity.content_path))?;
-            Ok(candidate.and_then(|(anchor, checkpoint)| {
-                let unlisted_files_removed = reconcile_checkpoint_files(&checkpoint)?;
-                Ok((anchor, (checkpoint, unlisted_files_removed)))
-            }))
-        })
-        .await
-        .err_tip(|| "Invalidating filesystem checkpoint")?;
-        let (anchor_time, checkpoint) = match candidate {
-            Ok((anchor, checkpoint)) => (anchor, Some(checkpoint)),
-            Err(reason) => {
-                tracing::info!(
-                    ?reason,
-                    "Scanning filesystem store after checkpoint refusal"
-                );
-                (SystemTime::now(), None)
-            }
-        };
+        // Every start scans the content directories, which are the record of
+        // what the store holds; a stop writes nothing for it. Earlier builds
+        // wrote an index checkpoint at a clean stop: remove what one left.
+        remove_leftover_checkpoint(&spec.content_path).await;
+        let anchor_time = SystemTime::now();
 
-        let empty_policy = nativelink_config::stores::EvictionPolicy::default();
-        let eviction_policy = spec.eviction_policy.as_ref().unwrap_or(&empty_policy);
-        let evicting_map = Arc::new(EvictingMap::new(eviction_policy, anchor_time));
+        let bounds = spec
+            .eviction_policy
+            .as_ref()
+            .map(EvictionBounds::from)
+            .unwrap_or_default();
+        let evicting_map = Arc::new(EvictingMap::new(bounds, anchor_time));
 
         // Create the generation-aware temp and content directories.
 
@@ -4878,6 +6363,21 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
         .await?;
         // Nothing to migrate into; skip the scan rather than warn per file.
         let migrate = temp_dirs_writable && content_dirs_writable;
+        // Decided once the content directory exists: its filesystem decides
+        // whether its readings settle.
+        let disk_probe: Arc<dyn DiskProbe> = match disk_probe {
+            DiskProbeChoice::Kernel => {
+                let content_path = spec.content_path.clone();
+                Arc::new(
+                    spawn_blocking!("filesystem_store_disk_probe", move || {
+                        KernelDiskProbe::for_content_path(&content_path)
+                    })
+                    .await
+                    .map_err(Error::from)?,
+                )
+            }
+            DiskProbeChoice::Given(probe) => probe,
+        };
 
         // Executable-variant directory: a sibling of `content_path` holding
         // per-digest 0o555 copies used as hardlink sources for executable
@@ -4921,60 +6421,40 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
             enabled
         };
 
-        let block_size = if spec.block_size == 0 {
-            DEFAULT_BLOCK_SIZE
-        } else {
-            spec.block_size
-        };
-        let next_generation = if let Some((checkpoint, unlisted_files_removed)) = checkpoint {
-            let entry_count = checkpoint.entries.len();
-            let mut total_bytes_restored = 0_u64;
-            for entry in checkpoint.entries {
-                total_bytes_restored = total_bytes_restored.saturating_add(entry.actual_length);
-                let path = EncodedFilePath {
-                    shared_context: shared_context.clone(),
-                    path_type: PathType::Content,
-                    key: entry.key.clone(),
-                    generation: entry.generation,
-                    version: entry.layout,
-                };
-                let file = Fe::create(
-                    entry.actual_length,
-                    block_size,
-                    entry.generation,
-                    RwLock::new(path),
-                );
-                evicting_map
-                    .insert_with_time(entry.key.into(), Arc::new(file), entry.seconds_since_anchor)
-                    .await;
-            }
-            tracing::info!(
-                content_path = %spec.content_path,
-                entry_count,
-                total_bytes_restored,
-                unlisted_files_removed,
-                elapsed_ms = u64::try_from(restore_started.elapsed().as_millis()).unwrap_or(u64::MAX),
-                "Restored filesystem store index from checkpoint"
+        let retirement = Arc::new(RetirementQueue::new(
+            shared_context.content_path.clone(),
+            shared_context.lanes.clone(),
+        ));
+        // The settle pass runs from before the scan: it corrects the files the
+        // scan finds once they are due, whether or not they are inserted yet.
+        let settle = Arc::new(SettleQueue::new());
+        if settle_runner == SettlePassRunner::Background
+            && disk_probe.allocation_timing() == AllocationTiming::AtGroupSync
+        {
+            start_settle_pass(
+                Arc::downgrade(&evicting_map),
+                settle.clone(),
+                disk_probe.clone(),
+                shared_context.clone(),
+                retirement.clone(),
             );
-            checkpoint.next_generation
-        } else {
-            let scan_started = Instant::now();
-            let next_generation = add_files_to_cache(
-                evicting_map.as_ref(),
-                &anchor_time,
-                &shared_context,
-                block_size,
-                rename_fn,
-                migrate,
-            )
-            .await?;
-            tracing::info!(
-                content_path = %spec.content_path,
-                elapsed_ms = u64::try_from(scan_started.elapsed().as_millis()).unwrap_or(u64::MAX),
-                "Finished scanning filesystem store"
-            );
-            next_generation
-        };
+        }
+        let scan_started = Instant::now();
+        let next_generation = add_files_to_cache(
+            &evicting_map,
+            &anchor_time,
+            &shared_context,
+            &disk_probe,
+            &settle,
+            rename_fn,
+            migrate,
+        )
+        .await?;
+        tracing::warn!(
+            content_path = %spec.content_path,
+            elapsed_ms = u64::try_from(scan_started.elapsed().as_millis()).unwrap_or(u64::MAX),
+            "Finished scanning filesystem store"
+        );
         prune_temp_path(&shared_context.temp_path).await?;
 
         let read_buffer_size = if spec.read_buffer_size == 0 {
@@ -5001,15 +6481,12 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
             })
             .ok();
 
-        let retirement = Arc::new(RetirementQueue::new(
-            shared_context.content_path.clone(),
-            shared_context.lanes.clone(),
-        ));
         let atime_writer = AtimeWriter::start();
         Ok(Arc::new_cyclic(|weak_self| Self {
             shared_context,
             evicting_map,
-            block_size,
+            disk_probe,
+            settle,
             read_buffer_size,
             evict_page_cache: spec.evict_page_cache,
             stopping: Default::default(),
@@ -5037,83 +6514,10 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
             .ok_or_else(|| make_err!(Code::Unavailable, "Filesystem store is shutting down"))
     }
 
-    pub(crate) fn stop_mutations(&self) {
+    /// Refuses new disk work and interrupts uploads and downloads in
+    /// progress, without waiting for anything. Used when the process stops.
+    pub fn stop_mutations(&self) {
         self.stopping.cancel();
-    }
-
-    pub async fn checkpoint_on_shutdown(&self) -> Result<(), Error> {
-        use crate::filesystem_checkpoint::{Checkpoint, IndexEntry, StoreIdentity};
-        self.stop_mutations();
-        let _exclusive = self.disk_work.write().await;
-        // Exclusive admission puts the finish request after every accepted batch.
-        drop(self.atime_writer.queue.send(AtimeRequest::Finish).await);
-        self.atime_writer.finished.cancelled().await;
-        self.retirement.wait_settled().await;
-        if self.retirement.accounting().panicked_units_total != 0 {
-            return Err(make_err!(
-                Code::Internal,
-                "Filesystem retirement did not complete"
-            ));
-        }
-        loop {
-            let changed = self.shared_context.deletions_changed.notified();
-            tokio::pin!(changed);
-            changed.as_mut().enable();
-            if self
-                .shared_context
-                .interrupted_deletions
-                .load(Ordering::Acquire)
-            {
-                return Err(make_err!(
-                    Code::Internal,
-                    "Filesystem retirement interrupted"
-                ));
-            }
-            if self
-                .shared_context
-                .active_drop_spawns
-                .load(Ordering::Acquire)
-                == 0
-            {
-                break;
-            }
-            changed.await;
-        }
-        if self.shared_context.deletion_failed.load(Ordering::Acquire) {
-            return Err(make_err!(
-                Code::Internal,
-                "Filesystem store failed to delete a retired file"
-            ));
-        }
-        let (anchor_unix_seconds, resident) = self.evicting_map.checkpoint_entries();
-        let mut entries = Vec::with_capacity(resident.len());
-        for (key, file, seconds_since_anchor) in resident {
-            let path = file.get_encoded_file_path().read().await;
-            entries.push(IndexEntry {
-                key: key.into(),
-                layout: path.version,
-                generation: file.generation(),
-                actual_length: file.data_size(),
-                seconds_since_anchor,
-            });
-        }
-        let checkpoint = Checkpoint {
-            identity: StoreIdentity {
-                content_path: self.shared_context.content_path.clone(),
-                digest_layout: Version::V2Sharded,
-            },
-            next_generation: Generation::new(self.next_generation.load(Ordering::Relaxed)),
-            anchor_unix_seconds,
-            entries,
-        };
-        fs::call_with_permit(move |_| crate::filesystem_checkpoint::publish(&checkpoint))
-            .await
-            .err_tip(|| {
-                format!(
-                    "Writing filesystem checkpoint in {}",
-                    self.shared_context.content_path
-                )
-            })
     }
 
     pub fn get_arc(&self) -> Option<Arc<Self>> {
@@ -5170,6 +6574,238 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
         self.retirement.accounting()
     }
 
+    /// The store's settling of its files' disk readings. See [`SettleQueue`].
+    pub fn settle_accounting(&self) -> SettleAccounting {
+        self.settle.accounting()
+    }
+
+    /// Runs one settle pass at `now`, for a store made by
+    /// [`Self::new_with_disk_probe_for_test`], whose passes run only here.
+    pub async fn settle_pass_for_test(&self, now: Instant) -> Result<(), Error> {
+        self.settle
+            .pass(
+                now,
+                &self.disk_probe,
+                &self.shared_context,
+                &self.evicting_map,
+                &self.retirement,
+            )
+            .await
+    }
+
+    /// The map's resident sum, as eviction compares it with the bound.
+    pub fn resident_bytes(&self) -> u64 {
+        self.evicting_map.resident_bytes()
+    }
+
+    /// Takes `entry`'s first reading from `metadata` as a publication does,
+    /// for a test that publishes the entry itself
+    /// ([`Self::publish_for_test`]).
+    pub async fn count_first_reading_for_test(
+        &self,
+        key: &StoreKey<'static>,
+        entry: &Arc<Fe>,
+        metadata: &std::fs::Metadata,
+        data_size: u64,
+    ) -> Result<(), Error> {
+        self.count_first_reading(key, entry, metadata, data_size)
+            .await
+    }
+
+    /// Applies a correction of `entry`'s counted size, as the settle pass
+    /// does, and queues the cleanup it owes.
+    pub fn correct_size_for_test(&self, key: &StoreKey<'static>, entry: &Arc<Fe>, size: u64) {
+        let cleanup = self.evicting_map.correct_size(key, entry, size);
+        self.retirement.enqueue_cleanup(cleanup);
+    }
+
+    /// Publishes `entry`, a written temp file, as `key`: renames it to its
+    /// content path and inserts it, as a write does after its fsync.
+    pub async fn publish_for_test(&self, key: StoreKey<'static>, entry: Arc<Fe>) -> Result<(), Error> {
+        publish_file(&self.evicting_map, self.rename_fn, key, entry)
+            .await?
+            .defer(&self.retirement);
+        Ok(())
+    }
+
+    /// What this store has taken out of its map but not yet removed from
+    /// disk: its retirement queue and each lane's deletion queue.
+    pub fn retirement_backlog(&self) -> RetirementBacklog {
+        let accounting = self.retirement.accounting();
+        RetirementBacklog {
+            queued_units: accounting.queued_units,
+            queued_bytes: accounting.queued_bytes,
+            detached_in_flight: accounting.detached_in_flight,
+            deletion_lanes: self
+                .shared_context
+                .lanes
+                .iter()
+                .map(|lane| {
+                    let retired_files = lane.retired_files.lock();
+                    DeletionLaneBacklog {
+                        files: retired_files.paths.len(),
+                        bytes: retired_files.bytes,
+                    }
+                })
+                .collect(),
+            retiring: self.evicting_map.retiring(),
+            unlink_failures: self.shared_context.unlink_failures.load(Ordering::Relaxed),
+        }
+    }
+
+    /// Counts the files in this store's content folders against the entries
+    /// of its map (see [`ContentCensus`]), on the blocking pool, changing
+    /// neither.
+    pub async fn content_census(&self) -> Result<ContentCensus, Error> {
+        let content_path = self.shared_context.content_path.clone();
+        let evicting_map = self.evicting_map.clone();
+        fs::call_with_permit(move |_permit| ContentCensus::take(&content_path, &evicting_map))
+            .await
+    }
+
+    /// Records `backlog` as the `cache.retirement.*`, `cache.retiring.*` and
+    /// `cache.deletion.*` instruments under `attrs`, each lane's deletion
+    /// figures under its [`CACHE_RETIREMENT_LANE`]. `failures_recorded` is
+    /// the number of unlink failures already added to
+    /// `cache.deletion.failures`; the new ones are added and it is updated.
+    fn record_retirement_backlog(
+        backlog: &RetirementBacklog,
+        attrs: &[KeyValue],
+        failures_recorded: &mut u64,
+    ) {
+        let metrics = &*CACHE_METRICS;
+        metrics.retiring_files.record(backlog.retiring.files, attrs);
+        metrics.retiring_size.record(backlog.retiring.bytes, attrs);
+        let new_failures = backlog.unlink_failures.saturating_sub(*failures_recorded);
+        if new_failures > 0 {
+            metrics.deletion_failures.add(new_failures, attrs);
+            *failures_recorded = backlog.unlink_failures;
+        }
+        metrics
+            .retirement_queued
+            .record(u64::try_from(backlog.queued_units).unwrap_or(u64::MAX), attrs);
+        metrics
+            .retirement_queued_size
+            .record(backlog.queued_bytes, attrs);
+        metrics
+            .retirement_detached
+            .record(backlog.detached_in_flight, attrs);
+        let mut lane_attrs = attrs.to_vec();
+        lane_attrs.push(KeyValue::new(CACHE_RETIREMENT_LANE, 0_i64));
+        let lane_attr = lane_attrs.len() - 1;
+        for (lane, deletion) in backlog.deletion_lanes.iter().enumerate() {
+            lane_attrs[lane_attr] = KeyValue::new(
+                CACHE_RETIREMENT_LANE,
+                i64::try_from(lane).unwrap_or(i64::MAX),
+            );
+            metrics.deletion_queued.record(
+                u64::try_from(deletion.files).unwrap_or(u64::MAX),
+                &lane_attrs,
+            );
+            metrics
+                .deletion_queued_size
+                .record(deletion.bytes, &lane_attrs);
+        }
+    }
+
+    /// Records `census` as the `cache.content.*` gauges under `attrs`, and
+    /// logs a sample of the files the map does not index, if there are any,
+    /// beside the retirement backlog of the same moment (files whose entries
+    /// wait for retirement are among them; see [`ContentCensus`]).
+    fn report_content_census(&self, census: &ContentCensus, attrs: &[KeyValue]) {
+        let metrics = &*CACHE_METRICS;
+        metrics.content_files.record(census.files, attrs);
+        metrics.content_temp_files.record(census.temp_files, attrs);
+        metrics
+            .content_unindexed_files
+            .record(census.unindexed_files, attrs);
+        metrics
+            .content_superseded_files
+            .record(census.superseded_files, attrs);
+        metrics.content_entries.record(census.entries, attrs);
+        let backlog = self.retirement_backlog();
+        if census.unindexed_files == 0 && census.superseded_files == 0 {
+            info!(
+                store = %self.shared_context.content_path,
+                files = census.files,
+                temp_files = census.temp_files,
+                entries = census.entries,
+                "Filesystem store content census"
+            );
+            return;
+        }
+        warn!(
+            store = %self.shared_context.content_path,
+            files = census.files,
+            temp_files = census.temp_files,
+            unindexed_files = census.unindexed_files,
+            superseded_files = census.superseded_files,
+            entries = census.entries,
+            retirement_queued_units = backlog.queued_units,
+            retiring_files = backlog.retiring.files,
+            retirement_detached = backlog.detached_in_flight,
+            deletion_queued_files = backlog.deletion_files(),
+            sample = ?census.sample,
+            "Filesystem store content census found files its map does not index"
+        );
+    }
+
+    /// Starts the census and backlog reports of this store under `attrs`, on
+    /// the current runtime. Each task holds the store only while it reports,
+    /// and ends once the store is dropped. Outside a runtime it starts
+    /// nothing.
+    fn start_disk_reports(&self, attrs: Vec<KeyValue>) {
+        if tokio::runtime::Handle::try_current().is_err() {
+            return;
+        }
+        let census_store = self.weak_self.clone();
+        let census_attrs = attrs.clone();
+        background_spawn!("filesystem_store_content_census", async move {
+            let mut every = tokio::time::interval(FILESYSTEM_CONTENT_CENSUS_EVERY);
+            every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                every.tick().await;
+                let Some(store) = census_store.upgrade() else {
+                    return;
+                };
+                match store.content_census().await {
+                    Ok(census) => store.report_content_census(&census, &census_attrs),
+                    Err(err) => warn!(
+                        store = %store.shared_context.content_path,
+                        ?err,
+                        "Filesystem store content census failed"
+                    ),
+                }
+            }
+        });
+        let backlog_store = self.weak_self.clone();
+        background_spawn!("filesystem_store_retirement_backlog", async move {
+            let mut every = tokio::time::interval(FILESYSTEM_RETIREMENT_BACKLOG_SAMPLE_EVERY);
+            every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            let mut failures_recorded = 0;
+            loop {
+                every.tick().await;
+                let Some(store) = backlog_store.upgrade() else {
+                    return;
+                };
+                Self::record_retirement_backlog(
+                    &store.retirement_backlog(),
+                    &attrs,
+                    &mut failures_recorded,
+                );
+                let settle = store.settle_accounting();
+                let metrics = &*CACHE_METRICS;
+                metrics.unsettled_files.record(settle.unsettled_files, &attrs);
+                metrics
+                    .unsettled_size
+                    .record(settle.unsettled_logical_bytes, &attrs);
+                metrics
+                    .settle_ended_at_max_reads
+                    .record(settle.ended_at_max_reads, &attrs);
+            }
+        });
+    }
+
     /// Runs `hook` on the blocking pool after each successful retirement
     /// rename or deletion of this store's files, before the entry records it,
     /// so a test can stop a retirement at that point.
@@ -5192,7 +6828,8 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
     /// reader holds, so a test can cancel that task. `entry` must already be
     /// out of the map.
     pub fn detach_unref_for_test(&self, entry: Arc<Fe>) {
-        self.retirement.detach_unref(entry);
+        let bytes = entry.residence().stored_size();
+        self.retirement.detach_unref(entry, bytes);
     }
 
     /// See [`SharedContext::peak_blocking_retirement_for_test`].
@@ -5464,15 +7101,21 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
     /// The executable variant for `digest` already on disk, in any folder,
     /// regardless of residency or lease: for callers that hold the lease.
     #[cfg(unix)]
-    async fn variant_on_disk(&self, digest: &DigestInfo) -> Option<ExecutableSource> {
+    async fn variant_on_disk(
+        &self,
+        digest: &DigestInfo,
+    ) -> Option<(ExecutableSource, std::fs::Metadata)> {
         for folder in executable_variant_folders() {
             let path = self.variant_path(folder, digest);
-            if fs::metadata(&path).await.is_ok() {
-                return Some(if *folder == MAIN_EXECUTABLE_FOLDER {
-                    ExecutableSource::Private(path)
-                } else {
-                    ExecutableSource::Shared(path)
-                });
+            if let Ok(metadata) = fs::metadata(&path).await {
+                return Some((
+                    if *folder == MAIN_EXECUTABLE_FOLDER {
+                        ExecutableSource::Private(path)
+                    } else {
+                        ExecutableSource::Shared(path)
+                    },
+                    metadata,
+                ));
             }
         }
         None
@@ -5562,19 +7205,41 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
                 "CAS blob {digest} left the store before executable publication"
             ));
         }
-        let size = file_entry.size_on_disk();
         let map = self.evicting_map.clone();
         let retirement = self.retirement.clone();
+        let probe = self.disk_probe.clone();
+        let settle = self.settle.clone();
         let work = Arc::new(_work);
         let publication = work.clone();
-        let record_variant = move || {
+        // Charges the variant as the key's companion at its own first
+        // reading, under lattice rule 2, and enrolls it for settling, whose
+        // corrections go through `correct_companion_size`. On the blocking
+        // pool: the reading reads the pool's kstat.
+        let record_variant = move |variant_path: &OsStr, metadata: &std::fs::Metadata| {
             let _work = publication;
-            retirement.enqueue_cleanup(map.set_companion_size(key.into(), Some(size)));
+            let reading = FirstReading::take(probe.as_ref(), Path::new(variant_path), metadata);
+            retirement.enqueue_cleanup(
+                map.set_companion_size(key.clone().into(), Some(reading.counted_size)),
+            );
+            settle.enroll(
+                probe.allocation_timing(),
+                SettleTarget::Companion {
+                    key,
+                    path: variant_path.to_os_string(),
+                },
+                reading,
+                metadata.len(),
+            );
         };
 
         // Another caller may have published the variant while we waited.
-        if let Some(source) = self.variant_on_disk(digest).await {
-            record_variant();
+        if let Some((source, metadata)) = self.variant_on_disk(digest).await {
+            let variant_path = source.path().to_os_string();
+            spawn_blocking!("filesystem_store_record_variant", move || {
+                record_variant(&variant_path, &metadata);
+            })
+            .await
+            .err_tip(|| "Recording an executable variant found on disk")?;
             return Ok(source);
         }
 
@@ -5619,7 +7284,7 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
         file_entry: &Fe,
         digest: &DigestInfo,
         lease: ExecutableVariantLease,
-        record_variant: impl FnOnce() + Send + 'static,
+        record_variant: impl FnOnce(&OsStr, &std::fs::Metadata) + Send + 'static,
     ) -> Result<ExecutableSource, Error> {
         let src_path = file_entry
             .get_file_path_locked(|p| async move { Ok(p) })
@@ -5699,13 +7364,17 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
                 let flush_result = f.sync_all();
                 flush_result
                     .map_err(|e| make_err!(Code::Internal, "executable-variant fsync: {e:?}"))?;
+                // The variant's first reading, on its open descriptor.
+                let metadata = f.metadata().map_err(|e| {
+                    make_err!(Code::Internal, "executable-variant allocation read: {e:?}")
+                })?;
                 drop(f);
                 rename_fn(&temp.path, source.path()).map_err(|e| {
                     make_err!(Code::Internal, "executable-variant rename failed: {e:?}")
                 })?;
                 temp.published = true;
                 // Keep publication and charging together even if the caller is cancelled.
-                record_variant();
+                record_variant(source.path(), &metadata);
                 Ok(source)
             }
         )
@@ -5732,7 +7401,7 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
         self.evicting_map
             .get(&digest.into())
             .await
-            .ok_or_else(|| make_err!(Code::NotFound, "{digest} not found in filesystem store. This may indicate the file was evicted due to cache pressure. Consider increasing 'max_bytes' in your filesystem store's eviction_policy configuration."))
+            .ok_or_else(|| make_err!(Code::NotFound, "{digest} not found in filesystem store. This may indicate the file was evicted due to cache pressure. Consider increasing 'max_disk_bytes' in your filesystem store's eviction_policy configuration."))
     }
 
     #[expect(
@@ -5903,6 +7572,14 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
                     }
                 }
 
+                // The first reading, on the open descriptor, after the
+                // fsync: the file counts it from its publication.
+                let metadata = temp_file.as_ref().metadata().await.err_tip(|| {
+                    "Failed to read the written file's allocation in filesystem store"
+                })?;
+                store
+                    .count_first_reading(&final_key, &entry, &metadata, data_size)
+                    .await?;
                 if store.evict_page_cache {
                     temp_file.advise_dontneed();
                 }
@@ -5940,6 +7617,50 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
         })
         .await
         .err_tip(|| "Failed to join finalize task in filesystem store")?
+    }
+
+    /// Takes the first reading of `entry`, a file to be published as `key`,
+    /// from `metadata`, which describes it: stores it as the entry's counted
+    /// size while it is in flight, and enrolls the file for settling (lattice
+    /// rule 2 of `cas-disk-bound/design.md`). The probe is given the file's
+    /// content path, the path the settle pass re-reads.
+    async fn count_first_reading(
+        &self,
+        key: &StoreKey<'static>,
+        entry: &Arc<Fe>,
+        metadata: &std::fs::Metadata,
+        data_size: u64,
+    ) -> Result<(), Error> {
+        let generation = entry.generation();
+        let version = content_version_for(key);
+        let content_path = get_file_path_raw(
+            &PathType::Content,
+            &self.shared_context,
+            key,
+            generation,
+            version,
+        )
+        .into_owned();
+        let probe = self.disk_probe.clone();
+        let metadata = metadata.clone();
+        let reading = spawn_blocking!("filesystem_store_first_reading", move || {
+            FirstReading::take(probe.as_ref(), Path::new(&content_path), &metadata)
+        })
+        .await
+        .map_err(Error::from)?;
+        entry.residence().record_first_reading(reading.counted_size);
+        self.settle.enroll(
+            self.disk_probe.allocation_timing(),
+            SettleTarget::Entry {
+                key: key.clone(),
+                entry: Arc::downgrade(entry),
+                generation,
+                version,
+            },
+            reading,
+            data_size,
+        );
+        Ok(())
     }
 
     async fn emplace_file(
@@ -6086,6 +7807,34 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
         permits
     }
 
+    /// Takes every free retirement capacity permit of the store, without
+    /// waiting, and holds them until the returned permits are dropped, as
+    /// retirements waiting for blocking threads do.
+    pub fn hold_retirement_capacity_for_test(&self) -> Vec<tokio::sync::OwnedSemaphorePermit> {
+        core::iter::from_fn(|| {
+            self.shared_context
+                .retirement_capacity
+                .clone()
+                .try_acquire_owned()
+                .ok()
+        })
+        .collect()
+    }
+
+    /// Holds the admission of retirement lane `lane` alone until the returned
+    /// permit is dropped, as a slow operation of that lane does.
+    pub async fn hold_retirement_lane_for_test(
+        &self,
+        lane: usize,
+    ) -> tokio::sync::OwnedSemaphorePermit {
+        self.shared_context.lanes[lane]
+            .admission
+            .clone()
+            .acquire_owned()
+            .await
+            .expect("retirement admission is never closed")
+    }
+
     /// The retirement lane of the shard directory `digest` is published into,
     /// so a test can tell which digests' retirements share a lane.
     pub fn retirement_lane_of_digest_for_test(&self, digest: &DigestInfo) -> usize {
@@ -6226,17 +7975,16 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
         let generation = self.get_and_update_generation()?;
 
         Fe::make_and_open_file(
-            self.block_size,
             generation,
-            EncodedFilePath {
-                shared_context: self.shared_context.clone(),
-                path_type: PathType::Temp,
-                key: temp_key,
+            EncodedFilePath::new(
+                self.shared_context.clone(),
+                PathType::Temp,
+                temp_key,
                 generation,
                 // Written in the shard its content file will be renamed into
                 // (see [`SHARD_TEMP_PREFIX`]).
-                version: Version::V2Sharded,
-            },
+                Version::V2Sharded,
+            ),
         )
         .await
     }
@@ -6383,12 +8131,12 @@ impl<Fe: FileEntry> StoreDriver for FilesystemStore<Fe> {
             file.flush()
                 .await
                 .err_tip(|| "Flushing whole-file upload before checking its size")?;
-            let file_size = file
+            let metadata = file
                 .as_ref()
                 .metadata()
                 .await
-                .err_tip(|| format!("While reading metadata for {}", path.display()))?
-                .len();
+                .err_tip(|| format!("While reading metadata for {}", path.display()))?;
+            let file_size = metadata.len();
             upload_size.validate_size(file_size)?;
             if is_zero_digest(key.borrow()) {
                 UploadSizeInfo::ExactSize(0).validate_size(file_size)?;
@@ -6396,18 +8144,23 @@ impl<Fe: FileEntry> StoreDriver for FilesystemStore<Fe> {
                 return Ok((0, None));
             }
             let generation = store.get_and_update_generation()?;
-            let entry = Fe::create(
+            let entry = Arc::new(Fe::create(
                 file_size,
-                store.block_size,
                 generation,
-                RwLock::new(EncodedFilePath {
-                    shared_context: store.shared_context.clone(),
-                    path_type: PathType::Custom(path),
-                    key: key.borrow().into_owned(),
+                RwLock::new(EncodedFilePath::new(
+                    store.shared_context.clone(),
+                    PathType::Custom(path),
+                    key.borrow().into_owned(),
                     generation,
-                    version: Version::V2,
-                }),
-            );
+                    Version::V2,
+                )),
+            ));
+            // Its first reading is from the metadata just read, with no
+            // descriptor at its publication.
+            let content_key = key.borrow().into_owned();
+            store
+                .count_first_reading(&content_key, &entry, &metadata, file_size)
+                .await?;
             // We are done with the file, if we hold a reference to the file here, it could
             // result in a deadlock if `emplace_file()` also needs file descriptors.
             trace!(?file, "Dropping file to to update_with_whole_file");
@@ -6417,7 +8170,7 @@ impl<Fe: FileEntry> StoreDriver for FilesystemStore<Fe> {
             drop(file);
             // Reserve after closing the file so a capped reservation holds no open-file permit.
             let reservation = store.retirement.reserve(file_size).await;
-            store.emplace_file(key.into_owned(), Arc::new(entry), work)
+            store.emplace_file(key.into_owned(), entry, work)
                 .await
                 .err_tip(|| "Could not move file into store in upload_file_to_store, maybe dest is on different volume?")?;
             drop(reservation);
@@ -6516,8 +8269,9 @@ impl<Fe: FileEntry> StoreDriver for FilesystemStore<Fe> {
         registry.register_indicator(self);
     }
 
-    fn enable_cache_size_metrics(&self, attrs: &[opentelemetry::KeyValue]) -> bool {
+    fn enable_cache_size_metrics(&self, attrs: &[KeyValue]) -> bool {
         self.evicting_map.enable_cache_size_metrics(attrs.to_vec());
+        self.start_disk_reports(attrs.to_vec());
         true
     }
 
@@ -6861,6 +8615,188 @@ mod retirement_admission_tests {
             .expect("the held lane's second operation never ran")
             .unwrap();
         same.await.unwrap()?;
+        Ok(())
+    }
+
+    /// A deletion batch yields its lane to a retirement waiting for it after
+    /// the file it is deleting, so the waiter waits for one unlink, not for
+    /// the rest of the batch. Before, a batch held the lane for up to
+    /// `RETIRED_FILE_DELETION_BATCH` unlinks, and the retirement drain, which
+    /// waits for every lane of its batch, waited with it.
+    #[nativelink_test]
+    async fn a_deletion_batch_yields_its_lane_to_a_waiting_retirement() -> Result<(), Error> {
+        const FILES: usize = 4;
+        let ctx = Arc::new(SharedContext::new(
+            String::new(),
+            String::new(),
+            FILESYSTEM_RETIREMENT_PARALLELISM,
+        ));
+        let (entered_tx, mut entered_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let release_rx = Arc::new(parking_lot::Mutex::new(release_rx));
+        *ctx.before_file_deletion.0.lock() = Some(Arc::new(move || {
+            entered_tx.send(()).unwrap();
+            release_rx.lock().recv().unwrap();
+        }));
+        let directory = format!("{}/00", super::DIGEST_FOLDER_V2);
+        let lane = ctx.lane_of(std::ffi::OsStr::new(&directory));
+        assert_ne!(lane, 0, "the shard has its own lane");
+        for index in 0..FILES {
+            // As `EncodedFilePath::drop` does before it queues a file.
+            ctx.active_drop_spawns
+                .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            ctx.retire_file(
+                format!("{directory}/.tmp-absent-{index}").into(),
+                Arc::new(nativelink_util::evicting_map::Residence::new(
+                    nativelink_util::evicting_map::UnlinkReport::ByStore,
+                    0,
+                )),
+            );
+        }
+        tokio::time::timeout(Duration::from_secs(60), entered_rx.recv())
+            .await
+            .expect("the first deletion never started")
+            .unwrap();
+
+        let (renamed_tx, renamed_rx) = oneshot::channel();
+        let rename = background_spawn!("rename_behind_deletions", {
+            let ctx = ctx.clone();
+            async move {
+                ctx.retire_blocking(super::RetirementKind::Rename, lane, move || {
+                    renamed_tx.send(()).unwrap();
+                })
+                .await
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(60), async {
+            while ctx.lanes[lane]
+                .waiting
+                .load(core::sync::atomic::Ordering::Acquire)
+                == 0
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the rename never waited for the lane");
+
+        // One unlink ends; the rename runs next, with three files still queued.
+        release_tx.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(60), renamed_rx)
+            .await
+            .expect("the rename waited for the rest of the deletion batch")
+            .unwrap();
+        rename.await.unwrap()?;
+
+        for _ in 1..FILES {
+            release_tx.send(()).unwrap();
+        }
+        tokio::time::timeout(Duration::from_secs(60), async {
+            loop {
+                {
+                    let retired_files = ctx.lanes[lane].retired_files.lock();
+                    if retired_files.paths.is_empty() && !retired_files.draining {
+                        break;
+                    }
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the yielded drain never deleted the rest");
+        *ctx.before_file_deletion.0.lock() = None;
+        Ok(())
+    }
+
+    /// A deletion batch yields its capacity permit, as its lane, to a
+    /// retirement of another lane waiting for the store's capacity.
+    #[nativelink_test]
+    async fn a_deletion_batch_yields_the_capacity_to_another_lane() -> Result<(), Error> {
+        const FILES: usize = 4;
+        // Two permits: one held below, one taken by the deletion batch.
+        let ctx = Arc::new(SharedContext::new(String::new(), String::new(), 2));
+        let (entered_tx, mut entered_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let release_rx = Arc::new(parking_lot::Mutex::new(release_rx));
+        *ctx.before_file_deletion.0.lock() = Some(Arc::new(move || {
+            entered_tx.send(()).unwrap();
+            release_rx.lock().recv().unwrap();
+        }));
+        let lane_of_shard = |shard: &str| {
+            ctx.lane_of(std::ffi::OsStr::new(&format!(
+                "{}/{shard}",
+                super::DIGEST_FOLDER_V2
+            )))
+        };
+        let (deleting, held, waiting) = (
+            lane_of_shard("00"),
+            lane_of_shard("01"),
+            lane_of_shard("02"),
+        );
+        let held = ctx.acquire_retirement_admission(held, None).await?;
+        for index in 0..FILES {
+            ctx.active_drop_spawns
+                .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            ctx.retire_file(
+                format!("{}/00/.tmp-absent-{index}", super::DIGEST_FOLDER_V2).into(),
+                Arc::new(nativelink_util::evicting_map::Residence::new(
+                    nativelink_util::evicting_map::UnlinkReport::ByStore,
+                    0,
+                )),
+            );
+        }
+        tokio::time::timeout(Duration::from_secs(60), entered_rx.recv())
+            .await
+            .expect("the first deletion never started")
+            .unwrap();
+
+        let (renamed_tx, renamed_rx) = oneshot::channel();
+        let rename = background_spawn!("rename_waiting_for_capacity", {
+            let ctx = ctx.clone();
+            async move {
+                ctx.retire_blocking(super::RetirementKind::Rename, waiting, move || {
+                    renamed_tx.send(()).unwrap();
+                })
+                .await
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(60), async {
+            while ctx
+                .capacity_waiting
+                .load(core::sync::atomic::Ordering::Acquire)
+                == 0
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the rename never waited for the capacity");
+
+        release_tx.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(60), renamed_rx)
+            .await
+            .expect("the rename waited for the rest of the deletion batch")
+            .unwrap();
+        rename.await.unwrap()?;
+
+        for _ in 1..FILES {
+            release_tx.send(()).unwrap();
+        }
+        tokio::time::timeout(Duration::from_secs(60), async {
+            loop {
+                {
+                    let retired_files = ctx.lanes[deleting].retired_files.lock();
+                    if retired_files.paths.is_empty() && !retired_files.draining {
+                        break;
+                    }
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the yielded drain never deleted the rest");
+        drop(held);
+        *ctx.before_file_deletion.0.lock() = None;
         Ok(())
     }
 }

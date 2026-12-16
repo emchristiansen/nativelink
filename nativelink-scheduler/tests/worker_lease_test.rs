@@ -149,6 +149,9 @@ fn executing_on(worker_id: &WorkerId) -> AwaitedAction {
     let started = at(Duration::ZERO);
     let digest = DigestInfo::zero_digest();
     let action_info = ActionInfo {
+        action_kind: nativelink_util::action_kind::ActionKind::Other,
+        target: None,
+        program: None,
         command_digest: digest,
         input_root_digest: digest,
         timeout: Duration::ZERO,

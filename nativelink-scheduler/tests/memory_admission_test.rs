@@ -1,0 +1,774 @@
+// Copyright 2026 Trace Machina, Inc. All rights reserved.
+//
+// Licensed under the Functional Source License, Version 1.1, Apache 2.0 Future License (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//    See LICENSE file for details
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! The Memory-Admission (gate-363): a worker's reported memory capacity
+//! replaces the capacity its ledger subtracts reservations from, and the
+//! head of the waiting queue starts regardless once it has waited the bound,
+//! one at a time. Off, the scheduler behaves as without it.
+
+use core::time::Duration;
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::UNIX_EPOCH;
+
+use mock_instant::thread_local::MockClock;
+use nativelink_config::schedulers::{MemoryAdmissionSpec, PropertyType, SimpleSpec};
+use nativelink_error::{Error, ResultExt};
+use nativelink_macro::nativelink_test;
+use nativelink_proto::com::github::trace_machina::nativelink::remote_execution::{
+    MemoryAdmission, UpdateForWorker, update_for_worker,
+};
+use nativelink_scheduler::default_scheduler_factory::memory_awaited_action_db_factory;
+use nativelink_scheduler::known_platform_property_provider::KnownPlatformPropertyProvider;
+use nativelink_scheduler::memory_admission::{
+    MEMORY_ADMISSION_WAKE_RISE_KB, ReportedMemory, wakes_matcher,
+};
+use nativelink_scheduler::simple_scheduler::SimpleScheduler;
+use nativelink_scheduler::worker::Worker;
+use nativelink_scheduler::worker_scheduler::WorkerScheduler;
+use nativelink_util::action_kind::{ActionKind, ProgramName, classify};
+use nativelink_util::action_messages::{ActionResult, ActionStage, OperationId, WorkerId};
+use nativelink_util::common::DigestInfo;
+use nativelink_util::instant_wrapper::MockInstantWrapped;
+use nativelink_util::operation_state_manager::{ClientStateManager, UpdateOperationType};
+use nativelink_util::platform_properties::{PlatformProperties, PlatformPropertyValue};
+use pretty_assertions::assert_eq;
+use tokio::sync::{Notify, mpsc};
+use utils::scheduler_utils::make_base_action_info;
+
+mod utils {
+    pub(crate) mod scheduler_utils;
+}
+
+const NOW_TIME: u64 = 10000;
+
+/// What every worker registers: more memory than any test reports, the
+/// capacity a worker falls back to when it cannot read memory.
+const REGISTERED_KB: u64 = 100_000_000;
+
+/// The bound the tests run with: the default.
+const MAX_WAIT_S: u64 = 300;
+
+fn spec(memory_admission: Option<MemoryAdmissionSpec>) -> SimpleSpec {
+    SimpleSpec {
+        supported_platform_properties: Some(HashMap::from([(
+            "memory_kb".to_string(),
+            PropertyType::Minimum,
+        )])),
+        memory_admission,
+        // Only the tests' own passes and the scheduler's own wake-ups run
+        // the matcher.
+        fallback_match_interval_s: 0,
+        // The actions wait past the bound with no client polling them.
+        client_action_timeout_s: 1_000_000,
+        ..SimpleSpec::default()
+    }
+}
+
+const ENABLED: &str = r"
+enabled = true
+floor_kb = 0
+[reservations_kb]
+rust_compile = 926545
+link = 749362
+test = 580392
+other = 146768
+";
+
+fn configured(path: &std::path::Path) -> SimpleSpec {
+    spec(Some(MemoryAdmissionSpec {
+        settings_path: path.to_str().unwrap().to_owned(),
+        property: "memory_kb".to_string(),
+        max_wait_s: MAX_WAIT_S,
+    }))
+}
+
+async fn admission_on() -> Result<(Arc<SimpleScheduler>, tempfile::TempPath), Error> {
+    let path = tempfile::NamedTempFile::new().unwrap().into_temp_path();
+    tokio::fs::write(&path, ENABLED).await.unwrap();
+    let scheduler = make_scheduler(&configured(&path));
+    pass_after(&scheduler, 0).await?;
+    Ok((scheduler, path))
+}
+
+fn make_scheduler(spec: &SimpleSpec) -> Arc<SimpleScheduler> {
+    make_scheduler_with_notice(spec, Arc::new(Notify::new()))
+}
+
+fn make_scheduler_with_notice(spec: &SimpleSpec, matched: Arc<Notify>) -> Arc<SimpleScheduler> {
+    MockClock::set_time(Duration::from_secs(NOW_TIME));
+    let task_change_notify = Arc::new(Notify::new());
+    let (scheduler, _worker_scheduler) = SimpleScheduler::new_with_callback(
+        spec,
+        memory_awaited_action_db_factory(0, &task_change_notify, MockInstantWrapped::default),
+        move || {
+            matched.notify_one();
+            async {}
+        },
+        task_change_notify,
+        MockInstantWrapped::default,
+        None,
+    );
+    scheduler
+}
+
+fn worker_id() -> WorkerId {
+    WorkerId("worker".to_string())
+}
+
+/// Adds the one worker and returns its channel and its connection result.
+async fn add_worker(
+    scheduler: &SimpleScheduler,
+    registered_kb: u64,
+) -> Result<(mpsc::Receiver<UpdateForWorker>, Option<MemoryAdmission>), Error> {
+    let (tx, mut rx) = mpsc::channel(64);
+    let worker = Worker::new(
+        worker_id(),
+        PlatformProperties::new(HashMap::from([(
+            "memory_kb".to_string(),
+            PlatformPropertyValue::Minimum(registered_kb),
+        )])),
+        tx,
+        NOW_TIME,
+        /* max_inflight_tasks */ 8,
+    );
+    scheduler
+        .add_worker(worker)
+        .await
+        .err_tip(|| "Failed to add worker")?;
+    tokio::task::yield_now().await;
+    let first = rx.try_recv().expect("worker got no connection result");
+    let Some(update_for_worker::Update::ConnectionResult(result)) = first.update else {
+        panic!("expected a ConnectionResult, got {first:?}");
+    };
+    Ok((rx, result.memory_admission))
+}
+
+async fn add_action(scheduler: &SimpleScheduler, digest_byte: u8, kb: u64) -> Result<(), Error> {
+    let mut action_info = make_base_action_info(
+        UNIX_EPOCH + MockClock::time(),
+        DigestInfo::new([digest_byte; 32], 512),
+    );
+    Arc::make_mut(&mut action_info).platform_properties =
+        HashMap::from([("memory_kb".to_string(), kb.to_string())]);
+    scheduler
+        .add_action(OperationId::default(), action_info)
+        .await?;
+    tokio::task::yield_now().await;
+    Ok(())
+}
+
+fn capacity(capacity_kb: u64) -> ReportedMemory {
+    ReportedMemory::Capacity {
+        capacity_kb,
+        arc_reclaimable_kb: 0,
+    }
+}
+
+async fn report(scheduler: &SimpleScheduler, reported: ReportedMemory) -> Result<(), Error> {
+    scheduler
+        .worker_memory_capacity_reported(&worker_id(), reported)
+        .await?;
+    for _ in 0..4 {
+        tokio::task::yield_now().await;
+    }
+    Ok(())
+}
+
+/// Lets the clock run and runs a pass, as the matcher would.
+async fn pass_after(scheduler: &SimpleScheduler, seconds: u64) -> Result<(), Error> {
+    MockClock::advance(Duration::from_secs(seconds));
+    scheduler.do_try_match_for_test().await?;
+    for _ in 0..4 {
+        tokio::task::yield_now().await;
+    }
+    Ok(())
+}
+
+/// The operation ids of the actions the worker was told to start since the
+/// last look.
+fn started(rx: &mut mpsc::Receiver<UpdateForWorker>) -> Vec<String> {
+    let mut started = Vec::new();
+    while let Ok(msg) = rx.try_recv() {
+        if let Some(update_for_worker::Update::StartAction(start)) = msg.update {
+            started.push(start.operation_id);
+        }
+    }
+    started
+}
+
+/// The connection result tells the worker the property and the floor, so
+/// it reports; off, it tells it nothing and the worker reports nothing.
+#[nativelink_test]
+async fn the_connection_result_carries_the_admission_only_when_on() -> Result<(), Error> {
+    let (on, _settings) = admission_on().await?;
+    assert_eq!(on.memory_reservation_property(), Some("memory_kb"));
+    let (_rx, admission) = add_worker(&on, REGISTERED_KB).await?;
+    assert_eq!(
+        admission,
+        Some(MemoryAdmission {
+            property: "memory_kb".to_string(),
+        })
+    );
+
+    let off = make_scheduler(&spec(None));
+    let (_rx, admission) = add_worker(&off, REGISTERED_KB).await?;
+    assert_eq!(admission, None);
+    Ok(())
+}
+
+/// A reported capacity replaces the registered one: an action that does not
+/// fit waits, and a report with room again wakes the matcher on its own. A
+/// report that the worker cannot read memory goes back to the registered
+/// capacity, so the gate fails open.
+#[nativelink_test]
+async fn a_capacity_report_changes_matching() -> Result<(), Error> {
+    let (scheduler, _settings) = admission_on().await?;
+    let (mut rx, _) = add_worker(&scheduler, REGISTERED_KB).await?;
+    report(&scheduler, capacity(1_000)).await?;
+
+    add_action(&scheduler, 1, 2_000).await?;
+    assert_eq!(started(&mut rx).len(), 0, "2 MB does not fit 1 MB of room");
+
+    // The reported 5,000 KiB already includes the ARC credit.
+    report(
+        &scheduler,
+        ReportedMemory::Capacity {
+            capacity_kb: 5_000,
+            arc_reclaimable_kb: 4_000,
+        },
+    )
+    .await?;
+    assert_eq!(
+        started(&mut rx).len(),
+        1,
+        "more room in a report wakes the matcher, and the action fits"
+    );
+
+    // 5 MB less the 2 MB running leaves 3 MB: a 4 MB action waits.
+    add_action(&scheduler, 2, 4_000).await?;
+    assert_eq!(started(&mut rx).len(), 0);
+
+    report(&scheduler, ReportedMemory::Unreadable).await?;
+    assert_eq!(
+        started(&mut rx).len(),
+        1,
+        "a worker that cannot read memory is admitted by its registered capacity"
+    );
+    Ok(())
+}
+
+/// The head of the waiting queue starts once it has waited the bound, and
+/// only it: the next start at the bound waits until the first has reached
+/// its reservation.
+#[nativelink_test]
+async fn the_head_starts_at_the_bound_one_at_a_time() -> Result<(), Error> {
+    let (scheduler, _settings) = admission_on().await?;
+    let (mut rx, _) = add_worker(&scheduler, REGISTERED_KB).await?;
+    report(&scheduler, capacity(1_000)).await?;
+
+    add_action(&scheduler, 1, 2_000).await?;
+    MockClock::advance(Duration::from_secs(1));
+    add_action(&scheduler, 2, 2_000).await?;
+    assert_eq!(started(&mut rx).len(), 0);
+
+    // The first has waited 299 s.
+    pass_after(&scheduler, MAX_WAIT_S - 2).await?;
+    assert_eq!(started(&mut rx).len(), 0, "nothing starts before the bound");
+
+    // The first has waited 300 s, the second 299 s.
+    pass_after(&scheduler, 1).await?;
+    let first = started(&mut rx);
+    assert_eq!(first.len(), 1, "the head starts at the bound");
+
+    // Long past the bound for the second too, but the first has not yet
+    // reached its reservation.
+    pass_after(&scheduler, 100).await?;
+    assert_eq!(
+        started(&mut rx).len(),
+        0,
+        "the next start at the bound waits for the first to reach its reservation"
+    );
+
+    // The first reaches its reservation; that wakes the matcher.
+    scheduler
+        .worker_operation_memory_reported(
+            &worker_id(),
+            vec![(OperationId::from(first[0].clone()), 2_000)],
+        )
+        .await?;
+    for _ in 0..4 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(
+        started(&mut rx).len(),
+        1,
+        "once the first holds its reservation the next head starts"
+    );
+    Ok(())
+}
+
+/// Off, a capacity report changes nothing and nothing starts at a bound:
+/// the registered capacity and the ledger decide, as before.
+#[nativelink_test]
+async fn off_nothing_changes() -> Result<(), Error> {
+    let scheduler = make_scheduler(&spec(None));
+    let (mut rx, _) = add_worker(&scheduler, 3_000).await?;
+    report(&scheduler, capacity(1_000)).await?;
+
+    add_action(&scheduler, 1, 2_000).await?;
+    assert_eq!(
+        started(&mut rx).len(),
+        1,
+        "the report is ignored: 2 MB fits the registered 3 MB"
+    );
+
+    add_action(&scheduler, 2, 2_000).await?;
+    assert_eq!(started(&mut rx).len(), 0, "1 MB is left");
+    pass_after(&scheduler, MAX_WAIT_S * 10).await?;
+    assert_eq!(
+        started(&mut rx).len(),
+        0,
+        "without the Memory-Admission nothing starts at a bound"
+    );
+    assert_eq!(scheduler.next_wake_for_test(), None);
+    Ok(())
+}
+
+/// What the worker has left for new actions under `memory_kb`.
+async fn left_kb(scheduler: &SimpleScheduler) -> u64 {
+    let workers = scheduler.worker_snapshot().await;
+    workers[0].available_platform_properties["memory_kb"]
+        .parse()
+        .expect("memory_kb is a number")
+}
+
+async fn complete(scheduler: &SimpleScheduler, operation_id: &str) -> Result<(), Error> {
+    scheduler
+        .update_action(
+            &worker_id(),
+            &OperationId::from(operation_id),
+            UpdateOperationType::UpdateWithActionStage(ActionStage::Completed(
+                ActionResult::default(),
+            )),
+        )
+        .await?;
+    for _ in 0..4 {
+        tokio::task::yield_now().await;
+    }
+    Ok(())
+}
+
+/// A report that lowers the capacity below what the running actions
+/// reserve leaves no room, not a wrapped count; when an action then ends,
+/// what is given back is clamped the same way, so the worker never shows
+/// more room than its capacity less what still runs, nor more than it
+/// registered with.
+#[nativelink_test]
+async fn a_restore_after_a_lowering_report_gives_back_no_more_than_the_capacity()
+-> Result<(), Error> {
+    let (scheduler, _settings) = admission_on().await?;
+    let (mut rx, _) = add_worker(&scheduler, 10_000).await?;
+    report(&scheduler, capacity(5_000)).await?;
+    add_action(&scheduler, 1, 2_000).await?;
+    let first = started(&mut rx);
+    assert_eq!(first.len(), 1);
+    assert_eq!(left_kb(&scheduler).await, 3_000);
+
+    // The capacity falls below the 2 MB the running action reserves.
+    report(&scheduler, capacity(1_000)).await?;
+    assert_eq!(left_kb(&scheduler).await, 0, "no room, not a wrapped count");
+
+    // The action ends: the room is the capacity, not the capacity plus
+    // the whole reservation given back on top of the clamp.
+    complete(&scheduler, &first[0]).await?;
+    assert_eq!(left_kb(&scheduler).await, 1_000);
+
+    // Unreadable memory goes back to the registered capacity, and no more.
+    report(&scheduler, ReportedMemory::Unreadable).await?;
+    assert_eq!(left_kb(&scheduler).await, 10_000);
+    Ok(())
+}
+
+/// Adds an action that carries no `memory_kb` at all.
+async fn add_action_without_reservation(
+    scheduler: &SimpleScheduler,
+    digest_byte: u8,
+    kind: ActionKind,
+) -> Result<(), Error> {
+    let mut action_info = make_base_action_info(
+        UNIX_EPOCH + MockClock::time(),
+        DigestInfo::new([digest_byte; 32], 512),
+    );
+    Arc::make_mut(&mut action_info).action_kind = kind;
+    assert!(!action_info.platform_properties.contains_key("memory_kb"));
+    scheduler
+        .add_action(OperationId::default(), action_info)
+        .await?;
+    tokio::task::yield_now().await;
+    Ok(())
+}
+
+#[nativelink_test]
+async fn a_missing_reservation_uses_the_command_kind() -> Result<(), Error> {
+    for (kind, expected_kb) in [
+        (ActionKind::RustCompile, 926_545_u64),
+        (ActionKind::Link, 749_362),
+        (ActionKind::Test, 580_392),
+        (ActionKind::Other, 146_768),
+        (ActionKind::Unclassified, 926_545),
+    ] {
+        let (scheduler, _settings) = admission_on().await?;
+        let (mut rx, _) = add_worker(&scheduler, REGISTERED_KB).await?;
+        report(&scheduler, capacity(expected_kb + 1_000)).await?;
+        add_action_without_reservation(&scheduler, 1, kind).await?;
+        let Some(update_for_worker::Update::StartAction(start)) = rx.try_recv().unwrap().update
+        else {
+            panic!("expected the first {kind:?} action to fit");
+        };
+        let platform = start.platform.unwrap();
+        assert_eq!(platform.properties.len(), 1);
+        assert_eq!(platform.properties[0].name, "memory_kb");
+        assert_eq!(platform.properties[0].value, expected_kb.to_string());
+        assert_eq!(left_kb(&scheduler).await, 1_000);
+        add_action_without_reservation(&scheduler, 2, kind).await?;
+        assert!(started(&mut rx).is_empty());
+    }
+    Ok(())
+}
+
+#[nativelink_test]
+async fn reservations_prefer_action_then_target_then_program_then_kind() -> Result<(), Error> {
+    let table = r#"
+[reservations_by_program_kb]
+"quint-check.nu" = 4500000
+"rustc_action.py" = 1200000
+"#;
+    let both = format!(
+        r#"{table}
+[reservations_by_target_kb]
+"pkg:bin" = 7500000
+"#
+    );
+    for (interpreter, script, settings, explicit, expected) in [
+        ("ld.lld", "input.o", both.as_str(), None, 7_500_000),
+        (
+            "python3",
+            "tools/libtest_process_runner_main.py",
+            both.as_str(),
+            None,
+            580_392,
+        ),
+        ("nu", "tools/quint-check.nu", both.as_str(), None, 4_500_000),
+        (
+            "python3",
+            "tools/rustc_action.py",
+            both.as_str(),
+            None,
+            7_500_000,
+        ),
+        (
+            "python3",
+            "tools/rustc_action.py",
+            both.as_str(),
+            Some(8000),
+            8000,
+        ),
+        (
+            "python3",
+            "tools/rustc_action.py",
+            "[reservations_by_target_kb]\n\"pkg:other\" = 9000",
+            None,
+            926_545,
+        ),
+        ("nu", "tools/quint-check.nu", table, None, 4_500_000),
+        ("nu", "tools/other.nu", table, None, 146_768),
+        ("nu", "tools/quint-check.nu", table, Some(8000), 8000),
+        ("nu", "tools/quint-check.nu", "", None, 146_768),
+        (
+            "nu",
+            "tools/quint-check.nu",
+            "[reservations_by_program_kb]",
+            None,
+            146_768,
+        ),
+        ("python3", "tools/rustc_action.py", table, None, 1_200_000),
+        ("python3", "tools/rustc_action.py", "", None, 926_545),
+    ] {
+        let path = tempfile::NamedTempFile::new().unwrap().into_temp_path();
+        tokio::fs::write(&path, format!("{ENABLED}{settings}"))
+            .await
+            .unwrap();
+        let scheduler = make_scheduler(&configured(&path));
+        pass_after(&scheduler, 0).await?;
+        let (mut rx, _) = add_worker(&scheduler, REGISTERED_KB).await?;
+        let arguments = [
+            format!("/bin/{interpreter}"),
+            script.to_owned(),
+            "buck-out/whole-build/art/root/pkg/__bin__/out".into(),
+        ];
+        let identity = classify(&arguments).unwrap();
+        assert_eq!(
+            identity.target.as_ref().map(|key| key.0.as_ref()),
+            Some("pkg:bin")
+        );
+        let mut action = make_base_action_info(
+            UNIX_EPOCH + MockClock::time(),
+            DigestInfo::new([1; 32], 512),
+        );
+        let info = Arc::make_mut(&mut action);
+        info.action_kind = identity.kind;
+        info.program = Some(ProgramName(identity.program.into()));
+        info.target = identity.target;
+        if let Some(kb) = explicit {
+            info.platform_properties
+                .insert("memory_kb".into(), kb.to_string());
+        }
+        scheduler.add_action(OperationId::default(), action).await?;
+        tokio::task::yield_now().await;
+        assert_eq!(started(&mut rx).len(), 1);
+        assert_eq!(
+            left_kb(&scheduler).await,
+            REGISTERED_KB - expected,
+            "{script}"
+        );
+    }
+    Ok(())
+}
+
+#[nativelink_test]
+async fn explicit_reservation_wins_over_the_kind() -> Result<(), Error> {
+    let (scheduler, _settings) = admission_on().await?;
+    let (mut rx, _) = add_worker(&scheduler, 3_000).await?;
+    add_action(&scheduler, 1, 2_000).await?;
+    assert_eq!(started(&mut rx).len(), 1);
+    assert_eq!(left_kb(&scheduler).await, 1_000);
+    Ok(())
+}
+
+#[nativelink_test]
+async fn off_preserves_the_empty_platform_even_for_a_compile() -> Result<(), Error> {
+    let off = make_scheduler(&spec(None));
+    let (mut rx, _) = add_worker(&off, 3_000).await?;
+    add_action_without_reservation(&off, 3, ActionKind::RustCompile).await?;
+    let Some(update_for_worker::Update::StartAction(start)) = rx.try_recv().unwrap().update else {
+        panic!("expected a start without a reservation");
+    };
+    assert!(start.platform.unwrap().properties.is_empty());
+    assert_eq!(left_kb(&off).await, 3_000);
+    Ok(())
+}
+
+/// The wake rule: a rise of at least the threshold, or a rise that reaches
+/// the oldest waiter's reservation from below it; never a fall.
+#[test]
+fn the_wake_rule() {
+    let step = MEMORY_ADMISSION_WAKE_RISE_KB;
+    assert!(!wakes_matcher(10, 10, None));
+    assert!(!wakes_matcher(10 * step, step, Some(5 * step)), "a fall");
+    assert!(!wakes_matcher(0, step - 1, None), "a small rise");
+    assert!(wakes_matcher(0, step, None), "a rise of the threshold");
+    assert!(
+        wakes_matcher(5 * step - 1, 5 * step, Some(5 * step)),
+        "a small rise that reaches the oldest waiter's reservation"
+    );
+    assert!(
+        !wakes_matcher(5 * step, 5 * step + 1, Some(5 * step)),
+        "already at it before the rise"
+    );
+    assert!(
+        !wakes_matcher(step, step + 1, Some(5 * step)),
+        "a small rise still short of it"
+    );
+}
+
+/// A small rise in a report that reaches no waiting action's turn does not
+/// run a pass; one that reaches the oldest waiter's reservation does, and
+/// starts it.
+#[nativelink_test]
+async fn a_small_rise_wakes_the_matcher_only_for_the_oldest_waiter() -> Result<(), Error> {
+    const HEAD_KB: u64 = 1_000_000;
+    const SMALL_KB: u64 = 150_000;
+    // Both rises below are under the threshold.
+    assert!(100_000 < MEMORY_ADMISSION_WAKE_RISE_KB);
+    let (scheduler, _settings) = admission_on().await?;
+    let (mut rx, _) = add_worker(&scheduler, REGISTERED_KB).await?;
+    report(&scheduler, capacity(0)).await?;
+    add_action(&scheduler, 1, HEAD_KB).await?;
+    MockClock::advance(Duration::from_secs(1));
+    add_action(&scheduler, 2, SMALL_KB).await?;
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(started(&mut rx).len(), 0);
+
+    // 100,000 then 200,000 KiB: the small action fits the second, but
+    // neither rise is the threshold nor reaches the head's 1,000,000.
+    report(&scheduler, capacity(100_000)).await?;
+    report(&scheduler, capacity(200_000)).await?;
+    assert_eq!(started(&mut rx).len(), 0, "no pass for a small rise");
+    // The next pass, whatever starts it, places it.
+    scheduler.do_try_match_for_test().await?;
+    assert_eq!(started(&mut rx).len(), 1);
+
+    // 150,000 runs. A capacity of 1,100,000 leaves 950,000: a large rise
+    // wakes a pass, but the head does not fit yet.
+    report(&scheduler, capacity(1_100_000)).await?;
+    assert_eq!(started(&mut rx).len(), 0);
+    // 1,150,000 leaves exactly the head's 1,000,000: a rise of 50,000 that
+    // reaches it wakes the matcher on its own.
+    report(&scheduler, capacity(1_150_000)).await?;
+    assert_eq!(
+        started(&mut rx).len(),
+        1,
+        "the head starts without another event"
+    );
+    Ok(())
+}
+
+#[nativelink_test]
+async fn missing_unreadable_disabled_and_invalid_settings_leave_admission_off() -> Result<(), Error>
+{
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("settings.toml");
+    for contents in [
+        None,
+        Some(ENABLED.replace("true", "false")),
+        Some("unknown".into()),
+        Some(ENABLED.replace("link = 749362", "")),
+        Some(ENABLED.replace("floor_kb = 0", "")),
+    ] {
+        if let Some(contents) = contents {
+            tokio::fs::write(&path, contents).await.unwrap();
+        }
+        let scheduler = make_scheduler(&configured(&path));
+        pass_after(&scheduler, 0).await?;
+        assert_eq!(scheduler.memory_reservation_property(), None);
+        let (mut rx, _) = add_worker(&scheduler, REGISTERED_KB).await?;
+        report(&scheduler, capacity(0)).await?;
+        add_action_without_reservation(&scheduler, 1, ActionKind::RustCompile).await?;
+        let Some(update_for_worker::Update::StartAction(start)) = rx.try_recv().unwrap().update
+        else {
+            panic!("expected a start with admission off");
+        };
+        assert!(start.platform.unwrap().properties.is_empty());
+    }
+    // Opening a directory as a settings file fails even for a privileged test runner.
+    let scheduler = make_scheduler(&configured(dir.path()));
+    pass_after(&scheduler, 0).await?;
+    assert_eq!(scheduler.memory_reservation_property(), None);
+    assert!(logs_contain("could not read settings"));
+    assert!(logs_contain("invalid settings"));
+    Ok(())
+}
+
+async fn replace_settings(path: &std::path::Path, contents: &str) {
+    let pending = path.with_extension("pending");
+    tokio::fs::write(&pending, contents).await.unwrap();
+    tokio::fs::rename(pending, path).await.unwrap();
+}
+
+#[nativelink_test(start_paused = true)]
+async fn switching_off_wakes_the_queue_and_keeps_running_charges() -> Result<(), Error> {
+    let path = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+    replace_settings(&path, ENABLED).await;
+    let matched = Arc::new(Notify::new());
+    let scheduler = make_scheduler_with_notice(&configured(&path), matched.clone());
+    pass_after(&scheduler, 0).await?;
+    assert_eq!(scheduler.memory_reservation_property(), Some("memory_kb"));
+    let (mut rx, _) = add_worker(&scheduler, REGISTERED_KB).await?;
+    report(&scheduler, capacity(3_000)).await?;
+    add_action(&scheduler, 1, 2_000).await?;
+    assert_eq!(started(&mut rx).len(), 1);
+    add_action(&scheduler, 2, 2_000).await?;
+    assert!(started(&mut rx).is_empty());
+    assert_eq!(
+        scheduler.next_wake_for_test(),
+        Some(Duration::from_secs(MAX_WAIT_S))
+    );
+
+    // No fallback pass, client submission or worker report wakes the matcher.
+    replace_settings(&path, &ENABLED.replace("true", "false")).await;
+    let message = tokio::time::timeout(Duration::from_secs(60), rx.recv())
+        .await
+        .expect("the settings change must wake the matcher")
+        .unwrap();
+    let Some(update_for_worker::Update::StartAction(start)) = message.update else {
+        panic!("expected the held action to start");
+    };
+    assert!(start.platform.unwrap().properties.is_empty());
+    assert_eq!(scheduler.memory_reservation_property(), None);
+    assert_eq!(left_kb(&scheduler).await, 1_000);
+    assert_eq!(scheduler.next_wake_for_test(), None);
+
+    // The worker continues to report while admission is off.
+    report(&scheduler, capacity(4_000)).await?;
+    replace_settings(&path, ENABLED).await;
+    tokio::time::timeout(Duration::from_secs(60), async {
+        while scheduler.memory_reservation_property().is_none() {
+            matched.notified().await;
+        }
+    })
+    .await
+    .expect("the settings change must re-enable classification");
+    assert_eq!(left_kb(&scheduler).await, 2_000);
+    add_action_without_reservation(&scheduler, 3, ActionKind::RustCompile).await?;
+    pass_after(&scheduler, 0).await?;
+    assert!(started(&mut rx).is_empty());
+    assert_eq!(
+        scheduler.next_wake_for_test(),
+        Some(Duration::from_secs(MAX_WAIT_S))
+    );
+    report(&scheduler, capacity(REGISTERED_KB)).await?;
+    assert_eq!(started(&mut rx).len(), 1);
+    assert_eq!(left_kb(&scheduler).await, REGISTERED_KB - 2_000 - 926_545);
+    tokio::fs::remove_file(path).await.unwrap();
+    Ok(())
+}
+
+#[nativelink_test(start_paused = true)]
+async fn a_new_floor_and_prices_wake_waiters_without_repricing_running_actions() -> Result<(), Error>
+{
+    let path = tempfile::NamedTempFile::new().unwrap().into_temp_path();
+    let initial = ENABLED.replace("floor_kb = 0", "floor_kb = 2000000");
+    tokio::fs::write(&path, initial).await.unwrap();
+    let scheduler = make_scheduler(&configured(&path));
+    pass_after(&scheduler, 0).await?;
+    let (mut rx, _) = add_worker(&scheduler, REGISTERED_KB).await?;
+    report(&scheduler, capacity(1_100_000)).await?;
+    assert_eq!(left_kb(&scheduler).await, 0);
+    add_action_without_reservation(&scheduler, 1, ActionKind::Unclassified).await?;
+    assert!(started(&mut rx).is_empty());
+
+    // Neither change gets a fresh worker report or a new submission to wake it.
+    let lower = ENABLED.replace("floor_kb = 0", "floor_kb = 100000");
+    replace_settings(&path, &lower).await;
+    let first = rx.recv().await.unwrap();
+    assert!(matches!(
+        first.update,
+        Some(update_for_worker::Update::StartAction(_))
+    ));
+    assert_eq!(left_kb(&scheduler).await, 1_000_000 - 926_545);
+    add_action_without_reservation(&scheduler, 2, ActionKind::RustCompile).await?;
+    assert!(started(&mut rx).is_empty());
+
+    replace_settings(&path, &lower.replace("926545", "70000")).await;
+    let second = rx.recv().await.unwrap();
+    assert!(matches!(
+        second.update,
+        Some(update_for_worker::Update::StartAction(_))
+    ));
+    assert_eq!(left_kb(&scheduler).await, 1_000_000 - 926_545 - 70_000);
+    Ok(())
+}

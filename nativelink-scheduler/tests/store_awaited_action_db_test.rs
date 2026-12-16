@@ -150,6 +150,11 @@ async fn test_inner_update_awaited_action() -> Result<(), Error> {
     let store = FakeSchedulerStore::new();
     let action_digest = DigestInfo::new([3u8; 32], 10);
     let action_info = ActionInfo {
+        action_kind: nativelink_util::action_kind::ActionKind::Other,
+        target: None,
+        program: Some(nativelink_util::action_kind::ProgramName(
+            "quint-check.nu".into(),
+        )),
         command_digest: DigestInfo::new([1u8; 32], 10),
         input_root_digest: DigestInfo::new([2u8; 32], 10),
         timeout: Duration::from_secs(1),
@@ -177,7 +182,7 @@ async fn test_inner_update_awaited_action() -> Result<(), Error> {
     assert_eq!(
         update.0,
         Bytes::from(
-            "{\"version\":0,\"action_info\":{\"command_digest\":\"0101010101010101010101010101010101010101010101010101010101010101-10\",\"input_root_digest\":\"0202020202020202020202020202020202020202020202020202020202020202-10\",\"timeout\":{\"secs\":1,\"nanos\":0},\"platform_properties\":{},\"priority\":0,\"load_timestamp\":{\"secs_since_epoch\":0,\"nanos_since_epoch\":0},\"insert_timestamp\":{\"secs_since_epoch\":0,\"nanos_since_epoch\":0},\"unique_qualifier\":{\"Uncacheable\":{\"instance_name\":\"foo\",\"digest_function\":\"Sha256\",\"digest\":\"0303030303030303030303030303030303030303030303030303030303030303-10\"}}},\"operation_id\":{\"String\":\"DEMO_OPERATION_ID\"},\"sort_key\":9223372041149743103,\"last_worker_updated_timestamp\":{\"secs_since_epoch\":0,\"nanos_since_epoch\":0},\"last_client_keepalive_timestamp\":{\"secs_since_epoch\":0,\"nanos_since_epoch\":0},\"worker_id\":null,\"state\":{\"stage\":\"Queued\",\"last_transition_timestamp\":{\"secs_since_epoch\":0,\"nanos_since_epoch\":0},\"client_operation_id\":{\"String\":\"DEMO_OPERATION_ID\"},\"action_digest\":\"0303030303030303030303030303030303030303030303030303030303030303-10\"},\"maybe_origin_metadata\":null,\"attempts\":0,\"worker_losses\":0,\"escalations\":0,\"store_losses\":0}"
+            "{\"version\":0,\"action_info\":{\"action_kind\":\"Other\",\"program\":\"quint-check.nu\",\"command_digest\":\"0101010101010101010101010101010101010101010101010101010101010101-10\",\"input_root_digest\":\"0202020202020202020202020202020202020202020202020202020202020202-10\",\"timeout\":{\"secs\":1,\"nanos\":0},\"platform_properties\":{},\"priority\":0,\"load_timestamp\":{\"secs_since_epoch\":0,\"nanos_since_epoch\":0},\"insert_timestamp\":{\"secs_since_epoch\":0,\"nanos_since_epoch\":0},\"unique_qualifier\":{\"Uncacheable\":{\"instance_name\":\"foo\",\"digest_function\":\"Sha256\",\"digest\":\"0303030303030303030303030303030303030303030303030303030303030303-10\"}}},\"operation_id\":{\"String\":\"DEMO_OPERATION_ID\"},\"sort_key\":9223372041149743103,\"last_worker_updated_timestamp\":{\"secs_since_epoch\":0,\"nanos_since_epoch\":0},\"last_client_keepalive_timestamp\":{\"secs_since_epoch\":0,\"nanos_since_epoch\":0},\"worker_id\":null,\"state\":{\"stage\":\"Queued\",\"last_transition_timestamp\":{\"secs_since_epoch\":0,\"nanos_since_epoch\":0},\"client_operation_id\":{\"String\":\"DEMO_OPERATION_ID\"},\"action_digest\":\"0303030303030303030303030303030303030303030303030303030303030303-10\"},\"maybe_origin_metadata\":null,\"attempts\":0,\"worker_losses\":0,\"escalations\":0,\"store_losses\":0}"
         ),
         "{update:#?}"
     );
@@ -191,6 +196,9 @@ async fn test_inner_update_awaited_action() -> Result<(), Error> {
 
 fn make_cacheable_action_info() -> Arc<ActionInfo> {
     Arc::new(ActionInfo {
+        action_kind: nativelink_util::action_kind::ActionKind::Other,
+        target: None,
+        program: None,
         command_digest: DigestInfo::zero_digest(),
         input_root_digest: DigestInfo::zero_digest(),
         timeout: Duration::from_secs(1),
@@ -1493,11 +1501,12 @@ async fn executing_sweep_skips_client_keepalives_and_survives_keepalive_errors()
 {
     MockClock::set_time(Duration::from_mins(170));
     let old_ts = SystemTime::UNIX_EPOCH + Duration::from_secs(10_000);
-    let mut executing = AwaitedAction::new(
-        OperationId::from("exec-op"),
-        make_cacheable_action_info(),
-        old_ts,
-    );
+    // No Action.timeout: 200 s executing is past a 1 s timeout plus
+    // `ACTION_TIMEOUT_REPORT_GRACE`, and this sweep must have nothing to
+    // retire, only listings to read.
+    let mut action_info = make_cacheable_action_info();
+    Arc::make_mut(&mut action_info).timeout = Duration::ZERO;
+    let mut executing = AwaitedAction::new(OperationId::from("exec-op"), action_info, old_ts);
     let mut next_state = executing.state().as_ref().clone();
     next_state.stage = ActionStage::Executing;
     next_state.last_transition_timestamp = old_ts;

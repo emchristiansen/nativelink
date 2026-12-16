@@ -970,7 +970,6 @@ async fn compressed_slow_tier_refills_filesystem_with_the_uncompressed_size() ->
                 .to_string_lossy()
                 .into_owned(),
             temp_path: directory.path().join("temp").to_string_lossy().into_owned(),
-            block_size: 1,
             ..Default::default()
         };
         let compression_spec = CompressionSpec {

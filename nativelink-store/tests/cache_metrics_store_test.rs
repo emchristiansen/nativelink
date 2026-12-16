@@ -25,6 +25,8 @@ use nativelink_redis_tester::{
 };
 use nativelink_store::cache_metrics_store::CacheMetricsStore;
 use nativelink_store::default_store_factory::store_factory;
+use nativelink_store::filesystem_store::FilesystemStore;
+use nativelink_store::memory_store::MemoryStore;
 use nativelink_store::redis_store::LUA_VERSION_SET_SCRIPT;
 use nativelink_store::store_manager::StoreManager;
 use nativelink_util::common::DigestInfo;
@@ -185,7 +187,6 @@ async fn repair_truncated_cache(corrupt_tier: &str, truncated: &'static str) -> 
                 .to_string_lossy()
                 .into_owned(),
             temp_path: directory.path().join("temp").to_string_lossy().into_owned(),
-            block_size: 1,
             ..Default::default()
         }),
         &manager,
@@ -305,7 +306,6 @@ async fn verification_preserves_the_only_copy_by_default() -> Result<(), Error> 
                         .to_string_lossy()
                         .into_owned(),
                     temp_path: directory.path().join("temp").to_string_lossy().into_owned(),
-                    block_size: 1,
                     ..Default::default()
                 })
             } else {
@@ -344,5 +344,52 @@ async fn verification_preserves_the_only_copy_by_default() -> Result<(), Error> 
             }
         }
     }
+    Ok(())
+}
+
+/// A worker's fast store wrapped to export its cache metrics (its own
+/// `cache_type`) is still found as the `FilesystemStore` the worker
+/// hardlinks from: downcasting sees through a store that only observes.
+#[nativelink_test]
+async fn downcasting_sees_through_the_metrics_wrapper() -> Result<(), Error> {
+    let directory = tempfile::tempdir()?;
+    let manager = Arc::new(StoreManager::new());
+    let wrapped = store_factory(
+        &StoreSpec::CacheMetrics(Box::new(CacheMetricsSpec {
+            cache_type: "worker_fast".to_string(),
+            allow_remove: false,
+            backend: StoreSpec::Filesystem(FilesystemSpec {
+                content_path: directory
+                    .path()
+                    .join("content")
+                    .to_string_lossy()
+                    .into_owned(),
+                temp_path: directory.path().join("temp").to_string_lossy().into_owned(),
+                ..Default::default()
+            }),
+        })),
+        &manager,
+        None,
+    )
+    .await?;
+    assert!(
+        wrapped.downcast_ref::<CacheMetricsStore>(None).is_some(),
+        "the wrapper itself is still found"
+    );
+    let digest = DigestInfo::try_new(VALID_HASH, 3)?;
+    assert!(
+        wrapped
+            .downcast_ref::<FilesystemStore>(Some(StoreKey::Digest(digest)))
+            .is_some(),
+        "the filesystem store behind the wrapper is found"
+    );
+    assert!(
+        wrapped.downcast_ref::<FilesystemStore>(None).is_some(),
+        "the filesystem store behind the wrapper is found without a key"
+    );
+    assert!(
+        wrapped.downcast_ref::<MemoryStore>(None).is_none(),
+        "a type the store is not is still not found"
+    );
     Ok(())
 }

@@ -23,14 +23,15 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use futures::stream::unfold;
 use futures::{Stream, StreamExt};
 use nativelink_config::cas_server::WorkerApiConfig;
-use nativelink_error::{make_err, Code, Error, ResultExt};
+use nativelink_error::{make_err, make_input_err, Code, Error, ResultExt};
 use nativelink_proto::com::github::trace_machina::nativelink::remote_execution::update_for_scheduler::Update;
 use nativelink_proto::com::github::trace_machina::nativelink::remote_execution::worker_api_server::{
     WorkerApi, WorkerApiServer as Server,
 };
 use nativelink_proto::com::github::trace_machina::nativelink::remote_execution::{
-    execute_declined, execute_result, ExecuteAccepted, ExecuteComplete, ExecuteDeclined, ExecuteResult, GoingAwayRequest, KeepAliveRequest, UpdateForScheduler, UpdateForWorker
+    execute_declined, execute_result, memory_capacity, ExecuteAccepted, ExecuteComplete, ExecuteDeclined, ExecuteResult, ExecuteStarted, GoingAwayRequest, KeepAliveRequest, MemoryCapacity, UpdateForScheduler, UpdateForWorker
 };
+use nativelink_scheduler::memory_admission::ReportedMemory;
 use nativelink_scheduler::worker::{Worker, WorkerIdChosenBy};
 use nativelink_scheduler::worker_scheduler::WorkerScheduler;
 use nativelink_util::background_spawn;
@@ -399,12 +400,8 @@ impl WorkerConnection {
             let reader_now_fn = instance.now_fn.clone();
             background_spawn!("worker_api_reader", async move {
                 while let Some(maybe_update) = connection.next().await {
-                    let update = match maybe_update.map(|u| u.update) {
-                        Ok(Some(update)) => update,
-                        Ok(None) => {
-                            tracing::warn!(worker_id=?reader_worker_id, "Empty update");
-                            continue;
-                        }
+                    let maybe_update = match maybe_update {
+                        Ok(message) => message.update,
                         Err(err) => {
                             tracing::warn!(worker_id=?reader_worker_id, ?err, "Error from worker");
                             break;
@@ -412,12 +409,20 @@ impl WorkerConnection {
                     };
                     // The worker is heard from now, whenever this message
                     // gets processed: one queued behind a slow result must
-                    // not let the worker time out in the meantime.
+                    // not let the worker time out in the meantime. Every
+                    // message counts, one this scheduler cannot read too: a
+                    // worker whose traffic was all `ExecuteStarted` that an
+                    // out-of-date decoder read as empty (2026-12-12) was
+                    // evicted while it was running actions and talking.
                     if let Ok(now) = reader_now_fn() {
                         reader_scheduler
                             .worker_message_received(&reader_worker_id, now.as_secs())
                             .await;
                     }
+                    let Some(update) = maybe_update else {
+                        tracing::warn!(worker_id=?reader_worker_id, "Empty update");
+                        continue;
+                    };
                     if tx.send(update).is_err() {
                         break;
                     }
@@ -451,6 +456,12 @@ impl WorkerConnection {
                     }
                     Update::ExecuteDeclined(execute_declined) => {
                         instance.dispatch_declined(execute_declined).await
+                    }
+                    Update::ExecuteStarted(execute_started) => {
+                        instance.execution_started(execute_started).await
+                    }
+                    Update::MemoryCapacity(memory_capacity) => {
+                        instance.memory_capacity(memory_capacity).await
                     }
                 };
                 if let Err(err) = result {
@@ -512,6 +523,27 @@ impl WorkerConnection {
                 )?;
         }
         Ok(())
+    }
+
+    /// The worker's memory capacity for the Memory-Admission.
+    async fn memory_capacity(&self, memory_capacity: MemoryCapacity) -> Result<(), Error> {
+        let reported = match memory_capacity.reading {
+            Some(memory_capacity::Reading::CapacityKb(kb)) => ReportedMemory::Capacity {
+                capacity_kb: kb,
+                arc_reclaimable_kb: memory_capacity.arc_reclaimable_kb,
+            },
+            Some(memory_capacity::Reading::Unreadable(_)) => ReportedMemory::Unreadable,
+            None => {
+                return Err(make_input_err!(
+                    "MemoryCapacity from {} carries no reading",
+                    self.worker_id
+                ));
+            }
+        };
+        self.scheduler
+            .worker_memory_capacity_reported(&self.worker_id, reported)
+            .await
+            .err_tip(|| "Could not process the memory capacity in memory_capacity()")
     }
 
     async fn inner_going_away(&self, going_away_request: GoingAwayRequest) -> Result<(), Error> {
@@ -632,6 +664,18 @@ impl WorkerConnection {
             .err_tip(|| format!("Failed to record decline of operation {operation_id}"))?;
         self.touch_liveness_best_effort().await;
         Ok(())
+    }
+
+    /// The command started: the operation's record takes the moment as
+    /// the worker's last update on it, which is where the scheduler's
+    /// `Action.timeout` backstop counts from (`timeout_cause`).
+    async fn execution_started(&self, execute_started: ExecuteStarted) -> Result<(), Error> {
+        self.touch_liveness_best_effort().await;
+        let operation_id = OperationId::from(execute_started.operation_id);
+        self.scheduler
+            .update_action(&self.worker_id, &operation_id, UpdateOperationType::KeepAlive)
+            .await
+            .err_tip(|| format!("Recording the start of operation {operation_id}"))
     }
 
     async fn execution_complete(&self, execute_complete: ExecuteComplete) -> Result<(), Error> {

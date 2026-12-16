@@ -1962,8 +1962,8 @@ pub struct LocalWorkerConfig {
     /// inputs are being materialized under cache pressure.
     ///
     /// Trade-off: while leases are held, a local filesystem tier may
-    /// temporarily exceed its configured `max_bytes` / `max_count` eviction
-    /// limits; normal eviction resumes once the action's leases are released.
+    /// temporarily exceed its configured `max_disk_bytes` eviction limit;
+    /// normal eviction resumes once the action's leases are released.
     /// Operators should leave headroom on the underlying disk when enabling
     /// this.
     ///

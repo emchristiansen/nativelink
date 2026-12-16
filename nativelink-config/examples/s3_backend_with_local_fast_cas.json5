@@ -19,7 +19,7 @@
                   //   "content_path": "/tmp/nativelink/data/content_path-index",
                   //   "temp_path": "/tmp/nativelink/data/tmp_path-index",
                   //   "eviction_policy": {
-                  //     "max_bytes": "500mb"
+                  //     "max_disk_bytes": "500mb"
                   //   }
                   // }
                 },
@@ -56,7 +56,7 @@
                       //   "content_path": "/tmp/nativelink/data/content_path-content",
                       //   "temp_path": "/tmp/nativelink/data/tmp_path-content",
                       //   "eviction_policy": {
-                      //     "max_bytes": "2gb"
+                      //     "max_disk_bytes": "2gb"
                       //   }
                       // }
                     },
@@ -95,7 +95,7 @@
           //   "content_path": "/tmp/nativelink/data/content_path-ac",
           //   "temp_path": "/tmp/nativelink/data/tmp_path-ac",
           //   "eviction_policy": {
-          //     "max_bytes": "500mb"
+          //     "max_disk_bytes": "500mb"
           //   }
           // }
         },

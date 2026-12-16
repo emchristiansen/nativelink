@@ -14,34 +14,41 @@
 
 use core::fmt::{Debug, Formatter};
 use core::marker::PhantomData;
+use core::pin::Pin;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use core::time::Duration;
 use std::borrow::Cow;
+use std::collections::{HashMap, VecDeque};
 use std::ffi::{OsStr, OsString};
 use std::path::Path;
 use std::sync::{Arc, LazyLock};
-use std::time::SystemTime;
+use std::time::{Instant, SystemTime};
 
 use async_lock::RwLock;
 use bytes::Bytes;
 use futures::executor::block_on;
 use futures::task::Poll;
 use futures::{Future, FutureExt, poll};
-use nativelink_config::stores::{EvictionPolicy, FilesystemSpec};
+use nativelink_config::stores::{FilesystemEvictionPolicy, FilesystemSpec};
 use nativelink_error::{Code, Error, ErrorContext, ResultExt, make_err};
 use nativelink_macro::nativelink_test;
-use nativelink_store::constants::ATIME_TOUCH_QUEUE_CAPACITY;
+use nativelink_store::constants::{
+    ATIME_TOUCH_QUEUE_CAPACITY, MIN_FILE_DISK_BYTES, SETTLE_MAX_READS, SETTLE_REREAD_INTERVAL,
+    SETTLE_TIME,
+};
 #[cfg(target_family = "unix")]
 use nativelink_store::filesystem_store::ExecutableSource;
 use nativelink_store::filesystem_store::{
+    AllocationTiming, DiskProbe, TransactionGroups,
     AtimeTouchRecord, BlockingRetirementPeak, DIGEST_FOLDER_V1, DIGEST_FOLDER_V2, EncodedFilePath,
-    FileEntry, FileEntryImpl, FileType, FilesystemStore, Generation, SHARD_TEMP_PREFIX,
+    ExtraContentFile, ExtraContentReason, FileEntry, FileEntryImpl, FileType, FilesystemStore,
+    Generation, SHARD_TEMP_PREFIX,
     STR_FOLDER_V1, STR_FOLDER_V2, check_duplicate_files, digest_shard,
     key_and_generation_from_file_v2, make_temp_key, seconds_since_anchor_for_atime,
 };
 use nativelink_util::buf_channel::make_buf_channel_pair;
 use nativelink_util::common::{DigestInfo, fs, make_temp_path};
-use nativelink_util::evicting_map::LenEntry;
+use nativelink_util::evicting_map::{LenEntry, Residence, ResidenceState, RetiringCount};
 use nativelink_util::health_utils::{HealthStatus, HealthStatusIndicator};
 use nativelink_util::store_trait::{
     RemoveItemCallback, Store, StoreDriver, StoreKey, StoreLike, UploadSizeInfo,
@@ -66,6 +73,17 @@ fn make_random_data(sz: usize) -> Vec<u8> {
     let mut rng = SmallRng::seed_from_u64(1);
     rng.fill(&mut value[..]);
     value
+}
+
+/// A filesystem eviction policy that holds `files` small files and evicts
+/// the oldest when one more arrives. A file of a few bytes counts
+/// `MIN_FILE_DISK_BYTES` on any filesystem: its allocation, settled or not,
+/// is at most that.
+fn holds_small_files(files: u64) -> Option<FilesystemEvictionPolicy> {
+    Some(FilesystemEvictionPolicy {
+        max_disk_bytes: (files + 1) * MIN_FILE_DISK_BYTES,
+        ..Default::default()
+    })
 }
 
 trait FileEntryHooks {
@@ -100,14 +118,12 @@ impl<Hooks: FileEntryHooks + 'static + Sync + Send> Debug for TestFileEntry<Hook
 impl<Hooks: FileEntryHooks + 'static + Sync + Send> FileEntry for TestFileEntry<Hooks> {
     fn create(
         data_size: u64,
-        block_size: u64,
         generation: Generation,
         encoded_file_path: RwLock<EncodedFilePath>,
     ) -> Self {
         Self {
             inner: Some(FileEntryImpl::create(
                 data_size,
-                block_size,
                 generation,
                 encoded_file_path,
             )),
@@ -116,13 +132,12 @@ impl<Hooks: FileEntryHooks + 'static + Sync + Send> FileEntry for TestFileEntry<
     }
 
     async fn make_and_open_file(
-        block_size: u64,
         generation: Generation,
         encoded_file_path: EncodedFilePath,
     ) -> Result<(Self, fs::FileSlot, OsString), Error> {
         Hooks::on_make_and_open(&encoded_file_path).await?;
         let (inner, file_slot, path) =
-            FileEntryImpl::make_and_open_file(block_size, generation, encoded_file_path).await?;
+            FileEntryImpl::make_and_open_file(generation, encoded_file_path).await?;
         Ok((
             Self {
                 inner: Some(inner),
@@ -139,10 +154,6 @@ impl<Hooks: FileEntryHooks + 'static + Sync + Send> FileEntry for TestFileEntry<
 
     fn data_size_mut(&mut self) -> &mut u64 {
         self.inner.as_mut().unwrap().data_size_mut()
-    }
-
-    fn size_on_disk(&self) -> u64 {
-        self.inner.as_ref().unwrap().size_on_disk()
     }
 
     fn get_encoded_file_path(&self) -> &RwLock<EncodedFilePath> {
@@ -202,6 +213,10 @@ impl<Hooks: FileEntryHooks + 'static + Sync + Send> FileEntry for TestFileEntry<
 impl<Hooks: FileEntryHooks + 'static + Sync + Send> LenEntry for TestFileEntry<Hooks> {
     fn len(&self) -> u64 {
         self.inner.as_ref().unwrap().len()
+    }
+
+    fn residence(&self) -> &Residence {
+        self.inner.as_ref().unwrap().residence()
     }
 
     fn content_len(&self) -> u64 {
@@ -425,7 +440,6 @@ async fn evict_page_cache_defaults_off_and_round_trips_when_on() -> Result<(), E
             content_path: make_temp_path("content_path"),
             temp_path: make_temp_path("temp_path"),
             eviction_policy: None,
-            block_size: 1,
             evict_page_cache: true,
             ..Default::default()
         })
@@ -440,289 +454,6 @@ async fn evict_page_cache_defaults_off_and_round_trips_when_on() -> Result<(), E
 }
 
 #[nativelink_test]
-async fn checkpoint_matches_resident_index_and_cuts_open_upload() -> Result<(), Error> {
-    use nativelink_store::filesystem_checkpoint::{Checkpoint, IndexEntry, StoreIdentity};
-    use nativelink_store::filesystem_store::Version;
-
-    let spec = FilesystemSpec {
-        content_path: make_temp_path("checkpoint-content"),
-        temp_path: make_temp_path("checkpoint-temp"),
-        ..Default::default()
-    };
-    let fs_store = FilesystemStore::<FileEntryImpl>::new(&spec).await?;
-    let store = Store::new(fs_store.clone());
-    for key in ["z", "a"] {
-        store
-            .update_oneshot(key, Bytes::from_static(b"payload"))
-            .await?;
-    }
-    let (unused, file, _) = fs_store
-        .make_temp_file(make_temp_key(&StoreKey::from("unused")))
-        .await?;
-    let unused_generation = unused.generation();
-    drop(file);
-    drop(unused);
-    let (mut writer, reader) = make_buf_channel_pair();
-    writer.send(Bytes::from_static(b"partial")).await?;
-    let partial = store.update("open", reader, UploadSizeInfo::ExactSize(100));
-    tokio::pin!(partial);
-    assert!(poll!(&mut partial).is_pending());
-    tokio::time::timeout(TASK_JOIN_LIMIT, async {
-        while fs_store.retirement_accounting().reserved_bytes == 0 {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
-    let (anchor_unix_seconds, resident) = fs_store.get_evicting_map().checkpoint_entries();
-    let entries = resident
-        .into_iter()
-        .map(|(key, file, seconds_since_anchor)| IndexEntry {
-            key: key.into(),
-            layout: Version::V2,
-            generation: file.generation(),
-            actual_length: file.data_size(),
-            seconds_since_anchor,
-        })
-        .collect::<Vec<_>>();
-    assert_eq!(entries[0].key, StoreKey::from("z"));
-    tokio::time::timeout(TASK_JOIN_LIMIT, fs_store.checkpoint_on_shutdown())
-        .await
-        .unwrap()?;
-    assert_eq!(partial.await.unwrap_err().code, Code::Unavailable);
-    assert!(store.update_oneshot("late", Bytes::new()).await.is_err());
-    let directory = Path::new(&spec.content_path).join(".nativelink-index");
-    assert!(directory.join("clean").is_file());
-    let identity = StoreIdentity {
-        content_path: spec.content_path.clone(),
-        digest_layout: Version::V2Sharded,
-    };
-    let saved = Checkpoint::read(std::fs::File::open(directory.join("index"))?, &identity).unwrap();
-    assert_eq!(saved.anchor_unix_seconds, anchor_unix_seconds);
-    assert_eq!(saved.entries, entries);
-    assert!(saved.next_generation > unused_generation);
-    let stray = Path::new(&spec.content_path)
-        .join(STR_FOLDER_V2)
-        .join("stray-900");
-    std::fs::write(&stray, b"unlisted")?;
-    let reopened = FilesystemStore::<FileEntryImpl>::new(&spec).await?;
-    assert!(!stray.exists());
-    let restore_fields = format!(
-        "Restored filesystem store index from checkpoint content_path={} entry_count=2 total_bytes_restored=14 unlisted_files_removed=1 elapsed_ms=",
-        spec.content_path
-    );
-    assert!(logs_contain(&restore_fields));
-    reopened.checkpoint_on_shutdown().await?;
-    let restored =
-        Checkpoint::read(std::fs::File::open(directory.join("index"))?, &identity).unwrap();
-    assert_eq!(restored, saved);
-
-    // Concurrent inserts can produce a newer timestamp at the front of the eviction order.
-    let mut out_of_order = saved;
-    out_of_order.entries[0].seconds_since_anchor = -3;
-    out_of_order.entries[1].seconds_since_anchor = -19;
-    std::fs::write(directory.join("index"), out_of_order.encode().unwrap())?;
-    let reopened = FilesystemStore::<FileEntryImpl>::new(&spec).await?;
-    reopened.checkpoint_on_shutdown().await?;
-    let restored =
-        Checkpoint::read(std::fs::File::open(directory.join("index"))?, &identity).unwrap();
-    assert_eq!(restored, out_of_order);
-    Ok(())
-}
-
-#[nativelink_test]
-async fn checkpoint_refusals_scan_unlisted_files() -> Result<(), Error> {
-    use nativelink_store::filesystem_checkpoint::{Checkpoint, StoreIdentity};
-    use nativelink_store::filesystem_store::Version;
-
-    for case in [
-        "crash",
-        "index missing",
-        "bad marker",
-        "version",
-        "count",
-        "hash",
-        "identity",
-        "truncated",
-        "trailing",
-        "anchor",
-        "missing resident",
-        "invalid utf8",
-        "invalid key",
-        "invalid layout",
-        "invalid generation",
-        "duplicate key",
-    ] {
-        let spec = FilesystemSpec {
-            content_path: make_temp_path("refusal-content"),
-            temp_path: make_temp_path("refusal-temp"),
-            ..Default::default()
-        };
-        let store = FilesystemStore::<FileEntryImpl>::new(&spec).await?;
-        Store::new(store.clone())
-            .update_oneshot("old", Bytes::from_static(b"old"))
-            .await?;
-        store.checkpoint_on_shutdown().await?;
-        let root = Path::new(&spec.content_path);
-        let dir = root.join(".nativelink-index");
-        let index = dir.join("index");
-        let identity = StoreIdentity {
-            content_path: spec.content_path.clone(),
-            digest_layout: Version::V2Sharded,
-        };
-        let mut data = std::fs::read(&index)?;
-        let mut checkpoint = Checkpoint::read(data.as_slice(), &identity).unwrap();
-        match case {
-            "crash" => std::fs::remove_file(dir.join("clean"))?,
-            "index missing" => std::fs::remove_file(&index)?,
-            "bad marker" => std::fs::write(dir.join("clean"), b"invalid")?,
-            "missing resident" => std::fs::remove_file(
-                root.join(STR_FOLDER_V2)
-                    .join(format!("old-{}", checkpoint.entries[0].generation)),
-            )?,
-            _ => {
-                match case {
-                    "version" => data[0] ^= 1,
-                    "count" => data[4] ^= 1,
-                    "hash" => *data.last_mut().unwrap() ^= 1,
-                    "identity" => {
-                        checkpoint.identity.content_path.push('x');
-                        data = checkpoint.encode().unwrap();
-                    }
-                    "invalid utf8" | "invalid key" | "invalid layout" | "invalid generation"
-                    | "duplicate key" => {
-                        // Use the encoded empty index to locate the first string record.
-                        checkpoint.entries.clear();
-                        let record = checkpoint.encode().unwrap().len();
-                        let key = record + 1 + 8;
-                        let layout = key + "old".len();
-                        match case {
-                            "invalid utf8" => data[key] = 0xff,
-                            "invalid key" => data[key] = b'/',
-                            "invalid layout" => data[layout] = 0xff,
-                            "invalid generation" => data[layout + 1..layout + 9].fill(0xff),
-                            "duplicate key" => {
-                                data.extend_from_within(record..);
-                                data[4..12].copy_from_slice(&2_u64.to_le_bytes());
-                            }
-                            _ => unreachable!(),
-                        }
-                        let (header, payload) = data.split_at_mut(20 + blake3::OUT_LEN);
-                        header[12..20].copy_from_slice(&(payload.len() as u64).to_le_bytes());
-                        header[20..].copy_from_slice(blake3::hash(payload).as_bytes());
-                    }
-                    "truncated" => data.truncate(3),
-                    "trailing" => data.push(0),
-                    "anchor" => {
-                        checkpoint.anchor_unix_seconds = u64::MAX;
-                        data = checkpoint.encode().unwrap();
-                    }
-                    _ => unreachable!(),
-                }
-                std::fs::write(index, data)?;
-            }
-        }
-        std::fs::write(root.join(STR_FOLDER_V2).join("extra-901"), b"fallback")?;
-        let reopened = Store::new(FilesystemStore::<FileEntryImpl>::new(&spec).await?);
-        assert_eq!(reopened.has("extra").await?, Some(8), "{case}");
-        assert!(!dir.join("clean").exists(), "{case}");
-        let scan_fields = format!(
-            "Finished scanning filesystem store content_path={} elapsed_ms=",
-            spec.content_path
-        );
-        logs_assert(|lines: &[&str]| {
-            let scans = lines
-                .iter()
-                .filter(|line| line.contains(&scan_fields))
-                .count();
-            if scans == 2 {
-                Ok(())
-            } else {
-                Err(format!("{case}: expected two scans, found {scans}"))
-            }
-        });
-    }
-    Ok(())
-}
-
-#[cfg(unix)]
-#[nativelink_test(flavor = "multi_thread", worker_threads = 4)]
-async fn checkpoint_drains_an_accepted_write_when_its_caller_drops() -> Result<(), Error> {
-    use nativelink_store::filesystem_checkpoint::{Checkpoint, StoreIdentity};
-    use nativelink_store::filesystem_store::Version;
-    static GATE: RenameGate = RenameGate::new(GatedRenames::ContentPublishes, 0, 0, 2);
-    fn rename(from: &OsStr, to: &OsStr) -> std::io::Result<()> {
-        GATE.rename(from, to)
-    }
-    let _release = ReleaseAllOnDrop(&GATE);
-    let spec = FilesystemSpec {
-        content_path: make_temp_path("accepted-content"),
-        temp_path: make_temp_path("accepted-temp"),
-        max_concurrent_writes: 1,
-        ..Default::default()
-    };
-    let store =
-        FilesystemStore::<FileEntryImpl>::new_with_timeout_and_rename_fn(&spec, rename).await?;
-    let first = background_spawn!("first_accepted_write", {
-        let store = store.clone();
-        async move { store.update_oneshot("one", Bytes::from_static(b"1")).await }
-    });
-    GATE.wait_entered(1).await?;
-    let mut second = Box::pin(store.update_oneshot("two", Bytes::from_static(b"2")));
-    assert!(poll!(&mut second).is_pending());
-    let mut checkpoint = Box::pin(store.checkpoint_on_shutdown());
-    assert!(poll!(&mut checkpoint).is_pending());
-    drop(second);
-    GATE.release(2);
-    join_bounded(first).await?;
-    tokio::time::timeout(TASK_JOIN_LIMIT, checkpoint)
-        .await
-        .unwrap()?;
-    let identity = StoreIdentity {
-        content_path: spec.content_path.clone(),
-        digest_layout: Version::V2Sharded,
-    };
-    let index = std::fs::File::open(Path::new(&spec.content_path).join(".nativelink-index/index"))?;
-    let saved = Checkpoint::read(index, &identity).unwrap();
-    assert_eq!(saved.entries.len(), 2);
-    assert_eq!(saved.entries[1].key, StoreKey::from("two"));
-    Ok(())
-}
-
-#[nativelink_test]
-async fn checkpoint_invalidated_before_startup_directory_creation() -> Result<(), Error> {
-    let mut spec = FilesystemSpec {
-        content_path: make_temp_path("invalidated-content"),
-        temp_path: make_temp_path("invalidated-temp"),
-        ..Default::default()
-    };
-    let fs_store = FilesystemStore::<FileEntryImpl>::new(&spec).await?;
-    fs_store.checkpoint_on_shutdown().await?;
-    drop(fs_store);
-    let directory = Path::new(&spec.content_path).join(".nativelink-index");
-    assert!(directory.join("clean").is_file());
-    spec.temp_path = directory.join("index").to_str().unwrap().to_owned();
-    assert!(FilesystemStore::<FileEntryImpl>::new(&spec).await.is_err());
-    assert!(!directory.join("clean").exists());
-    Ok(())
-}
-
-#[nativelink_test]
-async fn failed_checkpoint_rename_leaves_no_clean_marker() -> Result<(), Error> {
-    let spec = FilesystemSpec {
-        content_path: make_temp_path("failed-content"),
-        temp_path: make_temp_path("failed-temp"),
-        ..Default::default()
-    };
-    let store = FilesystemStore::<FileEntryImpl>::new(&spec).await?;
-    let directory = Path::new(&spec.content_path).join(".nativelink-index");
-    std::fs::create_dir_all(directory.join("index"))?;
-    assert!(store.checkpoint_on_shutdown().await.is_err());
-    assert!(!directory.join("clean").exists());
-    Ok(())
-}
-
-#[nativelink_test]
 async fn valid_results_after_shutdown_test() -> Result<(), Error> {
     let digest = DigestInfo::try_new(HASH1, VALUE1.len())?;
     let content_path = make_temp_path("content_path");
@@ -733,7 +464,6 @@ async fn valid_results_after_shutdown_test() -> Result<(), Error> {
                 content_path: content_path.clone(),
                 temp_path: temp_path.clone(),
                 eviction_policy: None,
-                block_size: 1,
                 ..Default::default()
             })
             .await?,
@@ -787,10 +517,7 @@ async fn temp_files_get_deleted_on_replace_test() -> Result<(), Error> {
         FilesystemStore::<TestFileEntry<LocalHooks>>::new(&FilesystemSpec {
             content_path: content_path.clone(),
             temp_path: temp_path.clone(),
-            eviction_policy: Some(EvictionPolicy {
-                max_count: 3,
-                ..Default::default()
-            }),
+            eviction_policy: holds_small_files(3),
             ..Default::default()
         })
         .await?,
@@ -869,11 +596,7 @@ async fn file_continues_to_stream_on_content_replace_test() -> Result<(), Error>
         FilesystemStore::<TestFileEntry<LocalHooks>>::new(&FilesystemSpec {
             content_path: content_path.clone(),
             temp_path: temp_path.clone(),
-            eviction_policy: Some(EvictionPolicy {
-                max_count: 3,
-                ..Default::default()
-            }),
-            block_size: 1,
+            eviction_policy: holds_small_files(3),
             read_buffer_size: 1,
             ..Default::default()
         })
@@ -972,11 +695,7 @@ async fn file_gets_cleans_up_on_cache_eviction() -> Result<(), Error> {
         FilesystemStore::<TestFileEntry<LocalHooks>>::new(&FilesystemSpec {
             content_path: content_path.clone(),
             temp_path: temp_path.clone(),
-            eviction_policy: Some(EvictionPolicy {
-                max_count: 1,
-                ..Default::default()
-            }),
-            block_size: 1,
+            eviction_policy: holds_small_files(1),
             read_buffer_size: 1,
             ..Default::default()
         })
@@ -1113,11 +832,7 @@ async fn eviction_on_insert_calls_unref_once() -> Result<(), Error> {
         FilesystemStore::<TestFileEntry<LocalHooks>>::new(&FilesystemSpec {
             content_path: make_temp_path("content_path"),
             temp_path: make_temp_path("temp_path"),
-            eviction_policy: Some(EvictionPolicy {
-                max_bytes: 5,
-                ..Default::default()
-            }),
-            block_size: 1,
+            eviction_policy: holds_small_files(1),
             ..Default::default()
         })
         .await?,
@@ -1643,72 +1358,135 @@ async fn deleted_file_removed_from_store() -> Result<(), Error> {
     Ok(())
 }
 
-// Ensure that get_file_size() returns the correct number
-// ceil(content length / block_size) * block_size
-// assume block size 4K
-// 1B data size = 4K size on disk
-// 5K data size = 8K size on disk
-#[nativelink_test]
-async fn get_file_size_uses_block_size() -> Result<(), Error> {
-    let content_path = make_temp_path("content_path");
-    let temp_path = make_temp_path("temp_path");
-
-    let value_1kb: String = "x".repeat(1024);
-    let value_5kb: String = "xabcd".repeat(1024);
-
-    let digest_1kb = DigestInfo::try_new(HASH1, value_1kb.len())?;
-    let digest_5kb = DigestInfo::try_new(HASH2, value_5kb.len())?;
-
-    let store = Box::pin(
-        FilesystemStore::<FileEntryImpl>::new_with_timeout_and_rename_fn(
-            &FilesystemSpec {
-                content_path: content_path.clone(),
-                temp_path: temp_path.clone(),
-                read_buffer_size: 1,
-                ..Default::default()
-            },
-            |from, to| std::fs::rename(from, to),
-        )
-        .await?,
-    );
-
-    store.update_oneshot(digest_1kb, value_1kb.into()).await?;
-    let short_entry = store.get_file_entry_for_digest(&digest_1kb).await?;
-    assert_eq!(short_entry.size_on_disk(), 4 * 1024);
-
-    store.update_oneshot(digest_5kb, value_5kb.into()).await?;
-    let long_entry = store.get_file_entry_for_digest(&digest_5kb).await?;
-    assert_eq!(long_entry.size_on_disk(), 8 * 1024);
-    Ok(())
+/// A [`DiskProbe`] the test scripts: the allocated bytes it reports for a
+/// file are found by the file's logical length, so each blob of a test has
+/// its own script. Each reading takes the next answer of its script, and the
+/// last answer repeats; a length with no script reports the length itself.
+/// The transaction groups are what the test last set.
+#[derive(Debug)]
+struct ScriptedProbe {
+    timing: AllocationTiming,
+    answers: Mutex<HashMap<u64, VecDeque<u64>>>,
+    groups: Mutex<Option<TransactionGroups>>,
+    /// Readings taken of each length, in order.
+    readings: Mutex<HashMap<u64, u32>>,
+    /// How long a re-reading (any reading after the first) of a length
+    /// takes, as a slow stat in a long pass does.
+    reread_delays: Mutex<HashMap<u64, Duration>>,
 }
 
-#[nativelink_test]
-async fn has_reports_content_length_while_eviction_counts_size_on_disk() -> Result<(), Error> {
-    const BLOCK_SIZE: u64 = 4 * 1024;
+impl ScriptedProbe {
+    fn new(timing: AllocationTiming) -> Arc<Self> {
+        Arc::new(Self {
+            timing,
+            answers: Mutex::new(HashMap::new()),
+            groups: Mutex::new(None),
+            readings: Mutex::new(HashMap::new()),
+            reread_delays: Mutex::new(HashMap::new()),
+        })
+    }
 
-    let store = FilesystemStore::<FileEntryImpl>::new(&FilesystemSpec {
+    fn delay_rereadings(&self, length: u64, delay: Duration) {
+        self.reread_delays.lock().insert(length, delay);
+    }
+
+    /// Counts each file at its length, as a filesystem that allocates at
+    /// write and does not compress: eviction arithmetic is then the same on
+    /// whatever filesystem the test runs on.
+    fn lengths() -> Arc<Self> {
+        Self::new(AllocationTiming::AtWrite)
+    }
+
+    fn script(&self, length: u64, answers: &[u64]) {
+        self.answers
+            .lock()
+            .insert(length, answers.iter().copied().collect());
+    }
+
+    fn set_groups(&self, groups: Option<TransactionGroups>) {
+        *self.groups.lock() = groups;
+    }
+
+    fn readings_of(&self, length: u64) -> u32 {
+        self.readings.lock().get(&length).copied().unwrap_or(0)
+    }
+}
+
+impl DiskProbe for ScriptedProbe {
+    fn allocation_timing(&self) -> AllocationTiming {
+        self.timing
+    }
+
+    fn allocated_bytes(&self, _path: &Path, metadata: &std::fs::Metadata) -> u64 {
+        let length = metadata.len();
+        let reading = {
+            let mut readings = self.readings.lock();
+            let count = readings.entry(length).or_insert(0);
+            *count += 1;
+            *count
+        };
+        let delay = self.reread_delays.lock().get(&length).copied();
+        if let Some(delay) = delay.filter(|_| reading > 1) {
+            std::thread::sleep(delay);
+        }
+        let mut answers = self.answers.lock();
+        match answers.get_mut(&length) {
+            Some(script) if script.len() > 1 => script.pop_front().unwrap(),
+            Some(script) => script.front().copied().unwrap_or(length),
+            None => length,
+        }
+    }
+
+    fn transaction_groups(&self) -> Option<TransactionGroups> {
+        *self.groups.lock()
+    }
+}
+
+fn store_spec(eviction_policy: Option<FilesystemEvictionPolicy>) -> FilesystemSpec {
+    FilesystemSpec {
         content_path: make_temp_path("content_path"),
         temp_path: make_temp_path("temp_path"),
+        eviction_policy,
+        ..Default::default()
+    }
+}
+
+fn disk_bound(max_disk_bytes: u64) -> Option<FilesystemEvictionPolicy> {
+    Some(FilesystemEvictionPolicy {
+        max_disk_bytes,
         ..Default::default()
     })
-    .await?;
+}
+
+/// A file counts its allocated bytes, at least `MIN_FILE_DISK_BYTES`, while
+/// `has` reports its content length.
+#[nativelink_test]
+async fn has_reports_content_length_while_eviction_counts_disk_bytes() -> Result<(), Error> {
+    let probe = ScriptedProbe::lengths();
     let value_5kb: String = "xabcd".repeat(1024);
+    probe.script(5 * 1024, &[8 * 1024]);
+    let store =
+        FilesystemStore::<FileEntryImpl>::new_with_disk_probe_for_test(&store_spec(None), probe)
+            .await?;
     let digest_5kb = DigestInfo::try_new(HASH2, value_5kb.len())?;
     store.update_oneshot(digest_5kb, value_5kb.into()).await?;
     store
         .update_oneshot(StoreKey::new_str("action_result"), "x".repeat(538).into())
         .await?;
     assert_eq!(
-        store
-            .get_file_entry_for_digest(&digest_5kb)
-            .await?
-            .size_on_disk(),
-        2 * BLOCK_SIZE
+        store.get_file_entry_for_digest(&digest_5kb).await?.len(),
+        8 * 1024,
+        "a file counts its allocated bytes"
+    );
+    assert_eq!(
+        store.resident_bytes(),
+        8 * 1024 + MIN_FILE_DISK_BYTES,
+        "a file allocated under the floor counts the floor"
     );
     assert_eq!(
         store.has(digest_5kb).await?,
         Some(5 * 1024),
-        "has() must report the content length, not the size on disk"
+        "has() must report the content length, not the bytes on disk"
     );
     assert_eq!(
         store.has(StoreKey::new_str("action_result")).await?,
@@ -1716,18 +1494,13 @@ async fn has_reports_content_length_while_eviction_counts_size_on_disk() -> Resu
     );
     assert_eq!(store.has(StoreKey::new_str("missing")).await?, None);
 
-    // Room for two one-block entries: the third pushes the total to max_bytes
-    // and evicts the oldest. Counted by content length (1 + 2 + 3 bytes) all
-    // three would stay.
-    let store = FilesystemStore::<FileEntryImpl>::new(&FilesystemSpec {
-        content_path: make_temp_path("content_path"),
-        temp_path: make_temp_path("temp_path"),
-        eviction_policy: Some(EvictionPolicy {
-            max_bytes: usize::try_from(3 * BLOCK_SIZE).unwrap(),
-            ..Default::default()
-        }),
-        ..Default::default()
-    })
+    // Room for two files at the floor: the third pushes the total to the
+    // bound and evicts the oldest. Counted by content length (1 + 2 + 3
+    // bytes) all three would stay.
+    let store = FilesystemStore::<FileEntryImpl>::new_with_disk_probe_for_test(
+        &store_spec(disk_bound(3 * MIN_FILE_DISK_BYTES)),
+        ScriptedProbe::lengths(),
+    )
     .await?;
     let digests = [1, 2, 3].map(|size| DigestInfo::try_new(HASH1, size).unwrap());
     for digest in digests {
@@ -1737,13 +1510,608 @@ async fn has_reports_content_length_while_eviction_counts_size_on_disk() -> Resu
     assert_eq!(
         store.has(digests[0]).await?,
         None,
-        "each entry counts as a full block for eviction, so the oldest was evicted"
+        "each file counts at least the floor, so the oldest was evicted"
     );
     assert_eq!(store.has(digests[1]).await?, Some(2));
     assert_eq!(store.has(digests[2]).await?, Some(3));
     Ok(())
 }
 
+/// A pass time that leaves a re-reading due: an interval after a pass, and a
+/// second more for the time each re-reading takes into its pass.
+const REREAD_AFTER: Duration = SETTLE_REREAD_INTERVAL.saturating_add(Duration::from_secs(1));
+
+/// The transaction groups of the scripted pool: `open` open, the one before
+/// it synced.
+const fn groups(open: u64) -> Option<TransactionGroups> {
+    Some(TransactionGroups {
+        open,
+        synced: Some(open - 1),
+    })
+}
+
+/// Accounting on the group signal: each entry counts its first reading
+/// (at least the floor) until its transaction group syncs, then each
+/// re-reading until two consecutive ones agree, and the map's resident sum is
+/// the sum of the stored sizes throughout.
+#[nativelink_test]
+async fn settle_pass_corrects_each_file_once_its_group_syncs() -> Result<(), Error> {
+    const SETTLED: u64 = 9 * MIN_FILE_DISK_BYTES;
+    let probe = ScriptedProbe::new(AllocationTiming::AtGroupSync);
+    probe.set_groups(groups(10));
+    let value: String = "v".repeat(40_000);
+    // Unsettled at the first reading (2 blocks), settled from then on.
+    probe.script(40_000, &[1024, SETTLED]);
+    let store = FilesystemStore::<FileEntryImpl>::new_with_disk_probe_for_test(
+        &store_spec(None),
+        probe.clone(),
+    )
+    .await?;
+    let digest = DigestInfo::try_new(HASH1, value.len())?;
+    store.update_oneshot(digest, value.into()).await?;
+    let entry = store.get_file_entry_for_digest(&digest).await?;
+    assert_eq!(entry.len(), MIN_FILE_DISK_BYTES, "the first reading, at the floor");
+    assert_eq!(store.resident_bytes(), MIN_FILE_DISK_BYTES);
+    assert_eq!(store.settle_accounting().unsettled_files, 1);
+    assert_eq!(store.settle_accounting().unsettled_logical_bytes, 40_000);
+
+    // Its group (10) has not synced: nothing is re-read.
+    let now = Instant::now();
+    store.settle_pass_for_test(now).await?;
+    assert_eq!(probe.readings_of(40_000), 1);
+    assert_eq!(entry.len(), MIN_FILE_DISK_BYTES);
+
+    // Group 10 syncs: the file is re-read once and corrected at once.
+    probe.set_groups(groups(12));
+    store.settle_pass_for_test(now).await?;
+    assert_eq!(probe.readings_of(40_000), 2);
+    assert_eq!(entry.len(), SETTLED);
+    assert_eq!(store.resident_bytes(), SETTLED);
+    assert_eq!(store.settle_accounting().unsettled_files, 0);
+    assert_eq!(store.settle_accounting().rereading_files, 1);
+
+    // Not re-read again before the interval; then a second reading agrees
+    // and its settling ends.
+    store.settle_pass_for_test(now).await?;
+    assert_eq!(probe.readings_of(40_000), 2);
+    store
+        .settle_pass_for_test(now + REREAD_AFTER)
+        .await?;
+    assert_eq!(probe.readings_of(40_000), 3);
+    assert_eq!(store.settle_accounting().rereading_files, 0);
+    assert_eq!(store.settle_accounting().ended_at_max_reads, 0);
+    assert_eq!(store.resident_bytes(), SETTLED);
+    Ok(())
+}
+
+/// The time signal and a slow sync: with no kstat rows, a file is due once
+/// `SETTLE_TIME` has passed since its first reading, a kstat that loses its
+/// rows between passes moving a waiting file to the time signal at the next
+/// pass. A file that still reads 2 blocks then is re-read at the interval and
+/// takes its settled size once it appears; one whose re-readings never agree
+/// is re-read `SETTLE_MAX_READS` times and no more.
+#[nativelink_test]
+async fn settle_pass_falls_back_to_time_and_follows_a_slow_sync() -> Result<(), Error> {
+    const SETTLED: u64 = 5 * MIN_FILE_DISK_BYTES;
+    const SLOW: u64 = 20_000;
+    const RESTLESS: u64 = 21_000;
+    let probe = ScriptedProbe::new(AllocationTiming::AtGroupSync);
+    probe.set_groups(groups(20));
+    // Unsettled at the first reading and the first re-reading, then settled.
+    probe.script(SLOW, &[1024, 1024, SETTLED]);
+    // Re-readings that never agree.
+    probe.script(
+        RESTLESS,
+        &[
+            1024,
+            2 * MIN_FILE_DISK_BYTES,
+            3 * MIN_FILE_DISK_BYTES,
+            2 * MIN_FILE_DISK_BYTES,
+            3 * MIN_FILE_DISK_BYTES,
+            2 * MIN_FILE_DISK_BYTES,
+        ],
+    );
+    let store = FilesystemStore::<FileEntryImpl>::new_with_disk_probe_for_test(
+        &store_spec(None),
+        probe.clone(),
+    )
+    .await?;
+    let slow = DigestInfo::try_new(HASH1, usize::try_from(SLOW).unwrap())?;
+    let restless = DigestInfo::try_new(HASH2, usize::try_from(RESTLESS).unwrap())?;
+    let start = Instant::now();
+    store
+        .update_oneshot(slow, "s".repeat(usize::try_from(SLOW).unwrap()).into())
+        .await?;
+    store
+        .update_oneshot(restless, "r".repeat(usize::try_from(RESTLESS).unwrap()).into())
+        .await?;
+    let entry = store.get_file_entry_for_digest(&slow).await?;
+
+    // The kstat loses its rows: the pass uses time, and nothing is due yet.
+    probe.set_groups(None);
+    store.settle_pass_for_test(start).await?;
+    assert_eq!(probe.readings_of(SLOW), 1);
+    assert_eq!(store.settle_accounting().unsettled_files, 2);
+
+    // Due by time; it still reads 2 blocks.
+    let due = start + SETTLE_TIME + Duration::from_secs(1);
+    store.settle_pass_for_test(due).await?;
+    assert_eq!(probe.readings_of(SLOW), 2);
+    assert_eq!(entry.len(), MIN_FILE_DISK_BYTES);
+
+    // The sync lands: the next re-reading corrects it, and the one after
+    // agrees and ends its settling.
+    store
+        .settle_pass_for_test(due + REREAD_AFTER)
+        .await?;
+    assert_eq!(probe.readings_of(SLOW), 3);
+    assert_eq!(entry.len(), SETTLED);
+    store
+        .settle_pass_for_test(due + 2 * REREAD_AFTER)
+        .await?;
+    assert_eq!(probe.readings_of(SLOW), 4);
+    assert_eq!(entry.len(), SETTLED);
+
+    // The restless file has been re-read three times; the fourth is its last.
+    store
+        .settle_pass_for_test(due + 3 * REREAD_AFTER)
+        .await?;
+    assert_eq!(probe.readings_of(RESTLESS), 1 + SETTLE_MAX_READS);
+    assert_eq!(store.settle_accounting().rereading_files, 0);
+    assert_eq!(store.settle_accounting().ended_at_max_reads, 1);
+    store
+        .settle_pass_for_test(due + 10 * REREAD_AFTER)
+        .await?;
+    assert_eq!(probe.readings_of(SLOW), 4, "a settled file is not re-read");
+    assert_eq!(
+        probe.readings_of(RESTLESS),
+        1 + SETTLE_MAX_READS,
+        "no file is re-read for ever"
+    );
+    assert_eq!(
+        store.resident_bytes(),
+        SETTLED + 3 * MIN_FILE_DISK_BYTES,
+        "the last re-reading stands"
+    );
+    Ok(())
+}
+
+/// A long pass: a file re-read late in a pass is due again an interval
+/// after its own stat, not after the pass began, so a pass that runs long
+/// never brings a re-reading due again seconds after the one before.
+#[nativelink_test]
+async fn a_rereading_late_in_a_long_pass_is_due_an_interval_after_its_stat() -> Result<(), Error> {
+    const SLOW: u64 = 20_000;
+    const LATE: u64 = 21_000;
+    const STAT_TIME: Duration = Duration::from_secs(2);
+    let probe = ScriptedProbe::new(AllocationTiming::AtGroupSync);
+    probe.set_groups(groups(70));
+    // Never settled, so each file keeps being re-read.
+    probe.script(SLOW, &[1024]);
+    probe.script(LATE, &[1024]);
+    // The first file's re-readings take a while, so the second is re-read
+    // that much later in the same pass.
+    probe.delay_rereadings(SLOW, STAT_TIME);
+    let store = FilesystemStore::<FileEntryImpl>::new_with_disk_probe_for_test(
+        &store_spec(None),
+        probe.clone(),
+    )
+    .await?;
+    store
+        .update_oneshot(
+            DigestInfo::try_new(HASH1, usize::try_from(SLOW).unwrap())?,
+            "s".repeat(usize::try_from(SLOW).unwrap()).into(),
+        )
+        .await?;
+    store
+        .update_oneshot(
+            DigestInfo::try_new(HASH2, usize::try_from(LATE).unwrap())?,
+            "l".repeat(usize::try_from(LATE).unwrap()).into(),
+        )
+        .await?;
+
+    probe.set_groups(groups(71));
+    let pass = Instant::now();
+    store.settle_pass_for_test(pass).await?;
+    assert_eq!((probe.readings_of(SLOW), probe.readings_of(LATE)), (2, 2));
+
+    // Half a stat after an interval from the pass's start: the first file,
+    // stat'ed at its start, is due; the second, stat'ed `STAT_TIME` later,
+    // is not yet.
+    store
+        .settle_pass_for_test(pass + SETTLE_REREAD_INTERVAL + STAT_TIME / 2)
+        .await?;
+    assert_eq!(probe.readings_of(SLOW), 3);
+    assert_eq!(
+        probe.readings_of(LATE),
+        2,
+        "a re-reading taken late in a pass is not due an interval after the pass began"
+    );
+
+    // An interval after its own stat, it is.
+    store
+        .settle_pass_for_test(pass + SETTLE_REREAD_INTERVAL + STAT_TIME + STAT_TIME)
+        .await?;
+    assert_eq!(probe.readings_of(LATE), 3);
+    Ok(())
+}
+
+/// A correction that arrives before its entry is inserted is held in the
+/// entry's cell, and the insert counts it.
+#[nativelink_test]
+async fn correction_before_insert_is_counted_at_insert() -> Result<(), Error> {
+    const SETTLED: u64 = 7 * MIN_FILE_DISK_BYTES;
+    // A scanned file: the scan takes every file's reading before it inserts
+    // any, and the settle pass corrects the file from its reading on.
+    let content_path = make_temp_path("content_path");
+    let temp_path = make_temp_path("temp_path");
+    let value: String = "c".repeat(30_000);
+    let digest = DigestInfo::try_new(HASH1, value.len())?;
+    {
+        let store = FilesystemStore::<FileEntryImpl>::new_with_disk_probe_for_test(
+            &FilesystemSpec {
+                content_path: content_path.clone(),
+                temp_path: temp_path.clone(),
+                ..Default::default()
+            },
+            ScriptedProbe::lengths(),
+        )
+        .await?;
+        store.update_oneshot(digest, value.into()).await?;
+    }
+    let probe = ScriptedProbe::new(AllocationTiming::AtGroupSync);
+    probe.set_groups(groups(30));
+    probe.script(30_000, &[1024, SETTLED]);
+    let store = FilesystemStore::<FileEntryImpl>::new_with_disk_probe_for_test(
+        &FilesystemSpec {
+            content_path,
+            temp_path,
+            ..Default::default()
+        },
+        probe.clone(),
+    )
+    .await?;
+    let entry = store.get_file_entry_for_digest(&digest).await?;
+    assert_eq!(entry.len(), MIN_FILE_DISK_BYTES, "the scan's reading");
+    probe.set_groups(groups(31));
+    store.settle_pass_for_test(Instant::now()).await?;
+    assert_eq!(store.resident_bytes(), SETTLED);
+
+    // A published file: its correction can land between its first reading
+    // and its insert (its group syncs while the publication waits for the
+    // path lock and the rename); held in its cell, it is counted by the
+    // insert.
+    let probe = ScriptedProbe::new(AllocationTiming::AtGroupSync);
+    probe.set_groups(groups(40));
+    probe.script(31_000, &[1024]);
+    let store = FilesystemStore::<FileEntryImpl>::new_with_disk_probe_for_test(
+        &store_spec(None),
+        probe.clone(),
+    )
+    .await?;
+    let value: String = "p".repeat(31_000);
+    let digest = DigestInfo::try_new(HASH2, value.len())?;
+    let key = StoreKey::Digest(digest);
+    let (mut entry, mut temp_file, _temp_path) =
+        store.make_temp_file(make_temp_key(&key)).await?;
+    temp_file.write_all(value.as_bytes()).await?;
+    temp_file.as_ref().sync_all().await?;
+    *entry.data_size_mut() = 31_000;
+    let entry = Arc::new(entry);
+    let metadata = temp_file.as_ref().metadata().await?;
+    drop(temp_file);
+    store
+        .count_first_reading_for_test(&key, &entry, &metadata, 31_000)
+        .await?;
+    assert_eq!(entry.len(), MIN_FILE_DISK_BYTES);
+    // Before its file is at its content path the pass finds nothing to read,
+    // and keeps the file for a later pass.
+    probe.set_groups(groups(41));
+    store.settle_pass_for_test(Instant::now()).await?;
+    assert_eq!(store.settle_accounting().unsettled_files, 1);
+    store.correct_size_for_test(&key, &entry, SETTLED);
+    assert_eq!(entry.residence().state(), ResidenceState::InFlight);
+    assert_eq!(store.resident_bytes(), 0, "an entry in flight is in no sum");
+    store.publish_for_test(key, entry.clone()).await?;
+    assert_eq!(store.resident_bytes(), SETTLED);
+    Ok(())
+}
+
+/// The scan counts each found file at its disk reading, so a store whose
+/// files' logical sum exceeds its bound while their disk sum does not
+/// evicts nothing at its start.
+#[nativelink_test]
+async fn scan_counts_disk_bytes_and_evicts_nothing_under_the_bound() -> Result<(), Error> {
+    const FILES: usize = 4;
+    const LENGTH: usize = 64 * 1024;
+    let content_path = make_temp_path("content_path");
+    let temp_path = make_temp_path("temp_path");
+    let spec = FilesystemSpec {
+        content_path: content_path.clone(),
+        temp_path: temp_path.clone(),
+        // Room for the files' disk bytes (compressed to a sixteenth), not
+        // their lengths.
+        eviction_policy: disk_bound(2 * FILES as u64 * MIN_FILE_DISK_BYTES),
+        ..Default::default()
+    };
+    let digests: Vec<DigestInfo> = (0..FILES)
+        .map(|index| {
+            DigestInfo::try_new(&format!("{index:02x}{}", "0".repeat(62)), LENGTH).unwrap()
+        })
+        .collect();
+    let compressed = ScriptedProbe::lengths();
+    compressed.script(LENGTH as u64, &[MIN_FILE_DISK_BYTES]);
+    {
+        let store =
+            FilesystemStore::<FileEntryImpl>::new_with_disk_probe_for_test(&spec, compressed)
+                .await?;
+        for digest in &digests {
+            store
+                .update_oneshot(*digest, make_random_data(LENGTH).into())
+                .await?;
+        }
+        assert!((FILES * LENGTH) as u64 > spec.eviction_policy.unwrap().max_disk_bytes);
+    }
+    let compressed = ScriptedProbe::lengths();
+    compressed.script(LENGTH as u64, &[MIN_FILE_DISK_BYTES]);
+    let store =
+        FilesystemStore::<FileEntryImpl>::new_with_disk_probe_for_test(&spec, compressed).await?;
+    for digest in &digests {
+        assert_eq!(store.has(*digest).await?, Some(LENGTH as u64));
+    }
+    assert_eq!(store.resident_bytes(), FILES as u64 * MIN_FILE_DISK_BYTES);
+    Ok(())
+}
+
+/// Waits until `store`'s retiring sums count `files` files.
+async fn wait_for_retiring_count<Fe: FileEntry>(store: &FilesystemStore<Fe>, files: u64) {
+    tokio::time::timeout(Duration::from_secs(60), async {
+        while store.retirement_backlog().retiring.files != files {
+            sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("the retiring count must reach its expected value");
+}
+
+/// The bound: with `max_disk_bytes` set, writing more than the bound leaves
+/// the resident sum at or under it.
+#[nativelink_test]
+async fn writing_past_the_disk_bound_keeps_the_resident_sum_under_it() -> Result<(), Error> {
+    const BOUND: u64 = 10 * MIN_FILE_DISK_BYTES;
+    let store = FilesystemStore::<FileEntryImpl>::new_with_disk_probe_for_test(
+        &store_spec(disk_bound(BOUND)),
+        ScriptedProbe::lengths(),
+    )
+    .await?;
+    for index in 0..40_u64 {
+        let length = 2 * MIN_FILE_DISK_BYTES + index;
+        let digest = DigestInfo::try_new(&format!("{index:02x}{}", "1".repeat(62)), length)?;
+        store
+            .update_oneshot(digest, make_random_data(usize::try_from(length).unwrap()).into())
+            .await?;
+        assert!(store.resident_bytes() < BOUND, "after write {index}");
+    }
+    Ok(())
+}
+
+/// The sums under every order of settle, evict and unlink: a correction
+/// before eviction, one after its entry left the map (while its retirement
+/// waits, its file still at its content path), and one after its unlink. The
+/// resident and retiring sums end at zero, and never go below it.
+#[nativelink_test]
+async fn sums_end_at_zero_whatever_the_order_of_settle_evict_and_unlink() -> Result<(), Error> {
+    const SETTLED: u64 = 3 * MIN_FILE_DISK_BYTES;
+    for order in 0..3 {
+        let probe = ScriptedProbe::new(AllocationTiming::AtGroupSync);
+        probe.set_groups(groups(50));
+        probe.script(12_000, &[1024, SETTLED]);
+        // Room for one file at the floor: a second write evicts the first.
+        let store = FilesystemStore::<FileEntryImpl>::new_with_disk_probe_for_test(
+            &store_spec(holds_small_files(1)),
+            probe.clone(),
+        )
+        .await?;
+        let value: String = "o".repeat(12_000);
+        let digest = DigestInfo::try_new(HASH1, value.len())?;
+        let other = DigestInfo::try_new(HASH2, 100)?;
+        store.update_oneshot(digest, value.into()).await?;
+        probe.set_groups(groups(51));
+        match order {
+            // Settle, which evicts it.
+            0 => {
+                store.settle_pass_for_test(Instant::now()).await?;
+                assert_eq!(store.has(digest).await?, None, "settling evicted it");
+            }
+            // Evict, then settle while its retirement waits, then unlink.
+            1 => {
+                let admission = store.hold_retirement_admission_for_test().await;
+                store
+                    .update_oneshot(other, make_random_data(100).into())
+                    .await?;
+                assert_eq!(
+                    store.retirement_backlog().retiring.bytes,
+                    MIN_FILE_DISK_BYTES
+                );
+                store.settle_pass_for_test(Instant::now()).await?;
+                assert_eq!(store.retirement_backlog().retiring.bytes, SETTLED);
+                drop(admission);
+            }
+            // Evict and unlink, then settle.
+            _ => {
+                store
+                    .update_oneshot(other, make_random_data(100).into())
+                    .await?;
+                store.retirement_settled_for_test().await;
+                wait_for_retiring_count(&store, 0).await;
+                store.settle_pass_for_test(Instant::now()).await?;
+            }
+        }
+        store.retirement_settled_for_test().await;
+        wait_for_retiring_count(&store, 0).await;
+        assert_eq!(
+            store.retirement_backlog().retiring,
+            RetiringCount::default(),
+            "order {order}"
+        );
+        remove_digest(&store, other).await?;
+        store.retirement_settled_for_test().await;
+        wait_for_retiring_count(&store, 0).await;
+        assert_eq!(store.resident_bytes(), 0, "order {order}");
+        assert_eq!(
+            store.retirement_backlog().retiring,
+            RetiringCount::default(),
+            "order {order}"
+        );
+    }
+    Ok(())
+}
+
+/// Removes `digest` from `store` as a client's delete does.
+async fn remove_digest<Fe: FileEntry>(
+    store: &FilesystemStore<Fe>,
+    digest: DigestInfo,
+) -> Result<bool, Error> {
+    Pin::new(store).remove(StoreKey::Digest(digest)).await
+}
+
+/// Overshoot (R0): a store at its bound whose deletions are held keeps its
+/// resident entries; the files it evicts wait in its retiring count instead,
+/// and eviction never empties it.
+#[nativelink_test]
+async fn held_deletion_grows_the_retiring_count_not_the_evictions() -> Result<(), Error> {
+    const FILES: u64 = 4;
+    let store = FilesystemStore::<FileEntryImpl>::new_with_disk_probe_for_test(
+        &store_spec(holds_small_files(FILES)),
+        ScriptedProbe::lengths(),
+    )
+    .await?;
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let release_rx = Arc::new(Mutex::new(release_rx));
+    store.set_before_file_deletion_hook_for_test(Some(Arc::new(move || {
+        if release_rx.lock().recv().is_err() {
+            return;
+        }
+    })));
+    let digest = |index: u64| {
+        DigestInfo::try_new(&format!("{index:02x}{}", "2".repeat(62)), 100 + index).unwrap()
+    };
+    // Held here, each evicted entry is renamed for its holder, and its file
+    // is deleted through the deletion lanes once it is dropped.
+    let mut held = Vec::new();
+    for index in 0..3 * FILES {
+        store
+            .update_oneshot(
+                digest(index),
+                make_random_data(usize::try_from(100 + index).unwrap()).into(),
+            )
+            .await?;
+        held.push(store.get_file_entry_for_digest(&digest(index)).await?);
+    }
+    // Each eviction lowered the resident sum, so the newest files stay.
+    assert_eq!(store.resident_bytes(), FILES * MIN_FILE_DISK_BYTES);
+    for index in 2 * FILES..3 * FILES {
+        assert!(store.has(digest(index)).await?.is_some(), "file {index}");
+    }
+    store.retirement_settled_for_test().await;
+    drop(held);
+    let retiring = store.retirement_backlog().retiring;
+    assert_eq!(retiring.files, 2 * FILES, "the overshoot is the retiring count");
+    assert_eq!(retiring.bytes, 2 * FILES * MIN_FILE_DISK_BYTES);
+    assert_eq!(store.resident_bytes(), FILES * MIN_FILE_DISK_BYTES);
+    for _ in 0..2 * FILES {
+        release_tx.send(()).unwrap();
+    }
+    wait_for_retiring_count(&store, 0).await;
+    store.set_before_file_deletion_hook_for_test(None);
+    assert_eq!(store.resident_bytes(), FILES * MIN_FILE_DISK_BYTES);
+    Ok(())
+}
+
+/// A companion counts its own reading, and an entry with a companion leaves
+/// the resident sum at zero when it is removed.
+#[cfg(target_family = "unix")]
+#[nativelink_test]
+async fn an_entry_with_a_companion_leaves_the_resident_sum_at_zero() -> Result<(), Error> {
+    let store = FilesystemStore::<FileEntryImpl>::new_with_disk_probe_for_test(
+        &store_spec(None),
+        ScriptedProbe::lengths(),
+    )
+    .await?;
+    let digest = DigestInfo::try_new(HASH1, VALUE1.len())?;
+    store.update_oneshot(digest, VALUE1.into()).await?;
+    store.get_executable_source(&digest).await?;
+    assert_eq!(store.resident_bytes(), 2 * MIN_FILE_DISK_BYTES);
+    assert!(remove_digest(&store, digest).await?);
+    store.retirement_settled_for_test().await;
+    assert_eq!(store.resident_bytes(), 0);
+    wait_for_retiring_count(&store, 0).await;
+    Ok(())
+}
+
+/// `update_with_whole_file` counts the reading of the metadata it reads.
+#[nativelink_test]
+async fn update_with_whole_file_counts_its_metadata_reading() -> Result<(), Error> {
+    const ALLOCATED: u64 = 3 * MIN_FILE_DISK_BYTES;
+    let probe = ScriptedProbe::lengths();
+    probe.script(5_000, &[ALLOCATED]);
+    let spec = store_spec(None);
+    let store = Box::pin(
+        FilesystemStore::<FileEntryImpl>::new_with_disk_probe_for_test(&spec, probe.clone())
+            .await?,
+    );
+    let value = "w".repeat(5_000);
+    let digest = DigestInfo::try_new(HASH1, value.len())?;
+    let file_path = OsString::from(format!("{}/whole_file", spec.temp_path));
+    let mut file = fs::create_file(&file_path).await?;
+    file.write_all(value.as_bytes()).await?;
+    file.flush().await?;
+    store
+        .update_with_whole_file(
+            digest,
+            file_path,
+            file,
+            UploadSizeInfo::ExactSize(value.len() as u64),
+        )
+        .await?;
+    assert_eq!(probe.readings_of(5_000), 1);
+    assert_eq!(store.resident_bytes(), ALLOCATED);
+    assert_eq!(store.has(digest).await?, Some(5_000));
+    Ok(())
+}
+
+/// The retirement queue's `queued_bytes` falls by what each unit added when
+/// it was queued: a correction between the enqueue and the drain leaves it at
+/// zero after the drain.
+#[nativelink_test]
+async fn correction_between_enqueue_and_drain_leaves_queued_bytes_at_zero() -> Result<(), Error>
+{
+    const SETTLED: u64 = 6 * MIN_FILE_DISK_BYTES;
+    let probe = ScriptedProbe::new(AllocationTiming::AtGroupSync);
+    probe.set_groups(groups(60));
+    probe.script(24_000, &[1024, SETTLED]);
+    let store = FilesystemStore::<FileEntryImpl>::new_with_disk_probe_for_test(
+        &store_spec(None),
+        probe.clone(),
+    )
+    .await?;
+    let value: String = "q".repeat(24_000);
+    let digest = DigestInfo::try_new(HASH1, value.len())?;
+    store.update_oneshot(digest, value.into()).await?;
+    let admission = store.hold_retirement_admission_for_test().await;
+    // Replacing the digest queues the first generation's retirement.
+    store.update_oneshot(digest, "r".repeat(100).into()).await?;
+    assert_eq!(
+        store.retirement_backlog().queued_bytes,
+        MIN_FILE_DISK_BYTES
+    );
+    probe.set_groups(groups(61));
+    store.settle_pass_for_test(Instant::now()).await?;
+    drop(admission);
+    store.retirement_settled_for_test().await;
+    assert_eq!(store.retirement_backlog().queued_bytes, 0);
+    Ok(())
+}
 #[nativelink_test]
 async fn update_with_whole_file_closes_file() -> Result<(), Error> {
     #[expect(clippy::collection_is_never_read)] // TODO(jhpratt) investigate
@@ -1957,10 +2325,7 @@ async fn safe_small_safe_eviction() -> Result<(), Error> {
     let store_spec = FilesystemSpec {
         content_path: "/tmp/nativelink/safe_fs".into(),
         temp_path: "/tmp/nativelink/safe_fs_temp".into(),
-        eviction_policy: Some(EvictionPolicy {
-            max_bytes: 1,
-            ..Default::default()
-        }),
+        eviction_policy: disk_bound(1),
         ..Default::default()
     };
     let store = Store::new(<FilesystemStore>::new(&store_spec).await?);
@@ -2714,10 +3079,8 @@ async fn evicting_digest_deletes_its_executable_variant() -> Result<(), Error> {
         FilesystemStore::<FileEntryImpl>::new(&FilesystemSpec {
             content_path: content_path.clone(),
             temp_path: temp_path.clone(),
-            eviction_policy: Some(EvictionPolicy {
-                max_count: 1,
-                ..Default::default()
-            }),
+            // A blob and its executable variant; the second blob evicts the first.
+            eviction_policy: holds_small_files(2),
             ..Default::default()
         })
         .await?,
@@ -2753,15 +3116,11 @@ async fn evicting_digest_deletes_its_executable_variant() -> Result<(), Error> {
 #[cfg(unix)]
 #[nativelink_test]
 async fn publishing_an_executable_variant_evicts_for_its_allocated_bytes() -> Result<(), Error> {
-    const BLOCK: u64 = 4096;
+    // Two small blobs and one small variant fill it.
     let store = FilesystemStore::<FileEntryImpl>::new(&FilesystemSpec {
         content_path: make_temp_path("content_path"),
         temp_path: make_temp_path("temp_path"),
-        block_size: BLOCK,
-        eviction_policy: Some(EvictionPolicy {
-            max_bytes: 3 * usize::try_from(BLOCK).unwrap(),
-            ..Default::default()
-        }),
+        eviction_policy: holds_small_files(2),
         ..Default::default()
     })
     .await?;
@@ -2800,10 +3159,8 @@ async fn executable_variant_hit_refreshes_blob_recency() -> Result<(), Error> {
         FilesystemStore::<FileEntryImpl>::new(&FilesystemSpec {
             content_path: content_path.clone(),
             temp_path: make_temp_path("temp_path"),
-            eviction_policy: Some(EvictionPolicy {
-                max_count: 2,
-                ..Default::default()
-            }),
+            // Two blobs and one executable variant; the third blob evicts one.
+            eviction_policy: holds_small_files(3),
             ..Default::default()
         })
         .await?,
@@ -3084,7 +3441,7 @@ impl RemoveItemCallback for CleanupGate {
     fn callback<'a>(
         &'a self,
         store_key: StoreKey<'a>,
-    ) -> core::pin::Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+    ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
         Box::pin(async move {
             if store_key != StoreKey::Digest(self.key) {
                 return;
@@ -3183,20 +3540,23 @@ async fn check_old_cleanup_before_variant_lease(
     let content_path = make_temp_path("content_path");
     // Both primary blobs and the executable copy fit until the newcomer arrives.
     // Removing the earlier blob alone still leaves enough bytes to evict the executable.
-    let executable_bytes = 2 * EXECUTABLE.len();
-    let max_bytes = EARLIER.len() + executable_bytes + 1;
-    assert!(executable_bytes + NEWCOMER.len() >= max_bytes);
-    assert!(NEWCOMER.len() < max_bytes);
-    let store = FilesystemStore::<FileEntryImpl>::new(&FilesystemSpec {
-        content_path: content_path.clone(),
-        temp_path: make_temp_path("temp_path"),
-        block_size: 1,
-        eviction_policy: Some(EvictionPolicy {
-            max_bytes,
+    // Each file counts the floor, but the newcomer counts two.
+    let probe = ScriptedProbe::lengths();
+    probe.script(NEWCOMER.len() as u64, &[2 * MIN_FILE_DISK_BYTES]);
+    let executable_bytes = 2 * MIN_FILE_DISK_BYTES;
+    let newcomer_bytes = 2 * MIN_FILE_DISK_BYTES;
+    let max_disk_bytes = MIN_FILE_DISK_BYTES + executable_bytes + 1;
+    assert!(executable_bytes + newcomer_bytes >= max_disk_bytes);
+    assert!(newcomer_bytes < max_disk_bytes);
+    let store = FilesystemStore::<FileEntryImpl>::new_with_disk_probe_for_test(
+        &FilesystemSpec {
+            content_path: content_path.clone(),
+            temp_path: make_temp_path("temp_path"),
+            eviction_policy: disk_bound(max_disk_bytes),
             ..Default::default()
-        }),
-        ..Default::default()
-    })
+        },
+        probe,
+    )
     .await?;
     let earlier = DigestInfo::try_new(EARLIER_HASH, EARLIER.len())?;
     let digest = DigestInfo::try_new(HASH1, EXECUTABLE.len())?;
@@ -3435,10 +3795,8 @@ async fn main_executable_variant_is_evicted_with_its_blob() -> Result<(), Error>
         FilesystemStore::<FileEntryImpl>::new(&FilesystemSpec {
             content_path: content_path.clone(),
             temp_path: make_temp_path("temp_path"),
-            eviction_policy: Some(EvictionPolicy {
-                max_count: 1,
-                ..Default::default()
-            }),
+            // A blob and its executable variant; the second blob evicts the first.
+            eviction_policy: holds_small_files(2),
             ..Default::default()
         })
         .await?,
@@ -3536,7 +3894,7 @@ async fn deferred_write_error_does_not_emplace_truncated_file() -> Result<(), Er
 }
 
 async fn setup_store_for_duplicates()
--> Result<(DigestInfo, core::pin::Pin<Box<Arc<FilesystemStore>>>), Error> {
+-> Result<(DigestInfo, Pin<Box<Arc<FilesystemStore>>>), Error> {
     let content_path = make_temp_path("content_path");
     let temp_path = make_temp_path("temp_path");
     let digest = DigestInfo::try_new(HASH1, VALUE1.len())?;
@@ -3551,6 +3909,31 @@ async fn setup_store_for_duplicates()
     );
     store.update_oneshot(digest, VALUE1.into()).await?;
     Ok((digest, store))
+}
+
+#[nativelink_test]
+async fn duplicate_uploads_and_reads_share_the_resident_path() -> Result<(), Error> {
+    let (digest, store) = setup_store_for_duplicates().await?;
+    let resident = store.get_file_entry_for_digest(&digest).await?;
+    // Keep a reader in the open step for the whole burst.
+    // An exclusive duplicate check cannot finish until this guard drops.
+    let held = resident.get_encoded_file_path().read().await;
+    let store = &store;
+    // Sixteen pairs exercise contention without exhausting the test process's file permits.
+    let pairs = (0..16).map(|_| async move {
+        let ((), bytes) = tokio::try_join!(
+            store.update_oneshot(digest, VALUE1.into()),
+            store.get_part_unchunked(digest, 0, None),
+        )?;
+        assert_eq!(bytes, Bytes::from_static(VALUE1.as_bytes()));
+        Ok::<(), Error>(())
+    });
+    tokio::time::timeout(TASK_JOIN_LIMIT, futures::future::try_join_all(pairs))
+        .await
+        .expect("duplicates and reads must finish while the resident path is shared")?;
+    drop(held);
+    assert!(Arc::ptr_eq(&resident, &store.get_file_entry_for_digest(&digest).await?));
+    Ok(())
 }
 
 #[nativelink_test]
@@ -3640,7 +4023,6 @@ async fn upload_self_heals_map_disk_divergence() -> Result<(), Error> {
     let store = FilesystemStore::<FileEntryImpl>::new(&FilesystemSpec {
         content_path: make_temp_path("content_path"),
         temp_path: make_temp_path("temp_path"),
-        block_size: 1,
         ..Default::default()
     })
     .await?;
@@ -4068,7 +4450,6 @@ async fn concurrent_upload_burst_round_trip_test() -> Result<(), Error> {
         content_path: content_path.clone(),
         temp_path: temp_path.clone(),
         eviction_policy: None,
-        block_size: 1,
         ..Default::default()
     };
     let make_digest = |i: u64| {
@@ -4142,7 +4523,7 @@ async fn eviction_unref_blocked_in_the_drain_does_not_hold_the_writer() -> Resul
     struct Hooks;
     impl FileEntryHooks for Hooks {
         async fn on_unref_async<Fe: FileEntry>(entry: &Fe) {
-            if entry.len() == VALUE1.len() as u64 {
+            if entry.content_len() == VALUE1.len() as u64 {
                 ENTERED.add_permits(1);
                 let permit = RELEASE.acquire().await.unwrap();
                 permit.forget();
@@ -4156,11 +4537,7 @@ async fn eviction_unref_blocked_in_the_drain_does_not_hold_the_writer() -> Resul
         FilesystemStore::<TestFileEntry<Hooks>>::new(&FilesystemSpec {
             content_path: make_temp_path("diagnostic-content"),
             temp_path: make_temp_path("diagnostic-temp"),
-            eviction_policy: Some(EvictionPolicy {
-                max_count: 1,
-                ..Default::default()
-            }),
-            block_size: 1,
+            eviction_policy: holds_small_files(1),
             ..Default::default()
         })
         .await?,
@@ -4203,11 +4580,7 @@ async fn eviction_whose_entry_path_is_held_is_detached_from_the_drain() -> Resul
         FilesystemStore::<TestFileEntry<Hooks>>::new(&FilesystemSpec {
             content_path: make_temp_path("diagnostic-lock-content"),
             temp_path: make_temp_path("diagnostic-lock-temp"),
-            eviction_policy: Some(EvictionPolicy {
-                max_count: 1,
-                ..Default::default()
-            }),
-            block_size: 1,
+            eviction_policy: holds_small_files(1),
             ..Default::default()
         })
         .await?,
@@ -4257,7 +4630,7 @@ async fn concurrent_evicting_writes_return_while_their_retirements_wait() -> Res
     impl FileEntryHooks for Hooks {
         async fn on_unref_async<Fe: FileEntry>(entry: &Fe) {
             ENTERED.add_permits(1);
-            if entry.len() == 20 {
+            if entry.content_len() == 20 {
                 RELEASE.acquire().await.unwrap().forget();
             }
         }
@@ -4270,11 +4643,7 @@ async fn concurrent_evicting_writes_return_while_their_retirements_wait() -> Res
         FilesystemStore::<TestFileEntry<Hooks>>::new(&FilesystemSpec {
             content_path: make_temp_path("diagnostic-concurrent-content"),
             temp_path: make_temp_path("diagnostic-concurrent-temp"),
-            eviction_policy: Some(EvictionPolicy {
-                max_count: 2,
-                ..Default::default()
-            }),
-            block_size: 1,
+            eviction_policy: holds_small_files(2),
             ..Default::default()
         })
         .await?,
@@ -4325,7 +4694,7 @@ async fn stale_unref_must_not_delete_reuploaded_file() -> Result<(), Error> {
     struct GatedUnrefHooks;
     impl FileEntryHooks for GatedUnrefHooks {
         async fn on_unref_async<Fe: FileEntry>(entry: &Fe) {
-            if entry.len() == VALUE1.len() as u64 {
+            if entry.content_len() == VALUE1.len() as u64 {
                 let _permit = UNREF_GATE
                     .acquire()
                     .await
@@ -4345,11 +4714,7 @@ async fn stale_unref_must_not_delete_reuploaded_file() -> Result<(), Error> {
         FilesystemStore::<TestFileEntry<GatedUnrefHooks>>::new(&FilesystemSpec {
             content_path: content_path.clone(),
             temp_path: temp_path.clone(),
-            eviction_policy: Some(EvictionPolicy {
-                max_count: 1,
-                ..Default::default()
-            }),
-            block_size: 1,
+            eviction_policy: holds_small_files(1),
             ..Default::default()
         })
         .await?,
@@ -4417,7 +4782,7 @@ async fn reupload_after_completed_unref_is_readable() -> Result<(), Error> {
     struct GatedUnrefHooks;
     impl FileEntryHooks for GatedUnrefHooks {
         async fn on_unref_async<Fe: FileEntry>(entry: &Fe) {
-            if entry.len() == VALUE1.len() as u64 {
+            if entry.content_len() == VALUE1.len() as u64 {
                 let _permit = UNREF_GATE
                     .acquire()
                     .await
@@ -4436,11 +4801,7 @@ async fn reupload_after_completed_unref_is_readable() -> Result<(), Error> {
         FilesystemStore::<TestFileEntry<GatedUnrefHooks>>::new(&FilesystemSpec {
             content_path: content_path.clone(),
             temp_path: temp_path.clone(),
-            eviction_policy: Some(EvictionPolicy {
-                max_count: 1,
-                ..Default::default()
-            }),
-            block_size: 1,
+            eviction_policy: holds_small_files(1),
             ..Default::default()
         })
         .await?,
@@ -4505,7 +4866,6 @@ async fn upgrade_from_v1_folders_stamps_generation_on_all_keys() -> Result<(), E
     let store = FilesystemStore::<FileEntryImpl>::new(&FilesystemSpec {
         content_path: content_path.clone(),
         temp_path: temp_path.clone(),
-        block_size: 1,
         ..Default::default()
     })
     .await?;
@@ -4552,7 +4912,6 @@ async fn upgrade_from_flat_layout_moves_digests_then_stamps_generation() -> Resu
     let store = FilesystemStore::<FileEntryImpl>::new(&FilesystemSpec {
         content_path: content_path.clone(),
         temp_path: temp_path.clone(),
-        block_size: 1,
         ..Default::default()
     })
     .await?;
@@ -4595,7 +4954,6 @@ async fn upgraded_layout_is_not_migrated_again_on_restart() -> Result<(), Error>
     let store = FilesystemStore::<FileEntryImpl>::new(&FilesystemSpec {
         content_path: content_path.clone(),
         temp_path: temp_path.clone(),
-        block_size: 1,
         ..Default::default()
     })
     .await?;
@@ -4610,7 +4968,6 @@ async fn upgraded_layout_is_not_migrated_again_on_restart() -> Result<(), Error>
         let store = FilesystemStore::<FileEntryImpl>::new(&FilesystemSpec {
             content_path: content_path.clone(),
             temp_path: temp_path.clone(),
-            block_size: 1,
             ..Default::default()
         })
         .await?;
@@ -4647,7 +5004,6 @@ async fn generations_assigned_after_upgrade_survive_restart() -> Result<(), Erro
     let store = FilesystemStore::<FileEntryImpl>::new(&FilesystemSpec {
         content_path: content_path.clone(),
         temp_path: temp_path.clone(),
-        block_size: 1,
         ..Default::default()
     })
     .await?;
@@ -4663,7 +5019,6 @@ async fn generations_assigned_after_upgrade_survive_restart() -> Result<(), Erro
     let store = FilesystemStore::<FileEntryImpl>::new(&FilesystemSpec {
         content_path: content_path.clone(),
         temp_path: temp_path.clone(),
-        block_size: 1,
         ..Default::default()
     })
     .await?;
@@ -4702,7 +5057,6 @@ async fn startup_keeps_newest_generation_and_advances_counter() -> Result<(), Er
     let spec = FilesystemSpec {
         content_path,
         temp_path,
-        block_size: 1,
         ..Default::default()
     };
     let store = FilesystemStore::<FileEntryImpl>::new(&spec).await?;
@@ -4774,10 +5128,16 @@ async fn replacing_unmigrated_entry_retires_legacy_file() -> Result<(), Error> {
         store.get_part_unchunked("key", 0, None).await?,
         VALUE2.as_bytes()
     );
-    assert!(
-        !Path::new(&legacy_file).exists(),
-        "retired legacy content must not reappear after restart"
-    );
+    // The displaced entry is retired after the write returns (see
+    // `displacing_write_returns_while_retirement_is_held`), so its file goes
+    // shortly after, not at once.
+    tokio::time::timeout(Duration::from_secs(60), async {
+        while Path::new(&legacy_file).exists() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("retired legacy content must not reappear after restart");
     Ok(())
 }
 
@@ -4813,7 +5173,6 @@ async fn partial_migration_stays_readable_and_retries_next_startup() -> Result<(
     let spec = FilesystemSpec {
         content_path: content_path.clone(),
         temp_path: temp_path.clone(),
-        block_size: 1,
         ..Default::default()
     };
 
@@ -4915,7 +5274,6 @@ async fn incomplete_whole_file_does_not_replace_existing_blob() -> Result<(), Er
     let store = FilesystemStore::<FileEntryImpl>::new(&FilesystemSpec {
         content_path: make_temp_path("whole_file_integrity_content"),
         temp_path: temp_path.clone(),
-        block_size: 1,
         ..Default::default()
     })
     .await?;
@@ -5227,7 +5585,7 @@ impl RemoveItemCallback for HeldRemoveCallback {
     fn callback<'a>(
         &'a self,
         _store_key: StoreKey<'a>,
-    ) -> core::pin::Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+    ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
         struct AbandonGuard<'a>(&'a HeldRemoveCallback);
         impl Drop for AbandonGuard<'_> {
             fn drop(&mut self) {
@@ -5282,47 +5640,10 @@ async fn cancel_upload_while_duplicate_check_removes_entry(
     wait_for_empty_temp_dir(content_path).await
 }
 
-/// The duplicate check runs before the write permit is requested, and its
-/// lookup reaps an expired stored entry. Cancelling the writer then must not
-/// abandon that entry's remove callbacks and `unref()`: otherwise its content
-/// file stays on disk, untracked by the map, and is loaded again at restart.
-#[nativelink_test]
-async fn cancelled_upload_still_retires_expired_entry() -> Result<(), Error> {
-    let content_path = make_temp_path("content_path");
-    let temp_path = make_temp_path("temp_path");
-    let store = FilesystemStore::<FileEntryImpl>::new(&FilesystemSpec {
-        content_path: content_path.clone(),
-        temp_path: temp_path.clone(),
-        eviction_policy: Some(EvictionPolicy {
-            max_seconds: 1,
-            ..Default::default()
-        }),
-        ..Default::default()
-    })
-    .await?;
-    let digest = DigestInfo::try_new(HASH1, VALUE1.len())?;
-    store.update_oneshot(digest, VALUE1.into()).await?;
-    let old_file = content_file_path(&content_path, &digest.into()).await?;
-    let callback = Arc::new(HeldRemoveCallback::default());
-    store.clone().register_remove_callback(callback.clone())?;
-    // Expiry compares whole seconds of wall-clock time since the store was
-    // created: an entry inserted in second `s` expires in second `s + 2`.
-    sleep(Duration::from_millis(2100)).await;
-
-    cancel_upload_while_duplicate_check_removes_entry(&store, &content_path, digest, &callback)
-        .await?;
-    assert!(
-        !Path::new(&old_file).exists(),
-        "the expired content file was left on disk"
-    );
-    assert!(!content_file_exists(&content_path, &digest.into()).await?);
-    assert_eq!(store.get_evicting_map().len_for_test(), 0);
-    Ok(())
-}
-
-/// As [`cancelled_upload_still_retires_expired_entry`], for the duplicate
-/// check's other removal: a stored entry whose file has disappeared from
-/// disk is dropped from the map when the check fails to open it.
+/// The duplicate check runs before the write permit is requested, and a
+/// stored entry whose file has disappeared from disk is dropped from the map
+/// when the check fails to open it. Cancelling the writer then must not
+/// abandon that entry's remove callbacks and `unref()`.
 #[nativelink_test]
 async fn cancelled_upload_still_retires_stale_entry() -> Result<(), Error> {
     let content_path = make_temp_path("content_path");
@@ -5375,19 +5696,20 @@ async fn eviction_unrefs_entries_one_at_a_time() -> Result<(), Error> {
 
     let content_path = make_temp_path("content_path");
     let temp_path = make_temp_path("temp_path");
+    // The small entries (the floor each) plus the big one (32 floors)
+    // reach the bound until every small entry is evicted.
+    let probe = ScriptedProbe::lengths();
+    probe.script(40, &[EVICTED_ENTRIES * MIN_FILE_DISK_BYTES]);
     let store = Box::pin(
-        FilesystemStore::<TestFileEntry<LocalHooks>>::new(&FilesystemSpec {
-            content_path: content_path.clone(),
-            temp_path: temp_path.clone(),
-            eviction_policy: Some(EvictionPolicy {
-                // The small entries (1 byte each) plus the big one (40 bytes)
-                // exceed 41 bytes until every small entry is evicted.
-                max_bytes: 41,
+        FilesystemStore::<TestFileEntry<LocalHooks>>::new_with_disk_probe_for_test(
+            &FilesystemSpec {
+                content_path: content_path.clone(),
+                temp_path: temp_path.clone(),
+                eviction_policy: disk_bound((EVICTED_ENTRIES + 1) * MIN_FILE_DISK_BYTES),
                 ..Default::default()
-            }),
-            block_size: 1,
-            ..Default::default()
-        })
+            },
+            probe,
+        )
         .await?,
     );
     for i in 0..EVICTED_ENTRIES {
@@ -5413,6 +5735,61 @@ async fn eviction_unrefs_entries_one_at_a_time() -> Result<(), Error> {
     );
     assert!(store.has(big_digest).await?.is_some());
     // Every evicted file was renamed into the temp directory and deleted.
+    check_temp_files_gone(&temp_path, &content_path).await
+}
+
+/// Remove callbacks and unrefs are two streams of a store's retirement: a
+/// callback that does not finish (for the CAS, an executable variant's
+/// unlink waiting for the one `content.exec` lane) holds back only the
+/// callbacks after it, never the unrefs, so the evicted entries' own files
+/// leave the content directory while it waits.
+#[nativelink_test]
+async fn a_held_remove_callback_does_not_hold_the_unrefs() -> Result<(), Error> {
+    const ENTRIES: u64 = 4;
+    let content_path = make_temp_path("content_path");
+    let temp_path = make_temp_path("temp_path");
+    // Each one-byte entry counts the floor; the last one written reaches the
+    // bound and evicts the first.
+    let probe = ScriptedProbe::lengths();
+    let store = FilesystemStore::<FileEntryImpl>::new_with_disk_probe_for_test(
+        &FilesystemSpec {
+            content_path: content_path.clone(),
+            temp_path: temp_path.clone(),
+            eviction_policy: disk_bound(ENTRIES * MIN_FILE_DISK_BYTES),
+            ..Default::default()
+        },
+        probe,
+    )
+    .await?;
+    let callback = Arc::new(HeldRemoveCallback::default());
+    store.clone().register_remove_callback(callback.clone())?;
+    let digests: Vec<DigestInfo> = (0..ENTRIES)
+        .map(|i| DigestInfo::try_new(&format!("{i:064x}"), 1))
+        .collect::<Result<_, _>>()?;
+    for digest in &digests {
+        store
+            .update_oneshot(*digest, Bytes::from_static(b"x"))
+            .await?;
+    }
+    let evicted = StoreKey::Digest(digests[0]);
+    callback.wait_entered().await;
+    assert!(!store.get_evicting_map().is_resident(&evicted));
+
+    // The callback is held; the evicted entry's unref still runs.
+    tokio::time::timeout(TASK_JOIN_LIMIT, async {
+        while content_file_exists(&content_path, &evicted).await? {
+            sleep(Duration::from_millis(1)).await;
+        }
+        Ok::<(), Error>(())
+    })
+    .await
+    .expect("the evicted entry's unref waited for a held remove callback")?;
+    assert!(!callback.finished.load(Ordering::Acquire));
+
+    callback.release.notify_one();
+    callback.wait_finished().await;
+    store.retirement_settled_for_test().await;
+    assert!(!callback.abandoned.load(Ordering::Acquire));
     check_temp_files_gone(&temp_path, &content_path).await
 }
 
@@ -5473,11 +5850,15 @@ fn retired_files_are_deleted_from_one_blocking_thread() -> Result<(), Error> {
     runtime.block_on(async {
         let content_path = make_temp_path("content_path");
         let temp_path = make_temp_path("temp_path");
-        let store = FilesystemStore::<FileEntryImpl>::new(&FilesystemSpec {
-            content_path: content_path.clone(),
-            temp_path: temp_path.clone(),
-            ..Default::default()
-        })
+        // Counted at write: no settle pass takes a blocking thread.
+        let store = FilesystemStore::<FileEntryImpl>::new_with_disk_probe_for_test(
+            &FilesystemSpec {
+                content_path: content_path.clone(),
+                temp_path: temp_path.clone(),
+                ..Default::default()
+            },
+            ScriptedProbe::lengths(),
+        )
         .await?;
         let mut entries = make_retirable_entries(&store, RETIRED_FILES).await?;
         let shared_context = entries[0].get_shared_context_for_test();
@@ -5641,6 +6022,7 @@ fn check_overlapping_retirements(
                 ..Default::default()
             },
             1,
+            ScriptedProbe::lengths(),
         )
         .await?;
         let keys = (0..RETIRING_ENTRIES)
@@ -5930,7 +6312,7 @@ async fn displacing_write_returns_while_retirement_is_held() -> Result<(), Error
 async fn poll_until_duplicate_check_starts(
     logs_assert: impl Fn(&dyn Fn(&[&str]) -> Result<(), String>) + Copy + Send + Sync,
     key: &str,
-    write: &mut core::pin::Pin<Box<impl Future<Output = Result<(), Error>> + Send>>,
+    write: &mut Pin<Box<impl Future<Output = Result<(), Error>> + Send>>,
 ) -> Result<(), Error> {
     let started = format!("key={key} phase=duplicate_check write_id");
     tokio::time::timeout(TASK_JOIN_LIMIT, async {
@@ -6056,7 +6438,8 @@ async fn write_dropped_during_its_duplicate_check_reports_the_checks_end() -> Re
 #[nativelink_test]
 async fn a_panicking_unref_unit_is_released_once_and_the_drain_continues() -> Result<(), Error> {
     const N: u64 = 40;
-    const SIZE: u64 = 1024;
+    // Above the floor, so each blob counts its length under the length probe.
+    const SIZE: u64 = 2 * MIN_FILE_DISK_BYTES;
     const WAIT: Duration = Duration::from_secs(10);
     static PANICKED: AtomicBool = AtomicBool::new(false);
     static PANICKED_PATH: LazyLock<Mutex<Option<OsString>>> = LazyLock::new(|| Mutex::new(None));
@@ -6108,17 +6491,18 @@ async fn a_panicking_unref_unit_is_released_once_and_the_drain_continues() -> Re
     }
 
     let content_path = make_temp_path("content_path");
-    let store = FilesystemStore::<TestFileEntry<PanicsOnFirstUnref>>::new(&FilesystemSpec {
-        content_path: content_path.clone(),
-        temp_path: make_temp_path("temp_path"),
-        eviction_policy: Some(EvictionPolicy {
-            max_bytes: usize::try_from(N * SIZE).unwrap(),
-            evict_bytes: usize::try_from(N * SIZE / 2).unwrap(),
+    let store = FilesystemStore::<TestFileEntry<PanicsOnFirstUnref>>::new_with_disk_probe_for_test(
+        &FilesystemSpec {
+            content_path: content_path.clone(),
+            temp_path: make_temp_path("temp_path"),
+            eviction_policy: Some(FilesystemEvictionPolicy {
+                max_disk_bytes: N * SIZE,
+                evict_disk_bytes: N * SIZE / 2,
+            }),
             ..Default::default()
-        }),
-        block_size: 1,
-        ..Default::default()
-    })
+        },
+        ScriptedProbe::lengths(),
+    )
     .await?;
     let mut digests = Vec::new();
     for index in 0..N - 1 {
@@ -6235,16 +6619,17 @@ async fn a_panicking_unref_unit_is_released_once_and_the_drain_continues() -> Re
         "{settled:?}"
     );
 
-    // The panicked unit's file is still in the content directory; every
-    // other original blob was retired by one batch or the other.
-    assert!(
-        Path::new(&panicked_path).exists(),
-        "the panicked unit's file stays at {panicked_path:?}"
-    );
+    // The panicked unit's entry was retiring when the drain abandoned and
+    // dropped it, so its drop deleted the file (`cas-disk-bound/design.md`,
+    // R3); every other original blob was retired by one batch or the other.
+    eventually("the panicked unit's file to be deleted at its drop", || {
+        !Path::new(&panicked_path).exists()
+    })
+    .await;
     for digest in &digests {
         assert_eq!(
             content_files_of(&content_path, *digest).await,
-            usize::from(is_panicked(digest)),
+            0,
             "content files left of original blob {digest}"
         );
     }
@@ -6312,11 +6697,7 @@ async fn reload_evicts_least_recently_accessed_first() -> Result<(), Error> {
         FilesystemStore::<FileEntryImpl>::new(&FilesystemSpec {
             content_path,
             temp_path,
-            block_size: 1,
-            eviction_policy: Some(EvictionPolicy {
-                max_bytes: 12,
-                ..Default::default()
-            }),
+            eviction_policy: holds_small_files(2),
             ..Default::default()
         })
         .await?,
@@ -6357,56 +6738,6 @@ async fn startup_age_is_negative_before_the_anchor() -> Result<(), Error> {
         seconds_since_anchor_for_atime("f", anchor + Duration::from_secs(90), anchor)?,
         0
     );
-    Ok(())
-}
-
-// With `max_seconds` set, a file last read longer ago than that is expired at
-// startup, and one read recently is kept. With the inverted sign an old file
-// looked newer than every runtime access and never expired.
-#[nativelink_test]
-async fn reload_expires_files_older_than_max_seconds() -> Result<(), Error> {
-    let content_path = make_temp_path("content_path");
-    let temp_path = make_temp_path("temp_path");
-    let now = SystemTime::now();
-
-    let stale = DigestInfo::try_new(RELOAD_HASH_A, 4)?;
-    write_reload_file(
-        &content_path,
-        stale,
-        1,
-        b"aaaa",
-        now - hours(2),
-        now - hours(2),
-    )?;
-    let fresh = DigestInfo::try_new(RELOAD_HASH_B, 4)?;
-    write_reload_file(
-        &content_path,
-        fresh,
-        2,
-        b"bbbb",
-        now - Duration::from_mins(1),
-        now - hours(2),
-    )?;
-
-    let store = Store::new(
-        FilesystemStore::<FileEntryImpl>::new(&FilesystemSpec {
-            content_path,
-            temp_path,
-            eviction_policy: Some(EvictionPolicy {
-                max_seconds: 3600,
-                ..Default::default()
-            }),
-            ..Default::default()
-        })
-        .await?,
-    );
-
-    assert_eq!(
-        store.has(stale).await?,
-        None,
-        "read two hours ago, past the one-hour max_seconds"
-    );
-    assert_eq!(store.has(fresh).await?, Some(4), "read a minute ago");
     Ok(())
 }
 
@@ -6500,15 +6831,15 @@ async fn wait_for_atime_after(path: &Path, after: SystemTime) -> Result<bool, Er
     Ok(false)
 }
 
-fn atime_touch_spec(content_path: &str, temp_path: &str, max_bytes: usize) -> FilesystemSpec {
+fn atime_touch_spec(
+    content_path: &str,
+    temp_path: &str,
+    eviction_policy: Option<FilesystemEvictionPolicy>,
+) -> FilesystemSpec {
     FilesystemSpec {
         content_path: content_path.to_string(),
         temp_path: temp_path.to_string(),
-        block_size: 1,
-        eviction_policy: Some(EvictionPolicy {
-            max_bytes,
-            ..Default::default()
-        }),
+        eviction_policy,
         ..Default::default()
     }
 }
@@ -6530,7 +6861,7 @@ async fn blob_touched_only_by_has_is_not_evicted_first_after_restart() -> Result
     let recent = DigestInfo::try_new(RELOAD_HASH_C, 4)?;
     {
         let store = Store::new(
-            FilesystemStore::<FileEntryImpl>::new(&atime_touch_spec(&content_path, &temp_path, 0))
+            FilesystemStore::<FileEntryImpl>::new(&atime_touch_spec(&content_path, &temp_path, None))
                 .await?,
         );
         store
@@ -6562,7 +6893,7 @@ async fn blob_touched_only_by_has_is_not_evicted_first_after_restart() -> Result
     // First restart. The blob's only use is the touch path: a `has`.
     {
         let store = Store::new(
-            FilesystemStore::<FileEntryImpl>::new(&atime_touch_spec(&content_path, &temp_path, 0))
+            FilesystemStore::<FileEntryImpl>::new(&atime_touch_spec(&content_path, &temp_path, None))
                 .await?,
         );
         assert_eq!(store.has(touched).await?, Some(4));
@@ -6576,7 +6907,7 @@ async fn blob_touched_only_by_has_is_not_evicted_first_after_restart() -> Result
     // Second restart, with room for three of the 4-byte blobs: a fourth
     // forces exactly one eviction.
     let store = Store::new(
-        FilesystemStore::<FileEntryImpl>::new(&atime_touch_spec(&content_path, &temp_path, 16))
+        FilesystemStore::<FileEntryImpl>::new(&atime_touch_spec(&content_path, &temp_path, holds_small_files(3)))
             .await?,
     );
     let newcomer = DigestInfo::try_new(ATIME_TOUCH_HASH_D, 4)?;
@@ -6612,7 +6943,7 @@ async fn has_writes_access_time_at_most_once_per_interval() -> Result<(), Error>
     let path = content_file_of(&content_path, digest)?;
 
     let store = Store::new(
-        FilesystemStore::<FileEntryImpl>::new(&atime_touch_spec(&content_path, &temp_path, 0))
+        FilesystemStore::<FileEntryImpl>::new(&atime_touch_spec(&content_path, &temp_path, None))
             .await?,
     );
     assert_eq!(store.has(digest).await?, Some(4));
@@ -6653,7 +6984,7 @@ async fn has_batches_after_a_restart_share_one_bounded_atime_writer() -> Result<
         write_reload_file(&content_path, *digest, generation, b"abcd", old, old)?;
     }
     let fs_store =
-        FilesystemStore::<FileEntryImpl>::new(&atime_touch_spec(&content_path, &temp_path, 0))
+        FilesystemStore::<FileEntryImpl>::new(&atime_touch_spec(&content_path, &temp_path, None))
             .await?;
     let store = Store::new(fs_store.clone());
 
@@ -6795,11 +7126,7 @@ async fn flat_layout_blob_is_found_read_and_evicted() -> Result<(), Error> {
     let store = FilesystemStore::<FileEntryImpl>::new(&FilesystemSpec {
         content_path: content_path.clone(),
         temp_path: make_temp_path("temp_path"),
-        eviction_policy: Some(EvictionPolicy {
-            max_count: 1,
-            ..Default::default()
-        }),
-        block_size: 1,
+        eviction_policy: holds_small_files(1),
         ..Default::default()
     })
     .await?;
@@ -6880,11 +7207,7 @@ async fn startup_over_mixed_layout_loads_both() -> Result<(), Error> {
     let store = FilesystemStore::<FileEntryImpl>::new(&FilesystemSpec {
         content_path: content_path.clone(),
         temp_path,
-        eviction_policy: Some(EvictionPolicy {
-            max_count: 3,
-            ..Default::default()
-        }),
-        block_size: 1,
+        eviction_policy: holds_small_files(3),
         ..Default::default()
     })
     .await?;
@@ -6943,11 +7266,7 @@ async fn startup_eviction_order_follows_atime_across_layouts() -> Result<(), Err
     let store = FilesystemStore::<FileEntryImpl>::new(&FilesystemSpec {
         content_path: content_path.clone(),
         temp_path: make_temp_path("temp_path"),
-        eviction_policy: Some(EvictionPolicy {
-            max_count: 2,
-            ..Default::default()
-        }),
-        block_size: 1,
+        eviction_policy: holds_small_files(2),
         ..Default::default()
     })
     .await?;
@@ -7039,11 +7358,7 @@ async fn eviction_retires_within_the_shard() -> Result<(), Error> {
     let store = FilesystemStore::<FileEntryImpl>::new(&FilesystemSpec {
         content_path: content_path.clone(),
         temp_path: temp_path.clone(),
-        eviction_policy: Some(EvictionPolicy {
-            max_count: 1,
-            ..Default::default()
-        }),
-        block_size: 1,
+        eviction_policy: holds_small_files(1),
         ..Default::default()
     })
     .await?;
@@ -7152,7 +7467,7 @@ async fn shutdown_cuts_upload_waiting_for_first_byte() -> Result<(), Error> {
     assert!(poll!(&mut update).is_pending());
     tokio::task::yield_now().await;
     assert_eq!(fs.retirement_accounting().reserved_bytes, 0);
-    fs.checkpoint_on_shutdown().await?;
+    fs.stop_mutations();
     assert_eq!(
         tokio::time::timeout(TASK_JOIN_LIMIT, update)
             .await
@@ -7198,9 +7513,9 @@ async fn shutdown_cuts_upload_waiting_for_space() -> Result<(), Error> {
     let stalled_send = other_tx.send(Bytes::from_static(b"e"));
     tokio::pin!(stalled_send);
     assert!(poll!(&mut stalled_send).is_pending());
-    let checkpoint = fs.checkpoint_on_shutdown();
-    tokio::pin!(checkpoint);
-    assert!(poll!(&mut checkpoint).is_pending());
+    // The stop waits for nothing: not for the held retirement, nor for the
+    // waiting upload.
+    fs.stop_mutations();
     assert_eq!(
         tokio::time::timeout(TASK_JOIN_LIMIT, other)
             .await
@@ -7216,9 +7531,6 @@ async fn shutdown_cuts_upload_waiting_for_space() -> Result<(), Error> {
             .is_err()
     );
     drop(hold);
-    tokio::time::timeout(TASK_JOIN_LIMIT, checkpoint)
-        .await
-        .unwrap()?;
     assert_eq!(fs.retirement_accounting().reserved_bytes, 0);
     assert_eq!(fs.retirement_accounting().waiting_reservations, 0);
     Ok(())
@@ -7245,100 +7557,661 @@ async fn shutdown_cuts_download_with_a_stalled_reader() -> Result<(), Error> {
         result = &mut download => panic!("download finished before the slow reader: {result:?}"),
     }
     // The two-slot channel cannot hold the remaining seven chunks.
-    let (cut, checkpoint) = tokio::time::timeout(TASK_JOIN_LIMIT, async {
-        tokio::join!(download, fs.checkpoint_on_shutdown())
+    fs.stop_mutations();
+    let cut = tokio::time::timeout(TASK_JOIN_LIMIT, download).await.unwrap();
+    assert_eq!(cut.unwrap_err().code, Code::Unavailable);
+    Ok(())
+}
+
+
+/// Every start scans: a store reopened over a content path finds every blob
+/// the last process published, with no index written at its stop, and
+/// removes the index checkpoint an earlier build left there. It prints the
+/// scan's duration for a store of a known size, the cost a start pays.
+#[nativelink_test]
+async fn every_start_scans_and_removes_a_leftover_checkpoint() -> Result<(), Error> {
+    const BLOBS: usize = 20_000;
+    let spec = FilesystemSpec {
+        content_path: make_temp_path("scan-content"),
+        temp_path: make_temp_path("scan-temp"),
+        ..Default::default()
+    };
+    let store = FilesystemStore::<FileEntryImpl>::new(&spec).await?;
+    let mut digests = Vec::with_capacity(BLOBS);
+    for index in 0..BLOBS {
+        let data = Bytes::from(format!("blob {index}"));
+        let digest = DigestInfo::new(Sha256::digest(&data).into(), data.len() as u64);
+        store.update_oneshot(digest, data).await?;
+        digests.push(digest);
+    }
+    drop(store);
+    let leftover = Path::new(&spec.content_path).join(".nativelink-index");
+    std::fs::create_dir_all(&leftover)?;
+    std::fs::write(leftover.join("clean"), b"")?;
+
+    let started = Instant::now();
+    let reopened = FilesystemStore::<FileEntryImpl>::new(&spec).await?;
+    let elapsed = started.elapsed();
+    println!("start-up scan of {BLOBS} blobs took {elapsed:?}");
+    assert!(!leftover.exists());
+    let keys: Vec<StoreKey<'_>> = digests.iter().map(|digest| (*digest).into()).collect();
+    let found = Store::new(reopened.clone()).has_many(&keys).await?;
+    assert_eq!(found.len(), BLOBS);
+    assert!(found.iter().all(Option::is_some));
+    Ok(())
+}
+
+/// A content census counts every file in the content folders against the
+/// map: indexed blobs, temporary files apart, and each file the map does not
+/// index by why, with its path in the sample. It changes nothing.
+#[nativelink_test]
+async fn content_census_counts_files_against_entries() -> Result<(), Error> {
+    let content_path = make_temp_path("content_path");
+    let store = FilesystemStore::<FileEntryImpl>::new(&FilesystemSpec {
+        content_path: content_path.clone(),
+        temp_path: make_temp_path("temp_path"),
+        ..Default::default()
+    })
+    .await?;
+    let first = DigestInfo::try_new(HASH1, VALUE1.len())?;
+    let second = DigestInfo::try_new(HASH2, VALUE2.len())?;
+    store.update_oneshot(first, VALUE1.into()).await?;
+    store.update_oneshot(second, VALUE2.into()).await?;
+
+    let census = store.content_census().await?;
+    assert_eq!(
+        (
+            census.files,
+            census.temp_files,
+            census.unindexed_files,
+            census.superseded_files,
+            census.entries,
+        ),
+        (2, 0, 0, 0, 2),
+    );
+    assert_eq!(census.sample, Vec::<ExtraContentFile>::new());
+
+    // A file of the first digest's shard for a key the map lacks, another
+    // generation of the first digest, a name that is no key, and a
+    // temporary file.
+    let shard = Path::new(&content_path)
+        .join(DIGEST_FOLDER_V2)
+        .join(digest_shard(&first));
+    let absent = DigestInfo::try_new(VALID_HASH, 3)?;
+    let resident = store.get_file_entry_for_digest(&first).await?.generation();
+    let stale = Generation::new(resident.inner() + 100);
+    let no_entry = shard.join(format!("{absent}-1"));
+    let other_generation = shard.join(format!("{first}-{stale}"));
+    let unparsable = shard.join("not-a-key");
+    for path in [&no_entry, &other_generation, &unparsable] {
+        std::fs::write(path, b"x")?;
+    }
+    std::fs::write(shard.join(format!("{SHARD_TEMP_PREFIX}upload")), b"x")?;
+
+    let mut census = store.content_census().await?;
+    assert_eq!(
+        (
+            census.files,
+            census.temp_files,
+            census.unindexed_files,
+            census.superseded_files,
+            census.entries,
+        ),
+        (5, 1, 2, 1, 2),
+    );
+    census.sample.sort_by(|a, b| a.path.cmp(&b.path));
+    let mut expected = vec![
+        ExtraContentFile {
+            path: no_entry,
+            reason: ExtraContentReason::NoEntry,
+        },
+        ExtraContentFile {
+            path: other_generation,
+            reason: ExtraContentReason::OtherGeneration { resident },
+        },
+        ExtraContentFile {
+            path: unparsable,
+            reason: ExtraContentReason::UnparsableName,
+        },
+    ];
+    expected.sort_by(|a, b| a.path.cmp(&b.path));
+    assert_eq!(census.sample, expected);
+
+    // The census neither removed the extra files nor changed the map.
+    assert_eq!(store.content_census().await?.files, 5);
+    assert_eq!(
+        store.get_part_unchunked(first, 0, None).await?,
+        VALUE1.as_bytes()
+    );
+    Ok(())
+}
+
+/// The retirement backlog counts an entry that left the map while its
+/// retirement waits, and then a retired file while its deletion waits, each
+/// with the bytes its entry counted in the map, and both fall to zero once
+/// the retirement admission is released.
+#[cfg(target_family = "unix")]
+#[nativelink_test]
+async fn retirement_backlog_counts_queued_retirements_and_deletions() -> Result<(), Error> {
+    let store = FilesystemStore::<FileEntryImpl>::new(&FilesystemSpec {
+        content_path: make_temp_path("content_path"),
+        temp_path: make_temp_path("temp_path"),
+        ..Default::default()
+    })
+    .await?;
+    let digest = DigestInfo::try_new(HASH1, VALUE1.len())?;
+    store.update_oneshot(digest, VALUE1.into()).await?;
+    let entry = store.get_file_entry_for_digest(&digest).await?;
+    let entry_bytes = entry.len();
+    let lane = store.retirement_lane_of_digest_for_test(&digest);
+
+    let idle = store.retirement_backlog();
+    assert_eq!(
+        (idle.queued_units, idle.queued_bytes, idle.deletion_files()),
+        (0, 0, 0)
+    );
+
+    // Displacing the first generation queues its retirement, held here.
+    let admission = store.hold_retirement_admission_for_test().await;
+    store.update_oneshot(digest, VALUE2.into()).await?;
+    // The drain may already have taken the unit, which leaves the queue's
+    // unit count but not its bytes until the retirement finishes.
+    let queued = store.retirement_backlog();
+    assert_eq!(queued.queued_bytes, entry_bytes);
+    assert_eq!(queued.deletion_files(), 0);
+    drop(admission);
+    tokio::time::timeout(Duration::from_secs(60), store.retirement_settled_for_test())
+        .await
+        .expect("retirement did not finish");
+
+    // This test holds the entry, so its file was renamed rather than
+    // deleted; dropping the last hold queues the file's deletion.
+    let admission = store.hold_retirement_admission_for_test().await;
+    drop(entry);
+    let deleting = store.retirement_backlog();
+    assert_eq!((deleting.queued_units, deleting.queued_bytes), (0, 0));
+    assert_eq!(deleting.deletion_files(), 1);
+    assert_eq!(deleting.deletion_bytes(), entry_bytes);
+    assert_eq!(deleting.deletion_lanes[lane].files, 1);
+    assert_eq!(deleting.deletion_lanes[lane].bytes, entry_bytes);
+    assert_eq!(store.content_census().await?.temp_files, 1);
+
+    drop(admission);
+    tokio::time::timeout(Duration::from_secs(60), async {
+        while store.retirement_backlog().deletion_files() != 0 {
+            tokio::task::yield_now().await;
+        }
     })
     .await
-    .unwrap();
-    assert_eq!(cut.unwrap_err().code, Code::Unavailable);
-    checkpoint?;
+    .expect("the retired file was not deleted");
+    assert_eq!(store.retirement_backlog().deletion_bytes(), 0);
+    assert_eq!(store.content_census().await?.temp_files, 0);
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
-#[tokio::test]
-#[ignore = "requires bubblewrap and user namespaces to mount a read-only content volume"]
-async fn checkpoint_on_read_only_mount_still_serves_existing_content() -> Result<(), Error> {
-    const CHILD_CONTENT: &str = "NATIVELINK_TEST_READ_ONLY_CHECKPOINT";
-    let digest = DigestInfo::try_new(HASH1, VALUE1.len())?;
-    if let Some(content) = std::env::var_os(CHILD_CONTENT) {
-        let content = std::path::PathBuf::from(content);
-        let marker = content.join(".nativelink-index/clean");
-        assert!(marker.is_file());
-        let fs = FilesystemStore::<FileEntryImpl>::new(&FilesystemSpec {
-            content_path: content.to_str().unwrap().to_owned(),
-            temp_path: make_temp_path("ro-read-temp"),
-            ..Default::default()
-        })
-        .await?;
-        assert_eq!(
-            fs.get_part_unchunked(digest, 0, None).await?,
-            VALUE1.as_bytes()
-        );
-        assert!(marker.is_file());
-        return Ok(());
+// The retired state (`cas-disk-bound/design.md`, R3, and its tests "The
+// leak", "The unlink report" and "Generation-unique names"): every entry that
+// leaves the map, or is refused entry, is retiring until its file is
+// unlinked, so the names in the content folders are always the resident
+// entries plus the retiring ones, and a retirement abandoned on any path ends
+// with the file deleted when the entry's last reference drops.
+
+/// How long the retired-state tests wait for background retirement and
+/// deletion. Generous: they finish in milliseconds unless something is wrong.
+const RETIRED_STATE_WAIT: Duration = Duration::from_secs(60);
+
+/// A blob of `size` bytes whose content names the test, and its digest.
+fn retired_state_blob(name: &str, size: usize) -> (DigestInfo, Bytes) {
+    let mut data = format!("retired-state-{name}-").into_bytes();
+    data.resize(size, b'x');
+    let hash: [u8; 32] = Sha256::digest(&data).into();
+    (DigestInfo::new(hash, size as u64), Bytes::from(data))
+}
+
+/// Every name in a store's content folders: the flat `d2` and `s2` folders
+/// and each shard of `d2`, shard directories themselves excepted. Content
+/// files, retired files renamed to temporary names, and anything planted in a
+/// file's place all count.
+fn content_names(content_path: &str) -> Result<u64, Error> {
+    let mut count = 0;
+    let mut folders = vec![
+        Path::new(content_path).join(DIGEST_FOLDER_V2),
+        Path::new(content_path).join(STR_FOLDER_V2),
+    ];
+    let mut index = 0;
+    while let Some(folder) = folders.get(index).cloned() {
+        index += 1;
+        let entries = match std::fs::read_dir(&folder) {
+            Ok(entries) => entries,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(Error::from(err)),
+        };
+        let is_shard_root = folder == Path::new(content_path).join(DIGEST_FOLDER_V2);
+        for entry in entries {
+            let entry = entry?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let is_shard = is_shard_root
+                && entry.file_type()?.is_dir()
+                && name.len() == 2
+                && name.bytes().all(|byte| byte.is_ascii_hexdigit());
+            if is_shard {
+                folders.push(entry.path());
+            } else {
+                count += 1;
+            }
+        }
     }
-    let spec = FilesystemSpec {
-        content_path: make_temp_path("ro-checkpoint-content"),
-        temp_path: make_temp_path("ro-write-temp"),
-        ..Default::default()
-    };
-    let fs = FilesystemStore::<FileEntryImpl>::new(&spec).await?;
-    fs.update_oneshot(digest, VALUE1.into()).await?;
-    fs.checkpoint_on_shutdown().await?;
-    drop(fs);
-    let status = tokio::process::Command::new("bwrap")
-        .args([
-            "--bind",
-            "/",
-            "/",
-            "--dev-bind",
-            "/dev",
-            "/dev",
-            "--ro-bind",
-            &spec.content_path,
-            &spec.content_path,
-            "--",
-        ])
-        .arg(std::env::current_exe()?)
-        .args([
-            "--ignored",
-            "--exact",
-            "checkpoint_on_read_only_mount_still_serves_existing_content",
-        ])
-        .env(CHILD_CONTENT, &spec.content_path)
-        .status()
-        .await?;
-    assert!(
-        status.success(),
-        "read-only store process exited with {status}"
+    Ok(count)
+}
+
+/// Names in the content folders starting with `digest`, at any generation.
+fn names_of(content_path: &str, digest: &DigestInfo) -> Result<Vec<String>, Error> {
+    let prefix = format!("{digest}-");
+    let mut names = Vec::new();
+    for entry in std::fs::read_dir(digest_content_dir(content_path, digest))? {
+        let name = entry?.file_name().to_string_lossy().into_owned();
+        if name.starts_with(&prefix) {
+            names.push(name);
+        }
+    }
+    names.sort();
+    Ok(names)
+}
+
+/// The design's invariant: the names on disk are the resident entries plus
+/// the retiring ones.
+fn assert_disk_is_resident_plus_retiring<Fe: FileEntry>(
+    store: &FilesystemStore<Fe>,
+    content_path: &str,
+    when: &str,
+) -> Result<(), Error> {
+    let map = store.get_evicting_map();
+    let resident = map.entry_count() as u64;
+    let retiring = map.retiring();
+    assert_eq!(
+        content_names(content_path)?,
+        resident + retiring.files,
+        "{when}: names on disk against {resident} resident and {retiring:?} retiring"
     );
     Ok(())
 }
 
-#[cfg(unix)]
+async fn eventually(what: &str, mut condition: impl FnMut() -> Result<bool, Error>) -> Result<(), Error> {
+    let deadline = tokio::time::Instant::now() + RETIRED_STATE_WAIT;
+    while !condition()? {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for {what}"
+        );
+        sleep(Duration::from_millis(5)).await;
+    }
+    Ok(())
+}
+
+/// A rename that fails (its destination directory is gone) leaves the entry
+/// at its content name, retiring and counted; the file is deleted when the
+/// last reference drops.
 #[nativelink_test]
-async fn a_locked_checkpoint_directory_does_not_make_a_writable_store_read_only()
--> Result<(), Error> {
-    use std::os::unix::fs::PermissionsExt;
-    drop_all_fs_read_caps()?;
-    let spec = FilesystemSpec {
-        content_path: make_temp_path("locked-index-content"),
-        temp_path: make_temp_path("locked-index-temp"),
+async fn retired_state_a_failed_rename_is_deleted_at_the_last_drop() -> Result<(), Error> {
+    let digest = DigestInfo::try_new(HASH1, VALUE1.len())?;
+    let content_path = make_temp_path("content_path");
+    let temp_path = make_temp_path("temp_path");
+    // Only a file of the flat layout is retired through the temp directory.
+    let flat_dir = format!("{content_path}/{DIGEST_FOLDER_V2}");
+    std::fs::create_dir_all(&flat_dir)?;
+    std::fs::write(format!("{flat_dir}/{digest}-1"), VALUE1)?;
+    let store = FilesystemStore::<FileEntryImpl>::new(&FilesystemSpec {
+        content_path: content_path.clone(),
+        temp_path: temp_path.clone(),
+        eviction_policy: None,
         ..Default::default()
-    };
-    let fs = FilesystemStore::<FileEntryImpl>::new(&spec).await?;
-    fs.checkpoint_on_shutdown().await?;
-    drop(fs);
-    let dir = Path::new(&spec.content_path).join(".nativelink-index");
-    let permissions = std::fs::metadata(&dir)?.permissions();
-    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555))?;
-    let reopened = FilesystemStore::<FileEntryImpl>::new(&spec).await;
-    std::fs::set_permissions(&dir, permissions)?;
+    })
+    .await?;
+    let held = store.get_file_entry_for_digest(&digest).await?;
+    fs::remove_dir_all(format!("{temp_path}/{DIGEST_FOLDER_V2}")).await?;
+
     assert!(
-        reopened.is_err(),
-        "startup would leave a stale clean marker after the next write"
+        store
+            .get_evicting_map()
+            .remove(&StoreKey::Digest(digest))
+            .await
     );
-    assert!(dir.join("clean").exists());
+    assert!(logs_contain("Failed to rename file"));
+    let retiring = store.get_evicting_map().retiring();
+    assert_eq!((retiring.files, retiring.bytes), (1, MIN_FILE_DISK_BYTES));
+    assert_disk_is_resident_plus_retiring(&store, &content_path, "after the failed rename")?;
+    assert!(content_file_exists(&content_path, &StoreKey::Digest(digest)).await?);
+
+    drop(held);
+    // The unlink is reported just after it returns.
+    eventually("the file to be deleted and its unlink reported", || {
+        Ok(content_names(&content_path)? == 0
+            && store.get_evicting_map().retiring().files == 0)
+    })
+    .await?;
+    let backlog = store.retirement_backlog();
+    assert_eq!((backlog.retiring.files, backlog.retiring.bytes), (0, 0));
+    assert_eq!(backlog.unlink_failures, 0);
+    Ok(())
+}
+
+/// A delete that fails (a directory sits at the file's name) keeps the
+/// entry retiring and its bytes counted, is counted as a failed unlink, and
+/// is tried again when the last reference drops.
+#[nativelink_test]
+async fn retired_state_a_failed_delete_stays_retiring_and_counted() -> Result<(), Error> {
+    const SIZE: usize = 64;
+    let content_path = make_temp_path("content_path");
+    let store = FilesystemStore::<FileEntryImpl>::new(&FilesystemSpec {
+        content_path: content_path.clone(),
+        temp_path: make_temp_path("temp_path"),
+        eviction_policy: holds_small_files(1),
+        ..Default::default()
+    })
+    .await?;
+    let (evicted, evicted_data) = retired_state_blob("failed-delete-evicted", SIZE);
+    let (kept, kept_data) = retired_state_blob("failed-delete-kept", SIZE);
+    store.update_oneshot(evicted, evicted_data).await?;
+    let evicted_path = content_file_path(&content_path, &StoreKey::Digest(evicted)).await?;
+    std::fs::remove_file(&evicted_path)?;
+    std::fs::create_dir(&evicted_path)?;
+
+    // Fills the store, evicting the first blob.
+    store.update_oneshot(kept, kept_data).await?;
+    tokio::time::timeout(RETIRED_STATE_WAIT, store.retirement_settled_for_test())
+        .await
+        .expect("retirement settles");
+    // The drain's delete failed, then the last reference's drop tried again.
+    eventually("both unlinks to fail", || {
+        Ok(store.retirement_backlog().unlink_failures == 2)
+    })
+    .await?;
+    let backlog = store.retirement_backlog();
+    assert_eq!(
+        (backlog.retiring.files, backlog.retiring.bytes),
+        (1, MIN_FILE_DISK_BYTES),
+        "a failed unlink keeps its bytes retiring"
+    );
+    assert_disk_is_resident_plus_retiring(&store, &content_path, "after the failed deletes")?;
+    std::fs::remove_dir(&evicted_path)?;
+    Ok(())
+}
+
+/// A retirement unit that panics is abandoned by the drain, which drops its
+/// entry at its content name; the drop deletes the file.
+#[nativelink_test]
+async fn retired_state_a_panicked_unit_is_deleted_when_dropped() -> Result<(), Error> {
+    const SIZE: usize = 64;
+    static PANICKED: AtomicBool = AtomicBool::new(false);
+    struct PanicsOnce;
+    impl FileEntryHooks for PanicsOnce {
+        async fn on_unref_async<Fe: FileEntry>(_entry: &Fe) {
+            assert!(
+                PANICKED.swap(true, Ordering::SeqCst),
+                "the retired-state test's unref panics once"
+            );
+        }
+    }
+    let content_path = make_temp_path("content_path");
+    let store = FilesystemStore::<TestFileEntry<PanicsOnce>>::new(&FilesystemSpec {
+        content_path: content_path.clone(),
+        temp_path: make_temp_path("temp_path"),
+        eviction_policy: holds_small_files(1),
+        ..Default::default()
+    })
+    .await?;
+    let (evicted, evicted_data) = retired_state_blob("panicked-unit-evicted", SIZE);
+    let (kept, kept_data) = retired_state_blob("panicked-unit-kept", SIZE);
+    store.update_oneshot(evicted, evicted_data).await?;
+    store.update_oneshot(kept, kept_data).await?;
+    tokio::time::timeout(RETIRED_STATE_WAIT, store.retirement_settled_for_test())
+        .await
+        .expect("retirement settles");
+    assert!(PANICKED.load(Ordering::SeqCst));
+    assert_eq!(store.retirement_accounting().panicked_units_total, 1);
+    eventually("the abandoned file to be deleted and its unlink reported", || {
+        Ok(names_of(&content_path, &evicted)?.is_empty()
+            && store.get_evicting_map().retiring().files == 0)
+    })
+    .await?;
+    let retiring = store.get_evicting_map().retiring();
+    assert_eq!((retiring.files, retiring.bytes), (0, 0));
+    assert_disk_is_resident_plus_retiring(&store, &content_path, "after the drop")?;
+    assert_eq!(names_of(&content_path, &kept)?.len(), 1);
+    Ok(())
+}
+
+/// A `remove_if` cancelled after it took the entry out of the map but before
+/// its unref ran drops the entry at its content name (the drop that deleted
+/// nothing before, `fs.rs:1969-1973` at 30528c31); the drop deletes it.
+#[nativelink_test]
+async fn retired_state_a_cancelled_remove_if_deletes_at_the_drop() -> Result<(), Error> {
+    const SIZE: usize = 64;
+    struct UnrefNeverFinishes;
+    impl FileEntryHooks for UnrefNeverFinishes {
+        async fn on_unref_async<Fe: FileEntry>(_entry: &Fe) {
+            core::future::pending::<()>().await;
+        }
+    }
+    let content_path = make_temp_path("content_path");
+    let store = FilesystemStore::<TestFileEntry<UnrefNeverFinishes>>::new(&FilesystemSpec {
+        content_path: content_path.clone(),
+        temp_path: make_temp_path("temp_path"),
+        eviction_policy: None,
+        ..Default::default()
+    })
+    .await?;
+    let (digest, data) = retired_state_blob("cancelled-remove-if", SIZE);
+    store.update_oneshot(digest, data).await?;
+    let map = store.get_evicting_map();
+    let key = StoreKey::Digest(digest);
+    let mut removal = Box::pin(map.remove_if(&key, |_| true));
+    assert_eq!(poll!(&mut removal), Poll::Pending);
+    assert_eq!(map.entry_count(), 0);
+    let retiring = map.retiring();
+    assert_eq!((retiring.files, retiring.bytes), (1, MIN_FILE_DISK_BYTES));
+    assert_disk_is_resident_plus_retiring(&store, &content_path, "while the unref waits")?;
+
+    drop(removal);
+    eventually("the file to be deleted and its unlink reported", || {
+        Ok(names_of(&content_path, &digest)?.is_empty() && map.retiring().files == 0)
+    })
+    .await?;
+    let retiring = map.retiring();
+    assert_eq!((retiring.files, retiring.bytes), (0, 0));
+    Ok(())
+}
+
+/// A publication that loses to a newer generation of its key is refused by
+/// the map, retiring from that step, and its file is deleted.
+#[nativelink_test]
+async fn retired_state_a_superseded_publication_is_retired() -> Result<(), Error> {
+    const SIZE: usize = 64;
+    static SUPERSEDED: LazyLock<DigestInfo> =
+        LazyLock::new(|| retired_state_blob("superseded-publication", SIZE).0);
+    static HELD: AtomicBool = AtomicBool::new(false);
+    static RELEASED: AtomicBool = AtomicBool::new(false);
+    /// Holds the first publication of the digest until the test releases it.
+    fn rename_fn(from: &OsStr, to: &OsStr) -> Result<(), std::io::Error> {
+        let publishes_digest = to
+            .to_string_lossy()
+            .contains(&format!("/{}-", *SUPERSEDED));
+        if publishes_digest && !HELD.swap(true, Ordering::SeqCst) {
+            while !RELEASED.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+        std::fs::rename(from, to)
+    }
+    let content_path = make_temp_path("content_path");
+    let store = FilesystemStore::<FileEntryImpl>::new_with_timeout_and_rename_fn(
+        &FilesystemSpec {
+            content_path: content_path.clone(),
+            temp_path: make_temp_path("temp_path"),
+            eviction_policy: None,
+            ..Default::default()
+        },
+        rename_fn,
+    )
+    .await?;
+    let (digest, data) = retired_state_blob("superseded-publication", SIZE);
+    let older = {
+        let store = store.clone();
+        let data = data.clone();
+        tokio::spawn(async move { store.update_oneshot(digest, data).await })
+    };
+    eventually("the older publication to reach its rename", || {
+        Ok(HELD.load(Ordering::SeqCst))
+    })
+    .await?;
+    store.update_oneshot(digest, data).await?;
+    let newer = names_of(&content_path, &digest)?;
+    assert_eq!(newer.len(), 1, "{newer:?}");
+    RELEASED.store(true, Ordering::SeqCst);
+    older.await.expect("the older publication's task")?;
+    assert!(logs_contain("Newer generation already emplaced"));
+
+    tokio::time::timeout(RETIRED_STATE_WAIT, store.retirement_settled_for_test())
+        .await
+        .expect("retirement settles");
+    eventually("the superseded file to be deleted and its unlink reported", || {
+        Ok(names_of(&content_path, &digest)? == newer
+            && store.get_evicting_map().retiring().files == 0)
+    })
+    .await?;
+    let retiring = store.get_evicting_map().retiring();
+    assert_eq!((retiring.files, retiring.bytes), (0, 0));
+    assert_disk_is_resident_plus_retiring(&store, &content_path, "after the retirement")?;
+    Ok(())
+}
+
+/// A scanned file older than another generation of its key on disk is
+/// refused through the map at load, retiring, and deleted.
+#[nativelink_test]
+async fn retired_state_a_file_refused_at_load_is_retired() -> Result<(), Error> {
+    let digest = DigestInfo::try_new(HASH1, VALUE1.len())?;
+    let content_path = make_temp_path("content_path");
+    let shard_dir = digest_content_dir(&content_path, &digest);
+    std::fs::create_dir_all(&shard_dir)?;
+    std::fs::write(format!("{shard_dir}/{digest}-1"), VALUE1)?;
+    std::fs::write(format!("{shard_dir}/{digest}-2"), VALUE2)?;
+    let store = FilesystemStore::<FileEntryImpl>::new(&FilesystemSpec {
+        content_path: content_path.clone(),
+        temp_path: make_temp_path("temp_path"),
+        eviction_policy: None,
+        ..Default::default()
+    })
+    .await?;
+    // The older generation's file is deleted by its lane's drain, which may
+    // still be running when `new` returns, and that drain reports each unlink
+    // only after it. Between the two the disk holds one name fewer than the
+    // map counts, so equality is checked once the report has caught up. A
+    // name the map does not count is never legitimate: the map is read
+    // before the disk, and its retiring count only falls after an unlink, so
+    // every sample must have no more names than resident plus retiring.
+    eventually("the names on disk to equal resident plus retiring after the scan", || {
+        let map = store.get_evicting_map();
+        let resident = map.entry_count() as u64;
+        let retiring = map.retiring();
+        let names = content_names(&content_path)?;
+        assert!(
+            names <= resident + retiring.files,
+            "after the scan: {names} names on disk against {resident} resident and {retiring:?} retiring"
+        );
+        Ok(names == resident + retiring.files)
+    })
+    .await?;
+    eventually("the older generation to be deleted and its unlink reported", || {
+        Ok(content_names(&content_path)? == 1
+            && store.get_evicting_map().retiring().files == 0)
+    })
+    .await?;
+    assert_eq!(names_of(&content_path, &digest)?, vec![format!("{digest}-2")]);
+    let retiring = store.get_evicting_map().retiring();
+    assert_eq!((retiring.files, retiring.bytes), (0, 0));
+    assert_eq!(
+        store.get_part_unchunked(digest, 0, None).await?,
+        Bytes::from(VALUE2)
+    );
+    Ok(())
+}
+
+/// Generation-unique names (design R3): a replaced entry whose retirement is
+/// abandoned is dropped at its content name after a newer generation of its
+/// key is published; the drop deletes the old generation's file and leaves
+/// the newer one in place.
+#[nativelink_test]
+async fn retired_state_a_retired_drop_leaves_the_newer_generation() -> Result<(), Error> {
+    static PANICKED: AtomicBool = AtomicBool::new(false);
+    struct PanicsOnce;
+    impl FileEntryHooks for PanicsOnce {
+        async fn on_unref_async<Fe: FileEntry>(_entry: &Fe) {
+            assert!(
+                PANICKED.swap(true, Ordering::SeqCst),
+                "the retired-state test's unref panics once"
+            );
+        }
+    }
+    let digest = DigestInfo::try_new(HASH2, VALUE1.len())?;
+    let content_path = make_temp_path("content_path");
+    let store = FilesystemStore::<TestFileEntry<PanicsOnce>>::new(&FilesystemSpec {
+        content_path: content_path.clone(),
+        temp_path: make_temp_path("temp_path"),
+        eviction_policy: None,
+        ..Default::default()
+    })
+    .await?;
+    store.update_oneshot(digest, VALUE1.into()).await?;
+    let older = names_of(&content_path, &digest)?;
+    store.update_oneshot(digest, VALUE2.into()).await?;
+    tokio::time::timeout(RETIRED_STATE_WAIT, store.retirement_settled_for_test())
+        .await
+        .expect("retirement settles");
+    assert!(PANICKED.load(Ordering::SeqCst));
+    eventually("the older generation to be deleted and its unlink reported", || {
+        Ok(names_of(&content_path, &digest)?.len() == 1
+            && store.get_evicting_map().retiring().files == 0)
+    })
+    .await?;
+    let remaining = names_of(&content_path, &digest)?;
+    assert_ne!(remaining, older, "the newer generation is the one kept");
+    assert_eq!(
+        store.get_part_unchunked(digest, 0, None).await?,
+        Bytes::from(VALUE2)
+    );
+    let retiring = store.get_evicting_map().retiring();
+    assert_eq!((retiring.files, retiring.bytes), (0, 0));
+    Ok(())
+}
+
+/// The unlink report (design R1, point 1): a failed publication's temporary
+/// file was never an entry, so its unlink lowers nothing and the retiring
+/// count stays at zero.
+#[nativelink_test]
+async fn retired_state_a_failed_publication_reports_nothing() -> Result<(), Error> {
+    fn rename_fn(_from: &OsStr, _to: &OsStr) -> Result<(), std::io::Error> {
+        Err(std::io::Error::other("publication refused by test"))
+    }
+    let content_path = make_temp_path("content_path");
+    let store = FilesystemStore::<FileEntryImpl>::new_with_timeout_and_rename_fn(
+        &FilesystemSpec {
+            content_path: content_path.clone(),
+            temp_path: make_temp_path("temp_path"),
+            eviction_policy: None,
+            ..Default::default()
+        },
+        rename_fn,
+    )
+    .await?;
+    let (digest, data) = retired_state_blob("failed-publication", 64);
+    assert!(store.update_oneshot(digest, data).await.is_err());
+    eventually("the temporary file to be deleted", || {
+        Ok(shard_temp_files(&content_path)?.is_empty())
+    })
+    .await?;
+    let backlog = store.retirement_backlog();
+    assert_eq!((backlog.retiring.files, backlog.retiring.bytes), (0, 0));
+    assert_eq!(backlog.unlink_failures, 0);
+    assert_eq!(content_names(&content_path)?, 0);
     Ok(())
 }

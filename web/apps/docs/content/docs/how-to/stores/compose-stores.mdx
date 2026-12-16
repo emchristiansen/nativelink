@@ -41,7 +41,7 @@ A wrapper can hold its inner store inline:
       filesystem: {
         content_path: "/var/lib/nativelink/cas/content",
         temp_path: "/var/lib/nativelink/cas/tmp",
-        eviction_policy: { max_bytes: "50gb" },
+        eviction_policy: { max_disk_bytes: "50gb" },
       },
     },
   },
@@ -66,7 +66,7 @@ stores: [
     filesystem: {
       content_path: "/var/lib/nativelink/cas/content",
       temp_path: "/var/lib/nativelink/cas/tmp",
-      eviction_policy: { max_bytes: "50gb" },
+      eviction_policy: { max_disk_bytes: "50gb" },
     },
   },
 ],
@@ -94,7 +94,7 @@ The single most important wrapper. Reads try `fast` first and fall through to
       filesystem: {
         content_path: "/var/lib/nativelink/cas/content",
         temp_path: "/var/lib/nativelink/cas/tmp",
-        eviction_policy: { max_bytes: "50gb", evict_bytes: "5gb" },
+        eviction_policy: { max_disk_bytes: "50gb", evict_disk_bytes: "5gb" },
       },
     },
     slow: {
@@ -461,7 +461,7 @@ stores: [
                 filesystem: {
                   content_path: "/data/index/content",
                   temp_path: "/data/index/tmp",
-                  eviction_policy: { max_bytes: "500mb" },
+                  eviction_policy: { max_disk_bytes: "500mb" },
                 },
               },
               slow: {
@@ -482,7 +482,7 @@ stores: [
                     filesystem: {
                       content_path: "/data/content/content",
                       temp_path: "/data/content/tmp",
-                      eviction_policy: { max_bytes: "2gb" },
+                      eviction_policy: { max_disk_bytes: "2gb" },
                     },
                   },
                   slow: {

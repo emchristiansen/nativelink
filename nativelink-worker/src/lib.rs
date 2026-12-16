@@ -13,6 +13,7 @@
 // limitations under the License.
 
 pub mod action_slots;
+pub mod action_usage;
 pub mod buck2_file_capture;
 pub mod capacity;
 pub mod constants;

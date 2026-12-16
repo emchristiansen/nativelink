@@ -49,8 +49,8 @@ use nativelink_error::{Code, Error, ErrorContext, ResultExt, make_err, make_inpu
 use nativelink_metric::MetricsComponent;
 use nativelink_proto::build::bazel::remote::execution::v2::{
     Action, ActionResult as ProtoActionResult, Command as ProtoCommand,
-    Directory as ProtoDirectory, Directory, DirectoryNode, ExecuteResponse, FileNode, SymlinkNode,
-    Tree as ProtoTree, UpdateActionResultRequest,
+    Directory as ProtoDirectory, Directory, DirectoryNode, ExecuteResponse, FileNode, Platform,
+    SymlinkNode, Tree as ProtoTree, UpdateActionResultRequest,
 };
 use nativelink_proto::com::github::trace_machina::nativelink::remote_execution::{
     ActionResourceUsage, HistoricalExecuteResponse, Reservation, ResourceOutcome, StartExecute,
@@ -73,7 +73,7 @@ use nativelink_util::digest_hasher::{DigestHasher, DigestHasherFunc};
 use nativelink_util::metrics::{INPUT_MOUNT_METRICS, record_input_relink, record_prepare_retry};
 use nativelink_util::metrics_utils::{AsyncCounterWrapper, CounterWithTime};
 use nativelink_util::store_trait::{Store, StoreKey, StoreLike, UploadSizeInfo};
-use nativelink_util::task::JoinHandleDropGuard;
+use nativelink_util::task::{BLOCKING_STATS, BlockingStats, JoinHandleDropGuard};
 use nativelink_util::{background_spawn, spawn, spawn_blocking};
 use parking_lot::{Mutex, RwLock};
 use prost::Message;
@@ -89,6 +89,7 @@ use tonic::Request;
 use tracing::{debug, error, info, trace, warn};
 use uuid::Uuid;
 
+use crate::action_usage::{InputTreeUsage, PrepareUsage, record_finished_action};
 use crate::buck2_file_capture::Buck2FileCapture;
 use crate::input_mounts::{InputMounts, Selection};
 use crate::persistent_worker::{
@@ -1407,6 +1408,7 @@ async fn release_filesystem_stores(
 /// fetched is carried over by `fetch_with_retry`.
 #[derive(Debug, Default)]
 pub struct InputFetchStats {
+    tree: Mutex<InputTreeUsage>,
     total_bytes: AtomicU64,
     cached_bytes: AtomicU64,
 }
@@ -1573,6 +1575,7 @@ fn download_to_directory_with_mounts<'a>(
             downloads,
             private_inode_libraries,
         } = staging;
+        let start = Instant::now();
         let (dirs, files, inline_nodes) = collect_download_links(
             cas_store,
             digest,
@@ -1583,6 +1586,13 @@ fn download_to_directory_with_mounts<'a>(
         )
         .await?;
 
+        let collected = Instant::now();
+        let input_files = files.len()
+            + inline_nodes
+                .iter()
+                .filter(|node| matches!(node, InlineNode::File { .. }))
+                .count();
+        let input_directories = dirs.len();
         // Inputs resolved straight from the fast tier never reach the CAS,
         // which would then see them as idle and evict them first. Mark the
         // whole tree used there, rate-limited and in the background.
@@ -1613,9 +1623,24 @@ fn download_to_directory_with_mounts<'a>(
 
         // Every directory exists before anything is written into one, so no
         // later pass has to create a parent it happens to need.
+        let resolved = Instant::now();
         fs::create_dir_many(dirs).await?;
+        let created = Instant::now();
         materialize_inline_nodes(cas_store, filesystem_store, inline_nodes, downloads).await?;
-        materialize_links(cas_store, filesystem_store, links, downloads).await
+        let inline = Instant::now();
+        materialize_links(cas_store, filesystem_store, links, downloads).await?;
+        let _ = INPUT_FETCH_STATS.try_with(|stats| {
+            *stats.tree.lock() = InputTreeUsage {
+                input_files,
+                input_directories,
+                collect_download_links_ms: (collected - start).as_millis() as u64,
+                resolve_files_ms: (resolved - collected).as_millis() as u64,
+                create_dir_many_ms: (created - resolved).as_millis() as u64,
+                materialize_inline_nodes_ms: (inline - created).as_millis() as u64,
+                materialize_links_ms: inline.elapsed().as_millis() as u64,
+            };
+        });
+        Ok(())
     }
     .boxed()
 }
@@ -1898,14 +1923,14 @@ fn hardlink_error(filesystem_store: Pin<&FilesystemStore>, link: &PendingLink, e
         e.append(
             format!(
             "Could not make {link_kind} from {} to {}, file was likely evicted from cache.\n\
-            This error often occurs when the filesystem store's max_bytes is too small for your workload.\n\
+            This error often occurs when the filesystem store's max_disk_bytes is too small for your workload.\n\
             To fix this issue:\n\
-            1. Increase the 'max_bytes' value in your filesystem store configuration\n\
-            2. Example: Change 'max_bytes: 10000000000' to 'max_bytes: 50000000000' (or higher)\n\
+            1. Increase the 'max_disk_bytes' value in your filesystem store configuration\n\
+            2. Example: Change 'max_disk_bytes: 10000000000' to 'max_disk_bytes: 50000000000' (or higher)\n\
             3. The setting is typically found in your nativelink.json config under:\n\
-            stores -> [your_filesystem_store] -> filesystem -> eviction_policy -> max_bytes\n\
+            stores -> [your_filesystem_store] -> filesystem -> eviction_policy -> max_disk_bytes\n\
             4. Restart NativeLink after making the change\n\n\
-            If this error persists after increasing max_bytes several times, please report at:\n\
+            If this error persists after increasing max_disk_bytes several times, please report at:\n\
             https://github.com/TraceMachina/nativelink/issues\n\
             Include your config file and both server and client logs to help us assist you.",
             src_path.display(), dest.display()
@@ -3407,8 +3432,7 @@ struct RunningActionImplState {
     execution_result: Option<RunningActionImplExecutionResult>,
     action_result: Option<ActionResult>,
     resource_usage: Option<ActionResourceUsage>,
-    /// Input bytes of the fetch attempt that succeeded, and the cached part.
-    input_bytes: (u64, u64),
+    prepare: PrepareUsage,
     execution_metadata: ExecutionMetadata,
     // If there was an internal error, this will be set.
     // This should NOT be set if everything was fine, but the process had a
@@ -3425,6 +3449,8 @@ pub struct RunningActionImpl {
     action_directory: String,
     work_directory: String,
     action_info: ActionInfo,
+    /// With enforcement off, keep scheduler reservations separate from command properties.
+    admission_platform: Option<Platform>,
     /// The Action's `do_not_cache`. Kept here rather than on `ActionInfo`,
     /// which is serialized into the scheduler databases.
     do_not_cache: bool,
@@ -3487,6 +3513,7 @@ impl RunningActionImpl {
             action_directory,
             work_directory,
             action_info,
+            admission_platform: None,
             do_not_cache,
             input_lease,
             timeout,
@@ -3498,7 +3525,7 @@ impl RunningActionImpl {
                 execution_result: None,
                 action_result: None,
                 resource_usage: None,
-                input_bytes: (0, 0),
+                prepare: PrepareUsage::default(),
                 execution_metadata,
                 error: None,
                 input_mounts: None,
@@ -3569,7 +3596,12 @@ impl RunningActionImpl {
             let (total, cached) = stats.bytes();
             let err = match result {
                 Ok((command, ())) => {
-                    self.state.lock().input_bytes = (total, cached.saturating_sub(fetched_earlier));
+                    {
+                        let mut state = self.state.lock();
+                        state.prepare.input_bytes = total;
+                        state.prepare.input_cached_bytes = cached.saturating_sub(fetched_earlier);
+                        state.prepare.tree = *stats.tree.lock();
+                    }
                     if attempt > 1 {
                         info!(
                             operation_id = %self.operation_id,
@@ -3839,21 +3871,27 @@ impl RunningActionImpl {
             state.execution_metadata.input_fetch_start_timestamp =
                 (self.running_actions_manager.callbacks.now_fn)();
         }
+        let start = Instant::now();
+        let selected;
+        let created;
         let command = {
             let filesystem_store_pin =
                 Pin::new(self.running_actions_manager.filesystem_store.as_ref());
             let prefetched_command = self.select_input_mounts().await;
+            selected = Instant::now();
             fs::create_dir(&self.work_directory)
                 .await
                 .err_tip(|| format!("Error creating work directory {}", self.work_directory))?;
             // Now the work directory has been created, we have to clean up.
             self.did_cleanup.store(false, Ordering::Release);
+            created = Instant::now();
             // Fetch and decode the Command and download the input tree into
             // the work directory, retried together after a store failure.
             self.fetch_with_retry(filesystem_store_pin, download_deadline, prefetched_command)
                 .await
                 .map_err(tag_missing_input)?
         };
+        let fetched = Instant::now();
         {
             // Create all directories needed for our output paths. This is required by the bazel spec.
             let prepare_output_directories = |output_file| {
@@ -3891,6 +3929,7 @@ impl RunningActionImpl {
                 ))
                 .await?;
         }
+        let outputs_ms = fetched.elapsed().as_millis() as u64;
         debug!(?command, "Worker received command");
         if let Some(platform) = command.platform.as_ref()
             && uncacheable_by_platform(
@@ -3907,6 +3946,19 @@ impl RunningActionImpl {
             state.command_proto = Some(command);
             state.execution_metadata.input_fetch_completed_timestamp =
                 (self.running_actions_manager.callbacks.now_fn)();
+            state.prepare.input_fetch_ms = phase_ms(
+                state.execution_metadata.input_fetch_start_timestamp,
+                state.execution_metadata.input_fetch_completed_timestamp,
+            );
+            state.prepare.select_input_mounts_ms = (selected - start).as_millis() as u64;
+            state.prepare.create_work_directory_ms = (created - selected).as_millis() as u64;
+            state.prepare.fetch_with_retry_ms = (fetched - created).as_millis() as u64;
+            state.prepare.prepare_output_directories_ms = outputs_ms;
+            BLOCKING_STATS.with(|stats| {
+                state.prepare.file_permit_wait_ms = stats.file_permit_wait.millis();
+                state.prepare.blocking_queue_wait_ms = stats.blocking_queue_wait.millis();
+                state.prepare.blocking_run_ms = stats.blocking_run.millis();
+            });
         }
         Ok(self)
     }
@@ -4236,7 +4288,7 @@ impl RunningActionImpl {
                                 });
                             let (outcome, enforced) =
                                 classify_outcome(None, None, sampled_usage.last_memory_kb, None);
-                            let fetched_input = self.state.lock().input_bytes;
+                            let fetched_input = self.state.lock().prepare;
                             let resource_usage = Some(ActionResourceUsage {
                                 peak_memory_kb: sampled_usage.peak_memory_kb,
                                 cpu_time_ms: sampled_usage.cpu_time_ms,
@@ -4256,8 +4308,8 @@ impl RunningActionImpl {
                                     memory_property,
                                     disk_property,
                                 ),
-                                input_bytes: fetched_input.0,
-                                input_cached_bytes: fetched_input.1,
+                                input_bytes: fetched_input.input_bytes,
+                                input_cached_bytes: fetched_input.input_cached_bytes,
                                 ..Default::default()
                             });
                             {
@@ -4330,12 +4382,9 @@ impl RunningActionImpl {
             command_builder.env(name, value);
         }
 
-        // Sandboxing of the command if we are running on Linux, this resolves issues where
-        // children can spawn children and also provides better reproducibility.
         #[cfg(target_os = "linux")]
         {
             let use_namespaces = self.running_actions_manager.use_namespaces;
-
             if !matches!(use_namespaces, UseNamespaces::No) {
                 let (mount, isolate_tmp) = match use_namespaces {
                     UseNamespaces::YesAndMount { isolate_tmp } => (true, isolate_tmp),
@@ -4368,8 +4417,7 @@ impl RunningActionImpl {
                     .map(|mounts| mounts.bind_mounts())
                     .transpose()?
                     .unwrap_or_default();
-                // SAFETY: This function is specifically designed to operate in a async-signal-safe
-                // environment.
+                // SAFETY: Only the fork-safe namespace setup runs in the child.
                 unsafe {
                     command_builder.pre_exec(move || {
                         crate::namespace_utils::configure_namespace_with_input_mounts(
@@ -4402,6 +4450,52 @@ impl RunningActionImpl {
             .err_tip(|| format!("Could not execute command {args:?}"))?;
         // Ours until the wait below collects it; the reaper leaves it alone.
         let _owned_child = crate::reaper::OwnedChild::new(child_process.id());
+        #[cfg(target_os = "linux")]
+        {
+            use nativelink_util::action_kind::{ActionKind, classify};
+
+            use crate::constants::{
+                BELOW_LANDING_NICE, BELOW_LANDING_SCHED_POLICY, LANDING_PRIORITY_THRESHOLD,
+            };
+
+            // A pre_exec hook forces fork, letting another action inherit a writable
+            // executable until exec and leaving concurrent users exposed to ETXTBSY.
+            // Adjust the whole group so children already started share the new nice.
+            if self.action_info.priority < LANDING_PRIORITY_THRESHOLD
+                && let Some(pgid) = child_process.id()
+            {
+                // SAFETY: process_group(0) made this child the leader of its own group.
+                if unsafe { libc::setpriority(libc::PRIO_PGRP, pgid, BELOW_LANDING_NICE) } != 0 {
+                    let error = std::io::Error::last_os_error();
+                    warn!(%error, pgid, "Could not set action group nice, continuing");
+                }
+                // Tests need CPU before their own deadlines expire.
+                if !classify(&command_proto.arguments).is_some_and(|id| id.kind == ActionKind::Test)
+                {
+                    let pid = pgid as libc::pid_t;
+                    // SAFETY: sched_param is plain data on glibc and musl, and all-zero is valid.
+                    // SCHED_IDLE requires priority zero.
+                    let mut param: libc::sched_param = unsafe { core::mem::zeroed() };
+                    param.sched_priority = 0;
+                    // SAFETY: The child PID names its main thread and param is valid for the call.
+                    // Threads and processes created afterwards inherit its policy.
+                    // Call Linux directly because musl’s sched_setscheduler wrapper returns ENOSYS.
+                    if unsafe {
+                        libc::syscall(
+                            libc::SYS_sched_setscheduler,
+                            pid as libc::c_long,
+                            BELOW_LANDING_SCHED_POLICY as libc::c_long,
+                            &raw const param,
+                        )
+                    } != 0
+                    {
+                        let error = std::io::Error::last_os_error();
+                        warn!(%error, pid, "Could not set action scheduling policy, continuing");
+                    }
+                }
+            }
+            drop(command_builder);
+        }
         let stdout_reader = child_process
             .stdout
             .take()
@@ -4831,7 +4925,7 @@ impl RunningActionImpl {
                                 e.disk_property_name.as_deref(),
                             )
                         });
-                    let fetched_input = self.state.lock().input_bytes;
+                    let fetched_input = self.state.lock().prepare;
                     let mut resource_usage = Some(ActionResourceUsage {
                         peak_memory_kb: sampled_usage.peak_memory_kb,
                         cpu_time_ms: sampled_usage.cpu_time_ms,
@@ -4851,8 +4945,8 @@ impl RunningActionImpl {
                             memory_property,
                             disk_property,
                         ),
-                        input_bytes: fetched_input.0,
-                        input_cached_bytes: fetched_input.1,
+                        input_bytes: fetched_input.input_bytes,
+                        input_cached_bytes: fetched_input.input_cached_bytes,
                         // Phases and outputs are known only once the
                         // result is uploaded; `with_phases` fills them.
                         ..Default::default()
@@ -4919,7 +5013,7 @@ impl RunningActionImpl {
             operation_id = ?self.operation_id,
             "Worker uploading results - starting",
         );
-        let (mut command_proto, execution_result, mut execution_metadata) = {
+        let (mut command_proto, execution_result, mut execution_metadata, prepare) = {
             let mut state = self.state.lock();
             state.execution_metadata.output_upload_start_timestamp =
                 (self.running_actions_manager.callbacks.now_fn)();
@@ -4933,8 +5027,18 @@ impl RunningActionImpl {
                     .take()
                     .err_tip(|| "Execution result does not exist at upload_results stage")?,
                 state.execution_metadata.clone(),
+                state.prepare,
             )
         };
+        // The action has finished and its usage is final; the record does
+        // not wait on the upload, so a failed upload still leaves one.
+        record_finished_action(
+            &self.operation_id,
+            &command_proto.arguments,
+            execution_result.exit_code,
+            execution_result.resource_usage.as_ref(),
+            &prepare,
+        );
         let cas_store = self.running_actions_manager.cas_store.as_ref();
         let hasher = self.action_info.unique_qualifier.digest_function();
 
@@ -5404,11 +5508,10 @@ impl RunningAction for RunningActionImpl {
         let download_deadline = Instant::now().checked_add(retry_window);
         // Boxed: the prepare state machine is large, and pinning it on the
         // stack next to the select below overflowed a test thread.
-        let mut prepare_fut = Box::pin(
-            metrics
-                .prepare_action
-                .wrap(Self::inner_prepare_action(self, download_deadline)),
-        );
+        let mut prepare_fut = Box::pin(metrics.prepare_action.wrap(BLOCKING_STATS.scope(
+            Arc::new(BlockingStats::default()),
+            Self::inner_prepare_action(self, download_deadline),
+        )));
         // A fetch that never answers would otherwise hold the slot for good
         // while the worker's keepalives say it is fine: name it every minute
         // and give up at the timeout, so the scheduler can retry elsewhere.
@@ -5640,6 +5743,16 @@ pub trait RunningActionsManager: Sync + Send + Sized + Unpin + 'static {
     /// (RFC-0018). Empty where nothing samples.
     fn memory_peaks(&self) -> Vec<(String, u64)> {
         Vec::new()
+    }
+
+    /// What the running actions hold now of their Memory-Reservations under
+    /// `property`, in KiB: for each action that carries one, the smaller of
+    /// its last sampled memory and its reservation. Memory past a
+    /// reservation is not counted, since the scheduler only subtracts the
+    /// reservation, and an action without one is already in `MemAvailable`
+    /// whole. 0 where nothing samples.
+    fn memory_held_kb(&self, _property: &str) -> u64 {
+        0
     }
 }
 
@@ -6115,7 +6228,8 @@ pub struct RunningActionsManagerArgs<'a> {
     /// When true, every digest in an active action's input Merkle closure is
     /// leased in the locally eviction-managed CAS tiers until the action's
     /// cleanup completes. While leases are held, those tiers may temporarily
-    /// exceed their configured `max_bytes` / `max_count` eviction limits.
+    /// exceed their configured eviction limits (`max_disk_bytes` for a
+    /// filesystem tier, `max_bytes` / `max_count` for a memory tier).
     pub active_input_leases: bool,
     #[cfg(target_os = "linux")]
     pub readonly_input_mounts: Vec<String>,
@@ -6862,7 +6976,7 @@ impl RunningActionsManager for RunningActionsManagerImpl {
     async fn create_and_add_action(
         self: &Arc<Self>,
         worker_id: String,
-        start_execute: StartExecute,
+        mut start_execute: StartExecute,
     ) -> Result<Arc<RunningActionImpl>, Error> {
         if self.processes.stopped() {
             return Err(WorkerShuttingDown.into());
@@ -6882,6 +6996,11 @@ impl RunningActionsManager for RunningActionsManagerImpl {
                     .unwrap_or(SystemTime::UNIX_EPOCH);
                 let operation_id = start_execute
                     .operation_id.as_str().into();
+                let admission_platform = if self.execution_configuration.resource_enforcement.is_none() {
+                    start_execute.platform.take()
+                } else {
+                    None
+                };
                 let (action_info, do_not_cache) =
                     self.create_action_info(start_execute, queued_timestamp).await?;
                 debug!(
@@ -6921,7 +7040,7 @@ impl RunningActionsManager for RunningActionsManagerImpl {
                 } else {
                     timeout
                 };
-                let running_action = Arc::new(RunningActionImpl::new(
+                let mut running_action = RunningActionImpl::new(
                     execution_metadata,
                     operation_id.clone(),
                     action_directory,
@@ -6929,7 +7048,9 @@ impl RunningActionsManager for RunningActionsManagerImpl {
                     do_not_cache,
                     timeout,
                     self.clone(),
-                ));
+                );
+                running_action.admission_platform = admission_platform;
+                let running_action = Arc::new(running_action);
                 {
                     let mut running_actions = self.running_actions.lock();
                     if self.processes.stopped() {
@@ -7069,6 +7190,25 @@ impl RunningActionsManager for RunningActionsManagerImpl {
             })
             .collect()
     }
+
+    fn memory_held_kb(&self, property: &str) -> u64 {
+        self.running_actions
+            .lock()
+            .values()
+            .filter_map(Weak::upgrade)
+            .filter_map(|action| {
+                let reserved_kb = action
+                    .admission_platform
+                    .as_ref()
+                    .and_then(|platform| platform.properties.iter().find(|p| p.name == property))
+                    .map(|p| &p.value)
+                    .or_else(|| action.action_info.platform_properties.get(property))?
+                    .parse::<u64>()
+                    .ok()?;
+                Some(action.memory_watch.last_memory_kb().min(reserved_kb))
+            })
+            .fold(0, u64::saturating_add)
+    }
 }
 
 #[derive(Debug, Default, MetricsComponent)]
@@ -7151,6 +7291,112 @@ mod tests {
     use pretty_assertions::assert_eq;
 
     use super::*;
+
+    #[nativelink_test]
+    async fn memory_held_credits_dispatch_without_enforcement()
+    -> Result<(), Box<dyn core::error::Error>> {
+        use nativelink_config::stores::{FastSlowSpec, FilesystemSpec, MemorySpec, StoreSpec};
+        use nativelink_proto::build::bazel::remote::execution::v2::{
+            ExecuteRequest, digest_function, platform::Property,
+        };
+        use nativelink_store::memory_store::MemoryStore;
+
+        let root = tempfile::tempdir()?;
+        let fast = FilesystemSpec {
+            content_path: root.path().join("content").display().to_string(),
+            temp_path: root.path().join("temp").display().to_string(),
+            ..Default::default()
+        };
+        let slow = MemorySpec::default();
+        let fast_store = Store::new(FilesystemStore::<FileEntryImpl>::new(&fast).await?);
+        let slow_store = Store::new(MemoryStore::new(&slow));
+        let cas = FastSlowStore::new(
+            &FastSlowSpec {
+                fast: StoreSpec::Filesystem(fast),
+                slow: StoreSpec::Memory(slow),
+                fast_direction: Default::default(),
+                slow_direction: Default::default(),
+                bypass_dedup_threshold_bytes: 0,
+                has_slow_write_wait_timeout_s: 0,
+                leader_inactivity_timeout_s: 0,
+            },
+            fast_store,
+            slow_store,
+        );
+        let manager = Arc::new(RunningActionsManagerImpl::new(RunningActionsManagerArgs {
+            root_action_directory: root.path().display().to_string(),
+            execution_configuration: ExecutionConfiguration::default(),
+            cas_store: cas.clone(),
+            ac_store: None,
+            historical_store: Store::new(cas.clone()),
+            upload_action_result_config: &UploadActionResultConfig {
+                upload_ac_results_strategy: UploadCacheResultsStrategy::Never,
+                ..Default::default()
+            },
+            max_action_timeout: Duration::MAX,
+            max_upload_timeout: Duration::from_secs(60),
+            max_download_timeout: Duration::from_secs(60),
+            max_cleanup_wait: Duration::from_secs(60),
+            max_cleanup_backoff: Duration::from_secs(1),
+            timeout_handled_externally: false,
+            active_input_leases: false,
+            directory_cache: None,
+            #[cfg(target_os = "linux")]
+            readonly_input_mounts: Vec::new(),
+            #[cfg(target_os = "linux")]
+            use_namespaces: UseNamespaces::No,
+        })?);
+        let platform = |kb: u64| Platform {
+            properties: vec![Property {
+                name: "memory_kb".into(),
+                value: kb.to_string(),
+            }],
+        };
+        for (client, dispatched, credit) in [
+            (None, Some(100), 100),
+            (Some(80), Some(80), 80),
+            (Some(80), Some(90), 90),
+            (Some(80), None, 80),
+            (None, None, 0),
+        ] {
+            let action = Action {
+                command_digest: Some(test_digest(1).into()),
+                input_root_digest: Some(test_digest(2).into()),
+                platform: client.map(platform),
+                ..Default::default()
+            };
+            let digest = serialize_and_upload_message(
+                &action,
+                cas.as_pin(),
+                &mut DigestHasherFunc::Sha256.hasher(),
+            )
+            .await?;
+            let start = StartExecute {
+                execute_request: Some(ExecuteRequest {
+                    action_digest: Some(digest.into()),
+                    digest_function: digest_function::Value::Sha256.into(),
+                    ..Default::default()
+                }),
+                operation_id: OperationId::default().to_string(),
+                platform: dispatched.map(platform),
+                ..Default::default()
+            };
+            let running = manager
+                .create_and_add_action("worker".into(), start)
+                .await?;
+            assert_eq!(
+                running.action_info.platform_properties.get("memory_kb"),
+                client.map(|kb| kb.to_string()).as_ref()
+            );
+            running.memory_watch.observe(40);
+            assert_eq!(manager.memory_held_kb("memory_kb"), credit.min(40));
+            running.memory_watch.observe(120);
+            assert_eq!(manager.memory_held_kb("memory_kb"), credit);
+            assert_eq!(manager.memory_held_kb("other"), 0);
+            running.cleanup().await?;
+        }
+        Ok(())
+    }
 
     #[cfg(target_family = "unix")]
     #[test]

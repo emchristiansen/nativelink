@@ -23,7 +23,7 @@ use nativelink_error::{Code, Error, ResultExt};
 use nativelink_metric::MetricsComponent;
 use nativelink_proto::com::github::trace_machina::nativelink::remote_execution::{
     ActionResourceUsage, ConnectionResult, ExecuteResultAccepted, KillOperationRequest,
-    StartExecute, UpdateForWorker, WorkerLoad, update_for_worker,
+    MemoryAdmission, StartExecute, UpdateForWorker, WorkerLoad, update_for_worker,
 };
 use nativelink_util::action_messages::{ActionInfo, OperationId, WorkerId};
 use nativelink_util::metrics_utils::{AsyncCounterWrapper, CounterWithTime, FuncCounterWrapper};
@@ -123,12 +123,8 @@ pub enum WorkerIdChosenBy {
 pub struct PendingActionInfoData {
     #[metric]
     pub action_info: ActionInfoWithProps,
-    /// When the worker was told to kill this operation, recorded as the
-    /// worker's last-seen timestamp at send time; keepalives keep that
-    /// within the worker timeout of now, so a deadline computed from it
-    /// fires at most one worker timeout late, never early. `None` until a
-    /// kill is sent. The operation's later report then only settles the
-    /// worker's own bookkeeping.
+    /// The last worker timestamp observed when the scheduler sent the kill.
+    /// Running-operation reports use this as the reference for their grace period.
     #[metric(help = "When the worker was asked to kill this operation.")]
     pub kill_requested_at: Option<WorkerTimestamp>,
     /// The worker's last-seen timestamp when the dispatch was sent.
@@ -257,6 +253,17 @@ pub struct Worker {
     /// `None` until it reports, and for workers that never do.
     pub last_load: Option<WorkerLoad>,
 
+    /// Keep the last raw sample while disabled so a new floor applies immediately.
+    /// Without a readable sample the worker falls back to its registered capacity.
+    pub reported_memory_capacity: Option<ReportedMemoryCapacity>,
+
+    /// The Memory-Admission's property while the scheduler runs it, set
+    /// when the worker joins the pool; `None` while it is off. Its ledger is
+    /// recomputed from the reported, or registered, capacity whenever an
+    /// action starts or ends, since a start at the bound can take it below
+    /// zero.
+    pub memory_admission_property: Option<String>,
+
     /// Stats about the worker.
     #[metric]
     metrics: Arc<Metrics>,
@@ -304,21 +311,45 @@ fn send_msg_to_worker(
 /// Reduces the platform properties available on the worker based on the platform properties provided.
 /// This is used because we allow more than 1 job to run on a worker at a time, and this is how the
 /// scheduler knows if more jobs can run on a given worker.
+///
+/// The subtraction stops at zero. An action is normally only placed where
+/// it fits, but the Memory-Admission starts the head of its waiting queue
+/// regardless once it has waited its bound, and a worker's reported memory
+/// capacity can fall below what its running actions reserve; either leaves
+/// no room, not a wrapped-around count. `waived` is the Memory-Admission's
+/// property while it is on: the only one an action may be placed without
+/// fitting, so every other property must still fit.
 fn reduce_platform_properties(
     parent_props: &mut PlatformProperties,
     reduction_props: &PlatformProperties,
+    waived: Option<&str>,
 ) {
-    debug_assert!(reduction_props.is_satisfied_by(parent_props, false));
+    debug_assert!({
+        let mut must_fit = reduction_props.clone();
+        if let Some(waived) = waived {
+            must_fit.properties.remove(waived);
+        }
+        must_fit.is_satisfied_by(parent_props, false)
+    });
     for (property, prop_value) in &reduction_props.properties {
         if let PlatformPropertyValue::Minimum(value) = prop_value {
             let worker_props = &mut parent_props.properties;
             if let PlatformPropertyValue::Minimum(worker_value) =
                 worker_props.get_mut(property).unwrap()
             {
-                *worker_value -= value;
+                *worker_value = worker_value.saturating_sub(*value);
             }
         }
     }
+}
+
+/// The last reported capacity includes reclaimable ARC and held reservations, in KiB.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReportedMemoryCapacity {
+    pub property: String,
+    pub capacity_kb: u64,
+    pub arc_reclaimable_kb: u64,
+    floor_kb: u64,
 }
 
 impl Worker {
@@ -348,6 +379,8 @@ impl Worker {
             tripwire: TripwireState::Clear,
             max_inflight_tasks,
             last_load: None,
+            reported_memory_capacity: None,
+            memory_admission_property: None,
             metrics: Arc::new(Metrics {
                 connected_timestamp: SystemTime::now()
                     .duration_since(UNIX_EPOCH)
@@ -369,9 +402,13 @@ impl Worker {
     /// placement on; the worker declines for load against the same one, so
     /// the two sides cannot disagree. None means the worker never declines
     /// for load.
+    /// `memory_admission` is what the worker needs to report its memory
+    /// capacity each second; None (the Memory-Admission is off) and it
+    /// reports none.
     pub fn send_initial_connection_result(
         &mut self,
         memory_property: Option<&str>,
+        memory_admission: Option<MemoryAdmission>,
     ) -> Result<(), Error> {
         send_msg_to_worker(
             &self.tx,
@@ -379,6 +416,7 @@ impl Worker {
                 worker_id: self.id.clone().into(),
                 dispatch_ack: true,
                 memory_property: memory_property.unwrap_or_default().to_string(),
+                memory_admission,
             }),
         )
         .err_tip(|| format!("Failed to send ConnectionResult to worker : {}", self.id))
@@ -410,6 +448,7 @@ impl Worker {
                 // Set before the send so a racing update_action cannot slip
                 // through in between.
                 pending_action_info.kill_requested_at = Some(last_seen);
+                pending_action_info.missed_reports = 0;
                 self.metrics.kill_operation.inc();
                 send_msg_to_worker(
                     &self.tx,
@@ -487,18 +526,28 @@ impl Worker {
 
     /// Takes a keepalive's report of what the worker is running and returns
     /// the acknowledged operations it has left out of
-    /// [`LOST_AFTER_MISSED_REPORTS`] reports in a row. An operation the
-    /// worker was told to kill is on its way off and not counted; one it has
-    /// not acknowledged may still be in transit, which the acknowledgement
-    /// sweep covers.
-    pub fn unreported_operations(&mut self, reported: &HashSet<OperationId>) -> Vec<OperationId> {
+    /// [`LOST_AFTER_MISSED_REPORTS`] reports in a row.
+    /// A pending kill stays reserved until its result arrives or consecutive reports
+    /// omit it after the grace period.
+    pub fn unreported_operations(
+        &mut self,
+        reported: &HashSet<OperationId>,
+        kill_timeout_s: u64,
+    ) -> Vec<OperationId> {
         let mut lost = Vec::new();
         for (operation_id, pending) in &mut self.running_action_infos {
             if reported.contains(operation_id) {
                 pending.missed_reports = 0;
                 continue;
             }
-            if !pending.accepted || pending.kill_requested_at.is_some() {
+            if !pending.accepted {
+                continue;
+            }
+            if pending
+                .kill_requested_at
+                .is_some_and(|at| self.last_update_timestamp.saturating_sub(at) <= kill_timeout_s)
+            {
+                pending.missed_reports = 0;
                 continue;
             }
             pending.missed_reports += 1;
@@ -528,8 +577,10 @@ impl Worker {
         let tx = &mut self.tx;
         let worker_platform_properties = &mut self.platform_properties;
         let running_action_infos = &mut self.running_action_infos;
+        let waived = self.memory_admission_property.clone();
         let worker_id = self.id.clone().into();
-        self.metrics
+        let sent = self
+            .metrics
             .run_action
             .wrap(async move {
                 let action_info_clone = action_info.clone();
@@ -548,6 +599,7 @@ impl Worker {
                 reduce_platform_properties(
                     worker_platform_properties,
                     &action_info.platform_properties,
+                    waived.as_deref(),
                 );
                 running_action_infos.insert(
                     operation_id,
@@ -563,7 +615,11 @@ impl Worker {
                 );
                 Ok(())
             })
-            .await
+            .await;
+        if sent.is_ok() {
+            self.apply_reported_memory_capacity();
+        }
+        sent
     }
 
     /// Releases everything the action reserved. This is the only place the
@@ -580,6 +636,7 @@ impl Worker {
             )
         })?;
         self.restore_platform_properties(&pending_action_info.action_info.platform_properties);
+        self.apply_reported_memory_capacity();
         self.is_paused = false;
         self.pause_needs_kb = None;
         self.metrics.actions_completed.inc();
@@ -600,8 +657,9 @@ impl Worker {
             return Cow::Borrowed(&self.platform_properties);
         }
         let mut available = self.platform_properties.clone();
+        let waived = self.memory_admission_property.as_deref();
         for properties in reservations.actions.values() {
-            reduce_platform_properties(&mut available, properties);
+            reduce_platform_properties(&mut available, properties, waived);
         }
         Cow::Owned(available)
     }
@@ -625,16 +683,115 @@ impl Worker {
         }
     }
 
+    /// Gives back what the action reserved, clamped the way the reduction
+    /// is: never past what the worker registered with. The Memory-Admission's
+    /// property is then recomputed outright by `complete_action`, since a
+    /// reduction clamped at zero gave back less than it took.
     fn restore_platform_properties(&mut self, props: &PlatformProperties) {
         for (property, prop_value) in &props.properties {
             if let PlatformPropertyValue::Minimum(value) = prop_value {
+                let registered = match self.total_platform_properties.properties.get(property) {
+                    Some(PlatformPropertyValue::Minimum(registered)) => *registered,
+                    _ => u64::MAX,
+                };
                 let worker_props = &mut self.platform_properties.properties;
                 if let PlatformPropertyValue::Minimum(worker_value) =
                     worker_props.get_mut(property).unwrap()
                 {
-                    *worker_value += value;
+                    *worker_value = worker_value.saturating_add(*value).min(registered);
                 }
             }
+        }
+    }
+
+    /// The memory the worker has left for new actions under `property`, if
+    /// it registered the property as a `minimum`.
+    pub(crate) fn available_memory_kb(&self, property: &str) -> Option<u64> {
+        match self.platform_properties.properties.get(property) {
+            Some(PlatformPropertyValue::Minimum(kb)) => Some(*kb),
+            _ => None,
+        }
+    }
+
+    /// Takes the worker's report of its memory capacity for the
+    /// Memory-Admission under `property`: `Some` replaces the capacity the
+    /// ledger subtracts the running actions' reservations from, `None` (the
+    /// worker could not read memory) goes back to the capacity it registered
+    /// with. A worker that did not register `property` as a `minimum` has no
+    /// memory ledger, and the report changes nothing.
+    pub(crate) fn set_reported_memory_capacity(
+        &mut self,
+        property: &str,
+        capacity_kb: Option<u64>,
+        arc_reclaimable_kb: u64,
+        floor_kb: u64,
+    ) {
+        if !matches!(
+            self.total_platform_properties.properties.get(property),
+            Some(PlatformPropertyValue::Minimum(_))
+        ) {
+            return;
+        }
+        let had_report = self.reported_memory_capacity.is_some();
+        self.reported_memory_capacity = capacity_kb.map(|capacity_kb| ReportedMemoryCapacity {
+            property: property.to_string(),
+            capacity_kb,
+            arc_reclaimable_kb,
+            floor_kb,
+        });
+        if had_report || self.reported_memory_capacity.is_some() {
+            self.recompute_memory_ledger(property);
+        }
+    }
+
+    /// Sets what the worker has left under the Memory-Admission's property to
+    /// the reported capacity, or failing a report the registered one, less
+    /// the running actions' reservations, after the ledger moved for an
+    /// action starting or ending. Nothing while the Memory-Admission is off:
+    /// the ledger is left as the subtractions and restorations made it.
+    fn apply_reported_memory_capacity(&mut self) {
+        if let Some(property) = self.memory_admission_property.clone() {
+            self.recompute_memory_ledger(&property);
+        }
+    }
+
+    pub(crate) fn set_admission_floor(&mut self, floor_kb: u64) {
+        if let Some(report) = &mut self.reported_memory_capacity {
+            report.floor_kb = floor_kb;
+            self.apply_reported_memory_capacity();
+        }
+    }
+
+    /// What the worker has left under `property`: the reported capacity, or
+    /// failing one the registered capacity, less every running action's
+    /// reservation, and never under zero.
+    fn recompute_memory_ledger(&mut self, property: &str) {
+        let capacity_kb = match &self.reported_memory_capacity {
+            Some(reported) => reported.capacity_kb.saturating_sub(reported.floor_kb),
+            None => match self.total_platform_properties.properties.get(property) {
+                Some(PlatformPropertyValue::Minimum(kb)) => *kb,
+                _ => return,
+            },
+        };
+        let reserved_kb = self
+            .running_action_infos
+            .values()
+            .map(|pending| {
+                match pending
+                    .action_info
+                    .platform_properties
+                    .properties
+                    .get(property)
+                {
+                    Some(PlatformPropertyValue::Minimum(kb)) => *kb,
+                    _ => 0,
+                }
+            })
+            .fold(0u64, u64::saturating_add);
+        if let Some(PlatformPropertyValue::Minimum(left)) =
+            self.platform_properties.properties.get_mut(property)
+        {
+            *left = capacity_kb.saturating_sub(reserved_kb);
         }
     }
 

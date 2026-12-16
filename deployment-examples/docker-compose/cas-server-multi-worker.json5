@@ -17,7 +17,7 @@
             temp_path: "/data/cas/tmp",
             eviction_policy: {
               // 10gb.
-              max_bytes: 10000000000,
+              max_disk_bytes: 10000000000,
             },
           },
         },
@@ -30,7 +30,7 @@
         temp_path: "/data/cas/ac_tmp",
         eviction_policy: {
           // 500mb.
-          max_bytes: 500000000,
+          max_disk_bytes: 500000000,
         },
       },
     },

@@ -1,0 +1,30 @@
+# landing.toml: how the landing queue (Muninn's `landing-queue serve`, nix-config home/apps/landing-queue.nix)
+# checks an emchristiansen/nativelink pull request before it lands. The format is Muninn's `landing_pipeline`,
+# which refuses any key it does not know.
+#
+# What a merge must pass:
+# - `compile`: `cargo check --locked --workspace --all-targets --profile=smol`, which typechecks every workspace
+#   crate, binary, benchmark, example, and integration test target (using the smol profile from .buildkite/cargo.sh).
+# - `[test]`: `cargo test --locked --workspace --lib --profile=smol`, which runs all workspace library unit tests.
+#
+# Full `cargo test --locked --workspace --profile=smol` is not used yet because four integration test binaries
+# (`nativelink-sim` sim_catalogue_test and sim_harness_test, `nativelink-store` retirement_drain_test, and
+# `nativelink-worker` running_actions_manager_test) have pre-existing failures on main (and take >12 min).
+# Checking `--all-targets` still ensures every integration test compiles, while `--lib` runs all unit tests.
+
+[environment]
+receives = [
+  "DBUS_SESSION_BUS_ADDRESS",
+  "HOME",
+  "PATH",
+  "XDG_RUNTIME_DIR",
+]
+pin = ["nix", "shell", "nixpkgs#gcc", "nixpkgs#cmake", "nixpkgs#pkg-config", "--command", "env", "-0"]
+
+[[check]]
+name = "compile"
+run = ["cargo", "check", "--locked", "--workspace", "--all-targets", "--profile=smol"]
+
+[test]
+run = ["cargo", "test", "--locked", "--workspace", "--lib", "--profile=smol"]
+retried = false

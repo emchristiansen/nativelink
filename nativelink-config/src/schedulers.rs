@@ -208,12 +208,9 @@ pub struct SimpleSpec {
     )]
     pub executing_sweep_interval_s: i64,
 
-    /// Evict a worker that has not reported back on an operation it was
-    /// told to kill within this many seconds. A healthy worker
-    /// acknowledges a kill in moments; one that cannot is wedged, and its
-    /// keepalives would otherwise keep `worker_timeout_s` from ever firing
-    /// while the dead operation holds its slot. Eviction requeues the
-    /// worker's other operations.
+    /// Grace period before running-operation reports may retire a cancelled operation
+    /// whose final result did not reach the scheduler.
+    /// A delayed result alone does not disconnect the worker or release its reservation.
     /// Default: 60 seconds
     #[serde(default, deserialize_with = "convert_duration_with_shellexpand")]
     pub unacknowledged_kill_timeout_s: u64,
@@ -340,6 +337,33 @@ pub struct SimpleSpec {
     /// Default: unset (off)
     #[serde(default)]
     pub live_memory_veto: Option<String>,
+
+    /// The Memory-Admission (gate-363 in Blackboard's `docs/gates.md`;
+    /// the design is Blackboard's `docs/design/memory-admission.md`).
+    /// Workers report MemAvailable plus reclaimable ZFS ARC and memory held against running reservations every second.
+    /// The ARC credit is the number of whole KiB above `c_min`, or zero if the counters are unavailable or malformed.
+    /// The scheduler subtracts the current floor and the running reservations from this report.
+    /// An action waits in the queue until its reservation fits or the wait bound applies.
+    /// When enabled, the scheduler supplies a missing reservation based on the command kind.
+    /// Only its own copy changes, leaving the action digest intact.
+    /// A capacity report wakes the matcher only for a rise of at least 256 MiB, or one that reaches the
+    /// oldest waiting action's reservation. Once the action at the head of the waiting
+    /// queue has waited `max_wait_s` it starts regardless, one at a time: the
+    /// next such start waits until that action's reported memory reaches its
+    /// reservation or it has ended. Each such start is logged as the gate
+    /// being wrong. Nothing that has started is stopped, slowed or killed.
+    ///
+    /// Switching it on needs three settings beside it: every worker's
+    /// `resource_enforcement.memory` is `none`, so a reservation never
+    /// becomes a per-action limit and a second killer; `live_memory_veto` is
+    /// unset, so a start at the bound is not vetoed; and every worker
+    /// registers `property` as a `minimum` larger than the machine's memory,
+    /// the capacity it falls back to when it cannot read memory (an action
+    /// given the default reservation then also needs the property on its
+    /// worker).
+    /// Default: unset (off; the scheduler and the workers behave as without it)
+    #[serde(default)]
+    pub memory_admission: Option<MemoryAdmissionSpec>,
 
     /// When a worker reports an action killed for memory (`KILLED_MEMORY`,
     /// by its own reservation enforcement or by the kernel), requeue the
@@ -696,6 +720,48 @@ const fn default_memory_escalation_max_steps() -> u64 {
 
 const fn default_memory_escalation_percent() -> u64 {
     200
+}
+
+/// The Memory-Admission (gate-363): actions are admitted by memory. See
+/// `SimpleSpec::memory_admission`.
+#[derive(Deserialize, Serialize, Debug, Clone)]
+#[serde(deny_unknown_fields)]
+#[cfg_attr(feature = "dev-schema", derive(JsonSchema))]
+pub struct MemoryAdmissionSpec {
+    /// Path to the TOML file read every five seconds by the scheduler.
+    /// It requires enabled, floor_kb and a reservations_kb table with rust_compile, link, test and other in KiB.
+    /// The optional reservations_by_program_kb table maps program basenames to KiB.
+    /// The optional reservations_by_target_kb table maps Buck2 package:target keys to KiB.
+    /// An explicit action reservation wins.
+    /// Only RustCompile and Link check the target before falling back to program and then kind.
+    /// Tests share the target key but need not reserve the compiler's peak memory.
+    /// Missing, unreadable or invalid settings disable admission.
+    /// Changes affect new matches and leave running reservations intact.
+    #[serde(deserialize_with = "convert_string_with_shellexpand")]
+    pub settings_path: String,
+
+    /// The `minimum` platform property carrying an action's
+    /// Memory-Reservation in KiB, and the worker's memory capacity.
+    /// Default: `memory_kb`
+    #[serde(
+        default = "default_historical_resource_memory_property_name",
+        deserialize_with = "convert_string_with_shellexpand"
+    )]
+    pub property: String,
+
+    /// Seconds the action at the head of the waiting queue waits for memory
+    /// before it starts regardless, one at a time. Never under 60: a smaller
+    /// value is raised to 60.
+    /// Default: 300
+    #[serde(
+        default = "default_memory_admission_max_wait_s",
+        deserialize_with = "convert_duration_with_shellexpand"
+    )]
+    pub max_wait_s: u64,
+}
+
+const fn default_memory_admission_max_wait_s() -> u64 {
+    crate::constants::DEFAULT_MEMORY_ADMISSION_MAX_WAIT_S
 }
 
 #[derive(Deserialize, Serialize, Debug, Clone, Copy)]

@@ -24,17 +24,32 @@ use nativelink_config::stores::EvictionPolicy;
 use nativelink_error::Error;
 use nativelink_macro::nativelink_test;
 use nativelink_util::common::DigestInfo;
-use nativelink_util::evicting_map::{EvictingMap, LenEntry, RemoveItemCallback};
+use nativelink_util::evicting_map::{
+    EvictingMap, LenEntry, RemoveItemCallback, Residence, ResidenceState, RetiringCount,
+    UnlinkReport,
+};
 use nativelink_util::instant_wrapper::MockInstantWrapped;
 use pretty_assertions::assert_eq;
 
-#[derive(Clone, PartialEq, Eq, Debug)]
-pub struct BytesWrapper(Bytes);
+#[derive(Clone, Debug)]
+pub struct BytesWrapper(Bytes, Arc<Residence>);
+
+impl PartialEq for BytesWrapper {
+    fn eq(&self, other: &Self) -> bool {
+        self.0 == other.0
+    }
+}
+
+impl Eq for BytesWrapper {}
 
 impl LenEntry for BytesWrapper {
     #[inline]
     fn len(&self) -> u64 {
         Bytes::len(&self.0) as u64
+    }
+
+    fn residence(&self) -> &Residence {
+        &self.1
     }
 
     #[inline]
@@ -46,7 +61,8 @@ impl LenEntry for BytesWrapper {
 impl From<Bytes> for BytesWrapper {
     #[inline]
     fn from(bytes: Bytes) -> Self {
-        Self(bytes)
+        let len = bytes.len() as u64;
+        Self(bytes, Arc::new(Residence::new(UnlinkReport::AtDrop, len)))
     }
 }
 
@@ -174,6 +190,7 @@ async fn size_queries_report_content_len_while_eviction_charges_len() -> Result<
     struct BlockEntry {
         content: u64,
         on_disk: u64,
+        residence: Arc<Residence>,
     }
     impl LenEntry for BlockEntry {
         fn len(&self) -> u64 {
@@ -182,6 +199,9 @@ async fn size_queries_report_content_len_while_eviction_charges_len() -> Result<
         fn content_len(&self) -> u64 {
             self.content
         }
+        fn residence(&self) -> &Residence {
+            &self.residence
+        }
         fn is_empty(&self) -> bool {
             self.content == 0
         }
@@ -189,6 +209,7 @@ async fn size_queries_report_content_len_while_eviction_charges_len() -> Result<
     let block = |content| BlockEntry {
         content,
         on_disk: 4096,
+        residence: Arc::new(Residence::new(UnlinkReport::AtDrop, 4096)),
     };
 
     let evicting_map = EvictingMap::<String, String, BlockEntry, MockInstantWrapped>::new(
@@ -788,12 +809,17 @@ async fn unref_called_on_replace() -> Result<(), Error> {
     struct MockEntry {
         data: Bytes,
         unref_called: AtomicBool,
+        residence: Residence,
     }
 
     impl LenEntry for MockEntry {
         fn len(&self) -> u64 {
             // Note: We are not testing this functionality.
             0
+        }
+
+        fn residence(&self) -> &Residence {
+            &self.residence
         }
 
         fn is_empty(&self) -> bool {
@@ -823,6 +849,7 @@ async fn unref_called_on_replace() -> Result<(), Error> {
         let entry1 = Arc::new(MockEntry {
             data: Bytes::from(DATA1),
             unref_called: AtomicBool::new(false),
+            residence: Residence::new(UnlinkReport::AtDrop, 0),
         });
         evicting_map
             .insert(DigestInfo::try_new(HASH1, 0)?, entry1.clone())
@@ -831,6 +858,7 @@ async fn unref_called_on_replace() -> Result<(), Error> {
         let entry2 = Arc::new(MockEntry {
             data: Bytes::from(DATA2),
             unref_called: AtomicBool::new(false),
+            residence: Residence::new(UnlinkReport::AtDrop, 0),
         });
         evicting_map
             .insert(DigestInfo::try_new(HASH1, 0)?, entry2.clone())
@@ -917,8 +945,8 @@ async fn hashes_equal_sizes_different_doesnt_override() -> Result<(), Error> {
         MockInstantWrapped::default(),
     );
 
-    let value1 = BytesWrapper(Bytes::from_static(b"12345678"));
-    let value2 = BytesWrapper(Bytes::from_static(b"87654321"));
+    let value1 = BytesWrapper::from(Bytes::from_static(b"12345678"));
+    let value2 = BytesWrapper::from(Bytes::from_static(b"87654321"));
     evicting_map
         .insert(DigestInfo::try_new(HASH1, 0)?, value1.clone())
         .await;
@@ -1117,8 +1145,8 @@ async fn replacing_entry_keeps_filter_index_consistent() -> Result<(), Error> {
         MockInstantWrapped::default(),
     );
     let key = DigestInfo::try_new(HASH1, 0)?;
-    let first_value = BytesWrapper(Bytes::from_static(b"first"));
-    let second_value = BytesWrapper(Bytes::from_static(b"second"));
+    let first_value = BytesWrapper::from(Bytes::from_static(b"first"));
+    let second_value = BytesWrapper::from(Bytes::from_static(b"second"));
 
     evicting_map.enable_filtering();
     evicting_map.insert(key, first_value).await;
@@ -1140,12 +1168,17 @@ async fn replacing_entry_keeps_filter_index_consistent() -> Result<(), Error> {
 struct CountedUnref {
     size: u64,
     unref_count: Arc<AtomicU64>,
+    residence: Arc<Residence>,
 }
 
 impl LenEntry for CountedUnref {
     #[inline]
     fn len(&self) -> u64 {
         self.size
+    }
+
+    fn residence(&self) -> &Residence {
+        &self.residence
     }
 
     #[inline]
@@ -1169,6 +1202,7 @@ async fn conditional_insert_preserves_resident_and_cleans_up_replaced_entry() ->
     let entry = |size| CountedUnref {
         size,
         unref_count: unrefs.clone(),
+        residence: Arc::new(Residence::new(UnlinkReport::AtDrop, size)),
     };
     let (inserted, _) = map
         .insert_if(key, entry(2), |old, new| old.size < new.size)
@@ -1204,6 +1238,7 @@ async fn get_does_not_cascade_evict_expired_neighbors() -> Result<(), Error> {
     let entry = || CountedUnref {
         size: 1,
         unref_count: unref_count.clone(),
+        residence: Arc::new(Residence::new(UnlinkReport::AtDrop, 1)),
     };
 
     let evicting_map = EvictingMap::<DigestInfo, DigestInfo, CountedUnref, MockInstantWrapped>::new(
@@ -1262,6 +1297,7 @@ async fn get_of_expired_key_reaps_only_that_key() -> Result<(), Error> {
     let entry = || CountedUnref {
         size: 1,
         unref_count: unref_count.clone(),
+        residence: Arc::new(Residence::new(UnlinkReport::AtDrop, 1)),
     };
 
     let evicting_map = EvictingMap::<DigestInfo, DigestInfo, CountedUnref, MockInstantWrapped>::new(
@@ -1408,6 +1444,7 @@ impl CleanupConcurrency {
 #[derive(Clone, Debug)]
 struct TrackedUnref {
     size: u64,
+    residence: Arc<Residence>,
     unrefs: Arc<CleanupConcurrency>,
     callbacks: Arc<CleanupConcurrency>,
     unref_saw_unfinished_callback: Arc<AtomicBool>,
@@ -1417,6 +1454,10 @@ struct TrackedUnref {
 impl LenEntry for TrackedUnref {
     fn len(&self) -> u64 {
         self.size
+    }
+
+    fn residence(&self) -> &Residence {
+        &self.residence
     }
 
     fn is_empty(&self) -> bool {
@@ -1481,6 +1522,7 @@ where
         );
         Box::new(move |size| TrackedUnref {
             size,
+            residence: Arc::new(Residence::new(UnlinkReport::AtDrop, size)),
             unrefs: unrefs.clone(),
             callbacks: callbacks.clone(),
             unref_saw_unfinished_callback: unref_saw_unfinished_callback.clone(),
@@ -1588,5 +1630,456 @@ async fn is_resident_does_not_reap_expired_entry() -> Result<(), Error> {
         "get reaps the expired entry"
     );
     assert!(!evicting_map.is_resident(&key));
+    Ok(())
+}
+
+/// A projected peek copies out only what its projection returns: no value is
+/// cloned, so an `Arc` value's strong count, which a filesystem store's
+/// retirement reads to choose between deleting and renaming a file, is the
+/// same while the peek runs as before and after it.
+#[nativelink_test]
+async fn peek_projections_hold_no_reference_to_a_value() -> Result<(), Error> {
+    let evicting_map =
+        EvictingMap::<DigestInfo, DigestInfo, Arc<BytesWrapper>, MockInstantWrapped>::new(
+            &EvictionPolicy::default(),
+            MockInstantWrapped::default(),
+        );
+    let resident = DigestInfo::try_new(HASH1, 0)?;
+    let absent = DigestInfo::try_new(HASH2, 0)?;
+    let value = Arc::new(BytesWrapper::from(Bytes::from_static(b"data")));
+    evicting_map.insert(resident, value.clone()).await;
+    // The map's reference and this test's.
+    assert_eq!(Arc::strong_count(&value), 2);
+
+    let counts = evicting_map.peek_projections([&resident, &absent], Arc::strong_count);
+    assert_eq!(counts, vec![Some(2), None]);
+    assert_eq!(Arc::strong_count(&value), 2);
+    Ok(())
+}
+
+/// An entry standing for a file: its store, not its drop, reports its
+/// unlink.
+#[derive(Clone, Debug)]
+struct FileLike {
+    size: u64,
+    residence: Arc<Residence>,
+}
+
+impl FileLike {
+    fn new(size: u64) -> Self {
+        Self {
+            size,
+            residence: Arc::new(Residence::new(UnlinkReport::ByStore, size)),
+        }
+    }
+}
+
+impl LenEntry for FileLike {
+    fn len(&self) -> u64 {
+        self.size
+    }
+
+    fn residence(&self) -> &Residence {
+        &self.residence
+    }
+
+    fn is_empty(&self) -> bool {
+        self.size == 0
+    }
+}
+
+const fn retiring(files: u64, bytes: u64) -> RetiringCount {
+    RetiringCount { files, bytes }
+}
+
+/// The unlink report (design R1, point 1, and R3): an entry that leaves the
+/// map is retiring, counted by its stored size, until its unlink is
+/// reported; a second report for it changes nothing, and a cell that was
+/// never an entry of the map (a failed publication's temporary file) reports
+/// nothing.
+#[nativelink_test]
+async fn retiring_count_falls_only_at_the_unlink_report_and_only_once() -> Result<(), Error> {
+    let map = EvictingMap::<DigestInfo, DigestInfo, FileLike, MockInstantWrapped>::new(
+        &EvictionPolicy::default(),
+        MockInstantWrapped::default(),
+    );
+    let removed_key = DigestInfo::try_new(HASH1, 0)?;
+    let replaced_key = DigestInfo::try_new(HASH2, 0)?;
+    let removed = FileLike::new(10);
+    let replaced = FileLike::new(20);
+    map.insert(removed_key, removed.clone()).await;
+    map.insert(replaced_key, replaced.clone()).await;
+    assert_eq!(removed.residence.state(), ResidenceState::Resident);
+    assert_eq!(map.retiring(), retiring(0, 0));
+
+    assert!(map.remove(&removed_key).await);
+    assert_eq!(removed.residence.state(), ResidenceState::Retiring);
+    assert_eq!(map.retiring(), retiring(1, 10));
+    // Dropping a file entry is not its unlink.
+    drop(removed.clone());
+    assert_eq!(map.retiring(), retiring(1, 10));
+
+    removed.residence.report_unlinked();
+    assert_eq!(removed.residence.state(), ResidenceState::Unlinked);
+    assert_eq!(map.retiring(), retiring(0, 0));
+    removed.residence.report_unlinked();
+    assert_eq!(map.retiring(), retiring(0, 0), "a second report is a no-op");
+
+    map.insert(replaced_key, FileLike::new(5)).await;
+    assert_eq!(replaced.residence.state(), ResidenceState::Retiring);
+    assert_eq!(map.retiring(), retiring(1, 20));
+    replaced.residence.report_unlinked();
+    assert_eq!(map.retiring(), retiring(0, 0));
+
+    let never_an_entry = FileLike::new(7);
+    never_an_entry.residence.report_unlinked();
+    assert_eq!(never_an_entry.residence.state(), ResidenceState::InFlight);
+    assert_eq!(map.retiring(), retiring(0, 0));
+    Ok(())
+}
+
+/// An insert whose condition refuses it, and an entry the store refuses
+/// itself through `refuse`, are retiring from that step (design R3).
+#[nativelink_test]
+async fn refused_entries_are_retiring_until_their_unlink() -> Result<(), Error> {
+    let map = EvictingMap::<DigestInfo, DigestInfo, FileLike, MockInstantWrapped>::new(
+        &EvictionPolicy::default(),
+        MockInstantWrapped::default(),
+    );
+    let key = DigestInfo::try_new(HASH1, 0)?;
+    let resident = FileLike::new(10);
+    map.insert(key, resident.clone()).await;
+
+    let superseded = FileLike::new(20);
+    let (inserted, _) = map.insert_if(key, superseded.clone(), |_, _| false).await;
+    assert!(!inserted);
+    assert_eq!(superseded.residence.state(), ResidenceState::Retiring);
+    assert_eq!(resident.residence.state(), ResidenceState::Resident);
+    assert_eq!(map.retiring(), retiring(1, 20));
+
+    let refused_at_load = FileLike::new(30);
+    map.refuse(&refused_at_load);
+    assert_eq!(refused_at_load.residence.state(), ResidenceState::Retiring);
+    assert_eq!(map.retiring(), retiring(2, 50));
+
+    superseded.residence.report_unlinked();
+    refused_at_load.residence.report_unlinked();
+    assert_eq!(map.retiring(), retiring(0, 0));
+    assert_eq!(map.entry_count(), 1);
+    Ok(())
+}
+
+/// Every step that takes entries out of the map marks them retiring: eviction
+/// for space, and the expiry reap of a `get`.
+#[nativelink_test]
+async fn evicted_and_expired_entries_are_retiring() -> Result<(), Error> {
+    let map = EvictingMap::<DigestInfo, DigestInfo, FileLike, MockInstantWrapped>::new(
+        &EvictionPolicy {
+            max_bytes: 25,
+            max_seconds: 10,
+            ..Default::default()
+        },
+        MockInstantWrapped::default(),
+    );
+    let first = FileLike::new(10);
+    let second = FileLike::new(10);
+    map.insert(DigestInfo::try_new(HASH1, 0)?, first.clone())
+        .await;
+    map.insert(DigestInfo::try_new(HASH2, 0)?, second.clone())
+        .await;
+    map.insert(DigestInfo::try_new(HASH3, 0)?, FileLike::new(10))
+        .await;
+    assert_eq!(first.residence.state(), ResidenceState::Retiring);
+    assert_eq!(second.residence.state(), ResidenceState::Resident);
+    assert_eq!(map.retiring(), retiring(1, 10));
+
+    MockClock::advance(Duration::from_secs(11));
+    assert!(map.get(&DigestInfo::try_new(HASH2, 0)?).await.is_none());
+    assert_eq!(second.residence.state(), ResidenceState::Retiring);
+    assert_eq!(map.retiring(), retiring(2, 20));
+    Ok(())
+}
+
+/// An entry without a file put back while it is retiring is resident again
+/// and leaves the retiring count (a client's entry the scheduler re-inserts
+/// on a keep-alive).
+#[nativelink_test]
+async fn a_retiring_entry_without_a_file_inserted_again_is_resident() -> Result<(), Error> {
+    let map = EvictingMap::<DigestInfo, DigestInfo, BytesWrapper, MockInstantWrapped>::new(
+        &EvictionPolicy::default(),
+        MockInstantWrapped::default(),
+    );
+    let key = DigestInfo::try_new(HASH1, 0)?;
+    let entry = BytesWrapper::from(Bytes::from_static(b"0123456789"));
+    map.insert(key, entry.clone()).await;
+    assert!(map.remove(&key).await);
+    assert_eq!(map.retiring(), retiring(1, 10));
+    map.insert(key, entry.clone()).await;
+    assert_eq!(entry.1.state(), ResidenceState::Resident);
+    assert_eq!(map.retiring(), retiring(0, 0));
+    // Replaced by itself: it ends resident, counted once.
+    map.insert(key, entry.clone()).await;
+    assert_eq!(entry.1.state(), ResidenceState::Resident);
+    assert_eq!(map.retiring(), retiring(0, 0));
+    assert_eq!(map.entry_count(), 1);
+    Ok(())
+}
+
+/// A file entry never becomes resident again once it has left the map: its
+/// file may already be renamed or queued for deletion. Inserting it again, by
+/// `insert` or `insert_if`, is refused and leaves it retiring and counted
+/// once; inserting it over itself while it is resident changes nothing.
+#[nativelink_test]
+async fn a_retired_file_entry_is_never_resident_again() -> Result<(), Error> {
+    let map = EvictingMap::<DigestInfo, DigestInfo, FileLike, MockInstantWrapped>::new(
+        &EvictionPolicy::default(),
+        MockInstantWrapped::default(),
+    );
+    let key = DigestInfo::try_new(HASH1, 0)?;
+    let entry = FileLike::new(10);
+    map.insert(key, entry.clone()).await;
+    map.insert(key, entry.clone()).await;
+    assert_eq!(entry.residence.state(), ResidenceState::Resident);
+    assert_eq!((map.entry_count(), map.retiring()), (1, retiring(0, 0)));
+
+    assert!(map.remove(&key).await);
+    assert_eq!(map.retiring(), retiring(1, 10));
+    assert!(map.insert(key, entry.clone()).await.is_none());
+    let (inserted, _) = map.insert_if(key, entry.clone(), |_, _| true).await;
+    assert!(!inserted);
+    assert_eq!(entry.residence.state(), ResidenceState::Retiring);
+    assert_eq!((map.entry_count(), map.retiring()), (0, retiring(1, 10)));
+
+    entry.residence.report_unlinked();
+    assert!(map.insert(key, entry.clone()).await.is_none());
+    assert_eq!(entry.residence.state(), ResidenceState::Unlinked);
+    assert_eq!((map.entry_count(), map.retiring()), (0, retiring(0, 0)));
+    Ok(())
+}
+
+/// A store whose entries hold no file (design R1, point 4), and the
+/// invariant of `UnlinkReport::AtDrop`: the last copy of such a value never
+/// drops while its map's lock is held, because its drop reports its unlink
+/// under that lock. The values here are driven out of the map by every path
+/// that removes one (replacement, `remove`, `remove_if`, a refused insert,
+/// eviction for space, the expiry reaps of `get` and of a size query) and the
+/// retiring count must return to zero once they have dropped. The map is
+/// driven on its own thread: if any path broke the invariant, that thread
+/// would deadlock on the map's lock and this test fails at the deadline
+/// instead of hanging.
+#[nativelink_test]
+async fn entries_without_files_release_their_retiring_count_when_dropped() -> Result<(), Error> {
+    /// Long enough for a few map operations on a loaded test machine; a
+    /// deadlock never finishes.
+    const DEADLINE: Duration = Duration::from_secs(60);
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("a runtime for the map");
+        let outcome = runtime.block_on(async {
+            let map =
+                EvictingMap::<DigestInfo, DigestInfo, BytesWrapper, MockInstantWrapped>::new(
+                    &EvictionPolicy {
+                        max_bytes: 25,
+                        max_seconds: 100,
+                        ..Default::default()
+                    },
+                    MockInstantWrapped::default(),
+                );
+            let keys = [HASH1, HASH2, HASH3, HASH4]
+                .map(|hash| DigestInfo::try_new(hash, 0).expect("a digest"));
+            let value = |text: &'static str| BytesWrapper::from(Bytes::from_static(text.as_bytes()));
+            let mut steps = Vec::new();
+            map.insert(keys[0], value("0123456789")).await;
+            map.insert(keys[1], value("0123456789")).await;
+            // Replaced.
+            map.insert(keys[1], value("abcdefghij")).await;
+            steps.push(("replace", map.retiring()));
+            // Removed.
+            assert!(map.remove(&keys[1]).await);
+            steps.push(("remove", map.retiring()));
+            // Removed on a condition.
+            assert!(map.remove_if(&keys[0], |_| true).await);
+            steps.push(("remove_if", map.retiring()));
+            // Refused.
+            map.insert(keys[0], value("0123456789")).await;
+            let (inserted, _) = map
+                .insert_if(keys[0], value("klmnopqrst"), |_, _| false)
+                .await;
+            assert!(!inserted);
+            steps.push(("refused insert", map.retiring()));
+            // Evicted for space: 10 + 10 + 10 is over 25.
+            map.insert(keys[1], value("0123456789")).await;
+            map.insert(keys[2], value("0123456789")).await;
+            steps.push(("eviction", map.retiring()));
+            // A removed value still held elsewhere is retiring until it drops.
+            let held = map.get(&keys[2]).await.expect("resident");
+            assert!(map.remove(&keys[2]).await);
+            let while_held = map.retiring();
+            drop(held);
+            steps.push(("held copy dropped", map.retiring()));
+            // The expiry reaps of a `get` and of a size query.
+            map.insert(keys[2], value("0123456789")).await;
+            MockClock::advance(Duration::from_secs(101));
+            assert!(map.get(&keys[1]).await.is_none());
+            steps.push(("get reap", map.retiring()));
+            assert_eq!(map.size_for_key(&keys[2]).await, None);
+            steps.push(("size query reap", map.retiring()));
+            (steps, while_held, map.entry_count())
+        });
+        done_tx.send(outcome).expect("the test waits for the outcome");
+    });
+    let (steps, while_held, entries) = done_rx
+        .recv_timeout(DEADLINE)
+        .expect("the map's operations finished: no unlink report waited on its caller's lock");
+    for (step, count) in steps {
+        assert_eq!(count, retiring(0, 0), "after {step}");
+    }
+    assert_eq!(while_held, retiring(1, 10), "a removed value still held is retiring");
+    assert_eq!(entries, 0);
+    Ok(())
+}
+
+/// A correction is one map operation per state (design R1, point 0 and 1):
+/// held in the cell of an entry in flight and counted by its insert, or by
+/// its refusal; moved with the resident sum, evicting when it grows; moved
+/// with the retiring sums; and nothing once unlinked. Removal subtracts the
+/// stored size, so every sum ends at zero.
+#[nativelink_test]
+async fn corrections_move_the_stored_size_and_its_state_sum_together() -> Result<(), Error> {
+    let map = EvictingMap::<DigestInfo, DigestInfo, FileLike, MockInstantWrapped>::new(
+        &EvictionPolicy {
+            max_bytes: 100,
+            ..Default::default()
+        },
+        MockInstantWrapped::default(),
+    );
+    let key = DigestInfo::try_new(HASH1, 0)?;
+    let other_key = DigestInfo::try_new(HASH2, 0)?;
+
+    // In flight: only the stored size moves, and the insert counts it.
+    let first = FileLike::new(10);
+    assert!(map.correct_size(&key, &first, 30).is_empty());
+    assert_eq!(map.resident_bytes(), 0);
+    map.insert(key, first.clone()).await;
+    assert_eq!(map.resident_bytes(), 30);
+
+    // In flight, then refused: the refusal counts the corrected size.
+    let refused = FileLike::new(10);
+    assert!(map.correct_size(&key, &refused, 15).is_empty());
+    let (inserted, _) = map.insert_if(key, refused.clone(), |_, _| false).await;
+    assert!(!inserted);
+    assert_eq!(map.retiring(), retiring(1, 15));
+    refused.residence.report_unlinked();
+    assert_eq!(map.retiring(), retiring(0, 0));
+
+    // Resident: the resident sum moves with it.
+    let second = FileLike::new(40);
+    map.insert(other_key, second.clone()).await;
+    assert_eq!(map.resident_bytes(), 70);
+    assert!(map.correct_size(&key, &first, 20).is_empty());
+    assert_eq!(map.resident_bytes(), 60);
+    assert_eq!(first.residence.stored_size(), 20);
+
+    // A correction that grows the sum to the bound evicts, oldest first, and
+    // returns the cleanup the eviction owes.
+    let cleanup = map.correct_size(&other_key, &second, 85);
+    assert!(!cleanup.is_empty());
+    assert_eq!(map.resident_bytes(), 85);
+    assert_eq!(first.residence.state(), ResidenceState::Retiring);
+    assert_eq!(map.retiring(), retiring(1, 20));
+    drop(cleanup);
+
+    // Retiring: the retiring bytes move with it, and its unlink subtracts
+    // the corrected size.
+    assert!(map.correct_size(&key, &first, 25).is_empty());
+    assert_eq!(map.retiring(), retiring(1, 25));
+    first.residence.report_unlinked();
+    assert_eq!(map.retiring(), retiring(0, 0));
+
+    // Unlinked: nothing changes.
+    assert!(map.correct_size(&key, &first, 99).is_empty());
+    assert_eq!(map.retiring(), retiring(0, 0));
+    assert_eq!(first.residence.stored_size(), 25);
+
+    assert!(map.remove(&other_key).await);
+    second.residence.report_unlinked();
+    assert_eq!(map.resident_bytes(), 0);
+    assert_eq!(map.retiring(), retiring(0, 0));
+    Ok(())
+}
+
+/// The companion term (design R1, point 3): an entry with a companion counts
+/// both, and every companion is counted in exactly one sum until its unlink
+/// is recorded: the resident sum while its key is resident, the retiring sums
+/// while it is not. So the removal leaves the resident sum at zero and puts
+/// the entry and its companion in the retiring sums, the key's return takes
+/// the companion back into the resident sum, and a companion correction that
+/// arrives after the companion's unlink was recorded counts nothing.
+#[nativelink_test]
+async fn an_entry_with_a_companion_leaves_the_resident_sum_at_zero() -> Result<(), Error> {
+    let map = EvictingMap::<DigestInfo, DigestInfo, FileLike, MockInstantWrapped>::new(
+        &EvictionPolicy::default(),
+        MockInstantWrapped::default(),
+    );
+    let key = DigestInfo::try_new(HASH1, 0)?;
+    let entry = FileLike::new(40);
+    map.insert(key, entry.clone()).await;
+    drop(map.set_companion_size(key, Some(10)));
+    assert_eq!(map.resident_bytes(), 50);
+    drop(map.correct_companion_size(key, 12));
+    assert_eq!(map.resident_bytes(), 52);
+
+    assert!(map.remove(&key).await);
+    assert_eq!(map.resident_bytes(), 0);
+    assert_eq!(map.retiring(), retiring(2, 52));
+    // A correction while the key is not resident moves the retiring sums.
+    drop(map.correct_companion_size(key, 14));
+    assert_eq!(map.retiring(), retiring(2, 54));
+
+    // The key returns: its companion is resident again, the old entry still
+    // retiring.
+    let second = FileLike::new(20);
+    map.insert(key, second.clone()).await;
+    assert_eq!(map.resident_bytes(), 34);
+    assert_eq!(map.retiring(), retiring(1, 40));
+
+    // Replaced: the companion stays resident with the new value.
+    let third = FileLike::new(30);
+    map.insert(key, third.clone()).await;
+    assert_eq!(map.resident_bytes(), 44);
+    assert_eq!(map.retiring(), retiring(2, 60));
+    second.residence.report_unlinked();
+
+    assert!(map.remove(&key).await);
+    assert_eq!(map.retiring(), retiring(3, 84));
+    drop(map.set_companion_size(key, None));
+    assert_eq!(map.retiring(), retiring(2, 70));
+    drop(map.correct_companion_size(key, 30));
+    assert!(!map.has_companion(&key));
+    assert_eq!(map.retiring(), retiring(2, 70));
+    entry.residence.report_unlinked();
+    third.residence.report_unlinked();
+    assert_eq!(map.resident_bytes(), 0);
+    assert_eq!(map.retiring(), retiring(0, 0));
+    Ok(())
+}
+
+/// A companion recorded while its key is not resident (a variant published
+/// for a digest that has just been evicted) is on disk outside the resident
+/// bound: it is counted in the retiring sums until its unlink is recorded.
+#[nativelink_test]
+async fn a_companion_of_a_key_not_resident_is_retiring() -> Result<(), Error> {
+    let map = EvictingMap::<DigestInfo, DigestInfo, FileLike, MockInstantWrapped>::new(
+        &EvictionPolicy::default(),
+        MockInstantWrapped::default(),
+    );
+    let key = DigestInfo::try_new(HASH1, 0)?;
+    drop(map.set_companion_size(key, Some(10)));
+    assert_eq!(map.resident_bytes(), 0);
+    assert_eq!(map.retiring(), retiring(1, 10));
+    drop(map.set_companion_size(key, None));
+    assert_eq!(map.retiring(), retiring(0, 0));
     Ok(())
 }

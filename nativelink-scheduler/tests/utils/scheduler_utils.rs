@@ -61,6 +61,9 @@ pub(crate) fn make_base_action_info(
     action_digest: DigestInfo,
 ) -> Arc<ActionInfo> {
     Arc::new(ActionInfo {
+        action_kind: nativelink_util::action_kind::ActionKind::Other,
+        target: None,
+        program: None,
         command_digest: DigestInfo::new([0u8; 32], 0),
         input_root_digest: DigestInfo::new([0u8; 32], 0),
         timeout: Duration::MAX,

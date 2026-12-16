@@ -75,3 +75,174 @@ pub const FILESYSTEM_RETIREMENT_PARALLELISM: usize = 32;
 /// A scratch ZFS probe measured 1,450, 14,703, and 40,426 file deletions per second with 1, 8, and 32 workers, respectively.
 /// Before changing this limit, remeasure the backlog peak, deletion rate, and write latency during a burst.
 pub const READY_RETIREMENT_JOBS: usize = 16;
+
+/// The most consecutive `Unref` units a filesystem store's retirement drain
+/// takes off its queue as one batch (see
+/// [`crate::filesystem_store::FileEntry::try_unref_batch`]).
+///
+/// Provenance: chosen by the build master on 2026-12-11 (23:5x PST) from the
+/// drain's journal reports on the workstation's `NativeLink` server that night
+/// (`nl-stall-2346`, 07:22 to 07:50 UTC). With 256-unit batches the drain ran
+/// about 19,600 units a second when its admissions were quick (07:48:51 to
+/// 07:49:11) and 50 to 400 a second for minutes at a time otherwise
+/// (07:36:00 to 07:38:20, 336 a second; 07:49:21 to 07:49:51, about 160),
+/// with each batch pending 0.3 to 9.3 s, while about 3,800 units a second
+/// arrived on average and up to about 24,000 in bursts (07:33:00 to
+/// 07:35:30). The process was at its blocking-pool ceiling (772 threads: 256
+/// workers, 512 blocking, 4 others), so each of a batch's parallel jobs paid
+/// one queue wait for a blocking thread, and a batch retired at most 256 files
+/// per wait. A batch of this size spreads over about
+/// [`READY_RETIREMENT_JOBS`] jobs of about 256 files each, so one such wait
+/// retires 16 times as many files, enough for the average arrival rate at a
+/// one-second wait. Each job then runs about 256 renames or unlinks in a row
+/// under its lanes' admissions: about 0.4 s at the quick rate above (about
+/// half the units are remove callbacks, so about 10,000 files a second over
+/// 16 jobs, 1.6 ms each), and up to 2.6 s at the 3.4 to 10 ms per operation
+/// measured on 2026-12-05. A deletion or another retirement of one of those
+/// lanes waits that long at most, behind no other batch. Recheck the drain's
+/// `units_run` rate and the longest admission hold in its backlog reports
+/// before changing it.
+pub const RETIREMENT_DRAIN_BATCH: usize = 4096;
+
+/// The most units a filesystem store's retirement drain keeps in flight
+/// behind the unit it is running: the jobs of earlier batches whose
+/// retirement lanes were busy when their batch was formed. While
+/// fewer are in flight, the drain starts its next unit as soon as the jobs
+/// of its current batch that hold their lanes and a capacity permit have
+/// finished, without waiting for a busy lane or for capacity; at this many it waits for one of them to finish.
+///
+/// Provenance: chosen by the build master on 2026-12-11 from the same journal
+/// as [`RETIREMENT_DRAIN_BATCH`]. One lane's admission was held for up to
+/// 9.7 s (07:25:50 UTC, `held_ms: 9697`) and others for 3 to 7 s, and the
+/// whole drain waited for it. A batch of [`RETIREMENT_DRAIN_BATCH`] units puts
+/// about 16 in each of the 257 lanes, so a lane held for 10 s while the drain
+/// runs at its quick rate of about 20,000 units a second gathers about 800
+/// units; this bound lets about 80 lane-stalls of that size overlap before
+/// the drain waits. Each unit in flight holds one entry and a small future, a few
+/// hundred bytes. Recheck against the backlog reports' `background_units` if
+/// the drain is often at this bound.
+pub const RETIREMENT_BACKGROUND_UNITS: usize = 65_536;
+
+/// How often a filesystem store that reports cache metrics counts the files in
+/// its content directories against the entries of its map (see
+/// [`crate::filesystem_store::ContentCensus`]).
+///
+/// Provenance: chosen by the build master on 2026-12-10, for the CAS disk-bound
+/// investigation (`cas-disk-bound/design.md`, "The fork reading"). Listing the
+/// 256 shards of the workstation's CAS (2,574,188 names) with `ls -f` took
+/// about 4 s that evening, so a census every five minutes costs about 1% of one
+/// blocking thread. The store held 390 GiB apparent of files it did not track
+/// after about eight hours, growing about 100 GiB an hour, so a gap shows
+/// within one or two censuses of its start. Reconsider if a census takes much
+/// longer than that measurement, or if a gap needs finer timing.
+pub const FILESYSTEM_CONTENT_CENSUS_EVERY: Duration = Duration::from_mins(5);
+
+/// The most files a content census names in its log line when the store holds
+/// files its map does not (see [`crate::filesystem_store::ContentCensus`]).
+///
+/// Provenance: chosen by the build master on 2026-12-10. The names are for a
+/// person telling the classes of extra file apart (no entry for the key, or
+/// another generation of it), not for a full list; 32 names keep one log line
+/// readable and bound it at a few kilobytes however large the gap is.
+pub const FILESYSTEM_CONTENT_CENSUS_SAMPLE: usize = 32;
+
+/// The most file names a content census looks up in the store's map under one
+/// hold of the map's lock.
+///
+/// Provenance: chosen by the build master on 2026-12-10. A lookup that does
+/// not promote is a hash probe of well under a microsecond, so 1,024 of them
+/// hold the lock for well under a millisecond, while a census of the
+/// workstation's 2.6 million files takes about 2,500 holds. Reconsider if the
+/// map's lock shows contention during a census.
+pub const FILESYSTEM_CONTENT_CENSUS_LOOKUP_BATCH: usize = 1024;
+
+/// How often a filesystem store that reports cache metrics records its
+/// retirement and deletion backlogs (see
+/// [`crate::filesystem_store::RetirementBacklog`]).
+///
+/// Provenance: chosen by the build master on 2026-12-10, equal to the
+/// retirement drain's own backlog report interval (10 s). Each sample reads
+/// one counter set under the retirement queue's lock and one under each
+/// lane's lock (258 lanes on a sharded store), so it costs microseconds. The
+/// retirement admission holds measured that day lasted 6.6 to 119 s, so a
+/// backlog of that kind spans several samples.
+pub const FILESYSTEM_RETIREMENT_BACKLOG_SAMPLE_EVERY: Duration = Duration::from_secs(10);
+
+/// The least a filesystem store counts any file at, in bytes on disk: each
+/// file counts its allocated blocks (`st_blocks` × 512) or this, whichever is
+/// more (`cas-disk-bound/design.md`, R4).
+///
+/// Provenance: chosen by the build master and the io-investigator on
+/// 2026-12-10. `rpool` has ashift 12, so 4 KiB is the smallest allocation of
+/// a block that is not embedded in its block pointer. A blob small enough to
+/// be embedded reports one or two 512-byte blocks for ever while it costs a
+/// dnode (512 bytes) and a directory entry, so the floor errs toward
+/// over-counting. One CAS shard sampled that evening (`cas/content/d2/7f`,
+/// 4,000 files) had 31.6% of files at 2 blocks, mean length 83 bytes; the
+/// floor adds about 2.6 GiB to the whole CAS. One Action-Cache shard (3,000
+/// files) had none under it. Reconsider if the pool's ashift changes or the
+/// share of tiny files grows enough to matter against the bound.
+pub const MIN_FILE_DISK_BYTES: u64 = 4 * 1024;
+
+/// How often a filesystem store on ZFS runs its settle pass, which re-reads
+/// the files whose disk reading may not yet be final
+/// (`cas-disk-bound/design.md`, R1).
+///
+/// Provenance: chosen by the build master on 2026-12-10. It is about a fifth
+/// of a median transaction-group sync on the workstation (p50 5.5 s over
+/// 17,000 groups, see [`SETTLE_TIME`]), so a file is re-read at most a second
+/// after its signal. Each pass reads the pool's `txgs` kstat once and stats
+/// only the files that are due. Reconsider if a pass's cost shows against
+/// serving.
+pub const SETTLE_PASS_PERIOD: Duration = Duration::from_secs(1);
+
+/// On the time signal, how long after a file's first reading the settle pass
+/// re-reads it: the time within which the transaction group holding its
+/// writes has synced (`cas-disk-bound/design.md`, R1). Used when the pool's
+/// `txgs` kstat has no rows (`zfs_txg_history` 0) at that pass.
+///
+/// Provenance: from the io-investigator's transaction-group logger
+/// (`/home/eric/.local/state/io-owner/reports/n1127/txg-all.tsv`, read from
+/// `/proc/spl/kstat/zfs/rpool/txgs`): the last 17,000 synced groups, from
+/// 15:43 on 2026-12-09 to 19:11 on 2026-12-10 (about 27.5 h), had a sync time
+/// per group of p50 5.5 s, p90 8.1 s, p99 15.8 s, p99.9 32.9 s and max
+/// 87.7 s. A write waits up to one sync in the open group and then its own,
+/// so the rule is twice the longest sync seen plus `zfs_txg_timeout` (5 s
+/// here): 2 × 87.7 + 5, about 180 s. `zfs_txg_timeout` alone bounds only how
+/// long a group stays open on an idle pool. Re-measure from the same logger
+/// before changing it.
+pub const SETTLE_TIME: Duration = Duration::from_secs(180);
+
+/// How long after a re-reading the settle pass re-reads a file again, until
+/// two consecutive re-readings agree (`cas-disk-bound/design.md`, R1).
+///
+/// Provenance: chosen by the build master on 2026-12-10. It is the 60 s floor
+/// of Eric's 2026-12-09 rule for waits we set, and about a third of
+/// [`SETTLE_TIME`], so a second re-reading that agrees with the first was
+/// taken long enough after it that a group still syncing would have moved
+/// it. Reconsider with [`SETTLE_TIME`].
+pub const SETTLE_REREAD_INTERVAL: Duration = Duration::from_secs(60);
+
+/// The most times the settle pass re-reads one file; its last re-reading
+/// then stands (`cas-disk-bound/design.md`, R1).
+///
+/// Provenance: chosen by the build master on 2026-12-10. [`SETTLE_TIME`]
+/// plus three [`SETTLE_REREAD_INTERVAL`]s is 360 s, twice the 180 s derived
+/// from the longest sync seen, so a file is followed well past any sync
+/// measured. On the group signal the first two re-readings agree, since a
+/// synced group's block count is final. If the files whose settling ends
+/// here without two agreeing re-readings are not zero after the switch, the
+/// settle constants are re-measured.
+pub const SETTLE_MAX_READS: u32 = 4;
+
+/// The `statfs` filesystem type of ZFS on Linux. A filesystem store whose
+/// content directory reports it settles its files' readings with the pool's
+/// transaction groups; any other filesystem allocates at write, so its first
+/// reading is final.
+///
+/// Provenance: not a choice but a fact of the kernel module, measured by the
+/// build master on 2026-12-10 with `stat -f -c %t` on the workstation's CAS
+/// content directory (`rpool/cache`): `2fc12fc1`. The design names
+/// 0x2fc12fc2; the measured value is used. Re-check it against `stat -f` if
+/// ZFS stores stop being detected.
+pub const ZFS_SUPER_MAGIC: i64 = 0x2fc1_2fc1;

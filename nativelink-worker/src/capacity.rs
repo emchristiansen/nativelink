@@ -28,7 +28,9 @@ use nativelink_config::cas_server::{
     CapacityConfig, CpuUnit, MemoryEnforcement, ResourceEnforcementConfig, WorkerProperty,
 };
 use nativelink_error::{Code, Error, make_err};
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
+
+use crate::constants::ZFS_ARCSTATS_PATH;
 
 /// CPU and memory as the cgroup (or, failing a limit, the host) reports them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -475,4 +477,93 @@ pub fn free_memory_kb() -> Option<u64> {
 #[cfg(not(target_os = "linux"))]
 pub const fn free_memory_kb() -> Option<u64> {
     None
+}
+
+/// Both counters in Linux's ZFS arcstats table are in bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ArcStats {
+    pub size: u64,
+    pub c_min: u64,
+}
+
+impl ArcStats {
+    pub fn parse(text: &str) -> Option<Self> {
+        let mut size = None;
+        let mut c_min = None;
+        for line in text.lines() {
+            let mut fields = line.split_ascii_whitespace();
+            let counter = match fields.next() {
+                Some("size") => &mut size,
+                Some("c_min") => &mut c_min,
+                _ => continue,
+            };
+            // KSTAT_DATA_UINT64 is type 4.
+            if counter.is_some() || fields.next()? != "4" {
+                return None;
+            }
+            *counter = Some(fields.next()?.parse().ok()?);
+            if fields.next().is_some() {
+                return None;
+            }
+        }
+        Some(Self {
+            size: size?,
+            c_min: c_min?,
+        })
+    }
+
+    pub const fn reclaimable_kb(&self) -> u64 {
+        self.size.saturating_sub(self.c_min) / 1024
+    }
+}
+
+/// The ARC credit is already included in capacity_kb.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AdmissionCapacity {
+    pub capacity_kb: u64,
+    pub arc_reclaimable_kb: u64,
+}
+
+/// Report available memory plus the part of reservations already held.
+/// The scheduler subtracts its live floor and the full running reservations.
+#[must_use]
+pub const fn admission_capacity_kb(available_kb: u64, held_kb: u64) -> u64 {
+    available_kb.saturating_add(held_kb)
+}
+
+/// Read MemAvailable before held reservations so an exiting action cannot count as both held and free.
+/// Unreadable meminfo disables the sample, while missing or malformed ZFS counters contribute nothing.
+pub fn admission_capacity_kb_with(
+    read: impl Fn(&Path) -> Option<String>,
+    read_held: impl FnOnce() -> u64,
+) -> Option<AdmissionCapacity> {
+    let available_kb = read(Path::new("/proc/meminfo"))
+        .and_then(|meminfo| parse_meminfo_available_kb(&meminfo))?;
+    let arc_reclaimable_kb = read(Path::new(ZFS_ARCSTATS_PATH))
+        .and_then(|text| ArcStats::parse(&text))
+        .map_or_else(
+            || {
+                static LOG_ONCE: std::sync::Once = std::sync::Once::new();
+                LOG_ONCE.call_once(|| {
+                    debug!(
+                        path = ZFS_ARCSTATS_PATH,
+                        "Memory-Admission: missing or invalid ZFS counters, no ARC credit"
+                    );
+                });
+                0
+            },
+            |stats| stats.reclaimable_kb(),
+        );
+    Some(AdmissionCapacity {
+        capacity_kb: admission_capacity_kb(
+            available_kb.saturating_add(arc_reclaimable_kb),
+            read_held(),
+        ),
+        arc_reclaimable_kb,
+    })
+}
+
+/// Sample this host's admission capacity with blocking procfs reads.
+pub fn admission_capacity_kb_now(read_held: impl FnOnce() -> u64) -> Option<AdmissionCapacity> {
+    admission_capacity_kb_with(read_file, read_held)
 }

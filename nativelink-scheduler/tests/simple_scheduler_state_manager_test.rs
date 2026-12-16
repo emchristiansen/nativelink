@@ -29,6 +29,7 @@ use nativelink_metric::{
 use nativelink_proto::com::github::trace_machina::nativelink::remote_execution::{
     AttemptEndReason, UpdateForWorker,
 };
+use nativelink_scheduler::ACTION_TIMEOUT_REPORT_GRACE;
 use nativelink_scheduler::awaited_action_db::{
     AwaitedAction, AwaitedActionDb, AwaitedActionSubscriber, SortedAwaitedAction,
     SortedAwaitedActionState,
@@ -102,6 +103,9 @@ fn make_system_time(add_time: u64) -> SystemTime {
 fn action_info(started: SystemTime) -> ActionInfo {
     let action_digest = DigestInfo::zero_digest();
     ActionInfo {
+        action_kind: nativelink_util::action_kind::ActionKind::Other,
+        target: None,
+        program: None,
         command_digest: action_digest,
         input_root_digest: action_digest,
         timeout: Duration::ZERO,
@@ -294,7 +298,8 @@ async fn does_not_time_out_a_live_worker_mid_action() -> Result<(), Error> {
 }
 
 /// `Action.timeout` for the deadline tests below. The grace is
-/// `WORKER_TIMEOUT`, the state managers' `no_event_action_timeout`.
+/// `ACTION_TIMEOUT_REPORT_GRACE`, the scheduler's allowance for the worker's
+/// own kill and report.
 const ACTION_TIMEOUT: Duration = Duration::from_mins(1);
 
 /// An action with `ACTION_TIMEOUT`, assigned to `worker_id` and executing
@@ -321,17 +326,17 @@ fn action_with_timeout(worker_id: &WorkerId, started: SystemTime) -> AwaitedActi
 const fn action_timeout_cause() -> TimeoutCause {
     TimeoutCause::ActionTimeout {
         timeout: ACTION_TIMEOUT,
-        grace: WORKER_TIMEOUT,
+        grace: ACTION_TIMEOUT_REPORT_GRACE,
     }
 }
 
 /// Just short of `Action.timeout` plus the grace.
 const WITHIN_GRACE: Duration =
-    Duration::from_secs(ACTION_TIMEOUT.as_secs() + WORKER_TIMEOUT.as_secs() - 1);
+    Duration::from_secs(ACTION_TIMEOUT.as_secs() + ACTION_TIMEOUT_REPORT_GRACE.as_secs() - 1);
 
 /// Just past `Action.timeout` plus the grace.
 const PAST_GRACE: Duration =
-    Duration::from_secs(ACTION_TIMEOUT.as_secs() + WORKER_TIMEOUT.as_secs() + 1);
+    Duration::from_secs(ACTION_TIMEOUT.as_secs() + ACTION_TIMEOUT_REPORT_GRACE.as_secs() + 1);
 
 /// A heartbeating worker enforces `Action.timeout` itself, from when the
 /// command starts, and reports a completed `DEADLINE_EXCEEDED` result. The
@@ -1383,6 +1388,94 @@ async fn count_in_stage<T: AwaitedActionDb>(
     )
     .await?;
     Ok(stream.collect::<Vec<_>>().await.len())
+}
+
+/// The worker's clock for `Action.timeout` starts at its command start,
+/// after the input fetch, and the worker reports that moment
+/// (`ExecuteStarted`, a keepalive on the operation). The scheduler's
+/// backstop counts from it, so a slow fetch does not let the scheduler time
+/// the action out, and requeue it onto the worker still running it, before
+/// the worker's own timeout result arrives. Operation
+/// 80c7b6e0-35bf-47c7-a30c-3253e7c56a21 (2026-12-12) fetched for 68 s and
+/// was timed out 58 s before its worker's own timeout fired.
+#[nativelink_test]
+async fn the_action_timeout_backstop_counts_from_the_command_start() -> Result<(), Error> {
+    MockClock::set_time(Duration::from_secs(NOW_TIME));
+    let worker_id = WorkerId::from(String::from("slow-input-fetch"));
+    let registry = Arc::new(WorkerRegistry::new());
+    registry
+        .register_worker(&worker_id, make_system_time(0))
+        .await;
+    let state_mgr = state_manager_no_executing_ceiling(registry.clone());
+
+    let mut info = action_info(make_system_time(0));
+    info.timeout = ACTION_TIMEOUT;
+    let _client = state_mgr
+        .add_action(OperationId::default(), Arc::new(info))
+        .await?;
+    let operation_id = MatchingEngineStateManager::filter_operations(
+        state_mgr.as_ref(),
+        OperationFilter {
+            stages: OperationStageFlags::Queued,
+            ..Default::default()
+        },
+    )
+    .await?
+    .next()
+    .await
+    .expect("the queued operation")
+    .as_state()
+    .await?
+    .0
+    .client_operation_id
+    .clone();
+    state_mgr
+        .assign_operation(&operation_id, Ok(&worker_id))
+        .await?;
+
+    // The inputs take a while; then the command starts.
+    let fetch = Duration::from_secs(68);
+    MockClock::advance(fetch);
+    state_mgr
+        .update_operation(&operation_id, &worker_id, UpdateOperationType::KeepAlive)
+        .await?;
+
+    let still_running =
+        |_: WorkerId, _: OperationId| future::ready(Some(OnWorker::Running)).boxed();
+    let mut lost_since = HashMap::new();
+
+    // Past Action.timeout plus the grace from the assignment, but not from
+    // the command start: the worker's own result is still to come.
+    MockClock::advance(PAST_GRACE - fetch);
+    registry
+        .update_worker_heartbeat(&worker_id, make_system_time(PAST_GRACE.as_secs()))
+        .await;
+    let report = state_mgr
+        .sweep_executing_actions(&still_running, &mut lost_since, Duration::from_mins(1))
+        .await?;
+    assert_eq!(
+        report.retired, 0,
+        "the scheduler timed out an action before its worker's own timeout could report"
+    );
+
+    // Past Action.timeout plus the grace from the command start: the worker
+    // is wedged, and the backstop ends the attempt.
+    MockClock::advance(fetch);
+    registry
+        .update_worker_heartbeat(
+            &worker_id,
+            make_system_time((PAST_GRACE + fetch).as_secs()),
+        )
+        .await;
+    let report = state_mgr
+        .sweep_executing_actions(&still_running, &mut lost_since, Duration::from_mins(1))
+        .await?;
+    assert_eq!(report.retired, 1);
+    assert_eq!(
+        report.ended.first().map(|ended| ended.reason),
+        Some(AttemptEndReason::Timeout)
+    );
+    Ok(())
 }
 
 /// The executing sweep retires an action past the ceiling with no client

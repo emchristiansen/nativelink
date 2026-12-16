@@ -7,7 +7,7 @@
         content_path: "/tmp/nativelink-multi-test/cas/content",
         temp_path: "/tmp/nativelink-multi-test/cas/temp",
         eviction_policy: {
-          max_bytes: 10000000000,
+          max_disk_bytes: 10000000000,
         },
       },
     },
@@ -19,7 +19,7 @@
             content_path: "/tmp/nativelink-multi-test/cas/content",
             temp_path: "/tmp/nativelink-multi-test/cas/temp",
             eviction_policy: {
-              max_bytes: 1000000000,
+              max_disk_bytes: 1000000000,
             },
           },
         },
@@ -28,7 +28,7 @@
             content_path: "/tmp/nativelink-multi-test/cas/content",
             temp_path: "/tmp/nativelink-multi-test/cas/temp",
             eviction_policy: {
-              max_bytes: 10000000000,
+              max_disk_bytes: 10000000000,
             },
           },
         },
@@ -40,7 +40,7 @@
         content_path: "/tmp/nativelink-multi-test/ac/content",
         temp_path: "/tmp/nativelink-multi-test/ac/temp",
         eviction_policy: {
-          max_bytes: 1000000000,
+          max_disk_bytes: 1000000000,
         },
       },
     },

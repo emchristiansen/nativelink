@@ -34,8 +34,9 @@ use nativelink_proto::com::github::trace_machina::nativelink::remote_execution::
 use nativelink_proto::com::github::trace_machina::nativelink::remote_execution::worker_api_client::WorkerApiClient;
 use nativelink_proto::com::github::trace_machina::nativelink::remote_execution::{
     ActionResourceUsage, ExecuteAccepted, ExecuteComplete, ExecuteDeclined, ExecuteResult,
-    GoingAwayRequest, KeepAliveRequest, OperationMemory, RunningOperations, StartExecute,
-    UpdateForWorker, WorkerLoad, execute_declined, execute_result,
+    ExecuteStarted, GoingAwayRequest, KeepAliveRequest, MemoryCapacity, MemoryUnreadable,
+    OperationMemory, RunningOperations, StartExecute, UpdateForWorker, WorkerLoad,
+    execute_declined, execute_result, memory_capacity,
 };
 use nativelink_store::fast_slow_store::FastSlowStore;
 use nativelink_util::action_messages::{ActionResult, ActionStage, OperationId};
@@ -216,6 +217,17 @@ struct MemoryAdmission {
     /// decided once at registration and sent to the scheduler then, so the
     /// two never disagree.
     admits_when_idle: bool,
+    /// What the worker needs to report its memory capacity each second,
+    /// when the scheduler runs the Memory-Admission; `None` and it reports
+    /// nothing.
+    capacity_reports: Option<CapacityReports>,
+}
+
+/// The Memory-Admission as the scheduler described it on connection.
+#[derive(Clone, Debug)]
+struct CapacityReports {
+    /// The property the running actions' reservations are read from.
+    property: String,
 }
 
 /// Why this worker will not run an action it was just sent.
@@ -513,6 +525,69 @@ impl<'a, T: WorkerApiClientTrait + 'static, U: RunningActionsManager> LocalWorke
         .map_err(|e| make_err!(Code::Internal, "KeepAlive task ended: {e:?}"))?
     }
 
+    /// Report available memory plus held reservations every `MEMORY_CAPACITY_REPORT_INTERVAL`.
+    /// If the read fails, the scheduler uses the registered capacity until a report succeeds.
+    /// Log transitions into and out of failure once each.
+    /// A send failure ends the connection just like a failed keepalive.
+    async fn start_memory_capacity_reports(&self, reports: CapacityReports) -> Result<(), Error> {
+        let mut grpc_client = self.grpc_client.clone();
+        let running_actions_manager = self.running_actions_manager.clone();
+        info!(
+            property = %reports.property,
+            "Reporting memory capacity for Memory-Admission"
+        );
+        let mut interval = time::interval(crate::constants::MEMORY_CAPACITY_REPORT_INTERVAL);
+        interval.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
+        spawn!("memory capacity reports", async move {
+            let mut unreadable = false;
+            loop {
+                interval.tick().await;
+                let property = reports.property.clone();
+                let held_from = running_actions_manager.clone();
+                // Keep the meminfo and optional ARC reads off the async workers.
+                let capacity = spawn_blocking!("read MemAvailable", move || {
+                    crate::capacity::admission_capacity_kb_now(
+                        move || held_from.memory_held_kb(&property),
+                    )
+                })
+                .await
+                .unwrap_or_else(|err| {
+                    warn!(?err, "Memory-Admission: the MemAvailable read did not finish");
+                    None
+                });
+                let reading = match capacity {
+                    Some(sample) => {
+                        if unreadable {
+                            info!("Memory-Admission: MemAvailable is readable again");
+                        }
+                        unreadable = false;
+                        memory_capacity::Reading::CapacityKb(sample.capacity_kb)
+                    }
+                    None => {
+                        if !unreadable {
+                            warn!(
+                                "Memory-Admission: cannot read MemAvailable; reporting it, so the scheduler admits by this worker's registered capacity"
+                            );
+                        }
+                        unreadable = true;
+                        memory_capacity::Reading::Unreadable(MemoryUnreadable {})
+                    }
+                };
+                let request = MemoryCapacity {
+                    arc_reclaimable_kb: capacity.map_or(0, |sample| sample.arc_reclaimable_kb),
+                    reading: Some(reading),
+                };
+                if let Err(e) = grpc_client.memory_capacity(request).await {
+                    error!(?e, "Failed to send MemoryCapacity in LocalWorker");
+                    return Err(e.append("MemoryCapacity failed; reconnecting to the scheduler"));
+                }
+                trace!(?capacity, "Sent MemoryCapacity");
+            }
+        })
+        .await
+        .map_err(|e| make_err!(Code::Internal, "MemoryCapacity task ended: {e:?}"))?
+    }
+
     async fn run(
         &self,
         update_for_worker_stream: Streaming<UpdateForWorker>,
@@ -536,6 +611,9 @@ impl<'a, T: WorkerApiClientTrait + 'static, U: RunningActionsManager> LocalWorke
         // published, reported on every keepalive.
         let running_operations = Arc::new(Mutex::new(HashSet::new()));
         futures.push(self.start_keep_alive(running_operations.clone()).boxed());
+        if let Some(reports) = self.memory.capacity_reports.clone() {
+            futures.push(self.start_memory_capacity_reports(reports).boxed());
+        }
 
         let (add_future_channel, add_future_rx) = mpsc::unbounded_channel();
         let mut add_future_rx = UnboundedReceiverStream::new(add_future_rx).fuse();
@@ -596,6 +674,33 @@ impl<'a, T: WorkerApiClientTrait + 'static, U: RunningActionsManager> LocalWorke
                             }
                         }
                         Update::StartAction(start_execute) => {
+                            // A dispatch of an operation this worker is
+                            // already running is the scheduler sending the
+                            // same attempt again. The run in progress is the
+                            // attempt, and its own result (its own timeout
+                            // included) settles the operation. Starting it a
+                            // second time only fails with AlreadyExists,
+                            // which the scheduler would count as a failed
+                            // attempt and requeue, spending the action's
+                            // retries on a command that is still running. So
+                            // it is taken (acknowledged, when the scheduler
+                            // speaks acknowledgements) and nothing new runs.
+                            if running_operations.lock().contains(&start_execute.operation_id) {
+                                warn!(
+                                    operation_id = %start_execute.operation_id,
+                                    "Dispatch of an operation already running here; the running attempt answers it"
+                                );
+                                if self.dispatch_ack {
+                                    let mut grpc_client = self.grpc_client.clone();
+                                    let operation_id = start_execute.operation_id;
+                                    futures.push(self.scheduler_send("ExecuteAccepted", async move {
+                                        grpc_client
+                                            .execute_accepted(ExecuteAccepted { operation_id })
+                                            .await
+                                    }));
+                                }
+                                continue;
+                            }
                             if self.config.single_use && self.accepted_action.load(Ordering::Acquire) {
                                 if self.dispatch_ack {
                                     futures.push(self.decline(start_execute.operation_id, Refusal::ShuttingDown));
@@ -700,6 +805,10 @@ impl<'a, T: WorkerApiClientTrait + 'static, U: RunningActionsManager> LocalWorke
                                 let complete = ExecuteComplete {
                                     operation_id: operation_id.clone(),
                                 };
+                                let mut started_client = self.grpc_client.clone();
+                                let started = ExecuteStarted {
+                                    operation_id: operation_id.clone(),
+                                };
                                 let single_use = self.config.single_use;
                                 let slots = self.slots.clone();
                                 self.metrics.clone().wrap(move |metrics| async move {
@@ -728,6 +837,15 @@ impl<'a, T: WorkerApiClientTrait + 'static, U: RunningActionsManager> LocalWorke
                                                 // execution slot, giving up the fetch
                                                 // slot, and hold it only to execute.
                                                 let execution_slot = slots.execute(fetch_slot).await?;
+                                                // The command starts now, and with it this
+                                                // worker's clock for `Action.timeout`: tell
+                                                // the scheduler, which counts its own
+                                                // backstop from here. A lost message only
+                                                // leaves the backstop counting from the
+                                                // assignment, as before.
+                                                if let Err(err) = started_client.execute_started(started).await {
+                                                    warn!(?err, "Could not send ExecuteStarted");
+                                                }
                                                 let result = action.execute().await;
                                                 drop(execution_slot);
                                                 result
@@ -1556,11 +1674,12 @@ impl<T: WorkerApiClientTrait + 'static, U: RunningActionsManager> LocalWorker<T,
             .err_tip(|| "Got error when receiving UpdateForWorker")?
             .update;
 
-        let (worker_id, dispatch_ack, memory_property) = match first_msg_update {
+        let (worker_id, dispatch_ack, memory_property, memory_admission) = match first_msg_update {
             Some(Update::ConnectionResult(connection_result)) => (
                 connection_result.worker_id,
                 connection_result.dispatch_ack,
                 connection_result.memory_property,
+                connection_result.memory_admission,
             ),
             other => {
                 return Err(make_input_err!(
@@ -1575,6 +1694,9 @@ impl<T: WorkerApiClientTrait + 'static, U: RunningActionsManager> LocalWorker<T,
             MemoryAdmission {
                 property: memory_property,
                 admits_when_idle,
+                capacity_reports: memory_admission.map(|admission| CapacityReports {
+                    property: admission.property,
+                }),
             },
             update_for_worker_stream,
         ))
