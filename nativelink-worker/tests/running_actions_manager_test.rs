@@ -10343,7 +10343,7 @@ exec \"$@\"
                     upload_ac_results_strategy: UploadCacheResultsStrategy::Never,
                     ..Default::default()
                 },
-                max_action_timeout: Duration::MAX,
+                max_action_timeout: Duration::from_mins(1),
                 max_upload_timeout: Duration::from_secs(DEFAULT_MAX_UPLOAD_TIMEOUT),
                 max_download_timeout: Duration::from_secs(DEFAULT_MAX_DOWNLOAD_TIMEOUT),
                 max_cleanup_wait: Duration::from_secs(DEFAULT_MAX_CLEANUP_WAIT),
@@ -10358,7 +10358,8 @@ exec \"$@\"
             },
             Callbacks {
                 now_fn: test_monotonic_clock,
-                sleep_fn: |_duration| {
+                sleep_fn: |duration| {
+                    assert_eq!(duration, Duration::from_mins(1));
                     Box::pin(async move {
                         let rx = TIMEOUT_ONESHOT.lock().unwrap().1.take().unwrap();
                         rx.await.expect("Could not receive timeout signal");
@@ -10403,6 +10404,7 @@ exec \"$@\"
         let action = Action {
             command_digest: Some(command_digest.into()),
             input_root_digest: Some(input_root_digest.into()),
+            timeout: Some(prost_types::Duration::default()),
             ..Default::default()
         };
         let action_digest = serialize_and_upload_message(
@@ -10451,7 +10453,15 @@ exec \"$@\"
             let tx = TIMEOUT_ONESHOT.lock().unwrap().0.take().unwrap();
             tx.send(()).expect("Could not send timeout signal");
         });
-        assert_eq!(results?.error.unwrap().code, Code::DeadlineExceeded);
+        let error = results?.error.unwrap();
+        assert_eq!(error.code, Code::DeadlineExceeded);
+        assert!(
+            error
+                .messages
+                .iter()
+                .any(|message| message.ends_with("timed out after 60 seconds")),
+            "{error:?}"
+        );
 
         #[cfg(target_family = "unix")]
         let command = "[\"sh\", \"-c\", \"sleep 24h\"]";
@@ -10473,11 +10483,11 @@ exec \"$@\"
         ));
         #[cfg(target_family = "unix")]
         assert!(logs_contain(
-            "Command timed out seconds=0.0 command=sh -c sleep 24h command_directory=/"
+            "Command timed out seconds=60.0 command=sh -c sleep 24h command_directory=/"
         ));
         #[cfg(target_family = "windows")]
         assert!(logs_contain(
-            "Command timed out seconds=0.0 command=cmd /C ping -n 99999 127.0.0.1 command_directory="
+            "Command timed out seconds=60.0 command=cmd /C ping -n 99999 127.0.0.1 command_directory="
         ));
 
         Ok(())
