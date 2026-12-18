@@ -4676,7 +4676,7 @@ impl RunningActionImpl {
                         let joined_command = args.join(OsStr::new(" "));
                         let command = joined_command.to_string_lossy();
                         info!(
-                            seconds = self.action_info.timeout.as_secs_f32(),
+                            seconds = self.timeout.as_secs_f32(),
                             %command,
                             %command_directory,
                             "Command timed out"
@@ -4687,7 +4687,7 @@ impl RunningActionImpl {
                             format!(
                                 "Command '{}' timed out after {} seconds",
                                 command,
-                                self.action_info.timeout.as_secs_f32()
+                                self.timeout.as_secs_f32()
                             )
                         )));
                     }
