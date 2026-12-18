@@ -4452,11 +4452,7 @@ impl RunningActionImpl {
         let _owned_child = crate::reaper::OwnedChild::new(child_process.id());
         #[cfg(target_os = "linux")]
         {
-            use nativelink_util::action_kind::{ActionKind, classify};
-
-            use crate::constants::{
-                BELOW_LANDING_NICE, BELOW_LANDING_SCHED_POLICY, LANDING_PRIORITY_THRESHOLD,
-            };
+            use crate::constants::{BELOW_LANDING_NICE, LANDING_PRIORITY_THRESHOLD};
 
             // A pre_exec hook forces fork, letting another action inherit a writable
             // executable until exec and leaving concurrent users exposed to ETXTBSY.
@@ -4468,30 +4464,6 @@ impl RunningActionImpl {
                 if unsafe { libc::setpriority(libc::PRIO_PGRP, pgid, BELOW_LANDING_NICE) } != 0 {
                     let error = std::io::Error::last_os_error();
                     warn!(%error, pgid, "Could not set action group nice, continuing");
-                }
-                // Tests need CPU before their own deadlines expire.
-                if !classify(&command_proto.arguments).is_some_and(|id| id.kind == ActionKind::Test)
-                {
-                    let pid = pgid as libc::pid_t;
-                    // SAFETY: sched_param is plain data on glibc and musl, and all-zero is valid.
-                    // SCHED_IDLE requires priority zero.
-                    let mut param: libc::sched_param = unsafe { core::mem::zeroed() };
-                    param.sched_priority = 0;
-                    // SAFETY: The child PID names its main thread and param is valid for the call.
-                    // Threads and processes created afterwards inherit its policy.
-                    // Call Linux directly because musl’s sched_setscheduler wrapper returns ENOSYS.
-                    if unsafe {
-                        libc::syscall(
-                            libc::SYS_sched_setscheduler,
-                            pid as libc::c_long,
-                            BELOW_LANDING_SCHED_POLICY as libc::c_long,
-                            &raw const param,
-                        )
-                    } != 0
-                    {
-                        let error = std::io::Error::last_os_error();
-                        warn!(%error, pid, "Could not set action scheduling policy, continuing");
-                    }
                 }
             }
             drop(command_builder);

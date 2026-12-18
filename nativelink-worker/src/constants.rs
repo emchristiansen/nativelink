@@ -51,12 +51,12 @@ pub const LANDING_PRIORITY_THRESHOLD: i32 = 100;
 /// Recheck execution_stage_duration_seconds by execution_priority on :9464 before changing it.
 pub const BELOW_LANDING_NICE: i32 = 19;
 
-/// The I/O investigator chose idle scheduling for non-landing work on 2026-12-14 at 20:10 PST under Eric's 2026-12-13 11:09 landing-rate ruling (n1938).
-/// At load 947, non-landing threads outnumbered landing threads three or four to one and nice 19 left landing actions about 60% of CPU time.
-/// Tests keep normal scheduling because starvation can exhaust their own timeouts (n2034).
-/// The worker calls Linux directly because musl’s sched_setscheduler wrapper returns ENOSYS (io-investigator, 2026-12-14 21:30 PST).
-#[cfg(target_os = "linux")]
-pub const BELOW_LANDING_SCHED_POLICY: libc::c_int = libc::SCHED_IDLE;
+// Non-landing actions keep Linux's normal scheduling class at BELOW_LANDING_NICE (io-investigator, 2026-12-18).
+// From 2026-12-14 to 2026-12-18 compiles and other non-test actions ran in SCHED_IDLE, chosen on 2026-12-14 at 20:10 PST
+// under Eric's 2026-12-13 11:09 landing-rate ruling (n1938) to give landing actions more than the 60% of CPU nice 19 left them at load 947.
+// On 2026-12-17 at 23:21-23:24 121 tasks and PID 1 waited behind one directory lock whose holder was not among them, which is what a
+// runnable SCHED_IDLE holder starved of CPU looks like (suspected priority inversion), and the hardware watchdog reset the host.
+// A nice 19 task always gets a small steady share, so it releases a kernel lock promptly; what is given up is the extra landing share.
 
 /// Read the ZFS ARC size and minimum here to credit reclaimable bytes that MemAvailable omits.
 /// On 2026-12-15 at 12:27 PST the gate saw 6.9 MiB of room with 62 GiB reclaimable.
