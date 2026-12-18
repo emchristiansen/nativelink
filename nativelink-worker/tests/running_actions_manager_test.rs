@@ -5416,9 +5416,9 @@ exit 0
         // SAFETY: A zero id reads the calling thread's own nice.
         let inherited = unsafe { libc::getpriority(libc::PRIO_PROCESS, 0) };
         for (program, priority, nice, policy) in [
-            ("rustc", 0, 19, libc::SCHED_IDLE),
-            ("ld.lld", 99, 19, libc::SCHED_IDLE),
-            ("other", 0, 19, libc::SCHED_IDLE),
+            ("rustc", 0, 19, libc::SCHED_OTHER),
+            ("ld.lld", 99, 19, libc::SCHED_OTHER),
+            ("other", 0, 19, libc::SCHED_OTHER),
             ("libtest_process_runner_main.py", 99, 19, libc::SCHED_OTHER),
             ("rust-lld", 100, inherited, libc::SCHED_OTHER),
             ("rustc_action.py", 101, inherited, libc::SCHED_OTHER),
