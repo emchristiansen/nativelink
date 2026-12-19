@@ -66,9 +66,6 @@ const REQUIRED_CONTROLLERS: [&str; 3] = ["memory", "cpu", "pids"];
 /// Controllers delegated to the scheduler leaf and per-action cgroups.
 const SUBTREE_CONTROLLERS: &str = "+memory +cpu +pids\n";
 
-/// Best-effort rollback string used only when unwinding a partial setup.
-const DISABLE_SUBTREE_CONTROLLERS: &str = "-memory -cpu -pids\n";
-
 /// Maximum length of a sanitized operation-id directory name (below Linux `NAME_MAX` 255).
 const MAX_ACTION_DIR_NAME_LEN: usize = 180;
 
@@ -431,6 +428,24 @@ pub fn missing_required_controllers(controllers_text: &str) -> Vec<&'static str>
         .collect()
 }
 
+/// Formats a `cgroup.subtree_control` delta string (e.g. `"+cpu +pids\n"` or
+/// `"-cpu -pids\n"`). Returns `None` when `controllers` is empty.
+fn format_controller_delta(op: char, controllers: &[&str]) -> Option<String> {
+    if controllers.is_empty() {
+        return None;
+    }
+    let mut out = String::new();
+    for (idx, controller) in controllers.iter().enumerate() {
+        if idx > 0 {
+            out.push(' ');
+        }
+        out.push(op);
+        out.push_str(controller);
+    }
+    out.push('\n');
+    Some(out)
+}
+
 /// Initialized delegated cgroup v2 layout for the `NativeLink` service.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DelegatedCgroupRoot {
@@ -545,17 +560,22 @@ impl DelegatedCgroupRoot {
 
         let service_subtree = service_dir.join("cgroup.subtree_control");
         let actions_dir = service_dir.join(ACTIONS_DIR_NAME);
-        let mut enabled_service_subtree = false;
+        let original_service_subtree =
+            std::fs::read_to_string(&service_subtree).unwrap_or_default();
+        let controllers_to_enable = missing_required_controllers(&original_service_subtree);
+        let mut added_service_controllers: Vec<&'static str> = Vec::new();
         let mut created_actions = false;
 
         let post_move_result = (|| -> Result<(), CgroupSetupError> {
-            std::fs::write(&service_subtree, SUBTREE_CONTROLLERS).map_err(|source| {
-                CgroupSetupError::EnableServiceSubtreeControl {
-                    path: service_subtree.clone(),
-                    source,
-                }
-            })?;
-            enabled_service_subtree = true;
+            if let Some(enable_delta) = format_controller_delta('+', &controllers_to_enable) {
+                std::fs::write(&service_subtree, enable_delta).map_err(|source| {
+                    CgroupSetupError::EnableServiceSubtreeControl {
+                        path: service_subtree.clone(),
+                        source,
+                    }
+                })?;
+                added_service_controllers = controllers_to_enable;
+            }
 
             created_actions = create_dir_if_missing(&actions_dir).map_err(|source| {
                 CgroupSetupError::CreateActionsDir {
@@ -583,7 +603,7 @@ impl DelegatedCgroupRoot {
                 UnwindState {
                     created_scheduler,
                     moved_self,
-                    enabled_service_subtree,
+                    added_service_controllers,
                     created_actions,
                 },
             );
@@ -604,12 +624,14 @@ impl DelegatedCgroupRoot {
 struct UnwindState {
     created_scheduler: bool,
     moved_self: bool,
-    enabled_service_subtree: bool,
+    added_service_controllers: Vec<&'static str>,
     created_actions: bool,
 }
 
 /// Best-effort rollback when a step after moving into `<service>/scheduler`
-/// fails. Returns `true` if the process remains in `<service>/scheduler`.
+/// fails. Undoes only controllers added by this attempt (never disabling
+/// controllers that were already enabled before setup). Returns `true` if the
+/// process remains in `<service>/scheduler`.
 fn unwind_after_move(
     service_dir: &Path,
     scheduler_dir: &Path,
@@ -620,10 +642,10 @@ fn unwind_after_move(
     if state.created_actions {
         drop(std::fs::remove_dir(actions_dir));
     }
-    if state.enabled_service_subtree {
+    if let Some(disable_delta) = format_controller_delta('-', &state.added_service_controllers) {
         drop(std::fs::write(
             service_dir.join("cgroup.subtree_control"),
-            DISABLE_SUBTREE_CONTROLLERS,
+            disable_delta,
         ));
     }
     if state.moved_self {
@@ -646,7 +668,7 @@ fn unwind_after_move(
 fn create_dir_if_missing(path: &Path) -> Result<bool, std::io::Error> {
     match std::fs::create_dir(path) {
         Ok(()) => Ok(true),
-        Err(err) if err.kind() == ErrorKind::AlreadyExists => Ok(false),
+        Err(err) if err.kind() == ErrorKind::AlreadyExists && path.is_dir() => Ok(false),
         Err(err) => Err(err),
     }
 }
@@ -1067,8 +1089,10 @@ impl PendingRemovals {
 
 /// Retries at most one rotating batch of due entries from `pending`, releasing
 /// the mutex during `rmdir` I/O and requeuing still-busy entries with backoff.
+/// Notifies `wake` if requeuing transitions the queue from empty to non-empty.
 fn retry_due_batch_with(
     pending: &Mutex<PendingRemovals>,
+    wake: Option<&Condvar>,
     now: Instant,
     mut remove_dir: impl FnMut(&Path) -> Result<(), std::io::Error>,
 ) -> usize {
@@ -1101,11 +1125,18 @@ fn retry_due_batch_with(
         }
     }
 
-    if !still_busy.is_empty()
-        && let Ok(mut guard) = pending.lock()
-    {
-        for entry in still_busy {
-            drop(guard.enqueue_entry(entry));
+    if !still_busy.is_empty() {
+        let became_non_empty = if let Ok(mut guard) = pending.lock() {
+            let was_empty = guard.is_empty();
+            for entry in still_busy {
+                drop(guard.enqueue_entry(entry));
+            }
+            was_empty && !guard.is_empty()
+        } else {
+            false
+        };
+        if became_non_empty && let Some(wake) = wake {
+            wake.notify_one();
         }
     }
 
@@ -1116,6 +1147,8 @@ struct PendingRemovalScheduler {
     pending: Mutex<PendingRemovals>,
     wake: Condvar,
     idle_started: Once,
+    #[cfg(test)]
+    idle_waiting: AtomicBool,
 }
 
 impl PendingRemovalScheduler {
@@ -1124,6 +1157,8 @@ impl PendingRemovalScheduler {
             pending: Mutex::new(PendingRemovals::new(max_pending, batch_size)),
             wake: Condvar::new(),
             idle_started: Once::new(),
+            #[cfg(test)]
+            idle_waiting: AtomicBool::new(false),
         }
     }
 
@@ -1142,8 +1177,16 @@ impl PendingRemovalScheduler {
         outcome
     }
 
+    fn retry_due_batch_with(
+        &self,
+        now: Instant,
+        remove_dir: impl FnMut(&Path) -> Result<(), std::io::Error>,
+    ) -> usize {
+        retry_due_batch_with(&self.pending, Some(&self.wake), now, remove_dir)
+    }
+
     fn retry_due_batch(&self, now: Instant) {
-        let _removed = retry_due_batch_with(&self.pending, now, |path| std::fs::remove_dir(path));
+        let _removed = self.retry_due_batch_with(now, |path| std::fs::remove_dir(path));
     }
 
     fn run_idle_cleanup_loop(&self, interval: Duration, stop: Option<&AtomicBool>) {
@@ -1158,7 +1201,12 @@ impl PendingRemovalScheduler {
                 if stop.is_some_and(|flag| flag.load(Ordering::Acquire)) {
                     return;
                 }
-                match self.wake.wait(guard) {
+                #[cfg(test)]
+                self.idle_waiting.store(true, Ordering::Release);
+                let waited = self.wake.wait(guard);
+                #[cfg(test)]
+                self.idle_waiting.store(false, Ordering::Release);
+                match waited {
                     Ok(next) => guard = next,
                     Err(_) => return,
                 }
@@ -1557,7 +1605,7 @@ mod tests {
 
         // Immediately at t0, nothing is due yet (initial backoff prevents immediate retry on drop).
         let mut attempted = Vec::new();
-        let removed = retry_due_batch_with(&queue, t0, |p| {
+        let removed = retry_due_batch_with(&queue, None, t0, |p| {
             attempted.push(p.to_path_buf());
             Ok(())
         });
@@ -1566,7 +1614,7 @@ mod tests {
 
         // At t0 + 1s, only a batch of 2 is retried (not all 5).
         let t1 = t0 + INITIAL_RETRY_BACKOFF;
-        let removed = retry_due_batch_with(&queue, t1, |p| {
+        let removed = retry_due_batch_with(&queue, None, t1, |p| {
             attempted.push(p.to_path_buf());
             Err(std::io::Error::from_raw_os_error(libc::EBUSY))
         });
@@ -1579,7 +1627,7 @@ mod tests {
         // Immediately at t1 again, op-0 and op-1 are backed off (2s), so the
         // rotating batch retries op-2 and op-3 next.
         attempted.clear();
-        let removed = retry_due_batch_with(&queue, t1, |p| {
+        let removed = retry_due_batch_with(&queue, None, t1, |p| {
             attempted.push(p.to_path_buf());
             Ok(())
         });
@@ -1655,9 +1703,139 @@ mod tests {
         while leftover.exists() && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(10));
         }
-        stop.store(true, Ordering::Release);
+        {
+            let _guard = scheduler.pending.lock().unwrap();
+            stop.store(true, Ordering::Release);
+        }
         scheduler.wake.notify_all();
         handle.join().unwrap();
+
+        assert!(!leftover.exists());
+        assert!(scheduler.pending.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn post_move_failure_preserves_pre_enabled_controllers_on_rollback() {
+        let probe = MockProbe {
+            cgroup2: true,
+            delegated: true,
+        };
+        let tmp = tempdir().unwrap();
+
+        // Case 1: Start in an existing `scheduler` leaf with `memory` already
+        // enabled in `cgroup.subtree_control`; fail creating `actions` (blocked
+        // by a regular file). Rollback must undo only `cpu` and `pids`, never
+        // disabling `memory`.
+        let service_partial = tmp.path().join("service-pre-enabled-partial");
+        let leaf_partial = service_partial.join("scheduler");
+        std::fs::create_dir_all(&leaf_partial).unwrap();
+        write_controllers(&service_partial, "memory cpu pids\n");
+        std::fs::write(service_partial.join("cgroup.subtree_control"), "memory\n").unwrap();
+        std::fs::write(service_partial.join("actions"), "not-a-dir").unwrap();
+
+        let failure =
+            DelegatedCgroupRoot::setup_in_dir_with(&leaf_partial, 4242, &probe).unwrap_err();
+        assert!(matches!(
+            failure.error,
+            CgroupSetupError::CreateActionsDir { .. }
+        ));
+        assert_eq!(failure.retained_service_dir, Some(service_partial.clone()));
+        assert_eq!(
+            std::fs::read_to_string(service_partial.join("cgroup.subtree_control")).unwrap(),
+            "-cpu -pids\n"
+        );
+
+        // Case 2: Start in an existing `scheduler` leaf with all three
+        // controllers already enabled; fail creating `actions`. Rollback must
+        // not touch `cgroup.subtree_control` at all.
+        let service_all = tmp.path().join("service-pre-enabled-all");
+        let leaf_all = service_all.join("scheduler");
+        std::fs::create_dir_all(&leaf_all).unwrap();
+        write_controllers(&service_all, "memory cpu pids\n");
+        std::fs::write(
+            service_all.join("cgroup.subtree_control"),
+            "memory cpu pids\n",
+        )
+        .unwrap();
+        std::fs::write(service_all.join("actions"), "not-a-dir").unwrap();
+
+        let failure = DelegatedCgroupRoot::setup_in_dir_with(&leaf_all, 4242, &probe).unwrap_err();
+        assert!(matches!(
+            failure.error,
+            CgroupSetupError::CreateActionsDir { .. }
+        ));
+        assert_eq!(failure.retained_service_dir, Some(service_all.clone()));
+        assert_eq!(
+            std::fs::read_to_string(service_all.join("cgroup.subtree_control")).unwrap(),
+            "memory cpu pids\n"
+        );
+    }
+
+    #[test]
+    fn foreground_ebusy_requeue_wakes_sleeping_idle_worker() {
+        let tmp = tempdir().unwrap();
+        let leftover = tmp.path().join("requeue-leftover");
+        std::fs::create_dir(&leftover).unwrap();
+
+        let scheduler = Arc::new(PendingRemovalScheduler::new(16, 4));
+        let past = Instant::now()
+            .checked_sub(Duration::from_secs(10))
+            .unwrap_or_else(Instant::now);
+        assert_eq!(
+            scheduler.enqueue(leftover.clone(), past),
+            EnqueueOutcome::Queued
+        );
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+
+        // Foreground drain pops the only due entry and pauses inside `remove_dir`
+        // (outside the mutex) while the idle worker sees an empty queue and sleeps.
+        let fg_scheduler = Arc::clone(&scheduler);
+        let fg_now = past + INITIAL_RETRY_BACKOFF;
+        let fg_handle = std::thread::spawn(move || {
+            fg_scheduler.retry_due_batch_with(fg_now, |_| {
+                entered_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+                Err(std::io::Error::from_raw_os_error(libc::EBUSY))
+            })
+        });
+
+        entered_rx.recv().unwrap();
+        assert!(scheduler.pending.lock().unwrap().is_empty());
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let worker_scheduler = Arc::clone(&scheduler);
+        let worker_stop = Arc::clone(&stop);
+        let worker_handle = std::thread::spawn(move || {
+            worker_scheduler.run_idle_cleanup_loop(Duration::from_millis(5), Some(&worker_stop));
+        });
+
+        // Wait until the idle worker has entered untimed `wait()` and released the mutex.
+        let sleep_deadline = Instant::now() + Duration::from_secs(5);
+        while !scheduler.idle_waiting.load(Ordering::Acquire) && Instant::now() < sleep_deadline {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(scheduler.idle_waiting.load(Ordering::Acquire));
+        // Acquiring and releasing `pending` after `idle_waiting == true` guarantees
+        // the worker is now blocked inside `wake.wait(guard)`.
+        drop(scheduler.pending.lock().unwrap());
+
+        // Release foreground to return EBUSY and requeue; no further traffic arrives.
+        release_tx.send(()).unwrap();
+        assert_eq!(fg_handle.join().unwrap(), 0);
+
+        let remove_deadline = Instant::now() + Duration::from_secs(5);
+        while leftover.exists() && Instant::now() < remove_deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        {
+            let _guard = scheduler.pending.lock().unwrap();
+            stop.store(true, Ordering::Release);
+        }
+        scheduler.wake.notify_all();
+        worker_handle.join().unwrap();
 
         assert!(!leftover.exists());
         assert!(scheduler.pending.lock().unwrap().is_empty());
