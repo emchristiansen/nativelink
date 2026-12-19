@@ -120,6 +120,10 @@ pub enum CgroupSetupError {
         path: PathBuf,
         missing: Vec<&'static str>,
     },
+    ReadServiceSubtreeControl {
+        path: PathBuf,
+        source: std::io::Error,
+    },
     CreateSchedulerLeaf {
         path: PathBuf,
         source: std::io::Error,
@@ -184,6 +188,9 @@ impl fmt::Display for CgroupSetupError {
             Self::ReadServiceControllers { path, source } => {
                 write!(f, "failed to read {}: {source}", path.display())
             }
+            Self::ReadServiceSubtreeControl { path, source } => {
+                write!(f, "failed to read {}: {source}", path.display())
+            }
             Self::MissingControllers { path, missing } => {
                 write!(
                     f,
@@ -232,6 +239,7 @@ impl std::error::Error for CgroupSetupError {
             | Self::StatCgroupMount { source: err, .. }
             | Self::ReadDelegateXattr { source: err, .. }
             | Self::ReadServiceControllers { source: err, .. }
+            | Self::ReadServiceSubtreeControl { source: err, .. }
             | Self::CreateSchedulerLeaf { source: err, .. }
             | Self::MoveSelfToLeaf { source: err, .. }
             | Self::EnableServiceSubtreeControl { source: err, .. }
@@ -534,6 +542,18 @@ impl DelegatedCgroupRoot {
             }));
         }
 
+        // Snapshot the controllers already enabled before anything changes, so a rollback undoes only this attempt's
+        // additions. A snapshot that cannot be read skips setup: guessing it empty could later disable a controller
+        // that was on before (the PR #75 re-read, 2026-12-19).
+        let service_subtree = service_dir.join("cgroup.subtree_control");
+        let original_service_subtree =
+            std::fs::read_to_string(&service_subtree).map_err(|source| {
+                fail_before_move(CgroupSetupError::ReadServiceSubtreeControl {
+                    path: service_subtree.clone(),
+                    source,
+                })
+            })?;
+
         let scheduler_dir = service_dir.join(SCHEDULER_LEAF_NAME);
         let created_scheduler = create_dir_if_missing(&scheduler_dir).map_err(|source| {
             fail_before_move(CgroupSetupError::CreateSchedulerLeaf {
@@ -558,10 +578,7 @@ impl DelegatedCgroupRoot {
             true
         };
 
-        let service_subtree = service_dir.join("cgroup.subtree_control");
         let actions_dir = service_dir.join(ACTIONS_DIR_NAME);
-        let original_service_subtree =
-            std::fs::read_to_string(&service_subtree).unwrap_or_default();
         let controllers_to_enable = missing_required_controllers(&original_service_subtree);
         let mut added_service_controllers: Vec<&'static str> = Vec::new();
         let mut created_actions = false;
@@ -1296,6 +1313,11 @@ mod tests {
 
     fn write_controllers(service: &Path, controllers: &str) {
         std::fs::write(service.join("cgroup.controllers"), controllers).unwrap();
+        // A real cgroup always has cgroup.subtree_control; setup reads it before changing anything.
+        let subtree = service.join("cgroup.subtree_control");
+        if !subtree.exists() {
+            std::fs::write(subtree, "").unwrap();
+        }
     }
 
     #[test]
@@ -1314,7 +1336,10 @@ mod tests {
         assert!(failure.retained_service_dir.is_none());
         assert!(!service.join("scheduler").exists());
         assert!(!service.join("actions").exists());
-        assert!(!service.join("cgroup.subtree_control").exists());
+        assert_eq!(
+            std::fs::read_to_string(service.join("cgroup.subtree_control")).unwrap(),
+            ""
+        );
 
         // Writable directory on a cgroup2 mount, but Delegate=no (no delegate xattr).
         let not_delegated_probe = MockProbe {
@@ -1330,7 +1355,10 @@ mod tests {
         assert!(failure.retained_service_dir.is_none());
         assert!(!service.join("scheduler").exists());
         assert!(!service.join("actions").exists());
-        assert!(!service.join("cgroup.subtree_control").exists());
+        assert_eq!(
+            std::fs::read_to_string(service.join("cgroup.subtree_control")).unwrap(),
+            ""
+        );
     }
 
     #[test]
@@ -1428,7 +1456,12 @@ mod tests {
         let service = tmp.path().join("service-unwound");
         std::fs::create_dir(&service).unwrap();
         write_controllers(&service, "memory cpu pids\n");
-        std::fs::create_dir(service.join("cgroup.subtree_control")).unwrap();
+        // Readable but not writable, so the snapshot succeeds and the controller write fails.
+        std::fs::set_permissions(
+            service.join("cgroup.subtree_control"),
+            std::os::unix::fs::PermissionsExt::from_mode(0o400),
+        )
+        .unwrap();
 
         let failure = DelegatedCgroupRoot::setup_in_dir_with(&service, 4242, &probe).unwrap_err();
         assert!(matches!(
@@ -1769,6 +1802,39 @@ mod tests {
             std::fs::read_to_string(service_all.join("cgroup.subtree_control")).unwrap(),
             "memory cpu pids\n"
         );
+    }
+
+    #[test]
+    fn unreadable_subtree_snapshot_skips_setup_without_writing_controllers() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let probe = MockProbe {
+            cgroup2: true,
+            delegated: true,
+        };
+        let tmp = tempdir().unwrap();
+
+        // Start in an existing `scheduler` leaf with `memory` already enabled, and make
+        // `cgroup.subtree_control` writable but unreadable: the snapshot read fails while a
+        // controller write would still succeed. Setup must stop before writing anything.
+        let service = tmp.path().join("service-unreadable-snapshot");
+        let leaf = service.join("scheduler");
+        std::fs::create_dir_all(&leaf).unwrap();
+        write_controllers(&service, "memory cpu pids\n");
+        let subtree = service.join("cgroup.subtree_control");
+        std::fs::write(&subtree, "memory\n").unwrap();
+        std::fs::set_permissions(&subtree, std::fs::Permissions::from_mode(0o200)).unwrap();
+
+        let failure = DelegatedCgroupRoot::setup_in_dir_with(&leaf, 4242, &probe).unwrap_err();
+        assert!(matches!(
+            failure.error,
+            CgroupSetupError::ReadServiceSubtreeControl { .. }
+        ));
+        assert_eq!(failure.retained_service_dir, Some(service.clone()));
+        assert!(!service.join("actions").exists());
+
+        std::fs::set_permissions(&subtree, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(std::fs::read_to_string(&subtree).unwrap(), "memory\n");
     }
 
     #[test]
