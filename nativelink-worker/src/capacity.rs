@@ -206,12 +206,39 @@ pub fn resolve_cgroup_dir(
     mount_root.to_path_buf()
 }
 
+/// Like [`resolve_cgroup_dir`], but if the process's own cgroup lacks
+/// `memory.max` (for instance, after a partial delegated setup left the server
+/// in `<service>/scheduler` without enabling `+memory` on `<service>`), falls
+/// back to `service_cgroup` before falling all the way back to `mount_root`.
+pub fn resolve_effective_cgroup_dir(
+    mount_root: &Path,
+    self_cgroup: Option<&str>,
+    service_cgroup: Option<&Path>,
+    is_dir: impl Fn(&Path) -> bool,
+) -> PathBuf {
+    if let Some(path) = self_cgroup.and_then(parse_self_cgroup) {
+        let own = mount_root.join(path.trim_start_matches('/'));
+        if is_dir(&own) {
+            return own;
+        }
+    }
+    if let Some(service) = service_cgroup
+        && is_dir(service)
+    {
+        return service.to_path_buf();
+    }
+    mount_root.to_path_buf()
+}
+
 /// This process's cgroup directory on the live system.
 fn cgroup_dir() -> PathBuf {
     let self_cgroup = std::fs::read_to_string("/proc/self/cgroup").ok();
-    resolve_cgroup_dir(Path::new("/sys/fs/cgroup"), self_cgroup.as_deref(), |dir| {
-        dir.join("memory.max").is_file()
-    })
+    resolve_effective_cgroup_dir(
+        Path::new("/sys/fs/cgroup"),
+        self_cgroup.as_deref(),
+        crate::action_cgroup::service_cgroup_dir(),
+        |dir| dir.join("memory.max").is_file(),
+    )
 }
 
 /// The `avg10` of the `full` line of a cgroup v2 `memory.pressure` file:
@@ -452,8 +479,7 @@ pub fn own_memory_limit_in(dir: &Path, read: impl Fn(&Path) -> Option<String>) -
 /// the server moved itself into `<service>/scheduler`).
 #[cfg(target_os = "linux")]
 pub fn memory_is_limited() -> bool {
-    let dir = crate::action_cgroup::service_cgroup_dir()
-        .map_or_else(cgroup_dir, Path::to_path_buf);
+    let dir = crate::action_cgroup::service_cgroup_dir().map_or_else(cgroup_dir, Path::to_path_buf);
     own_memory_limit_in(&dir, read_file)
 }
 

@@ -4870,12 +4870,11 @@ impl RunningActionImpl {
                         None => SampledResourceUsage::default(),
                     };
                     // Read kernel-tracked peak memory and CPU time from the
-                    // action's cgroup before removing it, keeping the procfs
-                    // sampler values as fallback when delegation is off or
-                    // accounting files are unavailable.
+                    // action's cgroup only when attachment succeeded, keeping
+                    // the procfs sampler values as fallback otherwise.
                     let cgroup_usage = action_cgroup
                         .as_ref()
-                        .map(crate::action_cgroup::ActionCgroup::read_usage);
+                        .and_then(crate::action_cgroup::ActionCgroup::read_usage);
                     drop(action_cgroup);
 
                     let memory_limit_kb = oom_limit_kb;
@@ -4938,26 +4937,19 @@ impl RunningActionImpl {
                                 e.disk_property_name.as_deref(),
                             )
                         });
-                    let peak_memory_kb = cgroup_usage
-                        .and_then(|u| u.peak_memory_kb)
-                        .filter(|&kb| kb > 0)
-                        .unwrap_or(sampled_usage.peak_memory_kb);
-                    let cpu_time_ms = cgroup_usage
-                        .and_then(|u| u.cpu_time_ms)
-                        .filter(|&ms| ms > 0)
-                        .unwrap_or(sampled_usage.cpu_time_ms);
-                    let cgroup_sampled = cgroup_usage
-                        .is_some_and(|u| u.peak_memory_kb.is_some() || u.cpu_time_ms.is_some());
+                    let merged_usage = crate::action_cgroup::merge_action_usage(
+                        sampled_usage.peak_memory_kb,
+                        sampled_usage.cpu_time_ms,
+                        sampled_usage.peak_disk_kb,
+                        cgroup_usage,
+                    );
                     let fetched_input = self.state.lock().prepare;
                     let mut resource_usage = Some(ActionResourceUsage {
-                        peak_memory_kb,
-                        cpu_time_ms,
+                        peak_memory_kb: merged_usage.peak_memory_kb,
+                        cpu_time_ms: merged_usage.cpu_time_ms,
                         // An action too short to catch a sample leaves both at
                         // zero; say so rather than report a misleading zero.
-                        sampled: cgroup_sampled
-                            || peak_memory_kb > 0
-                            || cpu_time_ms > 0
-                            || sampled_usage.peak_disk_kb > 0,
+                        sampled: merged_usage.sampled,
                         operation_id: String::new(),
                         worker_id: String::new(),
                         wall_time_ms: u64::try_from(execution_started.elapsed().as_millis()).unwrap_or(u64::MAX),
