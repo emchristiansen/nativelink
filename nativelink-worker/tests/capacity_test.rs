@@ -689,3 +689,83 @@ size                            4    169651208193
     }
     assert_eq!(report("size 4 512\nc_min 4 4096").capacity_kb, 350_000);
 }
+
+#[test]
+fn scheduler_leaf_walks_up_to_service_and_ancestor_limits() {
+    let mount = Path::new("/sys/fs/cgroup");
+    let self_cgroup = "0::/user.slice/user-1000.slice/user@1000.service/app.slice/nativelink-build-server.service/scheduler\n";
+    let leaf = resolve_cgroup_dir(mount, Some(self_cgroup), |_| true);
+    let service = mount.join(
+        "user.slice/user-1000.slice/user@1000.service/app.slice/nativelink-build-server.service",
+    );
+    let slice = mount.join("user.slice/user-1000.slice/user@1000.service/app.slice");
+    assert_eq!(leaf, service.join("scheduler"));
+
+    let read = |path: &Path| -> Option<String> {
+        if path == leaf.join("memory.max") || path == leaf.join("cpu.max") {
+            return Some("max\n".to_string());
+        }
+        if path == service.join("memory.max") {
+            return Some("618475290624\n".to_string());
+        }
+        if path == service.join("memory.current") {
+            return Some("1073741824\n".to_string());
+        }
+        if path == service.join("cpu.max") {
+            return Some("max 100000\n".to_string());
+        }
+        if path == slice.join("cpu.max") {
+            return Some("400000 100000\n".to_string());
+        }
+        None
+    };
+
+    assert_eq!(
+        find_limit(&leaf, mount, "memory.max", read),
+        Some((service.clone(), "618475290624\n".to_string()))
+    );
+    assert_eq!(
+        find_limit(&leaf, mount, "cpu.max", read),
+        Some((slice.clone(), "400000 100000\n".to_string()))
+    );
+    assert!(!own_memory_limit_in(&leaf, read));
+    assert!(own_memory_limit_in(&service, read));
+}
+
+#[test]
+fn partial_setup_retains_service_dir_when_scheduler_leaf_lacks_memory_max() {
+    let mount = Path::new("/sys/fs/cgroup");
+    let self_cgroup = "0::/user.slice/user-1000.slice/user@1000.service/app.slice/nativelink-build-server.service/scheduler\n";
+    let service = mount.join(
+        "user.slice/user-1000.slice/user@1000.service/app.slice/nativelink-build-server.service",
+    );
+    let leaf = service.join("scheduler");
+
+    // Partial setup: server moved into `scheduler`, but `+memory` failed on
+    // `<service>/cgroup.subtree_control`, so `scheduler/memory.max` does not exist.
+    let has_memory_max = |dir: &Path| dir == service;
+    let effective = nativelink_worker::capacity::resolve_effective_cgroup_dir(
+        mount,
+        Some(self_cgroup),
+        Some(&service),
+        has_memory_max,
+    );
+    assert_eq!(effective, service);
+
+    let read = |path: &Path| -> Option<String> {
+        if path == service.join("memory.max") {
+            return Some("618475290624\n".to_string());
+        }
+        if path == service.join("memory.current") {
+            return Some("1073741824\n".to_string());
+        }
+        None
+    };
+
+    assert_eq!(
+        find_limit(&effective, mount, "memory.max", read),
+        Some((service.clone(), "618475290624\n".to_string()))
+    );
+    assert!(!own_memory_limit_in(&leaf, read));
+    assert!(own_memory_limit_in(&service, read));
+}
