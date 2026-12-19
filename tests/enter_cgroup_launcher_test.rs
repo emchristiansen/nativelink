@@ -115,6 +115,39 @@ async fn failed_move_runs_action_without_claiming_usage_or_changing_stderr() -> 
 }
 
 #[nativelink_test]
+async fn losing_the_worker_before_release_cannot_start_the_action() -> io::Result<()> {
+    use std::io::{Read, Write};
+    use std::net::Shutdown;
+    use std::os::fd::OwnedFd;
+    use std::os::unix::net::UnixStream;
+
+    let group = group();
+    let procs = group.path().join("cgroup.procs");
+    std::fs::write(&procs, [])?;
+    let (mut worker, launcher) = UnixStream::pair()?;
+    let child = tokio::process::Command::new(SERVER)
+        .env_clear()
+        .current_dir(group.path())
+        .arg(nativelink_worker::action_cgroup::launcher::SUBCOMMAND)
+        .arg(&procs)
+        .args(["/bin/sh", "sh", "-c", "echo started > ran"])
+        .stdin(OwnedFd::from(launcher))
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()?;
+    worker.write_all(b"{}")?;
+    worker.shutdown(Shutdown::Write)?;
+    let output = child.wait_with_output().await?;
+    let mut status = [0; 4];
+    worker.read_exact(&mut status)?;
+    assert_eq!(i32::from_be_bytes(status), 0);
+    assert!(!output.status.success());
+    assert!(!group.path().join("ran").try_exists()?);
+    std::fs::remove_file(procs)?;
+    Ok(())
+}
+
+#[nativelink_test]
 async fn missing_executable_is_a_spawn_error() -> io::Result<()> {
     let mut group = group();
     let (mut command, launch) = Launch::prepare(

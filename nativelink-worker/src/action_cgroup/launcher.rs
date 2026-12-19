@@ -16,19 +16,22 @@
 
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
-use std::io::{self, BufReader, Write};
+use std::io::{self, BufReader, Read, Write};
 use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
+use serde::Deserialize;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tracing::warn;
 
 use super::ActionCgroup;
 
 pub const SUBCOMMAND: &str = "__enter-cgroup";
+
+const EXECUTE: u8 = 1;
 
 /// The worker passes the launcher a private socket in place of the action's null stdin.
 /// This keeps the spawn free of descriptor hooks and diagnostics out of the action's output.
@@ -63,17 +66,30 @@ impl<'a> Launch<'a> {
     /// Release the launcher after setting the process group's nice value.
     /// The close-on-exec socket distinguishes an exec error from an action exit.
     pub async fn finish(mut self, environment: &BTreeMap<String, String>) -> io::Result<()> {
-        // A complete environment replaces the release byte, including for an empty map.
+        self.release(environment).await?;
+        self.exec_result().await
+    }
+
+    // The launcher cannot exec until it receives the single release byte.
+    pub(crate) async fn release(
+        &mut self,
+        environment: &BTreeMap<String, String>,
+    ) -> io::Result<()> {
         let payload = serde_json::to_vec(environment)?;
         self.status.write_all(&payload).await?;
-        self.status.shutdown().await?;
         let errno = self.status.read_i32().await?;
+        self.status.write_u8(EXECUTE).await?;
         if errno == 0 {
             self.cgroup.attached = true;
         } else {
             let error = io::Error::from_raw_os_error(errno);
             warn!(%error, path = %self.cgroup.path().display(), "Could not enter action cgroup, continuing");
         }
+        Ok(())
+    }
+
+    // After release, neither a protocol error nor an actual exec error permits a retry.
+    pub(crate) async fn exec_result(mut self) -> io::Result<()> {
         let mut failure = [0; 4];
         match self.status.read(&mut failure[..1]).await? {
             0 => Ok(()),
@@ -93,7 +109,11 @@ pub fn enter(mut args: impl Iterator<Item = OsString>) -> io::Result<()> {
     };
     // The duplicate is close-on-exec and survives replacing fd 0 with /dev/null.
     let mut status = UnixStream::from(io::stdin().as_fd().try_clone_to_owned()?);
-    let environment: BTreeMap<String, String> = serde_json::from_reader(BufReader::new(&status))?;
+    // Read one JSON object without waiting for EOF on the release channel.
+    let mut input = BufReader::new(&status);
+    let environment = BTreeMap::<String, String>::deserialize(
+        &mut serde_json::Deserializer::from_reader(&mut input),
+    )?;
     let result = std::fs::OpenOptions::new()
         .write(true)
         .open(procs)
@@ -101,7 +121,12 @@ pub fn enter(mut args: impl Iterator<Item = OsString>) -> io::Result<()> {
     let errno = result
         .err()
         .map_or(0, |e| e.raw_os_error().unwrap_or(libc::EIO));
-    status.write_all(&errno.to_be_bytes())?;
+    (&status).write_all(&errno.to_be_bytes())?;
+    let mut release = [0];
+    input.read_exact(&mut release)?;
+    if release != [EXECUTE] {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
 
     let error = Command::new(program)
         .env_clear()
