@@ -4346,13 +4346,33 @@ impl RunningActionImpl {
             }
         }
 
-        let mut command_builder = process::Command::new(program);
-        #[cfg(target_family = "unix")]
-        command_builder.arg0(args[0]);
+        // Declare the cgroup before the process group so cancellation ends the group first.
+        let mut action_cgroup = crate::action_cgroup::ActionCgroup::create(&self.operation_id);
+        let direct = || {
+            let mut command = process::Command::new(&program);
+            #[cfg(target_family = "unix")]
+            command.arg0(args[0]);
+            command.args(&args[1..]).stdin(Stdio::null());
+            command
+        };
+        #[cfg(target_os = "linux")]
+        let (mut command_builder, launch) = if let Some(cgroup) = action_cgroup.as_mut() {
+            // Re-exec this exact server image even if its installed path has changed.
+            let (command, launch) = crate::action_cgroup::launcher::Launch::prepare(
+                Path::new("/proc/self/exe"),
+                cgroup,
+                &program,
+                &args,
+            )
+            .err_tip(|| "Creating the action launcher socket")?;
+            (command, Some(launch))
+        } else {
+            (direct(), None)
+        };
+        #[cfg(not(target_os = "linux"))]
+        let mut command_builder = direct();
         command_builder
-            .args(&args[1..])
             .kill_on_drop(true)
-            .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .current_dir(command_directory.clone())
@@ -4440,12 +4460,6 @@ impl RunningActionImpl {
         #[cfg(target_family = "unix")]
         command_builder.process_group(0);
 
-        // Create the per-action cgroup before spawning and declare the guard
-        // before `process_group` so on any early return or cancellation
-        // `process_group` drops first (ending the process group) before
-        // `action_cgroup` attempts `rmdir`.
-        let action_cgroup = crate::action_cgroup::ActionCgroup::create(&self.operation_id);
-
         let (mut child_process, mut process_group) = self
             .running_actions_manager
             .processes
@@ -4456,33 +4470,6 @@ impl RunningActionImpl {
             .err_tip(|| format!("Could not execute command {args:?}"))?;
         // Ours until the wait below collects it; the reaper leaves it alone.
         let _owned_child = crate::reaper::OwnedChild::new(child_process.id());
-        // Place the action's process into its child cgroup right after spawn
-        // by writing its PID to `cgroup.procs` rather than using `pre_exec` or
-        // a raw `clone3(CLONE_INTO_CGROUP)` wrapper: `tokio::process::Command`
-        // uses `posix_spawn` when free of `pre_exec` (preventing ETXTBSY on
-        // concurrent executables) and does not expose `clone3(CLONE_INTO_CGROUP)`.
-        // Writing immediately after spawn moves the child before it can fork in
-        // the common case; a failure (such as ESRCH on an already-exited child)
-        // never fails the action.
-        if let (Some(cgroup), Some(pid)) = (action_cgroup.as_ref(), child_process.id())
-            && let Err(error) = cgroup.attach_pid(pid)
-        {
-            if error.is_process_gone() {
-                tracing::debug!(
-                    %error,
-                    pid,
-                    operation_id = ?self.operation_id,
-                    "Action exited before it could be attached to its cgroup"
-                );
-            } else {
-                warn!(
-                    %error,
-                    pid,
-                    operation_id = ?self.operation_id,
-                    "Could not attach action process to cgroup, continuing"
-                );
-            }
-        }
         #[cfg(target_os = "linux")]
         {
             use crate::constants::{BELOW_LANDING_NICE, LANDING_PRIORITY_THRESHOLD};
@@ -4500,6 +4487,12 @@ impl RunningActionImpl {
                 }
             }
             drop(command_builder);
+            if let Some(launch) = launch {
+                launch
+                    .finish()
+                    .await
+                    .err_tip(|| format!("Could not execute command {args:?}"))?;
+            }
         }
         let stdout_reader = child_process
             .stdout

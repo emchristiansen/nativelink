@@ -46,6 +46,9 @@ use std::time::Instant;
 use nativelink_util::action_messages::OperationId;
 use tracing::{debug, info, warn};
 
+#[cfg(target_os = "linux")]
+pub mod launcher;
+
 /// Default cgroup v2 mount root on Linux.
 #[cfg(target_os = "linux")]
 const CGROUP_MOUNT_ROOT: &str = "/sys/fs/cgroup";
@@ -276,31 +279,10 @@ pub enum ActionCgroupError {
         path: PathBuf,
         source: std::io::Error,
     },
-    AttachPid {
-        path: PathBuf,
-        pid: u32,
-        source: std::io::Error,
-    },
     RemoveDir {
         path: PathBuf,
         source: std::io::Error,
     },
-}
-
-impl ActionCgroupError {
-    /// Returns true if attaching failed because the process already exited (`ESRCH`).
-    #[cfg(target_os = "linux")]
-    pub fn is_process_gone(&self) -> bool {
-        matches!(
-            self,
-            Self::AttachPid { source, .. } if source.raw_os_error() == Some(libc::ESRCH)
-        )
-    }
-
-    #[cfg(not(target_os = "linux"))]
-    pub const fn is_process_gone(&self) -> bool {
-        false
-    }
 }
 
 impl fmt::Display for ActionCgroupError {
@@ -310,13 +292,6 @@ impl fmt::Display for ActionCgroupError {
                 write!(
                     f,
                     "failed to create action cgroup {}: {source}",
-                    path.display()
-                )
-            }
-            Self::AttachPid { path, pid, source } => {
-                write!(
-                    f,
-                    "failed to attach pid {pid} to {}: {source}",
                     path.display()
                 )
             }
@@ -334,9 +309,7 @@ impl fmt::Display for ActionCgroupError {
 impl std::error::Error for ActionCgroupError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::CreateDir { source, .. }
-            | Self::AttachPid { source, .. }
-            | Self::RemoveDir { source, .. } => Some(source),
+            Self::CreateDir { source, .. } | Self::RemoveDir { source, .. } => Some(source),
         }
     }
 }
@@ -914,7 +887,7 @@ pub fn parse_cpu_stat_ms(text: &str) -> Option<u64> {
 #[derive(Debug)]
 pub struct ActionCgroup {
     dir: PathBuf,
-    attached: AtomicBool,
+    attached: bool,
 }
 
 impl ActionCgroup {
@@ -946,7 +919,7 @@ impl ActionCgroup {
         match std::fs::create_dir(&first) {
             Ok(()) => Ok(Self {
                 dir: first,
-                attached: AtomicBool::new(false),
+                attached: false,
             }),
             Err(err) if err.kind() == ErrorKind::AlreadyExists => {
                 let seq = ACTION_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -957,7 +930,7 @@ impl ActionCgroup {
                 })?;
                 Ok(Self {
                     dir: fallback,
-                    attached: AtomicBool::new(false),
+                    attached: false,
                 })
             }
             Err(source) => Err(ActionCgroupError::CreateDir {
@@ -972,24 +945,9 @@ impl ActionCgroup {
         &self.dir
     }
 
-    /// Returns `true` only if [`Self::attach_pid`] succeeded.
-    pub fn is_attached(&self) -> bool {
-        self.attached.load(Ordering::Acquire)
-    }
-
-    /// Moves `pid` (and all its threads) into this action's cgroup by writing
-    /// to `cgroup.procs`.
-    pub fn attach_pid(&self, pid: u32) -> Result<(), ActionCgroupError> {
-        let procs = self.dir.join("cgroup.procs");
-        std::fs::write(&procs, format!("{pid}\n")).map_err(|source| {
-            ActionCgroupError::AttachPid {
-                path: procs,
-                pid,
-                source,
-            }
-        })?;
-        self.attached.store(true, Ordering::Release);
-        Ok(())
+    /// True only after the child confirms its move.
+    pub const fn is_attached(&self) -> bool {
+        self.attached
     }
 
     /// Reads `memory.peak` and `cpu.stat` from this action's cgroup when the
@@ -1612,23 +1570,18 @@ mod tests {
     }
 
     #[test]
-    fn action_cgroup_attaches_reads_usage_and_removes_on_drop() {
+    fn confirmed_action_reads_usage_and_removes_on_drop() {
         let tmp = tempdir().unwrap();
         let actions = tmp.path().join("actions");
         std::fs::create_dir(&actions).unwrap();
 
         let cgroup_path = {
-            let cgroup = ActionCgroup::create_in_actions_dir(&actions, "op-42").unwrap();
+            let mut cgroup = ActionCgroup::create_in_actions_dir(&actions, "op-42").unwrap();
             let path = cgroup.path().to_path_buf();
             assert!(!cgroup.is_attached());
             assert_eq!(cgroup.read_usage(), None);
 
-            cgroup.attach_pid(12345).unwrap();
-            assert!(cgroup.is_attached());
-            assert_eq!(
-                std::fs::read_to_string(path.join("cgroup.procs")).unwrap(),
-                "12345\n"
-            );
+            cgroup.attached = true;
             std::fs::write(path.join("memory.peak"), "2097152\n").unwrap();
             std::fs::write(path.join("cpu.stat"), "usage_usec 45000\n").unwrap();
 
@@ -1636,8 +1589,6 @@ mod tests {
             assert_eq!(usage.peak_memory_kb, Some(2048));
             assert_eq!(usage.cpu_time_ms, Some(45));
 
-            // Remove our mock files so rmdir succeeds on drop.
-            std::fs::remove_file(path.join("cgroup.procs")).unwrap();
             std::fs::remove_file(path.join("memory.peak")).unwrap();
             std::fs::remove_file(path.join("cpu.stat")).unwrap();
             path
@@ -1654,13 +1605,10 @@ mod tests {
 
         let cgroup = ActionCgroup::create_in_actions_dir(&actions, "op-unattached").unwrap();
         let path = cgroup.path().to_path_buf();
-        // Block cgroup.procs with a directory so attach_pid fails (simulating denied/ESRCH attach).
-        std::fs::create_dir(path.join("cgroup.procs")).unwrap();
         // Empty cgroup still exposes zero accounting files on Linux.
         std::fs::write(path.join("memory.peak"), "0\n").unwrap();
         std::fs::write(path.join("cpu.stat"), "usage_usec 0\n").unwrap();
 
-        assert!(cgroup.attach_pid(99999).is_err());
         assert!(!cgroup.is_attached());
         assert_eq!(cgroup.read_usage(), None);
 
@@ -1718,7 +1666,6 @@ mod tests {
         );
 
         // Clean up mock entries so Drop removes the directory cleanly.
-        std::fs::remove_dir(path.join("cgroup.procs")).unwrap();
         std::fs::remove_file(path.join("memory.peak")).unwrap();
         std::fs::remove_file(path.join("cpu.stat")).unwrap();
     }
