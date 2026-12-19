@@ -1095,16 +1095,19 @@ impl FastSlowStore {
         }
     }
 
-    /// One pass of [`Self::get_part`]. Returns `Ok(true)` when the fast tier
-    /// was populated for someone else and this caller still has to read it,
-    /// which is the case a recursive `get_part` used to handle.
-    async fn get_part_once(
+    /// Attempt to serve `(offset, length)` from the fast tier. Updates
+    /// `offset` and `length` when a digest read ends short so the caller can
+    /// resume from the next byte, and counts a confirmed post-fill miss at
+    /// most once per affected `get_part` call.
+    async fn try_read_fast_tier(
         self: Pin<&Self>,
         key: StoreKey<'_>,
         writer: &mut DropCloserWriteHalf,
         offset: &mut u64,
         length: &mut Option<u64>,
-    ) -> Result<bool, Error> {
+        after_fill: bool,
+        counted_missing_after_fill: &mut bool,
+    ) -> Result<FastTierAttempt, Error> {
         // `has()` can report a stale map entry whose file is gone, so
         // get_part may still return NotFound; fall through to the slow
         // store. With bytes already streamed to the caller that is a resume:
@@ -1115,10 +1118,6 @@ impl FastSlowStore {
         // read there stays an error.
         // One existence check, reused: this is the hot read path and `has()`
         // on a filesystem fast store is a syscall.
-        let offset_slot = offset;
-        let length_slot = length;
-        let mut offset = *offset_slot;
-        let mut length = *length_slot;
         let cache = self.fast_is_cache(&key);
         let mut skip_cache = cache && self.cache_skipped();
         let in_fast_store = if skip_cache {
@@ -1139,81 +1138,130 @@ impl FastSlowStore {
         };
         if !in_fast_store {
             record_store_tier_read("fast", "miss");
-        }
-        if in_fast_store {
-            let bytes_before = writer.get_bytes_written();
-            let fast_read = if cache {
-                let read =
-                    Box::pin(self.read_cache(key.borrow(), &mut *writer, offset, length)).await;
-                // A reader that went away ends the read; the cache did not fail.
-                if let Ok(Err(reader_gone)) = read {
-                    return Err(reader_gone);
-                }
-                read.map(|_| ())
-            } else {
-                self.fast_store
-                    .get_part(key.borrow(), writer.borrow_mut(), offset, length)
-                    .await
-            };
-            match fast_read {
-                Ok(()) => {
-                    self.metrics
-                        .fast_store_hit_count
-                        .fetch_add(1, Ordering::Acquire);
-                    self.metrics
-                        .fast_store_downloaded_bytes
-                        .fetch_add(writer.get_bytes_written(), Ordering::Acquire);
-                    record_store_tier_read("fast", "hit");
-                    record_store_tier_io("fast", "read", writer.get_bytes_written());
-                    self.touch_slow_store([key.borrow()]);
-                    return Ok(false);
-                }
-                Err(e)
-                    if (e.code == Code::NotFound || cache)
-                        && writer.get_bytes_written() == bytes_before =>
-                {
-                    if e.code != Code::NotFound {
-                        self.cache_failed("read", &e);
-                        skip_cache = true;
-                    }
-                    self.metrics
-                        .fast_store_stale_map_falls_through
-                        .fetch_add(1, Ordering::Acquire);
-                    record_store_tier_read("fast", "stale");
-                    warn!(%key, ?e, "Stale fast-store map entry; falling through to slow store");
-                    // fall through to populate path
-                }
-                Err(e)
-                    if (e.code == Code::NotFound || cache)
-                        && matches!(key, StoreKey::Digest(_)) =>
-                {
-                    if cache && e.code != Code::NotFound {
-                        self.cache_failed("read", &e);
-                    }
-                    let sent = writer.get_bytes_written() - bytes_before;
-                    if let Some(wanted) = length {
-                        let rest = wanted.saturating_sub(sent);
-                        if rest == 0 {
-                            return Ok(false);
-                        }
-                        length = Some(rest);
-                    }
-                    offset += sent;
-                    self.metrics
-                        .fast_store_short_reads_resumed
-                        .fetch_add(1, Ordering::Acquire);
-                    record_store_tier_read("fast", "short");
-                    warn!(
-                        %key,
-                        sent,
-                        ?e,
-                        "Fast store ended short; resuming from the slow store"
-                    );
-                    // fall through to populate path, from the next byte
-                }
-                Err(e) => return Err(e),
+            if !skip_cache && after_fill && !*counted_missing_after_fill {
+                self.metrics
+                    .fast_store_missing_after_fill
+                    .fetch_add(1, Ordering::Acquire);
+                *counted_missing_after_fill = true;
+                debug!(%key, "Fast store lacks the key after a completed fill");
             }
+            return Ok(FastTierAttempt::Miss { skip_cache });
         }
+
+        let bytes_before = writer.get_bytes_written();
+        let fast_read = if cache {
+            let read =
+                Box::pin(self.read_cache(key.borrow(), &mut *writer, *offset, *length)).await;
+            // A reader that went away ends the read; the cache did not fail.
+            if let Ok(Err(reader_gone)) = read {
+                return Err(reader_gone);
+            }
+            read.map(|_| ())
+        } else {
+            self.fast_store
+                .get_part(key.borrow(), writer.borrow_mut(), *offset, *length)
+                .await
+        };
+        match fast_read {
+            Ok(()) => {
+                let fast_bytes = writer.get_bytes_written() - bytes_before;
+                self.metrics
+                    .fast_store_hit_count
+                    .fetch_add(1, Ordering::Acquire);
+                self.metrics
+                    .fast_store_downloaded_bytes
+                    .fetch_add(fast_bytes, Ordering::Acquire);
+                record_store_tier_read("fast", "hit");
+                record_store_tier_io("fast", "read", fast_bytes);
+                self.touch_slow_store([key.borrow()]);
+                Ok(FastTierAttempt::Done)
+            }
+            Err(e)
+                if (e.code == Code::NotFound || cache)
+                    && writer.get_bytes_written() == bytes_before =>
+            {
+                if e.code != Code::NotFound {
+                    self.cache_failed("read", &e);
+                    skip_cache = true;
+                } else if after_fill && !*counted_missing_after_fill {
+                    self.metrics
+                        .fast_store_missing_after_fill
+                        .fetch_add(1, Ordering::Acquire);
+                    *counted_missing_after_fill = true;
+                    debug!(%key, "Fast store lacks the key after a completed fill");
+                }
+                self.metrics
+                    .fast_store_stale_map_falls_through
+                    .fetch_add(1, Ordering::Acquire);
+                record_store_tier_read("fast", "stale");
+                warn!(%key, ?e, "Stale fast-store map entry; falling through to slow store");
+                Ok(FastTierAttempt::Miss { skip_cache })
+            }
+            Err(e)
+                if (e.code == Code::NotFound || cache) && matches!(key, StoreKey::Digest(_)) =>
+            {
+                if cache && e.code != Code::NotFound {
+                    self.cache_failed("read", &e);
+                }
+                let sent = writer.get_bytes_written() - bytes_before;
+                if let Some(wanted) = *length {
+                    let rest = wanted.saturating_sub(sent);
+                    if rest == 0 {
+                        return Ok(FastTierAttempt::Done);
+                    }
+                    *length = Some(rest);
+                }
+                *offset += sent;
+                if e.code == Code::NotFound && after_fill && !*counted_missing_after_fill {
+                    self.metrics
+                        .fast_store_missing_after_fill
+                        .fetch_add(1, Ordering::Acquire);
+                    *counted_missing_after_fill = true;
+                    debug!(%key, "Fast store lacks the key after a completed fill");
+                }
+                self.metrics
+                    .fast_store_short_reads_resumed
+                    .fetch_add(1, Ordering::Acquire);
+                record_store_tier_read("fast", "short");
+                warn!(
+                    %key,
+                    sent,
+                    ?e,
+                    "Fast store ended short; resuming from the slow store"
+                );
+                Ok(FastTierAttempt::Miss { skip_cache })
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// One pass of [`Self::get_part`]. Returns [`GetPartPass::RetryAfterFill`]
+    /// when the fast tier was populated for someone else and this caller still
+    /// has to read it, which is the case a recursive `get_part` used to handle.
+    async fn get_part_once(
+        self: Pin<&Self>,
+        key: StoreKey<'_>,
+        writer: &mut DropCloserWriteHalf,
+        offset: &mut u64,
+        length: &mut Option<u64>,
+        after_fill: bool,
+        counted_missing_after_fill: &mut bool,
+    ) -> Result<GetPartPass, Error> {
+        let cache = self.fast_is_cache(&key);
+        let skip_cache = match self
+            .try_read_fast_tier(
+                key.borrow(),
+                writer,
+                offset,
+                length,
+                after_fill,
+                counted_missing_after_fill,
+            )
+            .await?
+        {
+            FastTierAttempt::Done => return Ok(GetPartPass::Done),
+            FastTierAttempt::Miss { skip_cache } => skip_cache,
+        };
 
         // If the fast store is noop or read only or update only, or a cache
         // tier being skipped after an error, or one this read found failing
@@ -1230,15 +1278,17 @@ impl FastSlowStore {
             self.metrics
                 .slow_store_hit_count
                 .fetch_add(1, Ordering::Acquire);
+            let bytes_before = writer.get_bytes_written();
             self.slow_store
-                .get_part(key, writer.borrow_mut(), offset, length)
+                .get_part(key, writer.borrow_mut(), *offset, *length)
                 .await?;
+            let slow_bytes = writer.get_bytes_written() - bytes_before;
             self.metrics
                 .slow_store_downloaded_bytes
-                .fetch_add(writer.get_bytes_written(), Ordering::Acquire);
+                .fetch_add(slow_bytes, Ordering::Acquire);
             record_store_tier_read("slow", "hit");
-            record_store_tier_io("slow", "read", writer.get_bytes_written());
-            return Ok(false);
+            record_store_tier_io("slow", "read", slow_bytes);
+            return Ok(GetPartPass::Done);
         }
 
         // Huge blobs: dedup is a net loss (followers time out anyway and
@@ -1251,16 +1301,18 @@ impl FastSlowStore {
                 .slow_store_hit_count
                 .fetch_add(1, Ordering::Acquire);
             debug!(%key, threshold_bytes = self.bypass_dedup_threshold_bytes, "Bypassing dedup for huge blob");
+            let bytes_before = writer.get_bytes_written();
             self.slow_store
-                .get_part(key, writer.borrow_mut(), offset, length)
+                .get_part(key, writer.borrow_mut(), *offset, *length)
                 .await
                 .err_tip(|| "In FastSlowStore::get_part huge-blob bypass")?;
+            let slow_bytes = writer.get_bytes_written() - bytes_before;
             self.metrics
                 .slow_store_downloaded_bytes
-                .fetch_add(writer.get_bytes_written(), Ordering::Acquire);
+                .fetch_add(slow_bytes, Ordering::Acquire);
             record_store_tier_read("slow", "hit");
-            record_store_tier_io("slow", "read", writer.get_bytes_written());
-            return Ok(false);
+            record_store_tier_io("slow", "read", slow_bytes);
+            return Ok(GetPartPass::Done);
         }
 
         let mut writer = Some(writer);
@@ -1297,15 +1349,15 @@ impl FastSlowStore {
                         Box::pin(self.populate_and_maybe_stream(
                             key.borrow(),
                             writer.take(),
-                            offset,
-                            length,
+                            *offset,
+                            *length,
                         ))
                     })
                     .await?;
                 false
             } else {
                 let load_fut = loader_guard.get_or_try_init(|| {
-                    Box::pin(self.populate_and_maybe_stream(key.borrow(), None, offset, length))
+                    Box::pin(self.populate_and_maybe_stream(key.borrow(), None, *offset, *length))
                 });
                 match tokio::time::timeout(LEADER_WAIT_TIMEOUT, load_fut).await {
                     Ok(result) => {
@@ -1329,24 +1381,91 @@ impl FastSlowStore {
 
         if needs_slow_store_fallback && let Some(writer) = writer.take() {
             self.slow_store
-                .get_part(key, writer, offset, length)
+                .get_part(key, writer, *offset, *length)
                 .await
                 .err_tip(
                     || "In FastSlowStore::get_part slow_store fallback after leader-wait timeout",
                 )?;
-            return Ok(false);
+            return Ok(GetPartPass::Done);
         }
 
         // The fast tier was filled for another reader. Read it on the next
-        // pass. The range moves with a short read above, so publish it back
-        // to the caller before this pass returns.
+        // pass.
         if writer.is_some() {
-            *offset_slot = offset;
-            *length_slot = length;
-            return Ok(true);
+            return Ok(GetPartPass::RetryAfterFill);
         }
         // This pass streamed the bytes itself.
-        Ok(false)
+        Ok(GetPartPass::Done)
+    }
+
+    async fn get_part_with_eviction_retries(
+        self: Pin<&Self>,
+        key: StoreKey<'_>,
+        writer: &mut DropCloserWriteHalf,
+        mut offset: u64,
+        mut length: Option<u64>,
+        max_retries: u32,
+    ) -> Result<(), Error> {
+        // A follower that finds the fast tier empty again used to call
+        // `get_part` recursively. Local stores are often ready immediately, so
+        // that call ran to the next retry without returning to the executor,
+        // and a streak of evictions — the directory-cache clone race — pushed
+        // a frame per attempt until the macOS test thread overflowed. Retry
+        // in a loop. Past the cap, check whether the last fill stuck before
+        // reading the slow store: it still holds the blob, and failing the
+        // read would drop callers that used to succeed on a later attempt.
+        let mut after_fill = false;
+        let mut counted_missing_after_fill = false;
+        for _ in 0..max_retries {
+            match self
+                .get_part_once(
+                    key.borrow(),
+                    writer,
+                    &mut offset,
+                    &mut length,
+                    after_fill,
+                    &mut counted_missing_after_fill,
+                )
+                .await?
+            {
+                GetPartPass::Done => return Ok(()),
+                GetPartPass::RetryAfterFill => {
+                    after_fill = true;
+                    tokio::task::yield_now().await;
+                }
+            }
+        }
+        if matches!(
+            self.try_read_fast_tier(
+                key.borrow(),
+                writer,
+                &mut offset,
+                &mut length,
+                after_fill,
+                &mut counted_missing_after_fill,
+            )
+            .await?,
+            FastTierAttempt::Done
+        ) {
+            return Ok(());
+        }
+        self.metrics
+            .slow_store_hit_count
+            .fetch_add(1, Ordering::Acquire);
+        let bytes_before = writer.get_bytes_written();
+        self.slow_store
+            .get_part(key, writer.borrow_mut(), offset, length)
+            .await
+            .err_tip(|| {
+                "In FastSlowStore::get_part slow_store fallback after fast-store eviction retries"
+            })?;
+        let slow_bytes = writer.get_bytes_written() - bytes_before;
+        self.metrics
+            .slow_store_downloaded_bytes
+            .fetch_add(slow_bytes, Ordering::Acquire);
+        record_store_tier_read("slow", "hit");
+        record_store_tier_io("slow", "read", slow_bytes);
+        Ok(())
     }
 }
 
@@ -1876,44 +1995,11 @@ impl StoreDriver for FastSlowStore {
         self: Pin<&Self>,
         key: StoreKey<'_>,
         writer: &mut DropCloserWriteHalf,
-        mut offset: u64,
-        mut length: Option<u64>,
+        offset: u64,
+        length: Option<u64>,
     ) -> Result<(), Error> {
-        // A follower that finds the fast tier empty again used to call
-        // `get_part` recursively. Local stores are often ready immediately, so
-        // that call ran to the next retry without returning to the executor,
-        // and a streak of evictions — the directory-cache clone race — pushed
-        // a frame per attempt until the macOS test thread overflowed. Retry
-        // in a loop. Past the cap, read the slow store: it still holds the
-        // blob, and failing the read would drop callers that used to succeed
-        // on a later attempt.
-        for _ in 0..FAST_STORE_EVICTION_RETRIES {
-            if !self
-                .get_part_once(key.borrow(), writer, &mut offset, &mut length)
-                .await?
-            {
-                return Ok(());
-            }
-            tokio::task::yield_now().await;
-        }
-        self.metrics
-            .fast_store_missing_after_fill
-            .fetch_add(1, Ordering::Acquire);
-        self.metrics
-            .slow_store_hit_count
-            .fetch_add(1, Ordering::Acquire);
-        self.slow_store
-            .get_part(key, writer.borrow_mut(), offset, length)
+        self.get_part_with_eviction_retries(key, writer, offset, length, FAST_STORE_EVICTION_RETRIES)
             .await
-            .err_tip(|| {
-                "In FastSlowStore::get_part slow_store fallback after fast-store eviction retries"
-            })?;
-        self.metrics
-            .slow_store_downloaded_bytes
-            .fetch_add(writer.get_bytes_written(), Ordering::Acquire);
-        record_store_tier_read("slow", "hit");
-        record_store_tier_io("slow", "read", writer.get_bytes_written());
-        Ok(())
     }
 
     fn inner_store(&self, _key: Option<StoreKey>) -> &dyn StoreDriver {
@@ -1966,7 +2052,7 @@ struct FastSlowStoreMetrics {
     )]
     fast_store_short_reads_resumed: AtomicU64,
     #[metric(
-        help = "Follower reads whose fill completed but whose key the fast store did not hold afterwards (evicted at once or never kept), served from the slow store"
+        help = "Follower reads whose fill completed but whose key the fast store did not hold afterwards (evicted at once or never kept), counted once per affected read"
     )]
     fast_store_missing_after_fill: AtomicU64,
     #[metric(
@@ -1990,4 +2076,374 @@ const LEADER_WAIT_TIMEOUT: Duration = Duration::from_mins(1);
 /// store serves the read.
 const FAST_STORE_EVICTION_RETRIES: u32 = 8;
 
+enum FastTierAttempt {
+    Done,
+    Miss { skip_cache: bool },
+}
+
+enum GetPartPass {
+    Done,
+    RetryAfterFill,
+}
+
 default_health_status_indicator!(FastSlowStore);
+
+#[cfg(test)]
+mod tests {
+    use core::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    use async_trait::async_trait;
+    use bytes::Bytes;
+    use nativelink_config::stores::{EvictionPolicy, FastSlowSpec, MemorySpec, StoreDirection, StoreSpec};
+    use nativelink_error::{Code, Error, make_err};
+    use nativelink_metric::MetricsComponent;
+    use nativelink_util::buf_channel::{DropCloserReadHalf, DropCloserWriteHalf, make_buf_channel_pair};
+    use nativelink_util::common::DigestInfo;
+    use nativelink_util::store_trait::{Store, StoreDriver, StoreKey, StoreLike, StoreOptimizations, UploadSizeInfo};
+    use tokio::sync::oneshot;
+
+    use super::*;
+    use crate::memory_store::MemoryStore;
+
+    const VALID_HASH: &str = "0123456789abcdef000000000000000000010000000000000123456789abcdef";
+
+    fn make_spec() -> FastSlowSpec {
+        FastSlowSpec {
+            fast: StoreSpec::Memory(MemorySpec::default()),
+            slow: StoreSpec::Memory(MemorySpec::default()),
+            fast_direction: StoreDirection::default(),
+            slow_direction: StoreDirection::default(),
+            bypass_dedup_threshold_bytes: 0,
+            has_slow_write_wait_timeout_s: 0,
+            leader_inactivity_timeout_s: 0,
+        }
+    }
+
+    async fn read_with_retries(
+        store: &Arc<FastSlowStore>,
+        key: StoreKey<'_>,
+        offset: u64,
+        length: Option<u64>,
+        max_retries: u32,
+    ) -> Result<Bytes, Error> {
+        let (mut tx, mut rx) = make_buf_channel_pair();
+        let read_fut = Pin::new(store.as_ref()).get_part_with_eviction_retries(
+            key,
+            &mut tx,
+            offset,
+            length,
+            max_retries,
+        );
+        let collect_fut = rx.consume(None);
+        let (read_res, collect_res) = tokio::join!(read_fut, collect_fut);
+        read_res?;
+        collect_res
+    }
+
+    /// A cache-tier fast store that serves a fixed prefix of bytes and then
+    /// fails with `Unavailable`, triggering the cache-bypass slow path.
+    #[derive(Debug, MetricsComponent)]
+    struct PartialFailingCacheStore {
+        payload: Bytes,
+        prefix_bytes: usize,
+    }
+
+    #[async_trait]
+    impl StoreDriver for PartialFailingCacheStore {
+        async fn post_init(self: Arc<Self>) -> Result<(), Error> {
+            Ok(())
+        }
+
+        async fn has_with_results(
+            self: Pin<&Self>,
+            _keys: &[StoreKey<'_>],
+            results: &mut [Option<u64>],
+        ) -> Result<(), Error> {
+            for r in results {
+                *r = Some(self.payload.len() as u64);
+            }
+            Ok(())
+        }
+
+        async fn update(
+            self: Pin<&Self>,
+            _key: StoreKey<'_>,
+            mut reader: DropCloserReadHalf,
+            _size_info: UploadSizeInfo,
+        ) -> Result<u64, Error> {
+            reader.drain().await
+        }
+
+        async fn get_part(
+            self: Pin<&Self>,
+            _key: StoreKey<'_>,
+            writer: &mut DropCloserWriteHalf,
+            offset: u64,
+            _length: Option<u64>,
+        ) -> Result<(), Error> {
+            let start = usize::try_from(offset).unwrap_or(self.payload.len());
+            let end = (start + self.prefix_bytes).min(self.payload.len());
+            writer.send(self.payload.slice(start..end)).await?;
+            Err(make_err!(Code::Unavailable, "simulated cache failure after prefix"))
+        }
+
+        fn inner_store(&self, _key: Option<StoreKey>) -> &'_ dyn StoreDriver {
+            self
+        }
+
+        fn as_any<'a>(&'a self) -> &'a (dyn core::any::Any + Sync + Send + 'static) {
+            self
+        }
+
+        fn as_any_arc(self: Arc<Self>) -> Arc<dyn core::any::Any + Sync + Send + 'static> {
+            self
+        }
+
+        fn optimized_for(&self, optimization: StoreOptimizations) -> bool {
+            optimization == StoreOptimizations::CacheTier
+        }
+
+        fn register_remove_callback(
+            self: Arc<Self>,
+            _callback: RemoveCallback,
+        ) -> Result<(), Error> {
+            Ok(())
+        }
+    }
+
+    default_health_status_indicator!(PartialFailingCacheStore);
+
+    /// A slow store whose first `get_part` blocks on a oneshot gate so a
+    /// follower can attach to the leader's `OnceCell`.
+    #[derive(Debug, MetricsComponent)]
+    struct GatedSlowStore {
+        payload: Bytes,
+        get_part_count: AtomicU64,
+        gate: Mutex<Option<oneshot::Receiver<()>>>,
+    }
+
+    #[async_trait]
+    impl StoreDriver for GatedSlowStore {
+        async fn post_init(self: Arc<Self>) -> Result<(), Error> {
+            Ok(())
+        }
+
+        async fn has_with_results(
+            self: Pin<&Self>,
+            _keys: &[StoreKey<'_>],
+            results: &mut [Option<u64>],
+        ) -> Result<(), Error> {
+            for r in results {
+                *r = Some(self.payload.len() as u64);
+            }
+            Ok(())
+        }
+
+        async fn update(
+            self: Pin<&Self>,
+            _key: StoreKey<'_>,
+            mut reader: DropCloserReadHalf,
+            _size_info: UploadSizeInfo,
+        ) -> Result<u64, Error> {
+            reader.drain().await
+        }
+
+        async fn get_part(
+            self: Pin<&Self>,
+            _key: StoreKey<'_>,
+            writer: &mut DropCloserWriteHalf,
+            offset: u64,
+            length: Option<u64>,
+        ) -> Result<(), Error> {
+            self.get_part_count.fetch_add(1, Ordering::AcqRel);
+            let rx = self.gate.lock().unwrap().take();
+            if let Some(rx) = rx {
+                let _ = rx.await;
+            }
+            let start = usize::try_from(offset).unwrap_or(self.payload.len());
+            let end = length
+                .and_then(|l| usize::try_from(l).ok())
+                .map_or(self.payload.len(), |l| (start + l).min(self.payload.len()));
+            writer.send(self.payload.slice(start..end)).await?;
+            writer.send_eof()
+        }
+
+        fn inner_store(&self, _key: Option<StoreKey>) -> &'_ dyn StoreDriver {
+            self
+        }
+
+        fn as_any<'a>(&'a self) -> &'a (dyn core::any::Any + Sync + Send + 'static) {
+            self
+        }
+
+        fn as_any_arc(self: Arc<Self>) -> Arc<dyn core::any::Any + Sync + Send + 'static> {
+            self
+        }
+
+        fn register_remove_callback(
+            self: Arc<Self>,
+            _callback: RemoveCallback,
+        ) -> Result<(), Error> {
+            Ok(())
+        }
+    }
+
+    default_health_status_indicator!(GatedSlowStore);
+
+    /// A partial cache failure after a fast prefix must charge only the slow
+    /// suffix to `slow_store_downloaded_bytes`, not the whole writer.
+    #[tokio::test]
+    async fn partial_cache_failure_charges_only_slow_suffix() -> Result<(), Error> {
+        let total_len: usize = 10 * 1024;
+        let prefix_len: usize = 4 * 1024;
+        let suffix_len: u64 = (total_len - prefix_len) as u64;
+        let payload = Bytes::from((0..total_len).map(|i| (i % 251) as u8).collect::<Vec<_>>());
+        let digest = DigestInfo::try_new(VALID_HASH, payload.len())?;
+
+        let fast = Store::new(Arc::new(PartialFailingCacheStore {
+            payload: payload.clone(),
+            prefix_bytes: prefix_len,
+        }));
+        let slow = Store::new(MemoryStore::new(&MemorySpec::default()));
+        slow.update_oneshot(digest, payload.clone()).await?;
+
+        let fast_slow = FastSlowStore::new(&make_spec(), fast, slow);
+        let served = read_with_retries(&fast_slow, digest.into(), 0, None, FAST_STORE_EVICTION_RETRIES).await?;
+        assert_eq!(served, payload);
+        assert_eq!(
+            fast_slow.metrics.fast_store_short_reads_resumed.load(Ordering::Acquire),
+            1,
+            "partial cache read must resume once from slow"
+        );
+        assert_eq!(
+            fast_slow.metrics.slow_store_downloaded_bytes.load(Ordering::Acquire),
+            suffix_len,
+            "slow_store_downloaded_bytes must grow by only the slow suffix ({suffix_len}), not the fast prefix"
+        );
+        Ok(())
+    }
+
+    /// Immediate eviction after a follower's fill completes must increment
+    /// `fast_store_missing_after_fill` once per affected read, even when the
+    /// follower becomes a new fill leader on the next pass.
+    #[tokio::test]
+    async fn immediate_eviction_after_fill_counts_missing_after_fill_once() -> Result<(), Error> {
+        let payload = Bytes::from(vec![0x5Au8; 64]);
+        let digest = DigestInfo::try_new(VALID_HASH, payload.len())?;
+
+        let (gate_tx, gate_rx) = oneshot::channel();
+        let slow = Arc::new(GatedSlowStore {
+            payload: payload.clone(),
+            get_part_count: AtomicU64::new(0),
+            gate: Mutex::new(Some(gate_rx)),
+        });
+        // max_bytes below payload.len() so every fill succeeds but is evicted at once.
+        let fast = Store::new(MemoryStore::new(&MemorySpec {
+            eviction_policy: Some(EvictionPolicy {
+                max_bytes: 16,
+                ..Default::default()
+            }),
+        }));
+        let fast_slow = FastSlowStore::new(&make_spec(), fast, Store::new(slow.clone()));
+
+        let leader_store = fast_slow.clone();
+        let leader = tokio::spawn(async move {
+            read_with_retries(&leader_store, digest.into(), 0, None, FAST_STORE_EVICTION_RETRIES).await
+        });
+        while slow.get_part_count.load(Ordering::Acquire) == 0 {
+            tokio::task::yield_now().await;
+        }
+
+        let follower_store = fast_slow.clone();
+        let follower = tokio::spawn(async move {
+            read_with_retries(&follower_store, digest.into(), 0, None, FAST_STORE_EVICTION_RETRIES).await
+        });
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+
+        gate_tx
+            .send(())
+            .map_err(|()| make_err!(Code::Internal, "failed to release slow gate"))?;
+
+        assert_eq!(
+            leader.await.map_err(|e| make_err!(Code::Internal, "{e:?}"))??,
+            payload
+        );
+        assert_eq!(
+            follower.await.map_err(|e| make_err!(Code::Internal, "{e:?}"))??,
+            payload
+        );
+        assert_eq!(
+            fast_slow.metrics.fast_store_missing_after_fill.load(Ordering::Acquire),
+            1,
+            "confirmed post-fill miss must be counted once for the affected follower read"
+        );
+        Ok(())
+    }
+
+    /// When the final allowed fill succeeds and sticks in the fast tier, the
+    /// post-loop fast-tier check must serve it from fast and must not count
+    /// `fast_store_missing_after_fill`.
+    #[tokio::test]
+    async fn successful_last_fill_does_not_count_missing_after_fill() -> Result<(), Error> {
+        let payload = Bytes::from(vec![0xA5u8; 64]);
+        let digest = DigestInfo::try_new(VALID_HASH, payload.len())?;
+
+        let (gate_tx, gate_rx) = oneshot::channel();
+        let slow = Arc::new(GatedSlowStore {
+            payload: payload.clone(),
+            get_part_count: AtomicU64::new(0),
+            gate: Mutex::new(Some(gate_rx)),
+        });
+        let fast = Store::new(MemoryStore::new(&MemorySpec::default()));
+        let fast_slow = FastSlowStore::new(&make_spec(), fast, Store::new(slow.clone()));
+
+        let leader_store = fast_slow.clone();
+        let leader = tokio::spawn(async move {
+            read_with_retries(&leader_store, digest.into(), 0, None, FAST_STORE_EVICTION_RETRIES).await
+        });
+        while slow.get_part_count.load(Ordering::Acquire) == 0 {
+            tokio::task::yield_now().await;
+        }
+
+        // max_retries = 1 makes this first fill the follower's last fill.
+        let follower_store = fast_slow.clone();
+        let follower = tokio::spawn(async move {
+            read_with_retries(&follower_store, digest.into(), 0, None, 1).await
+        });
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+
+        gate_tx
+            .send(())
+            .map_err(|()| make_err!(Code::Internal, "failed to release slow gate"))?;
+
+        assert_eq!(
+            leader.await.map_err(|e| make_err!(Code::Internal, "{e:?}"))??,
+            payload
+        );
+        assert_eq!(
+            follower.await.map_err(|e| make_err!(Code::Internal, "{e:?}"))??,
+            payload
+        );
+        assert_eq!(
+            fast_slow.metrics.fast_store_missing_after_fill.load(Ordering::Acquire),
+            0,
+            "a successful last fill that sticks in the fast store must not count as missing_after_fill"
+        );
+        assert_eq!(
+            fast_slow.metrics.fast_store_hit_count.load(Ordering::Acquire),
+            1,
+            "the follower must be served by the post-loop fast-tier hit"
+        );
+        assert_eq!(
+            slow.get_part_count.load(Ordering::Acquire),
+            1,
+            "the follower must not fall back to the slow store after a successful last fill"
+        );
+        Ok(())
+    }
+}
