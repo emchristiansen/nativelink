@@ -448,10 +448,13 @@ pub fn own_memory_limit_in(dir: &Path, read: impl Fn(&Path) -> Option<String>) -
     limited && usage
 }
 
-/// `own_memory_limit_in` for this process's cgroup.
+/// `own_memory_limit_in` for this process's cgroup (or the service cgroup when
+/// the server moved itself into `<service>/scheduler`).
 #[cfg(target_os = "linux")]
 pub fn memory_is_limited() -> bool {
-    own_memory_limit_in(&cgroup_dir(), read_file)
+    let dir = crate::action_cgroup::service_cgroup_dir()
+        .map_or_else(cgroup_dir, Path::to_path_buf);
+    own_memory_limit_in(&dir, read_file)
 }
 
 #[cfg(not(target_os = "linux"))]

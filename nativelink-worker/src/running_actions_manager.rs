@@ -4440,6 +4440,12 @@ impl RunningActionImpl {
         #[cfg(target_family = "unix")]
         command_builder.process_group(0);
 
+        // Create the per-action cgroup before spawning and declare the guard
+        // before `process_group` so on any early return or cancellation
+        // `process_group` drops first (ending the process group) before
+        // `action_cgroup` attempts `rmdir`.
+        let action_cgroup = crate::action_cgroup::ActionCgroup::create(&self.operation_id);
+
         let (mut child_process, mut process_group) = self
             .running_actions_manager
             .processes
@@ -4450,6 +4456,33 @@ impl RunningActionImpl {
             .err_tip(|| format!("Could not execute command {args:?}"))?;
         // Ours until the wait below collects it; the reaper leaves it alone.
         let _owned_child = crate::reaper::OwnedChild::new(child_process.id());
+        // Place the action's process into its child cgroup right after spawn
+        // by writing its PID to `cgroup.procs` rather than using `pre_exec` or
+        // a raw `clone3(CLONE_INTO_CGROUP)` wrapper: `tokio::process::Command`
+        // uses `posix_spawn` when free of `pre_exec` (preventing ETXTBSY on
+        // concurrent executables) and does not expose `clone3(CLONE_INTO_CGROUP)`.
+        // Writing immediately after spawn moves the child before it can fork in
+        // the common case; a failure (such as ESRCH on an already-exited child)
+        // never fails the action.
+        if let (Some(cgroup), Some(pid)) = (action_cgroup.as_ref(), child_process.id())
+            && let Err(error) = cgroup.attach_pid(pid)
+        {
+            if error.is_process_gone() {
+                tracing::debug!(
+                    %error,
+                    pid,
+                    operation_id = ?self.operation_id,
+                    "Action exited before it could be attached to its cgroup"
+                );
+            } else {
+                warn!(
+                    %error,
+                    pid,
+                    operation_id = ?self.operation_id,
+                    "Could not attach action process to cgroup, continuing"
+                );
+            }
+        }
         #[cfg(target_os = "linux")]
         {
             use crate::constants::{BELOW_LANDING_NICE, LANDING_PRIORITY_THRESHOLD};
@@ -4836,6 +4869,14 @@ impl RunningActionImpl {
                             .unwrap_or_default(),
                         None => SampledResourceUsage::default(),
                     };
+                    // Read kernel-tracked peak memory and CPU time from the
+                    // action's cgroup before removing it, keeping the procfs
+                    // sampler values as fallback when delegation is off or
+                    // accounting files are unavailable.
+                    let cgroup_usage = action_cgroup
+                        .as_ref()
+                        .map(crate::action_cgroup::ActionCgroup::read_usage);
+                    drop(action_cgroup);
 
                     let memory_limit_kb = oom_limit_kb;
                     // The signal that ended the process, where the platform reports one.
@@ -4897,14 +4938,25 @@ impl RunningActionImpl {
                                 e.disk_property_name.as_deref(),
                             )
                         });
+                    let peak_memory_kb = cgroup_usage
+                        .and_then(|u| u.peak_memory_kb)
+                        .filter(|&kb| kb > 0)
+                        .unwrap_or(sampled_usage.peak_memory_kb);
+                    let cpu_time_ms = cgroup_usage
+                        .and_then(|u| u.cpu_time_ms)
+                        .filter(|&ms| ms > 0)
+                        .unwrap_or(sampled_usage.cpu_time_ms);
+                    let cgroup_sampled = cgroup_usage
+                        .is_some_and(|u| u.peak_memory_kb.is_some() || u.cpu_time_ms.is_some());
                     let fetched_input = self.state.lock().prepare;
                     let mut resource_usage = Some(ActionResourceUsage {
-                        peak_memory_kb: sampled_usage.peak_memory_kb,
-                        cpu_time_ms: sampled_usage.cpu_time_ms,
+                        peak_memory_kb,
+                        cpu_time_ms,
                         // An action too short to catch a sample leaves both at
                         // zero; say so rather than report a misleading zero.
-                        sampled: sampled_usage.peak_memory_kb > 0
-                            || sampled_usage.cpu_time_ms > 0
+                        sampled: cgroup_sampled
+                            || peak_memory_kb > 0
+                            || cpu_time_ms > 0
                             || sampled_usage.peak_disk_kb > 0,
                         operation_id: String::new(),
                         worker_id: String::new(),

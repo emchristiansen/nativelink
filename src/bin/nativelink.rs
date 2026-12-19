@@ -136,6 +136,11 @@ fn main() -> Result<(), Box<dyn core::error::Error>> {
     #[expect(clippy::disallowed_methods, reason = "tracing init on main runtime")]
     runtime.block_on(async { tokio::spawn(async { init_tracing().await }).await? })?;
 
+    // Move the server into `<service>/scheduler` and enable delegated controllers
+    // before any worker starts or action runs. Falls back cleanly with one log line
+    // if the service cgroup is not delegated.
+    nativelink_worker::action_cgroup::setup_delegated_cgroups();
+
     // Parse after tracing is up, so the parser's warnings are logged.
     let mut cfg = CasConfig::try_from_json5_file(&args.config_file)?;
 
