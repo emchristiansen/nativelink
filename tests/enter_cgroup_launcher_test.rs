@@ -19,27 +19,27 @@ use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::io;
 use std::os::unix::ffi::OsStrExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
 use nativelink_macro::nativelink_test;
 use nativelink_util::common::make_temp_path;
-use nativelink_worker::action_cgroup::{ActionCgroup, launcher::Launch};
+use nativelink_worker::action_cgroup::launcher::Launch;
 use nativelink_worker::constants::BELOW_LANDING_NICE;
 use tokio::io::AsyncReadExt;
 
 const SERVER: &str = env!("CARGO_BIN_EXE_nativelink");
 
-fn group() -> ActionCgroup {
-    let dir = make_temp_path("actions");
-    std::fs::create_dir_all(&dir).unwrap();
-    ActionCgroup::create_in_actions_dir(Path::new(&dir), "test").unwrap()
+fn shared_leaf() -> PathBuf {
+    let leaf = PathBuf::from(make_temp_path("actions")).join("shared");
+    std::fs::create_dir_all(&leaf).unwrap();
+    leaf
 }
 
 #[nativelink_test]
 async fn enters_before_exec_and_preserves_the_action_process() -> io::Result<()> {
-    let mut group = group();
-    let procs = group.path().join("cgroup.procs");
+    let leaf = shared_leaf();
+    let procs = leaf.join("cgroup.procs");
     std::fs::write(&procs, [])?;
     let script = r#"
         read -r moved < cgroup.procs || exit 1
@@ -59,11 +59,10 @@ async fn enters_before_exec_and_preserves_the_action_process() -> io::Result<()>
         OsStr::from_bytes(b"a b\xff"),
     ];
     let path = std::env::var("PATH").unwrap();
-    let cwd = group.path().to_owned();
     let (mut command, launch) =
-        Launch::prepare(Path::new(SERVER), &mut group, Path::new("/bin/sh"), &args)?;
+        Launch::prepare(Path::new(SERVER), &leaf, Path::new("/bin/sh"), &args)?;
     let child = command
-        .current_dir(cwd)
+        .current_dir(&leaf)
         .process_group(0)
         .kill_on_drop(true)
         .stdout(Stdio::piped())
@@ -81,7 +80,6 @@ async fn enters_before_exec_and_preserves_the_action_process() -> io::Result<()>
         .finish(&BTreeMap::from([("PATH".into(), path.clone())]))
         .await?;
     let output = child.wait_with_output().await?;
-    assert!(group.is_attached());
     assert!(output.status.success(), "{output:?}");
     assert!(output.stderr.is_empty());
     let mut expected = format!("{pid} {pid} {BELOW_LANDING_NICE}\n").into_bytes();
@@ -96,11 +94,69 @@ async fn enters_before_exec_and_preserves_the_action_process() -> io::Result<()>
 }
 
 #[nativelink_test]
-async fn failed_move_runs_action_without_claiming_usage_or_changing_stderr() -> io::Result<()> {
-    let mut group = group();
+async fn successive_launches_use_one_shared_leaf() -> io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+
+    use nativelink_worker::action_cgroup::{DelegatedCgroupRoot, DelegationProbe};
+
+    struct Delegated;
+    impl DelegationProbe for Delegated {
+        fn is_cgroup2_mount(&self, _: &Path) -> io::Result<bool> {
+            Ok(true)
+        }
+        fn has_delegate_xattr(&self, _: &Path) -> io::Result<bool> {
+            Ok(true)
+        }
+        fn delegation_env_marker(&self) -> Option<String> {
+            None
+        }
+    }
+
+    let service = PathBuf::from(make_temp_path("service"));
+    std::fs::create_dir_all(&service)?;
+    std::fs::write(service.join("cgroup.controllers"), "memory cpu pids")?;
+    std::fs::write(service.join("cgroup.subtree_control"), [])?;
+    let root =
+        DelegatedCgroupRoot::setup_in_dir_with(&service, std::process::id(), &Delegated).unwrap();
+    let leaf = root.actions_leaf;
+    assert_eq!(leaf, service.join("actions/shared"));
+    let procs = leaf.join("cgroup.procs");
+    std::fs::write(&procs, [])?;
+    let before = std::fs::metadata(&leaf)?;
+    let parent = std::fs::metadata(&root.actions_dir)?;
+    for _ in 0..2 {
+        std::fs::write(&procs, [])?;
+        let args = [
+            "sh",
+            "-c",
+            "read -r moved < cgroup.procs && test \"$moved\" = 0",
+        ]
+        .map(OsStr::new);
+        let (mut command, launch) =
+            Launch::prepare(Path::new(SERVER), &leaf, Path::new("/bin/sh"), &args)?;
+        let mut child = command.current_dir(&leaf).spawn()?;
+        drop(command);
+        launch.finish(&BTreeMap::new()).await?;
+        assert!(child.wait().await?.success());
+        let after = std::fs::metadata(&leaf)?;
+        assert_eq!(after.ino(), before.ino());
+        assert_eq!(after.modified()?, before.modified()?);
+        assert_eq!(std::fs::read_dir(&leaf)?.count(), 1);
+        assert_eq!(
+            std::fs::metadata(&root.actions_dir)?.modified()?,
+            parent.modified()?
+        );
+    }
+    std::fs::remove_file(procs)?;
+    Ok(())
+}
+
+#[nativelink_test]
+async fn failed_move_runs_action_without_changing_stderr() -> io::Result<()> {
+    let leaf = shared_leaf();
     let args = ["sh", "-c", r#"printf %s "$RESULT" >&2; exit 17"#].map(OsStr::new);
     let (mut command, launch) =
-        Launch::prepare(Path::new(SERVER), &mut group, Path::new("/bin/sh"), &args)?;
+        Launch::prepare(Path::new(SERVER), &leaf, Path::new("/bin/sh"), &args)?;
     let child = command.stderr(Stdio::piped()).spawn()?;
     drop(command);
     launch
@@ -109,8 +165,6 @@ async fn failed_move_runs_action_without_claiming_usage_or_changing_stderr() -> 
     let output = child.wait_with_output().await?;
     assert_eq!(output.status.code(), Some(17));
     assert_eq!(output.stderr, b"action");
-    assert!(!group.is_attached());
-    assert_eq!(group.read_usage(), None);
     Ok(())
 }
 
@@ -121,13 +175,13 @@ async fn losing_the_worker_before_release_cannot_start_the_action() -> io::Resul
     use std::os::fd::OwnedFd;
     use std::os::unix::net::UnixStream;
 
-    let group = group();
-    let procs = group.path().join("cgroup.procs");
+    let leaf = shared_leaf();
+    let procs = leaf.join("cgroup.procs");
     std::fs::write(&procs, [])?;
     let (mut worker, launcher) = UnixStream::pair()?;
     let child = tokio::process::Command::new(SERVER)
         .env_clear()
-        .current_dir(group.path())
+        .current_dir(&leaf)
         .arg(nativelink_worker::action_cgroup::launcher::SUBCOMMAND)
         .arg(&procs)
         .args(["/bin/sh", "sh", "-c", "echo started > ran"])
@@ -142,17 +196,17 @@ async fn losing_the_worker_before_release_cannot_start_the_action() -> io::Resul
     worker.read_exact(&mut status)?;
     assert_eq!(i32::from_be_bytes(status), 0);
     assert!(!output.status.success());
-    assert!(!group.path().join("ran").try_exists()?);
+    assert!(!leaf.join("ran").try_exists()?);
     std::fs::remove_file(procs)?;
     Ok(())
 }
 
 #[nativelink_test]
 async fn missing_executable_is_a_spawn_error() -> io::Result<()> {
-    let mut group = group();
+    let leaf = shared_leaf();
     let (mut command, launch) = Launch::prepare(
         Path::new(SERVER),
-        &mut group,
+        &leaf,
         Path::new("/no/such/action"),
         &[OsStr::new("action")],
     )?;
@@ -168,10 +222,10 @@ async fn missing_executable_is_a_spawn_error() -> io::Result<()> {
 
 #[nativelink_test]
 async fn drop_kills_the_execed_action() -> io::Result<()> {
-    let mut group = group();
+    let leaf = shared_leaf();
     let args = ["sh", "-c", "printf x; exec sleep 300"].map(OsStr::new);
     let (mut command, launch) =
-        Launch::prepare(Path::new(SERVER), &mut group, Path::new("/bin/sh"), &args)?;
+        Launch::prepare(Path::new(SERVER), &leaf, Path::new("/bin/sh"), &args)?;
     let mut child = command
         .stdout(Stdio::piped())
         .kill_on_drop(true)
@@ -199,11 +253,10 @@ async fn drop_kills_the_execed_action() -> io::Result<()> {
 #[cfg(not(target_feature = "crt-static"))]
 #[nativelink_test]
 async fn preload_runs_once_after_the_move_with_the_action_environment() -> io::Result<()> {
-    let mut group = group();
-    let cwd = group.path().to_owned();
-    let procs = cwd.join("cgroup.procs");
-    let library = cwd.join("observe.so");
-    let source = cwd.join("observe.c");
+    let leaf = shared_leaf();
+    let procs = leaf.join("cgroup.procs");
+    let library = leaf.join("observe.so");
+    let source = leaf.join("observe.c");
     std::fs::write(&procs, [])?;
     std::fs::write(
         &source,
@@ -231,13 +284,12 @@ __attribute__((constructor)) static void observe(void) {
     ]);
     let args = ["sh", "-c", ":"].map(OsStr::new);
     let (mut command, launch) =
-        Launch::prepare(Path::new(SERVER), &mut group, Path::new("/bin/sh"), &args)?;
-    let child = command.current_dir(&cwd).stderr(Stdio::piped()).spawn()?;
+        Launch::prepare(Path::new(SERVER), &leaf, Path::new("/bin/sh"), &args)?;
+    let child = command.current_dir(&leaf).stderr(Stdio::piped()).spawn()?;
     drop(command);
     launch.finish(&environment).await?;
     let output = child.wait_with_output().await?;
     assert!(output.status.success(), "{output:?}");
-    assert!(group.is_attached());
     assert_eq!(output.stderr, b"0:requested=value\n");
     for path in [source, library, procs] {
         std::fs::remove_file(path)?;

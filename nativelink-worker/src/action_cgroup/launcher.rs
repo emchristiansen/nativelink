@@ -27,8 +27,6 @@ use serde::Deserialize;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tracing::warn;
 
-use super::ActionCgroup;
-
 pub const SUBCOMMAND: &str = "__enter-cgroup";
 
 const EXECUTE: u8 = 1;
@@ -37,14 +35,14 @@ const EXECUTE: u8 = 1;
 /// This keeps the spawn free of descriptor hooks and diagnostics out of the action's output.
 #[derive(Debug)]
 pub struct Launch<'a> {
-    cgroup: &'a mut ActionCgroup,
+    leaf: &'a Path,
     status: tokio::net::UnixStream,
 }
 
 impl<'a> Launch<'a> {
     pub fn prepare(
         executable: &Path,
-        cgroup: &'a mut ActionCgroup,
+        leaf: &'a Path,
         program: &Path,
         args: &[&OsStr],
     ) -> io::Result<(tokio::process::Command, Self)> {
@@ -56,11 +54,11 @@ impl<'a> Launch<'a> {
             // Even the dynamic loader must run without action-controlled variables.
             .env_clear()
             .arg(SUBCOMMAND)
-            .arg(cgroup.path().join("cgroup.procs"))
+            .arg(leaf.join("cgroup.procs"))
             .arg(program)
             .args(args)
             .stdin(OwnedFd::from(child));
-        Ok((command, Self { cgroup, status }))
+        Ok((command, Self { leaf, status }))
     }
 
     /// Release the launcher after setting the process group's nice value.
@@ -79,11 +77,9 @@ impl<'a> Launch<'a> {
         self.status.write_all(&payload).await?;
         let errno = self.status.read_i32().await?;
         self.status.write_u8(EXECUTE).await?;
-        if errno == 0 {
-            self.cgroup.attached = true;
-        } else {
+        if errno != 0 {
             let error = io::Error::from_raw_os_error(errno);
-            warn!(%error, path = %self.cgroup.path().display(), "Could not enter action cgroup, continuing");
+            warn!(%error, path = %self.leaf.display(), "Could not enter action cgroup, continuing");
         }
         Ok(())
     }

@@ -21,8 +21,8 @@
 //! `NATIVELINK_CGROUP_DELEGATED=1` (systemd user managers set no delegate
 //! xattr), and exposes the required controllers before mutating the hierarchy.
 //! It then moves all of its own threads into `<service>/scheduler`, enables
-//! `+memory +cpu +pids` on `<service>` and `<service>/actions`, and places each
-//! spawned action into `<service>/actions/<operation-id>`.
+//! `+memory +cpu +pids` on `<service>` and `<service>/actions`, and places every
+//! action in the same leaf, `<service>/actions/shared`.
 //!
 //! No resource limits or protective values (`memory.low/min/high/max`,
 //! `cpu.weight`, `pids.max`) are set anywhere here, and actions are never
@@ -34,17 +34,13 @@
 //! the server and all actions running in the service cgroup exactly as before.
 
 use core::fmt;
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use core::time::Duration;
-use std::collections::{HashSet, VecDeque};
+use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::sync::{Condvar, LazyLock, Mutex, Once, OnceLock};
-use std::time::Instant;
+use std::sync::OnceLock;
 
-use nativelink_util::action_messages::OperationId;
-use tracing::{debug, info, warn};
+use tracing::info;
 
 #[cfg(target_os = "linux")]
 pub mod launcher;
@@ -60,38 +56,18 @@ const CGROUP2_SUPER_MAGIC: u64 = 0x6367_7270;
 /// Leaf cgroup name holding the `NativeLink` server (scheduler + in-process worker).
 pub const SCHEDULER_LEAF_NAME: &str = "scheduler";
 
-/// Parent cgroup name holding per-action child cgroups.
+/// Parent of the shared actions leaf.
 pub const ACTIONS_DIR_NAME: &str = "actions";
 
 /// Controllers required in `<service>/cgroup.controllers` and enabled in
 /// `cgroup.subtree_control`.
 const REQUIRED_CONTROLLERS: [&str; 3] = ["memory", "cpu", "pids"];
 
-/// Controllers delegated to the scheduler leaf and per-action cgroups.
+/// Controllers delegated to the shared actions leaf.
 const SUBTREE_CONTROLLERS: &str = "+memory +cpu +pids\n";
 
-/// Maximum length of a sanitized operation-id directory name (below Linux `NAME_MAX` 255).
-const MAX_ACTION_DIR_NAME_LEN: usize = 180;
-
-/// Cap on deferred cgroup removal paths retained in memory.
-const MAX_PENDING_REMOVALS: usize = 4096;
-
-/// Maximum number of due deferred directories retried synchronously on an
-/// action start or drop.
-const RETRY_BATCH_SIZE: usize = 8;
-
-/// Initial backoff before retrying a directory that was still populated at drop.
-const INITIAL_RETRY_BACKOFF: Duration = Duration::from_secs(1);
-
-/// Maximum per-entry retry backoff for stubbornly populated leftover cgroups.
-const MAX_RETRY_BACKOFF: Duration = Duration::from_secs(60);
-
-/// Interval between idle cleanup sweeps when deferred cgroups remain queued.
-///
-/// Set to 60 seconds to satisfy the >= 60 s timer floor (keeping idle wakeups
-/// low-overhead) while still guaranteeing that the last leftover action cgroup
-/// is removed even when no further actions arrive.
-pub const IDLE_CLEANUP_INTERVAL: Duration = Duration::from_secs(60);
+/// Keep the existing actions parent and its delegated controllers intact on upgrade.
+const ACTIONS_LEAF_NAME: &str = "shared";
 
 /// Errors encountered while initializing delegated cgroup v2 separation.
 #[derive(Debug)]
@@ -272,48 +248,6 @@ pub struct CgroupSetupFailure {
     pub retained_service_dir: Option<PathBuf>,
 }
 
-/// Errors encountered while managing an individual action's child cgroup.
-#[derive(Debug)]
-pub enum ActionCgroupError {
-    CreateDir {
-        path: PathBuf,
-        source: std::io::Error,
-    },
-    RemoveDir {
-        path: PathBuf,
-        source: std::io::Error,
-    },
-}
-
-impl fmt::Display for ActionCgroupError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::CreateDir { path, source } => {
-                write!(
-                    f,
-                    "failed to create action cgroup {}: {source}",
-                    path.display()
-                )
-            }
-            Self::RemoveDir { path, source } => {
-                write!(
-                    f,
-                    "failed to remove action cgroup {}: {source}",
-                    path.display()
-                )
-            }
-        }
-    }
-}
-
-impl std::error::Error for ActionCgroupError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::CreateDir { source, .. } | Self::RemoveDir { source, .. } => Some(source),
-        }
-    }
-}
-
 /// Which proof authorized delegated cgroup setup.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DelegationProof {
@@ -464,6 +398,7 @@ pub struct DelegatedCgroupRoot {
     pub service_dir: PathBuf,
     pub scheduler_dir: PathBuf,
     pub actions_dir: PathBuf,
+    pub actions_leaf: PathBuf,
     pub proof: DelegationProof,
 }
 
@@ -590,6 +525,7 @@ impl DelegatedCgroupRoot {
         };
 
         let actions_dir = service_dir.join(ACTIONS_DIR_NAME);
+        let actions_leaf = actions_dir.join(ACTIONS_LEAF_NAME);
         let controllers_to_enable = missing_required_controllers(&original_service_subtree);
         let mut added_service_controllers: Vec<&'static str> = Vec::new();
         let mut created_actions = false;
@@ -619,6 +555,13 @@ impl DelegatedCgroupRoot {
                     source,
                 }
             })?;
+            // Only setup creates the leaf, and no controllers are enabled below it.
+            create_dir_if_missing(&actions_leaf).map_err(|source| {
+                CgroupSetupError::CreateActionsDir {
+                    path: actions_leaf.clone(),
+                    source,
+                }
+            })?;
             Ok(())
         })();
 
@@ -645,6 +588,7 @@ impl DelegatedCgroupRoot {
             service_dir,
             scheduler_dir,
             actions_dir,
+            actions_leaf,
             proof,
         })
     }
@@ -711,7 +655,6 @@ struct SetupState {
 }
 
 static SETUP_STATE: OnceLock<SetupState> = OnceLock::new();
-static ACTION_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Attempts to initialize delegated cgroup v2 separation once at server startup.
 ///
@@ -724,8 +667,8 @@ pub fn setup_delegated_cgroups() {
                 delegation_proof = root.proof.as_str(),
                 service_cgroup = %root.service_dir.display(),
                 scheduler_cgroup = %root.scheduler_dir.display(),
-                actions_cgroup = %root.actions_dir.display(),
-                "Delegated cgroup v2 enabled: scheduler moved to leaf, actions will run in child cgroups"
+                actions_cgroup = %root.actions_leaf.display(),
+                "Delegated cgroup v2 enabled: scheduler moved to leaf, actions share one leaf"
             );
             let service_dir = Some(root.service_dir.clone());
             SetupState {
@@ -779,517 +722,17 @@ pub fn service_cgroup_dir() -> Option<&'static Path> {
         .and_then(|state| state.service_dir.as_deref())
 }
 
-fn delegated_root() -> Option<&'static DelegatedCgroupRoot> {
-    SETUP_STATE.get().and_then(|state| state.delegated.as_ref())
-}
-
-/// Sanitizes an operation identifier into a single safe cgroup directory name.
-pub fn sanitize_operation_id(raw: &str) -> String {
-    let mut name: String = raw
-        .chars()
-        .map(|ch| {
-            if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.') {
-                ch
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    while name.starts_with('.') {
-        name.remove(0);
-    }
-    if name.len() > MAX_ACTION_DIR_NAME_LEN {
-        name.truncate(MAX_ACTION_DIR_NAME_LEN);
-    }
-    if name.is_empty() {
-        "action".to_string()
-    } else {
-        name
-    }
-}
-
-/// Resource usage read from an action's cgroup v2 accounting files.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub struct ActionCgroupUsage {
-    pub peak_memory_kb: Option<u64>,
-    pub cpu_time_ms: Option<u64>,
-}
-
-/// Combined action resource usage after applying cgroup accounting with
-/// per-field procfs fallback.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub struct MergedActionUsage {
-    pub peak_memory_kb: u64,
-    pub cpu_time_ms: u64,
-    pub sampled: bool,
-}
-
-/// Combines optional cgroup usage (present only when the action PID was
-/// actually attached) with procfs fallback metrics.
-///
-/// Uses nonzero cgroup metrics when available, falls back per-field to procfs
-/// otherwise, and marks `sampled` true only when at least one final metric is
-/// nonzero.
-pub const fn merge_action_usage(
-    procfs_peak_memory_kb: u64,
-    procfs_cpu_time_ms: u64,
-    procfs_peak_disk_kb: u64,
-    cgroup: Option<ActionCgroupUsage>,
-) -> MergedActionUsage {
-    let peak_memory_kb = match cgroup {
-        Some(ActionCgroupUsage {
-            peak_memory_kb: Some(kb),
-            ..
-        }) if kb > 0 => kb,
-        _ => procfs_peak_memory_kb,
-    };
-    let cpu_time_ms = match cgroup {
-        Some(ActionCgroupUsage {
-            cpu_time_ms: Some(ms),
-            ..
-        }) if ms > 0 => ms,
-        _ => procfs_cpu_time_ms,
-    };
-    let sampled = peak_memory_kb > 0 || cpu_time_ms > 0 || procfs_peak_disk_kb > 0;
-    MergedActionUsage {
-        peak_memory_kb,
-        cpu_time_ms,
-        sampled,
-    }
-}
-
-/// Parses `memory.peak` (bytes) into KiB.
-pub fn parse_memory_peak_kb(text: &str) -> Option<u64> {
-    text.trim().parse::<u64>().ok().map(|bytes| bytes / 1024)
-}
-
-/// Parses `usage_usec` from cgroup v2 `cpu.stat` into milliseconds.
-pub fn parse_cpu_stat_ms(text: &str) -> Option<u64> {
-    text.lines().find_map(|line| {
-        let rest = line.strip_prefix("usage_usec")?;
-        if !rest.starts_with(char::is_whitespace) {
-            return None;
-        }
-        rest.split_whitespace()
-            .next()?
-            .parse::<u64>()
-            .ok()
-            .map(|usec| usec / 1000)
-    })
-}
-
-/// Guard owning a single action's child cgroup `<service>/actions/<operation-id>`.
-///
-/// On drop (after the action's process group has exited), attempts `rmdir`. If
-/// a leaked grandchild keeps the cgroup populated, removal is logged and
-/// deferred for bounded rotating retry with backoff and idle cleanup, without
-/// failing the action or using `cgroup.kill` / `cgroup.freeze`.
-#[derive(Debug)]
-pub struct ActionCgroup {
-    dir: PathBuf,
-    attached: bool,
-}
-
-impl ActionCgroup {
-    /// Creates a child cgroup for `operation_id` when delegated cgroups are active.
-    /// Returns `None` if delegation is off or directory creation fails (never fails the action).
-    pub fn create(operation_id: &OperationId) -> Option<Self> {
-        let root = delegated_root()?;
-        drain_pending_removals();
-        match Self::create_in_actions_dir(&root.actions_dir, &operation_id.to_string()) {
-            Ok(cgroup) => Some(cgroup),
-            Err(error) => {
-                warn!(
-                    %error,
-                    %operation_id,
-                    "Could not create action cgroup; action will stay in scheduler cgroup"
-                );
-                None
-            }
-        }
-    }
-
-    /// Creates a unique child directory under `actions_dir` for `operation_id`.
-    pub fn create_in_actions_dir(
-        actions_dir: &Path,
-        operation_id: &str,
-    ) -> Result<Self, ActionCgroupError> {
-        let base = sanitize_operation_id(operation_id);
-        let first = actions_dir.join(&base);
-        match std::fs::create_dir(&first) {
-            Ok(()) => Ok(Self {
-                dir: first,
-                attached: false,
-            }),
-            Err(err) if err.kind() == ErrorKind::AlreadyExists => {
-                let seq = ACTION_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
-                let fallback = actions_dir.join(format!("{base}-{seq}"));
-                std::fs::create_dir(&fallback).map_err(|source| ActionCgroupError::CreateDir {
-                    path: fallback.clone(),
-                    source,
-                })?;
-                Ok(Self {
-                    dir: fallback,
-                    attached: false,
-                })
-            }
-            Err(source) => Err(ActionCgroupError::CreateDir {
-                path: first,
-                source,
-            }),
-        }
-    }
-
-    /// Path to this action's cgroup directory.
-    pub fn path(&self) -> &Path {
-        &self.dir
-    }
-
-    /// True only after the child confirms its move.
-    pub const fn is_attached(&self) -> bool {
-        self.attached
-    }
-
-    /// Reads `memory.peak` and `cpu.stat` from this action's cgroup when the
-    /// action PID was actually attached. Returns `None` if attachment never
-    /// succeeded (e.g. `ESRCH` or permission denied) so callers keep the procfs
-    /// fallback instead of reading zeroes from an empty cgroup.
-    pub fn read_usage(&self) -> Option<ActionCgroupUsage> {
-        if !self.is_attached() {
-            return None;
-        }
-        let peak_memory_kb = std::fs::read_to_string(self.dir.join("memory.peak"))
-            .ok()
-            .and_then(|text| parse_memory_peak_kb(&text));
-        let cpu_time_ms = std::fs::read_to_string(self.dir.join("cpu.stat"))
-            .ok()
-            .and_then(|text| parse_cpu_stat_ms(&text));
-        Some(ActionCgroupUsage {
-            peak_memory_kb,
-            cpu_time_ms,
-        })
-    }
-}
-
-impl Drop for ActionCgroup {
-    fn drop(&mut self) {
-        remove_or_defer(&self.dir);
-        drain_pending_removals();
-    }
-}
-
-/// Outcome of queuing a populated cgroup directory for deferred removal.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum EnqueueOutcome {
-    Queued,
-    AlreadyQueued,
-    EvictedOldest { evicted: PathBuf },
-}
-
-#[derive(Debug, Clone)]
-struct PendingRemoval {
-    path: PathBuf,
-    next_retry_at: Instant,
-    attempts: u32,
-}
-
-const fn retry_backoff(attempts: u32) -> Duration {
-    let shift = if attempts > 6 { 6 } else { attempts };
-    let secs = INITIAL_RETRY_BACKOFF
-        .as_secs()
-        .saturating_mul(1u64 << shift);
-    let capped = if secs > MAX_RETRY_BACKOFF.as_secs() {
-        MAX_RETRY_BACKOFF.as_secs()
-    } else {
-        secs
-    };
-    Duration::from_secs(capped)
-}
-
-/// Bounded, rotating retry queue for populated leftover action cgroup
-/// directories with exponential per-entry backoff and O(1) deduplication.
-#[derive(Debug)]
-pub struct PendingRemovals {
-    queue: VecDeque<PendingRemoval>,
-    queued: HashSet<PathBuf>,
-    max_pending: usize,
-    batch_size: usize,
-    overflow_count: u64,
-}
-
-impl PendingRemovals {
-    pub fn new(max_pending: usize, batch_size: usize) -> Self {
-        Self {
-            queue: VecDeque::new(),
-            queued: HashSet::new(),
-            max_pending: max_pending.max(1),
-            batch_size: batch_size.max(1),
-            overflow_count: 0,
-        }
-    }
-
-    pub fn len(&self) -> usize {
-        self.queue.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.queue.is_empty()
-    }
-
-    pub const fn overflow_count(&self) -> u64 {
-        self.overflow_count
-    }
-
-    pub fn enqueue(&mut self, path: PathBuf, now: Instant) -> EnqueueOutcome {
-        self.enqueue_entry(PendingRemoval {
-            path,
-            next_retry_at: now + INITIAL_RETRY_BACKOFF,
-            attempts: 0,
-        })
-    }
-
-    fn enqueue_entry(&mut self, entry: PendingRemoval) -> EnqueueOutcome {
-        if self.queued.contains(&entry.path) {
-            return EnqueueOutcome::AlreadyQueued;
-        }
-        let outcome = if self.queue.len() >= self.max_pending
-            && let Some(oldest) = self.queue.pop_front()
-        {
-            self.queued.remove(&oldest.path);
-            self.overflow_count = self.overflow_count.saturating_add(1);
-            warn!(
-                evicted = %oldest.path.display(),
-                queued = %entry.path.display(),
-                max_pending = self.max_pending,
-                overflow_count = self.overflow_count,
-                "Deferred action cgroup removal queue overflow; evicting oldest entry"
-            );
-            EnqueueOutcome::EvictedOldest {
-                evicted: oldest.path,
-            }
-        } else {
-            EnqueueOutcome::Queued
-        };
-        self.queued.insert(entry.path.clone());
-        self.queue.push_back(entry);
-        outcome
-    }
-
-    /// Pops up to `batch_size` due entries while rotating non-due entries to
-    /// the back of the queue. Bounded to scanning at most `4 * batch_size`
-    /// entries so each call does `O(batch_size)` work even when the queue is full.
-    fn take_due_batch(&mut self, now: Instant) -> Vec<PendingRemoval> {
-        let scan_limit = self
-            .queue
-            .len()
-            .min(self.batch_size.saturating_mul(4).max(self.batch_size));
-        let mut due = Vec::with_capacity(self.batch_size.min(scan_limit));
-        for _ in 0..scan_limit {
-            let Some(entry) = self.queue.pop_front() else {
-                break;
-            };
-            if entry.next_retry_at <= now {
-                self.queued.remove(&entry.path);
-                due.push(entry);
-                if due.len() >= self.batch_size {
-                    break;
-                }
-            } else {
-                self.queue.push_back(entry);
-            }
-        }
-        due
-    }
-}
-
-/// Retries at most one rotating batch of due entries from `pending`, releasing
-/// the mutex during `rmdir` I/O and requeuing still-busy entries with backoff.
-/// Notifies `wake` if requeuing transitions the queue from empty to non-empty.
-fn retry_due_batch_with(
-    pending: &Mutex<PendingRemovals>,
-    wake: Option<&Condvar>,
-    now: Instant,
-    mut remove_dir: impl FnMut(&Path) -> Result<(), std::io::Error>,
-) -> usize {
-    let candidates = {
-        let Ok(mut guard) = pending.lock() else {
-            return 0;
-        };
-        guard.take_due_batch(now)
-    };
-    if candidates.is_empty() {
-        return 0;
-    }
-
-    let mut removed = 0usize;
-    let mut still_busy = Vec::new();
-    for mut entry in candidates {
-        match remove_dir(&entry.path) {
-            Ok(()) => {
-                debug!(path = %entry.path.display(), "Removed deferred action cgroup");
-                removed += 1;
-            }
-            Err(err) if err.kind() == ErrorKind::NotFound => {
-                removed += 1;
-            }
-            Err(_) => {
-                entry.attempts = entry.attempts.saturating_add(1);
-                entry.next_retry_at = now + retry_backoff(entry.attempts);
-                still_busy.push(entry);
-            }
-        }
-    }
-
-    if !still_busy.is_empty() {
-        let became_non_empty = if let Ok(mut guard) = pending.lock() {
-            let was_empty = guard.is_empty();
-            for entry in still_busy {
-                drop(guard.enqueue_entry(entry));
-            }
-            was_empty && !guard.is_empty()
-        } else {
-            false
-        };
-        if became_non_empty && let Some(wake) = wake {
-            wake.notify_one();
-        }
-    }
-
-    removed
-}
-
-struct PendingRemovalScheduler {
-    pending: Mutex<PendingRemovals>,
-    wake: Condvar,
-    idle_started: Once,
-    #[cfg(test)]
-    idle_waiting: AtomicBool,
-}
-
-impl PendingRemovalScheduler {
-    fn new(max_pending: usize, batch_size: usize) -> Self {
-        Self {
-            pending: Mutex::new(PendingRemovals::new(max_pending, batch_size)),
-            wake: Condvar::new(),
-            idle_started: Once::new(),
-            #[cfg(test)]
-            idle_waiting: AtomicBool::new(false),
-        }
-    }
-
-    fn enqueue(&self, path: PathBuf, now: Instant) -> EnqueueOutcome {
-        let (was_empty, outcome) = match self.pending.lock() {
-            Ok(mut guard) => {
-                let was_empty = guard.is_empty();
-                let outcome = guard.enqueue(path, now);
-                (was_empty, outcome)
-            }
-            Err(_) => return EnqueueOutcome::AlreadyQueued,
-        };
-        if was_empty {
-            self.wake.notify_one();
-        }
-        outcome
-    }
-
-    fn retry_due_batch_with(
-        &self,
-        now: Instant,
-        remove_dir: impl FnMut(&Path) -> Result<(), std::io::Error>,
-    ) -> usize {
-        retry_due_batch_with(&self.pending, Some(&self.wake), now, remove_dir)
-    }
-
-    fn retry_due_batch(&self, now: Instant) {
-        let _removed = self.retry_due_batch_with(now, |path| std::fs::remove_dir(path));
-    }
-
-    fn run_idle_cleanup_loop(&self, interval: Duration, stop: Option<&AtomicBool>) {
-        loop {
-            if stop.is_some_and(|flag| flag.load(Ordering::Acquire)) {
-                return;
-            }
-            let Ok(mut guard) = self.pending.lock() else {
-                return;
-            };
-            while guard.is_empty() {
-                if stop.is_some_and(|flag| flag.load(Ordering::Acquire)) {
-                    return;
-                }
-                #[cfg(test)]
-                self.idle_waiting.store(true, Ordering::Release);
-                let waited = self.wake.wait(guard);
-                #[cfg(test)]
-                self.idle_waiting.store(false, Ordering::Release);
-                match waited {
-                    Ok(next) => guard = next,
-                    Err(_) => return,
-                }
-            }
-            match self.wake.wait_timeout(guard, interval) {
-                Ok((next, _)) => drop(next),
-                Err(_) => return,
-            }
-            self.retry_due_batch(Instant::now());
-        }
-    }
-
-    fn ensure_idle_cleanup_started(&'static self) {
-        self.idle_started.call_once(|| {
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "dedicated blocking condvar thread for >= 60s idle cgroup cleanup"
-            )]
-            let spawn_result = std::thread::Builder::new()
-                .name("cgroup-idle-cleanup".to_string())
-                .spawn(move || {
-                    self.run_idle_cleanup_loop(IDLE_CLEANUP_INTERVAL, None);
-                });
-            if let Err(error) = spawn_result {
-                warn!(
-                    %error,
-                    "Could not spawn idle cgroup cleanup thread; deferred removals will retry on worker traffic"
-                );
-            }
-        });
-    }
-}
-
-static PENDING_REMOVALS: LazyLock<PendingRemovalScheduler> =
-    LazyLock::new(|| PendingRemovalScheduler::new(MAX_PENDING_REMOVALS, RETRY_BATCH_SIZE));
-
-/// Attempts `rmdir` on `dir`; if still populated or busy, logs and queues it
-/// for later removal with backoff and idle cleanup. Never freezes or kills by
-/// cgroup.
-pub fn remove_or_defer(dir: &Path) {
-    match std::fs::remove_dir(dir) {
-        Ok(()) => {}
-        Err(err) if err.kind() == ErrorKind::NotFound => {}
-        Err(source) => {
-            let error = ActionCgroupError::RemoveDir {
-                path: dir.to_path_buf(),
-                source,
-            };
-            warn!(
-                %error,
-                "Action cgroup could not be removed at exit (likely populated by a surviving child); will retry later"
-            );
-            drop(PENDING_REMOVALS.enqueue(dir.to_path_buf(), Instant::now()));
-            PENDING_REMOVALS.ensure_idle_cleanup_started();
-        }
-    }
-}
-
-/// Retries `rmdir` on a bounded rotating batch of due deferred action cgroup
-/// directories.
-pub fn drain_pending_removals() {
-    PENDING_REMOVALS.retry_due_batch(Instant::now());
+/// The launcher borrows the leaf created at startup for the lifetime of the service.
+pub fn actions_leaf() -> Option<&'static Path> {
+    SETUP_STATE
+        .get()?
+        .delegated
+        .as_ref()
+        .map(|root| root.actions_leaf.as_path())
 }
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-
     use tempfile::tempdir;
 
     use super::*;
@@ -1371,8 +814,8 @@ mod tests {
                 delegated: false,
                 env_marker: Some(bad_value),
             };
-            let failure = DelegatedCgroupRoot::setup_in_dir_with(&service, 4242, &bad_env_probe)
-                .unwrap_err();
+            let failure =
+                DelegatedCgroupRoot::setup_in_dir_with(&service, 4242, &bad_env_probe).unwrap_err();
             assert!(
                 matches!(failure.error, CgroupSetupError::NotDelegated { .. }),
                 "expected NotDelegated for env value {bad_value:?}, got {:?}",
@@ -1400,6 +843,9 @@ mod tests {
         assert_eq!(root.service_dir, service);
         assert_eq!(root.scheduler_dir, service.join("scheduler"));
         assert_eq!(root.actions_dir, service.join("actions"));
+        assert_eq!(root.actions_leaf, service.join("actions/shared"));
+        assert!(root.actions_leaf.is_dir());
+        assert!(!root.actions_leaf.join("cgroup.subtree_control").exists());
         assert_eq!(root.proof, DelegationProof::EnvMarker);
         assert_eq!(
             std::fs::read_to_string(root.scheduler_dir.join("cgroup.procs")).unwrap(),
@@ -1452,6 +898,9 @@ mod tests {
         assert_eq!(root.service_dir, service);
         assert_eq!(root.scheduler_dir, service.join("scheduler"));
         assert_eq!(root.actions_dir, service.join("actions"));
+        assert_eq!(root.actions_leaf, service.join("actions/shared"));
+        assert!(root.actions_leaf.is_dir());
+        assert!(!root.actions_leaf.join("cgroup.subtree_control").exists());
         assert_eq!(root.proof, DelegationProof::Xattr);
 
         assert_eq!(
@@ -1478,6 +927,7 @@ mod tests {
             assert!(!root.service_dir.join(forbidden).exists());
             assert!(!root.scheduler_dir.join(forbidden).exists());
             assert!(!root.actions_dir.join(forbidden).exists());
+            assert!(!root.actions_leaf.join(forbidden).exists());
         }
     }
 
@@ -1498,6 +948,9 @@ mod tests {
         assert_eq!(root.service_dir, service);
         assert_eq!(root.scheduler_dir, leaf);
         assert_eq!(root.actions_dir, service.join("actions"));
+        assert_eq!(root.actions_leaf, service.join("actions/shared"));
+        assert!(root.actions_leaf.is_dir());
+        assert!(!root.actions_leaf.join("cgroup.subtree_control").exists());
         assert!(!leaf.join("cgroup.procs").exists());
     }
 
@@ -1549,250 +1002,6 @@ mod tests {
             CgroupSetupError::EnableActionsSubtreeControl { .. }
         ));
         assert_eq!(failure.retained_service_dir, Some(service_stuck));
-    }
-
-    #[test]
-    fn sanitize_operation_id_keeps_safe_chars_and_prevents_traversal() {
-        assert_eq!(sanitize_operation_id("abc-123_def.456"), "abc-123_def.456");
-        assert_eq!(sanitize_operation_id("../escape/dir"), "_escape_dir");
-        assert_eq!(sanitize_operation_id("..."), "action");
-        assert_eq!(sanitize_operation_id(""), "action");
-    }
-
-    #[test]
-    fn parse_memory_peak_and_cpu_stat() {
-        assert_eq!(parse_memory_peak_kb("1048576\n"), Some(1024));
-        assert_eq!(parse_memory_peak_kb("not-a-number"), None);
-
-        let stat = "usage_usec 123456\nuser_usec 100000\nsystem_usec 23456\n";
-        assert_eq!(parse_cpu_stat_ms(stat), Some(123));
-        assert_eq!(parse_cpu_stat_ms("usage_usec_extra 999999\n"), None);
-    }
-
-    #[test]
-    fn confirmed_action_reads_usage_and_removes_on_drop() {
-        let tmp = tempdir().unwrap();
-        let actions = tmp.path().join("actions");
-        std::fs::create_dir(&actions).unwrap();
-
-        let cgroup_path = {
-            let mut cgroup = ActionCgroup::create_in_actions_dir(&actions, "op-42").unwrap();
-            let path = cgroup.path().to_path_buf();
-            assert!(!cgroup.is_attached());
-            assert_eq!(cgroup.read_usage(), None);
-
-            cgroup.attached = true;
-            std::fs::write(path.join("memory.peak"), "2097152\n").unwrap();
-            std::fs::write(path.join("cpu.stat"), "usage_usec 45000\n").unwrap();
-
-            let usage = cgroup.read_usage().unwrap();
-            assert_eq!(usage.peak_memory_kb, Some(2048));
-            assert_eq!(usage.cpu_time_ms, Some(45));
-
-            std::fs::remove_file(path.join("memory.peak")).unwrap();
-            std::fs::remove_file(path.join("cpu.stat")).unwrap();
-            path
-        };
-
-        assert!(!cgroup_path.exists());
-    }
-
-    #[test]
-    fn failed_attach_keeps_procfs_fallback_and_zero_metrics_are_not_sampled() {
-        let tmp = tempdir().unwrap();
-        let actions = tmp.path().join("actions");
-        std::fs::create_dir(&actions).unwrap();
-
-        let cgroup = ActionCgroup::create_in_actions_dir(&actions, "op-unattached").unwrap();
-        let path = cgroup.path().to_path_buf();
-        // Empty cgroup still exposes zero accounting files on Linux.
-        std::fs::write(path.join("memory.peak"), "0\n").unwrap();
-        std::fs::write(path.join("cpu.stat"), "usage_usec 0\n").unwrap();
-
-        assert!(!cgroup.is_attached());
-        assert_eq!(cgroup.read_usage(), None);
-
-        // With procfs fallback empty, sampled must stay false.
-        let empty_merged = merge_action_usage(0, 0, 0, cgroup.read_usage());
-        assert_eq!(
-            empty_merged,
-            MergedActionUsage {
-                peak_memory_kb: 0,
-                cpu_time_ms: 0,
-                sampled: false,
-            }
-        );
-
-        // With procfs fallback present, procfs values are kept and sampled is true.
-        let fallback_merged = merge_action_usage(512, 17, 0, cgroup.read_usage());
-        assert_eq!(
-            fallback_merged,
-            MergedActionUsage {
-                peak_memory_kb: 512,
-                cpu_time_ms: 17,
-                sampled: true,
-            }
-        );
-
-        // Even when attached, all-zero final cgroup and procfs metrics must not mark sampled.
-        let zero_attached = merge_action_usage(
-            0,
-            0,
-            0,
-            Some(ActionCgroupUsage {
-                peak_memory_kb: Some(0),
-                cpu_time_ms: Some(0),
-            }),
-        );
-        assert!(!zero_attached.sampled);
-
-        // Nonzero cgroup metric overrides procfs per-field and marks sampled.
-        let mixed = merge_action_usage(
-            256,
-            33,
-            0,
-            Some(ActionCgroupUsage {
-                peak_memory_kb: Some(4096),
-                cpu_time_ms: Some(0),
-            }),
-        );
-        assert_eq!(
-            mixed,
-            MergedActionUsage {
-                peak_memory_kb: 4096,
-                cpu_time_ms: 33,
-                sampled: true,
-            }
-        );
-
-        // Clean up mock entries so Drop removes the directory cleanly.
-        std::fs::remove_file(path.join("memory.peak")).unwrap();
-        std::fs::remove_file(path.join("cpu.stat")).unwrap();
-    }
-
-    #[test]
-    fn pending_removals_retries_rotating_batch_with_backoff() {
-        let queue = Mutex::new(PendingRemovals::new(16, 2));
-        let t0 = Instant::now();
-        {
-            let mut guard = queue.lock().unwrap();
-            for i in 0..5 {
-                assert_eq!(
-                    guard.enqueue(PathBuf::from(format!("/cg/op-{i}")), t0),
-                    EnqueueOutcome::Queued
-                );
-            }
-        }
-
-        // Immediately at t0, nothing is due yet (initial backoff prevents immediate retry on drop).
-        let mut attempted = Vec::new();
-        let removed = retry_due_batch_with(&queue, None, t0, |p| {
-            attempted.push(p.to_path_buf());
-            Ok(())
-        });
-        assert_eq!(removed, 0);
-        assert!(attempted.is_empty());
-
-        // At t0 + 1s, only a batch of 2 is retried (not all 5).
-        let t1 = t0 + INITIAL_RETRY_BACKOFF;
-        let removed = retry_due_batch_with(&queue, None, t1, |p| {
-            attempted.push(p.to_path_buf());
-            Err(std::io::Error::from_raw_os_error(libc::EBUSY))
-        });
-        assert_eq!(removed, 0);
-        assert_eq!(
-            attempted,
-            vec![PathBuf::from("/cg/op-0"), PathBuf::from("/cg/op-1")]
-        );
-
-        // Immediately at t1 again, op-0 and op-1 are backed off (2s), so the
-        // rotating batch retries op-2 and op-3 next.
-        attempted.clear();
-        let removed = retry_due_batch_with(&queue, None, t1, |p| {
-            attempted.push(p.to_path_buf());
-            Ok(())
-        });
-        assert_eq!(removed, 2);
-        assert_eq!(
-            attempted,
-            vec![PathBuf::from("/cg/op-2"), PathBuf::from("/cg/op-3")]
-        );
-        assert_eq!(queue.lock().unwrap().len(), 3);
-    }
-
-    #[test]
-    fn pending_removals_handles_overflow_explicitly() {
-        let mut pending = PendingRemovals::new(2, 2);
-        let t0 = Instant::now();
-        assert_eq!(
-            pending.enqueue(PathBuf::from("/cg/a"), t0),
-            EnqueueOutcome::Queued
-        );
-        assert_eq!(
-            pending.enqueue(PathBuf::from("/cg/b"), t0),
-            EnqueueOutcome::Queued
-        );
-        // Duplicate is ignored without overflow.
-        assert_eq!(
-            pending.enqueue(PathBuf::from("/cg/a"), t0),
-            EnqueueOutcome::AlreadyQueued
-        );
-        assert_eq!(pending.overflow_count(), 0);
-
-        // Third distinct entry explicitly evicts the oldest and increments overflow_count.
-        assert_eq!(
-            pending.enqueue(PathBuf::from("/cg/c"), t0),
-            EnqueueOutcome::EvictedOldest {
-                evicted: PathBuf::from("/cg/a"),
-            }
-        );
-        assert_eq!(pending.overflow_count(), 1);
-        assert_eq!(pending.len(), 2);
-    }
-
-    #[test]
-    fn idle_cleanup_removes_last_leftover_without_further_traffic() {
-        assert!(IDLE_CLEANUP_INTERVAL >= Duration::from_secs(60));
-
-        let tmp = tempdir().unwrap();
-        let leftover = tmp.path().join("last-leftover");
-        std::fs::create_dir(&leftover).unwrap();
-        let marker = leftover.join("still-populated");
-        std::fs::write(&marker, "1").unwrap();
-
-        let scheduler = Arc::new(PendingRemovalScheduler::new(16, 4));
-        // Enqueue with a timestamp already in the past so the next sweep retries it.
-        let past = Instant::now()
-            .checked_sub(INITIAL_RETRY_BACKOFF + Duration::from_secs(1))
-            .unwrap_or_else(Instant::now);
-        assert_eq!(
-            scheduler.enqueue(leftover.clone(), past),
-            EnqueueOutcome::Queued
-        );
-
-        // Simulate the leaked grandchild exiting while no further worker traffic arrives.
-        std::fs::remove_file(&marker).unwrap();
-
-        let stop = Arc::new(AtomicBool::new(false));
-        let worker_scheduler = Arc::clone(&scheduler);
-        let worker_stop = Arc::clone(&stop);
-        let handle = std::thread::spawn(move || {
-            worker_scheduler.run_idle_cleanup_loop(Duration::from_millis(5), Some(&worker_stop));
-        });
-
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while leftover.exists() && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        {
-            let _guard = scheduler.pending.lock().unwrap();
-            stop.store(true, Ordering::Release);
-        }
-        scheduler.wake.notify_all();
-        handle.join().unwrap();
-
-        assert!(!leftover.exists());
-        assert!(scheduler.pending.lock().unwrap().is_empty());
     }
 
     #[test]
@@ -1885,75 +1094,5 @@ mod tests {
 
         std::fs::set_permissions(&subtree, std::fs::Permissions::from_mode(0o600)).unwrap();
         assert_eq!(std::fs::read_to_string(&subtree).unwrap(), "memory\n");
-    }
-
-    #[test]
-    fn foreground_ebusy_requeue_wakes_sleeping_idle_worker() {
-        let tmp = tempdir().unwrap();
-        let leftover = tmp.path().join("requeue-leftover");
-        std::fs::create_dir(&leftover).unwrap();
-
-        let scheduler = Arc::new(PendingRemovalScheduler::new(16, 4));
-        let past = Instant::now()
-            .checked_sub(Duration::from_secs(10))
-            .unwrap_or_else(Instant::now);
-        assert_eq!(
-            scheduler.enqueue(leftover.clone(), past),
-            EnqueueOutcome::Queued
-        );
-
-        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
-        let (release_tx, release_rx) = std::sync::mpsc::channel();
-
-        // Foreground drain pops the only due entry and pauses inside `remove_dir`
-        // (outside the mutex) while the idle worker sees an empty queue and sleeps.
-        let fg_scheduler = Arc::clone(&scheduler);
-        let fg_now = past + INITIAL_RETRY_BACKOFF;
-        let fg_handle = std::thread::spawn(move || {
-            fg_scheduler.retry_due_batch_with(fg_now, |_| {
-                entered_tx.send(()).unwrap();
-                release_rx.recv().unwrap();
-                Err(std::io::Error::from_raw_os_error(libc::EBUSY))
-            })
-        });
-
-        entered_rx.recv().unwrap();
-        assert!(scheduler.pending.lock().unwrap().is_empty());
-
-        let stop = Arc::new(AtomicBool::new(false));
-        let worker_scheduler = Arc::clone(&scheduler);
-        let worker_stop = Arc::clone(&stop);
-        let worker_handle = std::thread::spawn(move || {
-            worker_scheduler.run_idle_cleanup_loop(Duration::from_millis(5), Some(&worker_stop));
-        });
-
-        // Wait until the idle worker has entered untimed `wait()` and released the mutex.
-        let sleep_deadline = Instant::now() + Duration::from_secs(5);
-        while !scheduler.idle_waiting.load(Ordering::Acquire) && Instant::now() < sleep_deadline {
-            std::thread::sleep(Duration::from_millis(2));
-        }
-        assert!(scheduler.idle_waiting.load(Ordering::Acquire));
-        // Acquiring and releasing `pending` after `idle_waiting == true` guarantees
-        // the worker is now blocked inside `wake.wait(guard)`.
-        drop(scheduler.pending.lock().unwrap());
-
-        // Release foreground to return EBUSY and requeue; no further traffic arrives.
-        release_tx.send(()).unwrap();
-        assert_eq!(fg_handle.join().unwrap(), 0);
-
-        let remove_deadline = Instant::now() + Duration::from_secs(5);
-        while leftover.exists() && Instant::now() < remove_deadline {
-            std::thread::sleep(Duration::from_millis(10));
-        }
-
-        {
-            let _guard = scheduler.pending.lock().unwrap();
-            stop.store(true, Ordering::Release);
-        }
-        scheduler.wake.notify_all();
-        worker_handle.join().unwrap();
-
-        assert!(!leftover.exists());
-        assert!(scheduler.pending.lock().unwrap().is_empty());
     }
 }
