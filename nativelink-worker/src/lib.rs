@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+pub mod action_cgroup;
 pub mod action_slots;
 pub mod action_usage;
 pub mod buck2_file_capture;
