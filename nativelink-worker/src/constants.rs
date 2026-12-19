@@ -62,3 +62,15 @@ pub const BELOW_LANDING_NICE: i32 = 19;
 /// On 2026-12-15 at 12:27 PST the gate saw 6.9 MiB of room with 62 GiB reclaimable.
 /// The io-investigator chose this source on 2026-12-15 under ruling n2064.
 pub const ZFS_ARCSTATS_PATH: &str = "/proc/spl/kstat/zfs/arcstats";
+
+/// Environment variable set by a systemd unit beside `Delegate=yes` to declare
+/// that its service cgroup is delegated.
+///
+/// Systemd's user manager sets no `user.delegate` or `trusted.delegate` xattr on
+/// user service cgroups even when `Delegate=` is configured, so the worker
+/// accepts either the delegation xattr or `NATIVELINK_CGROUP_DELEGATED=1` as
+/// proof of delegation (build-master, 2026-12-19).
+pub const CGROUP_DELEGATED_ENV_VAR: &str = "NATIVELINK_CGROUP_DELEGATED";
+
+/// Exact value of [`CGROUP_DELEGATED_ENV_VAR`] that enables delegated cgroup setup.
+pub const CGROUP_DELEGATED_ENV_VALUE: &str = "1";

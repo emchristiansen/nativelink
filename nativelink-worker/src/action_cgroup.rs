@@ -16,12 +16,13 @@
 //!
 //! When systemd delegates the service cgroup (`Delegate=yes` for `memory`,
 //! `cpu`, and `pids`), the server verifies that its cgroup sits on a cgroup v2
-//! mount, carries systemd's delegation xattr (`user.delegate` or
-//! `trusted.delegate`), and exposes the required controllers before mutating
-//! the hierarchy. It then moves all of its own threads into
-//! `<service>/scheduler`, enables `+memory +cpu +pids` on `<service>` and
-//! `<service>/actions`, and places each spawned action into
-//! `<service>/actions/<operation-id>`.
+//! mount, is delegated either via systemd's delegation xattr (`user.delegate`
+//! or `trusted.delegate`) or via the unit environment marker
+//! `NATIVELINK_CGROUP_DELEGATED=1` (systemd user managers set no delegate
+//! xattr), and exposes the required controllers before mutating the hierarchy.
+//! It then moves all of its own threads into `<service>/scheduler`, enables
+//! `+memory +cpu +pids` on `<service>` and `<service>/actions`, and places each
+//! spawned action into `<service>/actions/<operation-id>`.
 //!
 //! No resource limits or protective values (`memory.low/min/high/max`,
 //! `cpu.weight`, `pids.max`) are set anywhere here, and actions are never
@@ -181,8 +182,10 @@ impl fmt::Display for CgroupSetupError {
             Self::NotDelegated { path } => {
                 write!(
                     f,
-                    "cgroup {} is not delegated by systemd (missing user.delegate / trusted.delegate xattr)",
-                    path.display()
+                    "cgroup {} is not delegated by systemd (missing user.delegate / trusted.delegate xattr and {}={})",
+                    path.display(),
+                    crate::constants::CGROUP_DELEGATED_ENV_VAR,
+                    crate::constants::CGROUP_DELEGATED_ENV_VALUE,
                 )
             }
             Self::ReadServiceControllers { path, source } => {
@@ -338,11 +341,31 @@ impl std::error::Error for ActionCgroupError {
     }
 }
 
+/// Which proof authorized delegated cgroup setup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DelegationProof {
+    /// `user.delegate` or `trusted.delegate` xattr on the service cgroup.
+    Xattr,
+    /// `NATIVELINK_CGROUP_DELEGATED=1` set in the service environment.
+    EnvMarker,
+}
+
+impl DelegationProof {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Xattr => "xattr",
+            Self::EnvMarker => "env:NATIVELINK_CGROUP_DELEGATED=1",
+        }
+    }
+}
+
 /// Probe used to verify that a candidate service directory sits on a real
 /// cgroup v2 mount and is explicitly delegated by systemd.
 pub trait DelegationProbe {
     fn is_cgroup2_mount(&self, path: &Path) -> Result<bool, std::io::Error>;
     fn has_delegate_xattr(&self, path: &Path) -> Result<bool, std::io::Error>;
+    /// Reads the unit-declared delegation marker (`NATIVELINK_CGROUP_DELEGATED`).
+    fn delegation_env_marker(&self) -> Option<String>;
 }
 
 /// Live OS probe backed by `statfs(2)` and `getxattr(2)` on Linux.
@@ -413,6 +436,10 @@ impl DelegationProbe for SystemDelegationProbe {
         }
         Ok(false)
     }
+
+    fn delegation_env_marker(&self) -> Option<String> {
+        std::env::var(crate::constants::CGROUP_DELEGATED_ENV_VAR).ok()
+    }
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -423,6 +450,10 @@ impl DelegationProbe for SystemDelegationProbe {
 
     fn has_delegate_xattr(&self, _path: &Path) -> Result<bool, std::io::Error> {
         Ok(false)
+    }
+
+    fn delegation_env_marker(&self) -> Option<String> {
+        None
     }
 }
 
@@ -460,6 +491,7 @@ pub struct DelegatedCgroupRoot {
     pub service_dir: PathBuf,
     pub scheduler_dir: PathBuf,
     pub actions_dir: PathBuf,
+    pub proof: DelegationProof,
 }
 
 impl DelegatedCgroupRoot {
@@ -471,8 +503,8 @@ impl DelegatedCgroupRoot {
     }
 
     /// Sets up `<service>/scheduler` and `<service>/actions` using `probe` to
-    /// verify the cgroup v2 mount and systemd delegation xattr before touching
-    /// the hierarchy.
+    /// verify the cgroup v2 mount and systemd delegation (via delegation xattr
+    /// or `NATIVELINK_CGROUP_DELEGATED=1`) before touching the hierarchy.
     ///
     /// Checks `cgroup.controllers` before moving `pid` into
     /// `<service>/scheduler/cgroup.procs`. If any step after the move fails,
@@ -515,17 +547,23 @@ impl DelegatedCgroupRoot {
             }));
         }
 
-        let delegated = probe.has_delegate_xattr(&service_dir).map_err(|source| {
+        let has_xattr = probe.has_delegate_xattr(&service_dir).map_err(|source| {
             fail_before_move(CgroupSetupError::ReadDelegateXattr {
                 path: service_dir.clone(),
                 source,
             })
         })?;
-        if !delegated {
+        let proof = if has_xattr {
+            DelegationProof::Xattr
+        } else if probe.delegation_env_marker().as_deref()
+            == Some(crate::constants::CGROUP_DELEGATED_ENV_VALUE)
+        {
+            DelegationProof::EnvMarker
+        } else {
             return Err(fail_before_move(CgroupSetupError::NotDelegated {
                 path: service_dir.clone(),
             }));
-        }
+        };
 
         let controllers_path = service_dir.join("cgroup.controllers");
         let controllers_text = std::fs::read_to_string(&controllers_path).map_err(|source| {
@@ -634,6 +672,7 @@ impl DelegatedCgroupRoot {
             service_dir,
             scheduler_dir,
             actions_dir,
+            proof,
         })
     }
 }
@@ -709,6 +748,7 @@ pub fn setup_delegated_cgroups() {
     let _ = SETUP_STATE.get_or_init(|| match try_setup_delegated_cgroups() {
         Ok(root) => {
             info!(
+                delegation_proof = root.proof.as_str(),
                 service_cgroup = %root.service_dir.display(),
                 scheduler_cgroup = %root.scheduler_dir.display(),
                 actions_cgroup = %root.actions_dir.display(),
@@ -1299,6 +1339,7 @@ mod tests {
     struct MockProbe {
         cgroup2: bool,
         delegated: bool,
+        env_marker: Option<&'static str>,
     }
 
     impl DelegationProbe for MockProbe {
@@ -1308,6 +1349,10 @@ mod tests {
 
         fn has_delegate_xattr(&self, _path: &Path) -> Result<bool, std::io::Error> {
             Ok(self.delegated)
+        }
+
+        fn delegation_env_marker(&self) -> Option<String> {
+            self.env_marker.map(str::to_owned)
         }
     }
 
@@ -1341,10 +1386,11 @@ mod tests {
             ""
         );
 
-        // Writable directory on a cgroup2 mount, but Delegate=no (no delegate xattr).
+        // Writable directory on a cgroup2 mount, with neither delegate xattr nor env marker.
         let not_delegated_probe = MockProbe {
             cgroup2: true,
             delegated: false,
+            env_marker: None,
         };
         let failure = DelegatedCgroupRoot::setup_in_dir_with(&service, 4242, &not_delegated_probe)
             .unwrap_err();
@@ -1359,6 +1405,56 @@ mod tests {
             std::fs::read_to_string(service.join("cgroup.subtree_control")).unwrap(),
             ""
         );
+
+        // Non-"1" values of NATIVELINK_CGROUP_DELEGATED must not enable setup.
+        for bad_value in ["", "0", "true", "yes", " 1", "1 "] {
+            let bad_env_probe = MockProbe {
+                cgroup2: true,
+                delegated: false,
+                env_marker: Some(bad_value),
+            };
+            let failure = DelegatedCgroupRoot::setup_in_dir_with(&service, 4242, &bad_env_probe)
+                .unwrap_err();
+            assert!(
+                matches!(failure.error, CgroupSetupError::NotDelegated { .. }),
+                "expected NotDelegated for env value {bad_value:?}, got {:?}",
+                failure.error
+            );
+            assert!(failure.retained_service_dir.is_none());
+            assert!(!service.join("scheduler").exists());
+            assert!(!service.join("actions").exists());
+        }
+    }
+
+    #[test]
+    fn setup_succeeds_with_env_marker_alone_without_delegate_xattr() {
+        let tmp = tempdir().unwrap();
+        let service = tmp.path().join("nativelink-build-server.service");
+        std::fs::create_dir(&service).unwrap();
+        write_controllers(&service, "memory cpu pids\n");
+
+        let probe = MockProbe {
+            cgroup2: true,
+            delegated: false,
+            env_marker: Some("1"),
+        };
+        let root = DelegatedCgroupRoot::setup_in_dir_with(&service, 4242, &probe).unwrap();
+        assert_eq!(root.service_dir, service);
+        assert_eq!(root.scheduler_dir, service.join("scheduler"));
+        assert_eq!(root.actions_dir, service.join("actions"));
+        assert_eq!(root.proof, DelegationProof::EnvMarker);
+        assert_eq!(
+            std::fs::read_to_string(root.scheduler_dir.join("cgroup.procs")).unwrap(),
+            "4242\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.service_dir.join("cgroup.subtree_control")).unwrap(),
+            "+memory +cpu +pids\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.actions_dir.join("cgroup.subtree_control")).unwrap(),
+            "+memory +cpu +pids\n"
+        );
     }
 
     #[test]
@@ -1371,6 +1467,7 @@ mod tests {
         let probe = MockProbe {
             cgroup2: true,
             delegated: true,
+            env_marker: None,
         };
         let failure = DelegatedCgroupRoot::setup_in_dir_with(&service, 4242, &probe).unwrap_err();
         assert!(matches!(
@@ -1391,11 +1488,13 @@ mod tests {
         let probe = MockProbe {
             cgroup2: true,
             delegated: true,
+            env_marker: None,
         };
         let root = DelegatedCgroupRoot::setup_in_dir_with(&service, 4242, &probe).unwrap();
         assert_eq!(root.service_dir, service);
         assert_eq!(root.scheduler_dir, service.join("scheduler"));
         assert_eq!(root.actions_dir, service.join("actions"));
+        assert_eq!(root.proof, DelegationProof::Xattr);
 
         assert_eq!(
             std::fs::read_to_string(root.scheduler_dir.join("cgroup.procs")).unwrap(),
@@ -1435,6 +1534,7 @@ mod tests {
         let probe = MockProbe {
             cgroup2: true,
             delegated: true,
+            env_marker: None,
         };
         let root = DelegatedCgroupRoot::setup_in_dir_with(&leaf, 9999, &probe).unwrap();
         assert_eq!(root.service_dir, service);
@@ -1448,6 +1548,7 @@ mod tests {
         let probe = MockProbe {
             cgroup2: true,
             delegated: true,
+            env_marker: None,
         };
 
         // Case 1: service subtree_control fails (blocked by directory), but
@@ -1752,6 +1853,7 @@ mod tests {
         let probe = MockProbe {
             cgroup2: true,
             delegated: true,
+            env_marker: None,
         };
         let tmp = tempdir().unwrap();
 
@@ -1811,6 +1913,7 @@ mod tests {
         let probe = MockProbe {
             cgroup2: true,
             delegated: true,
+            env_marker: None,
         };
         let tmp = tempdir().unwrap();
 
