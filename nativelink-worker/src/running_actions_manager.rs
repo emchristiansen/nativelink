@@ -137,6 +137,12 @@ struct SampledResourceUsage {
     peak_disk_kb: u64,
 }
 
+impl SampledResourceUsage {
+    fn has_sample(self) -> bool {
+        self.peak_memory_kb > 0 || self.cpu_time_ms > 0 || self.peak_disk_kb > 0
+    }
+}
+
 /// Why the worker ended an action before the action ended itself.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KillReason {
@@ -724,6 +730,54 @@ impl Drop for ActionProcess {
     fn drop(&mut self) {
         self.finish();
     }
+}
+
+type StartedAction = (process::Child, ActionProcess, crate::reaper::OwnedChild);
+
+/// A launcher failure is recoverable only until we release it to exec.
+async fn spawn_action(
+    program: &Path,
+    args: &[&OsStr],
+    environment: &BTreeMap<String, String>,
+    #[cfg(target_os = "linux")] launcher: Option<(&Path, &Path)>,
+    spawn: impl Fn(process::Command) -> Result<StartedAction, Error>,
+) -> Result<StartedAction, Error> {
+    #[cfg(target_os = "linux")]
+    if let Some((executable, leaf)) = launcher {
+        use crate::action_cgroup::launcher::Launch;
+
+        let attempt = async {
+            let (command, mut launch) = Launch::prepare(executable, leaf, program, args)?;
+            let mut started = spawn(command)?;
+            if let Err(error) = launch.release(environment).await {
+                // Reap the unreleased launcher before registering the direct child.
+                drop(launch);
+                if let Err(cleanup) = started.0.kill().await {
+                    warn!(%cleanup, "Could not reap the unreleased action launcher");
+                }
+                return Err(Error::from(error));
+            }
+            Ok((started, launch))
+        };
+        match attempt.await {
+            Ok((started, launch)) => {
+                // Once released, even a lost reply could mean the action ran.
+                launch.exec_result().await?;
+                return Ok(started);
+            }
+            Err(error) => warn!(
+                ?error,
+                "Action launcher failed before release, starting directly"
+            ),
+        }
+    }
+
+    let mut command = process::Command::new(program);
+    #[cfg(target_family = "unix")]
+    command.arg0(args[0]);
+    command.args(&args[1..]).stdin(Stdio::null());
+    command.env_clear().envs(environment);
+    spawn(command)
 }
 
 async fn finish_action_resource_usage_sampler(
@@ -4346,18 +4400,12 @@ impl RunningActionImpl {
             }
         }
 
-        let mut command_builder = process::Command::new(program);
-        #[cfg(target_family = "unix")]
-        command_builder.arg0(args[0]);
-        command_builder
-            .args(&args[1..])
-            .kill_on_drop(true)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .current_dir(command_directory.clone())
-            .env_clear();
-
+        let mut maybe_side_channel_file: Option<Cow<'_, OsStr>> = None;
+        let mut environment = self.action_environment(
+            &command_proto,
+            requested_timeout,
+            Some(&mut maybe_side_channel_file),
+        );
         if self
             .running_actions_manager
             .execution_configuration
@@ -4370,20 +4418,13 @@ impl RunningActionImpl {
             fs::create_dir_all(&tmp_directory)
                 .await
                 .err_tip(|| format!("Creating {tmp_directory} for TMPDIR"))?;
-            command_builder.env("TMPDIR", &tmp_directory);
-        }
-
-        let mut maybe_side_channel_file: Option<Cow<'_, OsStr>> = None;
-        for (name, value) in self.action_environment(
-            &command_proto,
-            requested_timeout,
-            Some(&mut maybe_side_channel_file),
-        ) {
-            command_builder.env(name, value);
+            environment
+                .entry("TMPDIR".to_owned())
+                .or_insert(tmp_directory);
         }
 
         #[cfg(target_os = "linux")]
-        {
+        let namespace = {
             let use_namespaces = self.running_actions_manager.use_namespaces;
             if !matches!(use_namespaces, UseNamespaces::No) {
                 let (mount, isolate_tmp) = match use_namespaces {
@@ -4417,90 +4458,78 @@ impl RunningActionImpl {
                     .map(|mounts| mounts.bind_mounts())
                     .transpose()?
                     .unwrap_or_default();
+                Some(Arc::new(move || {
+                    crate::namespace_utils::configure_namespace_with_input_mounts(
+                        mount,
+                        tmp_directory.as_deref(),
+                        &root_action_directory,
+                        &action_directory,
+                        &bind_mounts,
+                    )
+                }))
+            } else {
+                None
+            }
+        };
+
+        let spawn = |mut command_builder: process::Command| {
+            command_builder
+                .kill_on_drop(true)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .current_dir(&command_directory);
+            #[cfg(target_os = "linux")]
+            if let Some(configure) = namespace.clone() {
                 // SAFETY: Only the fork-safe namespace setup runs in the child.
                 unsafe {
-                    command_builder.pre_exec(move || {
-                        crate::namespace_utils::configure_namespace_with_input_mounts(
-                            mount,
-                            tmp_directory.as_deref(),
-                            &root_action_directory,
-                            &action_directory,
-                            &bind_mounts,
-                        )
-                    });
+                    command_builder.pre_exec(move || configure());
                 }
             }
-        }
-        // Run the action as its own process-group leader (pgid == child
-        // pid) on every unix. The resource-usage sampler attributes memory
-        // by process group, and the kill at exit ends the group, so this
-        // keeps the whole action together, including processes reparented
-        // to the worker when an intermediate shell exits, and never
-        // conflates it with the worker's own group.
-        #[cfg(target_family = "unix")]
-        command_builder.process_group(0);
+            // Run the action as its own process-group leader (pgid == child
+            // pid) on every unix. The resource-usage sampler attributes memory
+            // by process group, and the kill at exit ends the group, so this
+            // keeps the whole action together, including processes reparented
+            // to the worker when an intermediate shell exits, and never
+            // conflates it with the worker's own group.
+            #[cfg(target_family = "unix")]
+            command_builder.process_group(0);
 
-        // Create the per-action cgroup before spawning and declare the guard
-        // before `process_group` so on any early return or cancellation
-        // `process_group` drops first (ending the process group) before
-        // `action_cgroup` attempts `rmdir`.
-        let action_cgroup = crate::action_cgroup::ActionCgroup::create(&self.operation_id);
-
-        let (mut child_process, mut process_group) = self
-            .running_actions_manager
-            .processes
-            .spawn(
+            let (child_process, process_group) = self.running_actions_manager.processes.spawn(
                 &mut command_builder,
                 ActionProcessGroup::Action(self.memory_watch.clone()),
-            )
-            .err_tip(|| format!("Could not execute command {args:?}"))?;
-        // Ours until the wait below collects it; the reaper leaves it alone.
-        let _owned_child = crate::reaper::OwnedChild::new(child_process.id());
-        // Place the action's process into its child cgroup right after spawn
-        // by writing its PID to `cgroup.procs` rather than using `pre_exec` or
-        // a raw `clone3(CLONE_INTO_CGROUP)` wrapper: `tokio::process::Command`
-        // uses `posix_spawn` when free of `pre_exec` (preventing ETXTBSY on
-        // concurrent executables) and does not expose `clone3(CLONE_INTO_CGROUP)`.
-        // Writing immediately after spawn moves the child before it can fork in
-        // the common case; a failure (such as ESRCH on an already-exited child)
-        // never fails the action.
-        if let (Some(cgroup), Some(pid)) = (action_cgroup.as_ref(), child_process.id())
-            && let Err(error) = cgroup.attach_pid(pid)
-        {
-            if error.is_process_gone() {
-                tracing::debug!(
-                    %error,
-                    pid,
-                    operation_id = ?self.operation_id,
-                    "Action exited before it could be attached to its cgroup"
-                );
-            } else {
-                warn!(
-                    %error,
-                    pid,
-                    operation_id = ?self.operation_id,
-                    "Could not attach action process to cgroup, continuing"
-                );
-            }
-        }
-        #[cfg(target_os = "linux")]
-        {
-            use crate::constants::{BELOW_LANDING_NICE, LANDING_PRIORITY_THRESHOLD};
-
-            // A pre_exec hook forces fork, letting another action inherit a writable
-            // executable until exec and leaving concurrent users exposed to ETXTBSY.
-            // Adjust the whole group so children already started share the new nice.
-            if self.action_info.priority < LANDING_PRIORITY_THRESHOLD
-                && let Some(pgid) = child_process.id()
+            )?;
+            // Ours until the wait below collects it; the reaper leaves it alone.
+            let owned_child = crate::reaper::OwnedChild::new(child_process.id());
+            #[cfg(target_os = "linux")]
             {
-                // SAFETY: process_group(0) made this child the leader of its own group.
-                if unsafe { libc::setpriority(libc::PRIO_PGRP, pgid, BELOW_LANDING_NICE) } != 0 {
-                    let error = std::io::Error::last_os_error();
-                    warn!(%error, pgid, "Could not set action group nice, continuing");
+                use crate::constants::{BELOW_LANDING_NICE, LANDING_PRIORITY_THRESHOLD};
+
+                // A pre_exec hook forces fork, letting another action inherit a writable
+                // executable until exec and leaving concurrent users exposed to ETXTBSY.
+                // Adjust the whole group so children already started share the new nice.
+                if self.action_info.priority < LANDING_PRIORITY_THRESHOLD
+                    && let Some(pgid) = child_process.id()
+                {
+                    // SAFETY: process_group(0) made this child the leader of its own group.
+                    if unsafe { libc::setpriority(libc::PRIO_PGRP, pgid, BELOW_LANDING_NICE) } != 0
+                    {
+                        let error = std::io::Error::last_os_error();
+                        warn!(%error, pgid, "Could not set action group nice, continuing");
+                    }
                 }
             }
-            drop(command_builder);
-        }
+            Ok((child_process, process_group, owned_child))
+        };
+        let (mut child_process, mut process_group, _owned_child) = spawn_action(
+            &program,
+            &args,
+            &environment,
+            #[cfg(target_os = "linux")]
+            crate::action_cgroup::actions_leaf().map(|leaf| (Path::new("/proc/self/exe"), leaf)),
+            spawn,
+        )
+        .await
+        .err_tip(|| format!("Could not execute command {args:?}"))?;
         let stdout_reader = child_process
             .stdout
             .take()
@@ -4869,13 +4898,6 @@ impl RunningActionImpl {
                             .unwrap_or_default(),
                         None => SampledResourceUsage::default(),
                     };
-                    // Read kernel-tracked peak memory and CPU time from the
-                    // action's cgroup only when attachment succeeded, keeping
-                    // the procfs sampler values as fallback otherwise.
-                    let cgroup_usage = action_cgroup
-                        .as_ref()
-                        .and_then(crate::action_cgroup::ActionCgroup::read_usage);
-                    drop(action_cgroup);
 
                     let memory_limit_kb = oom_limit_kb;
                     // The signal that ended the process, where the platform reports one.
@@ -4937,19 +4959,13 @@ impl RunningActionImpl {
                                 e.disk_property_name.as_deref(),
                             )
                         });
-                    let merged_usage = crate::action_cgroup::merge_action_usage(
-                        sampled_usage.peak_memory_kb,
-                        sampled_usage.cpu_time_ms,
-                        sampled_usage.peak_disk_kb,
-                        cgroup_usage,
-                    );
+                    // The shared leaf includes other actions, so only report this process group's samples.
                     let fetched_input = self.state.lock().prepare;
                     let mut resource_usage = Some(ActionResourceUsage {
-                        peak_memory_kb: merged_usage.peak_memory_kb,
-                        cpu_time_ms: merged_usage.cpu_time_ms,
-                        // An action too short to catch a sample leaves both at
-                        // zero; say so rather than report a misleading zero.
-                        sampled: merged_usage.sampled,
+                        peak_memory_kb: sampled_usage.peak_memory_kb,
+                        cpu_time_ms: sampled_usage.cpu_time_ms,
+                        // A short action can finish before the first sample.
+                        sampled: sampled_usage.has_sample(),
                         operation_id: String::new(),
                         worker_id: String::new(),
                         wall_time_ms: u64::try_from(execution_started.elapsed().as_millis()).unwrap_or(u64::MAX),
@@ -7307,6 +7323,97 @@ mod tests {
     use pretty_assertions::assert_eq;
 
     use super::*;
+
+    #[test]
+    fn only_nonzero_action_measurements_count_as_samples() {
+        assert!(!SampledResourceUsage::default().has_sample());
+        for (peak_memory_kb, cpu_time_ms, peak_disk_kb) in [(1, 0, 0), (0, 1, 0), (0, 0, 1)] {
+            let usage = SampledResourceUsage {
+                peak_memory_kb,
+                cpu_time_ms,
+                peak_disk_kb,
+                ..Default::default()
+            };
+            assert!(usage.has_sample());
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[nativelink_test]
+    async fn launcher_failure_runs_directly_once_with_procfs_accounting()
+    -> Result<(), Box<dyn core::error::Error>> {
+        use std::os::fd::OwnedFd;
+        use std::os::unix::net::UnixStream;
+
+        use crate::action_cgroup::launcher::SUBCOMMAND;
+
+        let root = tempfile::tempdir()?;
+        // With sh as the launcher, its first argument names this script.
+        std::fs::write(
+            root.path().join(SUBCOMMAND),
+            "echo entered >> launches\nexit 42\n",
+        )?;
+        let processes = Arc::new(ActionProcesses::default());
+        let missing = root.path().join("missing");
+        for launcher in [Path::new("/bin/sh"), missing.as_path()] {
+            // Keep the action alive while the real procfs sampler reads its process group.
+            let (worker, action) = UnixStream::pair()?;
+            worker.set_nonblocking(true)?;
+            let mut worker = tokio::net::UnixStream::from_std(worker)?;
+            let watch = Arc::new(ActionMemoryWatch::default());
+            let args = [
+                "sh",
+                "-c",
+                r#"printf '%s\n' "$EXPLICIT" >> runs; printf x; read -r ack <&1"#,
+            ]
+            .map(OsStr::new);
+            let environment = BTreeMap::from([("EXPLICIT".into(), "requested=value".into())]);
+            let (mut child, registration, _owned) = spawn_action(
+                Path::new("/bin/sh"),
+                &args,
+                &environment,
+                Some((launcher, root.path())),
+                |mut command| {
+                    command
+                        .current_dir(root.path())
+                        .stdout(OwnedFd::from(action.try_clone()?))
+                        .process_group(0)
+                        .kill_on_drop(true);
+                    let (child, registration) =
+                        processes.spawn(&mut command, ActionProcessGroup::Action(watch.clone()))?;
+                    let owned = crate::reaper::OwnedChild::new(child.id());
+                    Ok((child, registration, owned))
+                },
+            )
+            .await?;
+            drop(action);
+            assert_eq!(worker.read_u8().await?, b'x');
+            let memory = sample_process_group(
+                child.id().unwrap(),
+                &live_process_table(),
+                &watch,
+                &mut HashMap::new(),
+                &mut ExactMemoryGate::new(None),
+                true,
+            );
+            assert!(memory.is_some_and(|kb| kb > 0));
+            worker.write_all(b"ok\n").await?;
+            assert_eq!(processes.groups.lock().len(), 1);
+            assert!(child.wait().await?.success());
+            drop(registration);
+            assert!(processes.groups.lock().is_empty());
+            assert_eq!(
+                std::fs::read_to_string(root.path().join("runs"))?,
+                "requested=value\n"
+            );
+            std::fs::remove_file(root.path().join("runs"))?;
+        }
+        assert_eq!(
+            std::fs::read_to_string(root.path().join("launches"))?,
+            "entered\n"
+        );
+        Ok(())
+    }
 
     #[nativelink_test]
     async fn memory_held_credits_dispatch_without_enforcement()
