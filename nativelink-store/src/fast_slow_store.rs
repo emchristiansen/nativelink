@@ -1098,7 +1098,11 @@ impl FastSlowStore {
     /// Attempt to serve `(offset, length)` from the fast tier. Updates
     /// `offset` and `length` when a digest read ends short so the caller can
     /// resume from the next byte, and counts a confirmed post-fill miss at
-    /// most once per affected `get_part` call.
+    /// most once per affected `get_part` call. When `fallback_on_error` is
+    /// true (the post-loop final probe), non-reader fast-tier errors that
+    /// occur before any bytes are written fall back to the slow store without
+    /// counting an unconfirmed miss.
+    #[allow(clippy::too_many_arguments)]
     async fn try_read_fast_tier(
         self: Pin<&Self>,
         key: StoreKey<'_>,
@@ -1107,6 +1111,7 @@ impl FastSlowStore {
         length: &mut Option<u64>,
         after_fill: bool,
         counted_missing_after_fill: &mut bool,
+        fallback_on_error: bool,
     ) -> Result<FastTierAttempt, Error> {
         // `has()` can report a stale map entry whose file is gone, so
         // get_part may still return NotFound; fall through to the slow
@@ -1130,6 +1135,15 @@ impl FastSlowStore {
                 }
                 Err(err) if cache => {
                     self.cache_failed("has", &err);
+                    skip_cache = true;
+                    false
+                }
+                Err(err) if fallback_on_error => {
+                    warn!(
+                        %key,
+                        ?err,
+                        "Fast-store probe failed after eviction retries; falling back to slow store"
+                    );
                     skip_cache = true;
                     false
                 }
@@ -1231,6 +1245,18 @@ impl FastSlowStore {
                 );
                 Ok(FastTierAttempt::Miss { skip_cache })
             }
+            Err(e)
+                if fallback_on_error
+                    && !writer.is_pipe_broken()
+                    && writer.get_bytes_written() == bytes_before =>
+            {
+                warn!(
+                    %key,
+                    ?e,
+                    "Fast-store read failed before writing bytes after eviction retries; falling back to slow store"
+                );
+                Ok(FastTierAttempt::Miss { skip_cache: true })
+            }
             Err(e) => Err(e),
         }
     }
@@ -1256,6 +1282,7 @@ impl FastSlowStore {
                 length,
                 after_fill,
                 counted_missing_after_fill,
+                false,
             )
             .await?
         {
@@ -1443,6 +1470,7 @@ impl FastSlowStore {
                 &mut length,
                 after_fill,
                 &mut counted_missing_after_fill,
+                true,
             )
             .await?,
             FastTierAttempt::Done
@@ -2091,6 +2119,7 @@ default_health_status_indicator!(FastSlowStore);
 #[cfg(test)]
 mod tests {
     use core::sync::atomic::{AtomicU64, Ordering};
+    use std::collections::VecDeque;
     use std::sync::{Arc, Mutex};
 
     use async_trait::async_trait;
@@ -2214,13 +2243,13 @@ mod tests {
 
     default_health_status_indicator!(PartialFailingCacheStore);
 
-    /// A slow store whose first `get_part` blocks on a oneshot gate so a
-    /// follower can attach to the leader's `OnceCell`.
+    /// A slow store whose queued `get_part` calls block on oneshot gates so a
+    /// follower can deterministically attach to a leader's `OnceCell`.
     #[derive(Debug, MetricsComponent)]
     struct GatedSlowStore {
         payload: Bytes,
         get_part_count: AtomicU64,
-        gate: Mutex<Option<oneshot::Receiver<()>>>,
+        gates: Mutex<VecDeque<oneshot::Receiver<()>>>,
     }
 
     #[async_trait]
@@ -2257,7 +2286,7 @@ mod tests {
             length: Option<u64>,
         ) -> Result<(), Error> {
             self.get_part_count.fetch_add(1, Ordering::AcqRel);
-            let rx = self.gate.lock().unwrap().take();
+            let rx = self.gates.lock().unwrap().pop_front();
             if let Some(rx) = rx {
                 let _ = rx.await;
             }
@@ -2290,6 +2319,126 @@ mod tests {
     }
 
     default_health_status_indicator!(GatedSlowStore);
+
+    enum HasAction {
+        Delegate,
+        GateAndDelegate {
+            entered: oneshot::Sender<()>,
+            release: oneshot::Receiver<()>,
+        },
+        Fail(Error),
+    }
+
+    /// A non-`CacheTier` fast-store wrapper that scripts `has_with_results`
+    /// calls so tests can deterministically pause or fail specific probes.
+    #[derive(MetricsComponent)]
+    struct ScriptedHasFastStore {
+        inner: Store,
+        has_actions: Mutex<VecDeque<HasAction>>,
+    }
+
+    impl core::fmt::Debug for ScriptedHasFastStore {
+        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            f.debug_struct("ScriptedHasFastStore").finish_non_exhaustive()
+        }
+    }
+
+    #[async_trait]
+    impl StoreDriver for ScriptedHasFastStore {
+        async fn post_init(self: Arc<Self>) -> Result<(), Error> {
+            Ok(())
+        }
+
+        async fn has_with_results(
+            self: Pin<&Self>,
+            keys: &[StoreKey<'_>],
+            results: &mut [Option<u64>],
+        ) -> Result<(), Error> {
+            let action = self.has_actions.lock().unwrap().pop_front();
+            match action {
+                Some(HasAction::Fail(err)) => return Err(err),
+                Some(HasAction::GateAndDelegate { entered, release }) => {
+                    let _ = entered.send(());
+                    let _ = release.await;
+                }
+                Some(HasAction::Delegate) | None => {}
+            }
+            self.inner.has_with_results(keys, results).await
+        }
+
+        async fn update(
+            self: Pin<&Self>,
+            key: StoreKey<'_>,
+            reader: DropCloserReadHalf,
+            size_info: UploadSizeInfo,
+        ) -> Result<u64, Error> {
+            self.inner.update(key, reader, size_info).await
+        }
+
+        async fn get_part(
+            self: Pin<&Self>,
+            key: StoreKey<'_>,
+            writer: &mut DropCloserWriteHalf,
+            offset: u64,
+            length: Option<u64>,
+        ) -> Result<(), Error> {
+            self.inner.get_part(key, writer, offset, length).await
+        }
+
+        fn inner_store(&self, _key: Option<StoreKey>) -> &'_ dyn StoreDriver {
+            self
+        }
+
+        fn as_any<'a>(&'a self) -> &'a (dyn core::any::Any + Sync + Send + 'static) {
+            self
+        }
+
+        fn as_any_arc(self: Arc<Self>) -> Arc<dyn core::any::Any + Sync + Send + 'static> {
+            self
+        }
+
+        fn optimized_for(&self, optimization: StoreOptimizations) -> bool {
+            self.inner
+                .inner_store::<StoreKey<'_>>(None)
+                .optimized_for(optimization)
+        }
+
+        fn register_remove_callback(
+            self: Arc<Self>,
+            callback: RemoveCallback,
+        ) -> Result<(), Error> {
+            self.inner
+                .clone()
+                .into_inner()
+                .register_remove_callback(callback)
+        }
+    }
+
+    default_health_status_indicator!(ScriptedHasFastStore);
+
+    /// Waits until `store` has an uninitialized in-flight loader for `key`
+    /// with at least `expected_holders` active `LoaderGuard`s (leader plus
+    /// attached followers).
+    async fn wait_for_loader_holders(
+        store: &FastSlowStore,
+        key: &StoreKey<'static>,
+        expected_holders: usize,
+    ) {
+        // The `populating_digests` map holds 1 Arc; each `LoaderGuard` holds 1.
+        let target_strong_count = expected_holders + 1;
+        loop {
+            let ready = {
+                let map = store.populating_digests.lock();
+                map.get(key).is_some_and(|cell| {
+                    !cell.initialized() && Arc::strong_count(cell) >= target_strong_count
+                })
+            };
+            if ready {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+    }
 
     /// A partial cache failure after a fast prefix must charge only the slow
     /// suffix to `slow_store_downloaded_bytes`, not the whole writer.
@@ -2327,48 +2476,107 @@ mod tests {
     /// Immediate eviction after a follower's fill completes must increment
     /// `fast_store_missing_after_fill` once per affected read, even when the
     /// follower becomes a new fill leader on the next pass.
+    /// When immediate fast-tier eviction causes a follower to see two confirmed
+    /// post-fill misses on the same `get_part` call, `fast_store_missing_after_fill`
+    /// must still be incremented only once for that read.
     #[tokio::test]
     async fn immediate_eviction_after_fill_counts_missing_after_fill_once() -> Result<(), Error> {
         let payload = Bytes::from(vec![0x5Au8; 64]);
         let digest = DigestInfo::try_new(VALID_HASH, payload.len())?;
+        let key: StoreKey<'static> = digest.into();
 
-        let (gate_tx, gate_rx) = oneshot::channel();
+        let (gate1_tx, gate1_rx) = oneshot::channel();
+        let (gate2_tx, gate2_rx) = oneshot::channel();
         let slow = Arc::new(GatedSlowStore {
             payload: payload.clone(),
             get_part_count: AtomicU64::new(0),
-            gate: Mutex::new(Some(gate_rx)),
+            gates: Mutex::new(VecDeque::from([gate1_rx, gate2_rx])),
         });
+
+        let (has_entered_tx, has_entered_rx) = oneshot::channel();
+        let (has_release_tx, has_release_rx) = oneshot::channel();
         // max_bytes below payload.len() so every fill succeeds but is evicted at once.
-        let fast = Store::new(MemoryStore::new(&MemorySpec {
+        let inner_fast = Store::new(MemoryStore::new(&MemorySpec {
             eviction_policy: Some(EvictionPolicy {
                 max_bytes: 16,
                 ..Default::default()
             }),
         }));
+        let fast = Store::new(Arc::new(ScriptedHasFastStore {
+            inner: inner_fast,
+            has_actions: Mutex::new(VecDeque::from([
+                HasAction::Delegate, // leader 1 pass 1
+                HasAction::Delegate, // follower pass 1
+                HasAction::GateAndDelegate {
+                    entered: has_entered_tx,
+                    release: has_release_rx,
+                }, // follower pass 2 (confirmed miss #1)
+            ])),
+        }));
         let fast_slow = FastSlowStore::new(&make_spec(), fast, Store::new(slow.clone()));
 
-        let leader_store = fast_slow.clone();
-        let leader = tokio::spawn(async move {
-            read_with_retries(&leader_store, digest.into(), 0, None, FAST_STORE_EVICTION_RETRIES).await
+        let leader1_store = fast_slow.clone();
+        let leader1 = tokio::spawn(async move {
+            read_with_retries(
+                &leader1_store,
+                digest.into(),
+                0,
+                None,
+                FAST_STORE_EVICTION_RETRIES,
+            )
+            .await
         });
-        while slow.get_part_count.load(Ordering::Acquire) == 0 {
+        while slow.get_part_count.load(Ordering::Acquire) < 1 {
             tokio::task::yield_now().await;
         }
 
+        // max_retries = 2 lets the follower attach to two consecutive fills
+        // and observe two confirmed misses (pass 2 and the post-loop probe).
         let follower_store = fast_slow.clone();
         let follower = tokio::spawn(async move {
-            read_with_retries(&follower_store, digest.into(), 0, None, FAST_STORE_EVICTION_RETRIES).await
+            read_with_retries(&follower_store, digest.into(), 0, None, 2).await
         });
-        for _ in 0..16 {
+        wait_for_loader_holders(&fast_slow, &key, 2).await;
+
+        gate1_tx
+            .send(())
+            .map_err(|()| make_err!(Code::Internal, "failed to release slow gate 1"))?;
+        assert_eq!(
+            leader1.await.map_err(|e| make_err!(Code::Internal, "{e:?}"))??,
+            payload
+        );
+
+        // Wait until the follower enters its pass-2 fast-tier probe, then
+        // start leader 2 so the follower attaches to leader 2 after miss #1.
+        has_entered_rx
+            .await
+            .map_err(|e| make_err!(Code::Internal, "follower did not reach pass 2 has(): {e}"))?;
+
+        let leader2_store = fast_slow.clone();
+        let leader2 = tokio::spawn(async move {
+            read_with_retries(
+                &leader2_store,
+                digest.into(),
+                0,
+                None,
+                FAST_STORE_EVICTION_RETRIES,
+            )
+            .await
+        });
+        while slow.get_part_count.load(Ordering::Acquire) < 2 {
             tokio::task::yield_now().await;
         }
 
-        gate_tx
+        has_release_tx
             .send(())
-            .map_err(|()| make_err!(Code::Internal, "failed to release slow gate"))?;
+            .map_err(|()| make_err!(Code::Internal, "failed to release pass 2 has() gate"))?;
+        wait_for_loader_holders(&fast_slow, &key, 2).await;
 
+        gate2_tx
+            .send(())
+            .map_err(|()| make_err!(Code::Internal, "failed to release slow gate 2"))?;
         assert_eq!(
-            leader.await.map_err(|e| make_err!(Code::Internal, "{e:?}"))??,
+            leader2.await.map_err(|e| make_err!(Code::Internal, "{e:?}"))??,
             payload
         );
         assert_eq!(
@@ -2376,9 +2584,17 @@ mod tests {
             payload
         );
         assert_eq!(
-            fast_slow.metrics.fast_store_missing_after_fill.load(Ordering::Acquire),
+            slow.get_part_count.load(Ordering::Acquire),
+            3,
+            "leader 1, leader 2, and follower post-loop slow fallback must each read slow"
+        );
+        assert_eq!(
+            fast_slow
+                .metrics
+                .fast_store_missing_after_fill
+                .load(Ordering::Acquire),
             1,
-            "confirmed post-fill miss must be counted once for the affected follower read"
+            "two confirmed post-fill misses on the same read must still increment once"
         );
         Ok(())
     }
@@ -2390,19 +2606,27 @@ mod tests {
     async fn successful_last_fill_does_not_count_missing_after_fill() -> Result<(), Error> {
         let payload = Bytes::from(vec![0xA5u8; 64]);
         let digest = DigestInfo::try_new(VALID_HASH, payload.len())?;
+        let key: StoreKey<'static> = digest.into();
 
         let (gate_tx, gate_rx) = oneshot::channel();
         let slow = Arc::new(GatedSlowStore {
             payload: payload.clone(),
             get_part_count: AtomicU64::new(0),
-            gate: Mutex::new(Some(gate_rx)),
+            gates: Mutex::new(VecDeque::from([gate_rx])),
         });
         let fast = Store::new(MemoryStore::new(&MemorySpec::default()));
         let fast_slow = FastSlowStore::new(&make_spec(), fast, Store::new(slow.clone()));
 
         let leader_store = fast_slow.clone();
         let leader = tokio::spawn(async move {
-            read_with_retries(&leader_store, digest.into(), 0, None, FAST_STORE_EVICTION_RETRIES).await
+            read_with_retries(
+                &leader_store,
+                digest.into(),
+                0,
+                None,
+                FAST_STORE_EVICTION_RETRIES,
+            )
+            .await
         });
         while slow.get_part_count.load(Ordering::Acquire) == 0 {
             tokio::task::yield_now().await;
@@ -2413,9 +2637,7 @@ mod tests {
         let follower = tokio::spawn(async move {
             read_with_retries(&follower_store, digest.into(), 0, None, 1).await
         });
-        for _ in 0..16 {
-            tokio::task::yield_now().await;
-        }
+        wait_for_loader_holders(&fast_slow, &key, 2).await;
 
         gate_tx
             .send(())
@@ -2430,12 +2652,18 @@ mod tests {
             payload
         );
         assert_eq!(
-            fast_slow.metrics.fast_store_missing_after_fill.load(Ordering::Acquire),
+            fast_slow
+                .metrics
+                .fast_store_missing_after_fill
+                .load(Ordering::Acquire),
             0,
             "a successful last fill that sticks in the fast store must not count as missing_after_fill"
         );
         assert_eq!(
-            fast_slow.metrics.fast_store_hit_count.load(Ordering::Acquire),
+            fast_slow
+                .metrics
+                .fast_store_hit_count
+                .load(Ordering::Acquire),
             1,
             "the follower must be served by the post-loop fast-tier hit"
         );
@@ -2443,6 +2671,100 @@ mod tests {
             slow.get_part_count.load(Ordering::Acquire),
             1,
             "the follower must not fall back to the slow store after a successful last fill"
+        );
+        Ok(())
+    }
+
+    /// When a one-pass follower (`max_retries = 1`) hits a non-`CacheTier`
+    /// `has()` error on the final post-fill probe, it must fall back to the
+    /// slow store without counting an unconfirmed miss.
+    #[tokio::test]
+    async fn post_fill_has_error_falls_back_to_slow_without_counting_miss() -> Result<(), Error> {
+        let payload = Bytes::from(vec![0x3Cu8; 64]);
+        let digest = DigestInfo::try_new(VALID_HASH, payload.len())?;
+        let key: StoreKey<'static> = digest.into();
+
+        let (gate_tx, gate_rx) = oneshot::channel();
+        let slow = Arc::new(GatedSlowStore {
+            payload: payload.clone(),
+            get_part_count: AtomicU64::new(0),
+            gates: Mutex::new(VecDeque::from([gate_rx])),
+        });
+        let inner_fast = Store::new(MemoryStore::new(&MemorySpec::default()));
+        let fast = Store::new(Arc::new(ScriptedHasFastStore {
+            inner: inner_fast,
+            has_actions: Mutex::new(VecDeque::from([
+                HasAction::Delegate, // leader pass 1
+                HasAction::Delegate, // follower pass 1
+                HasAction::Fail(make_err!(
+                    Code::Unavailable,
+                    "simulated transient post-fill has failure"
+                )),
+            ])),
+        }));
+        let fast_slow = FastSlowStore::new(&make_spec(), fast, Store::new(slow.clone()));
+
+        let leader_store = fast_slow.clone();
+        let leader = tokio::spawn(async move {
+            read_with_retries(
+                &leader_store,
+                digest.into(),
+                0,
+                None,
+                FAST_STORE_EVICTION_RETRIES,
+            )
+            .await
+        });
+        while slow.get_part_count.load(Ordering::Acquire) == 0 {
+            tokio::task::yield_now().await;
+        }
+
+        let follower_store = fast_slow.clone();
+        let follower = tokio::spawn(async move {
+            read_with_retries(&follower_store, digest.into(), 0, None, 1).await
+        });
+        wait_for_loader_holders(&fast_slow, &key, 2).await;
+
+        gate_tx
+            .send(())
+            .map_err(|()| make_err!(Code::Internal, "failed to release slow gate"))?;
+
+        assert_eq!(
+            leader.await.map_err(|e| make_err!(Code::Internal, "{e:?}"))??,
+            payload
+        );
+        assert_eq!(
+            follower.await.map_err(|e| make_err!(Code::Internal, "{e:?}"))??,
+            payload
+        );
+        assert_eq!(
+            fast_slow
+                .metrics
+                .fast_store_missing_after_fill
+                .load(Ordering::Acquire),
+            0,
+            "a failed post-fill probe must not count an unconfirmed miss"
+        );
+        assert_eq!(
+            fast_slow
+                .metrics
+                .fast_store_hit_count
+                .load(Ordering::Acquire),
+            0,
+            "fast store did not serve the follower"
+        );
+        assert_eq!(
+            slow.get_part_count.load(Ordering::Acquire),
+            2,
+            "follower must fall back to the slow store after a failed final probe"
+        );
+        assert_eq!(
+            fast_slow
+                .metrics
+                .slow_store_hit_count
+                .load(Ordering::Acquire),
+            2,
+            "leader fill plus follower slow fallback must both count as slow hits"
         );
         Ok(())
     }
