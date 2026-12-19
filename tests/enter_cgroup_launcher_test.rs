@@ -15,6 +15,7 @@
 #![cfg(target_os = "linux")]
 
 use core::time::Duration;
+use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::io;
 use std::os::unix::ffi::OsStrExt;
@@ -63,8 +64,6 @@ async fn enters_before_exec_and_preserves_the_action_process() -> io::Result<()>
         Launch::prepare(Path::new(SERVER), &mut group, Path::new("/bin/sh"), &args)?;
     let child = command
         .current_dir(cwd)
-        .env_clear()
-        .env("PATH", &path)
         .process_group(0)
         .kill_on_drop(true)
         .stdout(Stdio::piped())
@@ -78,7 +77,9 @@ async fn enters_before_exec_and_preserves_the_action_process() -> io::Result<()>
     // SAFETY: process_group(0) made this child the leader of its own process group.
     let result = unsafe { setpriority(1, pid, BELOW_LANDING_NICE) };
     assert_eq!(result, 0);
-    launch.finish().await?;
+    launch
+        .finish(&BTreeMap::from([("PATH".into(), path.clone())]))
+        .await?;
     let output = child.wait_with_output().await?;
     assert!(group.is_attached());
     assert!(output.status.success(), "{output:?}");
@@ -97,12 +98,14 @@ async fn enters_before_exec_and_preserves_the_action_process() -> io::Result<()>
 #[nativelink_test]
 async fn failed_move_runs_action_without_claiming_usage_or_changing_stderr() -> io::Result<()> {
     let mut group = group();
-    let args = ["sh", "-c", "printf action >&2; exit 17"].map(OsStr::new);
+    let args = ["sh", "-c", r#"printf %s "$RESULT" >&2; exit 17"#].map(OsStr::new);
     let (mut command, launch) =
         Launch::prepare(Path::new(SERVER), &mut group, Path::new("/bin/sh"), &args)?;
-    let child = command.env_clear().stderr(Stdio::piped()).spawn()?;
+    let child = command.stderr(Stdio::piped()).spawn()?;
     drop(command);
-    launch.finish().await?;
+    launch
+        .finish(&BTreeMap::from([("RESULT".into(), "action".into())]))
+        .await?;
     let output = child.wait_with_output().await?;
     assert_eq!(output.status.code(), Some(17));
     assert_eq!(output.stderr, b"action");
@@ -123,7 +126,7 @@ async fn missing_executable_is_a_spawn_error() -> io::Result<()> {
     let mut child = command.stderr(Stdio::null()).spawn()?;
     drop(command);
     assert_eq!(
-        launch.finish().await.unwrap_err().kind(),
+        launch.finish(&BTreeMap::new()).await.unwrap_err().kind(),
         io::ErrorKind::NotFound
     );
     assert!(!child.wait().await?.success());
@@ -142,7 +145,12 @@ async fn drop_kills_the_execed_action() -> io::Result<()> {
         .process_group(0)
         .spawn()?;
     drop(command);
-    launch.finish().await?;
+    launch
+        .finish(&BTreeMap::from([(
+            "PATH".into(),
+            std::env::var("PATH").unwrap(),
+        )]))
+        .await?;
     let mut output = child.stdout.take().unwrap();
     assert_eq!(output.read_u8().await?, b'x');
     drop(child);
@@ -151,5 +159,55 @@ async fn drop_kills_the_execed_action() -> io::Result<()> {
         tokio::time::timeout(Duration::from_secs(60), output.read(&mut byte)).await??,
         0
     );
+    Ok(())
+}
+
+// A static launcher cannot expose the pre-main loader race.
+#[cfg(not(target_feature = "crt-static"))]
+#[nativelink_test]
+async fn preload_runs_once_after_the_move_with_the_action_environment() -> io::Result<()> {
+    let mut group = group();
+    let cwd = group.path().to_owned();
+    let procs = cwd.join("cgroup.procs");
+    let library = cwd.join("observe.so");
+    let source = cwd.join("observe.c");
+    std::fs::write(&procs, [])?;
+    std::fs::write(
+        &source,
+        r#"
+#include <stdio.h>
+#include <stdlib.h>
+__attribute__((constructor)) static void observe(void) {
+    FILE *procs = fopen("cgroup.procs", "r");
+    int moved = procs ? fgetc(procs) : EOF;
+    if (procs) fclose(procs);
+    const char *value = getenv("OBSERVE_VALUE");
+    fprintf(stderr, "%c:%s\n", moved == EOF ? '?' : moved, value ? value : "missing");
+}
+"#,
+    )?;
+    let compiled = std::process::Command::new("cc")
+        .args(["-shared", "-fPIC", "-o"])
+        .arg(&library)
+        .arg(&source)
+        .output()?;
+    assert!(compiled.status.success(), "{compiled:?}");
+    let environment = BTreeMap::from([
+        ("LD_PRELOAD".into(), library.to_str().unwrap().to_owned()),
+        ("OBSERVE_VALUE".into(), "requested=value".into()),
+    ]);
+    let args = ["sh", "-c", ":"].map(OsStr::new);
+    let (mut command, launch) =
+        Launch::prepare(Path::new(SERVER), &mut group, Path::new("/bin/sh"), &args)?;
+    let child = command.current_dir(&cwd).stderr(Stdio::piped()).spawn()?;
+    drop(command);
+    launch.finish(&environment).await?;
+    let output = child.wait_with_output().await?;
+    assert!(output.status.success(), "{output:?}");
+    assert!(group.is_attached());
+    assert_eq!(output.stderr, b"0:requested=value\n");
+    for path in [source, library, procs] {
+        std::fs::remove_file(path)?;
+    }
     Ok(())
 }

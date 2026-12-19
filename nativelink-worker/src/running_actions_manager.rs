@@ -4348,11 +4348,35 @@ impl RunningActionImpl {
 
         // Declare the cgroup before the process group so cancellation ends the group first.
         let mut action_cgroup = crate::action_cgroup::ActionCgroup::create(&self.operation_id);
+        let mut maybe_side_channel_file: Option<Cow<'_, OsStr>> = None;
+        let mut environment = self.action_environment(
+            &command_proto,
+            requested_timeout,
+            Some(&mut maybe_side_channel_file),
+        );
+        if self
+            .running_actions_manager
+            .execution_configuration
+            .set_tmpdir
+        {
+            // One tmp per action, removed with the action directory, so two
+            // actions writing the same name under $TMPDIR no longer collide.
+            // Code that hardcodes /tmp still does.
+            let tmp_directory = format!("{}/tmp", self.action_directory);
+            fs::create_dir_all(&tmp_directory)
+                .await
+                .err_tip(|| format!("Creating {tmp_directory} for TMPDIR"))?;
+            environment
+                .entry("TMPDIR".to_owned())
+                .or_insert(tmp_directory);
+        }
+
         let direct = || {
             let mut command = process::Command::new(&program);
             #[cfg(target_family = "unix")]
             command.arg0(args[0]);
             command.args(&args[1..]).stdin(Stdio::null());
+            command.env_clear().envs(&environment);
             command
         };
         #[cfg(target_os = "linux")]
@@ -4375,32 +4399,7 @@ impl RunningActionImpl {
             .kill_on_drop(true)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .current_dir(command_directory.clone())
-            .env_clear();
-
-        if self
-            .running_actions_manager
-            .execution_configuration
-            .set_tmpdir
-        {
-            // One tmp per action, removed with the action directory, so two
-            // actions writing the same name under $TMPDIR no longer collide.
-            // Code that hardcodes /tmp still does.
-            let tmp_directory = format!("{}/tmp", self.action_directory);
-            fs::create_dir_all(&tmp_directory)
-                .await
-                .err_tip(|| format!("Creating {tmp_directory} for TMPDIR"))?;
-            command_builder.env("TMPDIR", &tmp_directory);
-        }
-
-        let mut maybe_side_channel_file: Option<Cow<'_, OsStr>> = None;
-        for (name, value) in self.action_environment(
-            &command_proto,
-            requested_timeout,
-            Some(&mut maybe_side_channel_file),
-        ) {
-            command_builder.env(name, value);
-        }
+            .current_dir(command_directory.clone());
 
         #[cfg(target_os = "linux")]
         {
@@ -4489,7 +4488,7 @@ impl RunningActionImpl {
             drop(command_builder);
             if let Some(launch) = launch {
                 launch
-                    .finish()
+                    .finish(&environment)
                     .await
                     .err_tip(|| format!("Could not execute command {args:?}"))?;
             }

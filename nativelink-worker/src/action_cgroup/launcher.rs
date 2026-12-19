@@ -14,8 +14,9 @@
 
 //! Enter an action cgroup before any action code can fork.
 
+use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
-use std::io::{self, Read, Write};
+use std::io::{self, BufReader, Write};
 use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
@@ -49,6 +50,8 @@ impl<'a> Launch<'a> {
         let status = tokio::net::UnixStream::from_std(worker)?;
         let mut command = tokio::process::Command::new(executable);
         command
+            // Even the dynamic loader must run without action-controlled variables.
+            .env_clear()
             .arg(SUBCOMMAND)
             .arg(cgroup.path().join("cgroup.procs"))
             .arg(program)
@@ -59,8 +62,11 @@ impl<'a> Launch<'a> {
 
     /// Release the launcher after setting the process group's nice value.
     /// The close-on-exec socket distinguishes an exec error from an action exit.
-    pub async fn finish(mut self) -> io::Result<()> {
-        self.status.write_all(&[1]).await?;
+    pub async fn finish(mut self, environment: &BTreeMap<String, String>) -> io::Result<()> {
+        // A complete environment replaces the release byte, including for an empty map.
+        let payload = serde_json::to_vec(environment)?;
+        self.status.write_all(&payload).await?;
+        self.status.shutdown().await?;
         let errno = self.status.read_i32().await?;
         if errno == 0 {
             self.cgroup.attached = true;
@@ -87,7 +93,7 @@ pub fn enter(mut args: impl Iterator<Item = OsString>) -> io::Result<()> {
     };
     // The duplicate is close-on-exec and survives replacing fd 0 with /dev/null.
     let mut status = UnixStream::from(io::stdin().as_fd().try_clone_to_owned()?);
-    status.read_exact(&mut [0])?;
+    let environment: BTreeMap<String, String> = serde_json::from_reader(BufReader::new(&status))?;
     let result = std::fs::OpenOptions::new()
         .write(true)
         .open(procs)
@@ -98,6 +104,8 @@ pub fn enter(mut args: impl Iterator<Item = OsString>) -> io::Result<()> {
     status.write_all(&errno.to_be_bytes())?;
 
     let error = Command::new(program)
+        .env_clear()
+        .envs(environment)
         .arg0(argv0)
         .args(args)
         .stdin(Stdio::null())
