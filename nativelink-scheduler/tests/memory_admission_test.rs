@@ -41,11 +41,13 @@ use nativelink_util::action_kind::{ActionKind, ProgramName, classify};
 use nativelink_util::action_messages::{ActionResult, ActionStage, OperationId, WorkerId};
 use nativelink_util::common::DigestInfo;
 use nativelink_util::instant_wrapper::MockInstantWrapped;
-use nativelink_util::operation_state_manager::{ClientStateManager, UpdateOperationType};
+use nativelink_util::operation_state_manager::{
+    ActionStateResult, ClientStateManager, UpdateOperationType,
+};
 use nativelink_util::platform_properties::{PlatformProperties, PlatformPropertyValue};
 use pretty_assertions::assert_eq;
 use tokio::sync::{Notify, mpsc};
-use utils::scheduler_utils::make_base_action_info;
+use utils::scheduler_utils::{GatedQueueDb, make_base_action_info};
 
 mod utils {
     pub(crate) mod scheduler_utils;
@@ -132,6 +134,14 @@ async fn add_worker(
     scheduler: &SimpleScheduler,
     registered_kb: u64,
 ) -> Result<(mpsc::Receiver<UpdateForWorker>, Option<MemoryAdmission>), Error> {
+    add_worker_with_slots(scheduler, registered_kb, 8).await
+}
+
+async fn add_worker_with_slots(
+    scheduler: &SimpleScheduler,
+    registered_kb: u64,
+    slots: u64,
+) -> Result<(mpsc::Receiver<UpdateForWorker>, Option<MemoryAdmission>), Error> {
     let (tx, mut rx) = mpsc::channel(64);
     let worker = Worker::new(
         worker_id(),
@@ -141,7 +151,7 @@ async fn add_worker(
         )])),
         tx,
         NOW_TIME,
-        /* max_inflight_tasks */ 8,
+        slots,
     );
     scheduler
         .add_worker(worker)
@@ -156,16 +166,138 @@ async fn add_worker(
 }
 
 async fn add_action(scheduler: &SimpleScheduler, digest_byte: u8, kb: u64) -> Result<(), Error> {
+    add_at_priority(scheduler, digest_byte, kb, 0).await?;
+    Ok(())
+}
+
+async fn add_at_priority(
+    scheduler: &SimpleScheduler,
+    digest_byte: u8,
+    kb: u64,
+    priority: i32,
+) -> Result<Box<dyn ActionStateResult>, Error> {
     let mut action_info = make_base_action_info(
         UNIX_EPOCH + MockClock::time(),
         DigestInfo::new([digest_byte; 32], 512),
     );
-    Arc::make_mut(&mut action_info).platform_properties =
-        HashMap::from([("memory_kb".to_string(), kb.to_string())]);
-    scheduler
+    let info = Arc::make_mut(&mut action_info);
+    info.platform_properties = HashMap::from([("memory_kb".to_string(), kb.to_string())]);
+    info.priority = priority;
+    let action = scheduler
         .add_action(OperationId::default(), action_info)
         .await?;
     tokio::task::yield_now().await;
+    Ok(action)
+}
+
+#[nativelink_test]
+async fn uncacheable_executions_with_the_same_digest_have_distinct_waits() -> Result<(), Error> {
+    use nativelink_util::action_messages::ActionUniqueQualifier;
+
+    let (scheduler, _settings) = admission_on().await?;
+    let (mut rx, _) = add_worker(&scheduler, REGISTERED_KB).await?;
+    report(&scheduler, capacity(0)).await?;
+    let enqueue = |priority| {
+        let mut action = make_base_action_info(
+            UNIX_EPOCH + MockClock::time(),
+            DigestInfo::new([1; 32], 512),
+        );
+        let info = Arc::make_mut(&mut action);
+        let ActionUniqueQualifier::Cacheable(key) = &info.unique_qualifier else {
+            unreachable!()
+        };
+        info.unique_qualifier = ActionUniqueQualifier::Uncacheable(key.clone());
+        info.platform_properties = HashMap::from([("memory_kb".to_string(), "1000".to_string())]);
+        info.priority = priority;
+        scheduler.add_action(OperationId::default(), action)
+    };
+    let ordinary = enqueue(0).await?;
+    MockClock::advance(Duration::from_secs(MAX_WAIT_S - 1));
+    let high = enqueue(100).await?;
+
+    // At 301 seconds the high-priority head has waited only two seconds.
+    pass_after(&scheduler, 2).await?;
+    assert!(started(&mut rx).is_empty());
+    assert_eq!(ordinary.as_state().await?.0.stage, ActionStage::Queued);
+    assert_eq!(high.as_state().await?.0.stage, ActionStage::Queued);
+
+    pass_after(&scheduler, MAX_WAIT_S - 2).await?;
+    assert_eq!(started(&mut rx).len(), 1);
+    assert_eq!(high.as_state().await?.0.stage, ActionStage::Executing);
+    pass_after(&scheduler, 1).await?;
+    assert!(started(&mut rx).is_empty());
+    assert_eq!(ordinary.as_state().await?.0.stage, ActionStage::Queued);
+    Ok(())
+}
+
+#[nativelink_test]
+async fn higher_priority_wins_before_the_bound() -> Result<(), Error> {
+    let (scheduler, _settings) = admission_on().await?;
+    let (mut rx, _) = add_worker(&scheduler, REGISTERED_KB).await?;
+    report(&scheduler, capacity(0)).await?;
+    let ordinary = add_at_priority(&scheduler, 1, 1_000, 0).await?;
+    MockClock::advance(Duration::from_secs(MAX_WAIT_S - 1));
+    let first = add_at_priority(&scheduler, 2, 1_000, 100).await?;
+    MockClock::advance(Duration::from_millis(1));
+    let second = add_at_priority(&scheduler, 3, 1_000, 100).await?;
+    report(&scheduler, capacity(1_000)).await?;
+    pass_after(&scheduler, 0).await?;
+    assert_eq!(started(&mut rx).len(), 1);
+    assert_eq!(first.as_state().await?.0.stage, ActionStage::Executing);
+    assert_eq!(ordinary.as_state().await?.0.stage, ActionStage::Queued);
+    assert_eq!(second.as_state().await?.0.stage, ActionStage::Queued);
+    Ok(())
+}
+
+#[nativelink_test]
+async fn older_work_wins_reopened_capacity_under_continuous_arrivals() -> Result<(), Error> {
+    let scheduler = make_scheduler(&spec(None));
+    let (mut rx, _) = add_worker(&scheduler, 1_000).await?;
+    let _first = add_at_priority(&scheduler, 1, 1_000, 100).await?;
+    pass_after(&scheduler, 0).await?;
+    let mut running = started(&mut rx);
+    assert_eq!(running.len(), 1);
+    let ordinary = add_at_priority(&scheduler, 2, 1_000, 0).await?;
+    for seed in 3..=7 {
+        MockClock::advance(Duration::from_secs(if seed == 7 { 61 } else { 60 }));
+        let next = add_at_priority(&scheduler, seed, 1_000, 100).await?;
+        complete(&scheduler, &running[0]).await?;
+        pass_after(&scheduler, 0).await?;
+        running = started(&mut rx);
+        assert_eq!(running.len(), 1);
+        if seed == 7 {
+            assert_eq!(ordinary.as_state().await?.0.stage, ActionStage::Executing);
+            assert_eq!(next.as_state().await?.0.stage, ActionStage::Queued);
+        } else {
+            assert_eq!(next.as_state().await?.0.stage, ActionStage::Executing);
+        }
+    }
+    Ok(())
+}
+
+#[nativelink_test]
+async fn older_work_heads_forced_starts_under_continuous_arrivals() -> Result<(), Error> {
+    let (scheduler, _settings) = admission_on().await?;
+    let (mut rx, _) = add_worker(&scheduler, REGISTERED_KB).await?;
+    report(&scheduler, capacity(1_000)).await?;
+    let ordinary = add_at_priority(&scheduler, 1, 2_000, 0).await?;
+    for seed in 2..=6 {
+        MockClock::advance(Duration::from_secs(59));
+        let high = add_at_priority(&scheduler, seed, 1_000, 100).await?;
+        pass_after(&scheduler, 0).await?;
+        assert_eq!(high.as_state().await?.0.stage, ActionStage::Executing);
+        let running = started(&mut rx);
+        assert_eq!(running.len(), 1);
+        complete(&scheduler, &running[0]).await?;
+    }
+    MockClock::advance(Duration::from_secs(6));
+    let high = add_at_priority(&scheduler, 7, 2_000, 100).await?;
+    pass_after(&scheduler, 0).await?;
+    assert_eq!(started(&mut rx).len(), 1);
+    assert_eq!(ordinary.as_state().await?.0.stage, ActionStage::Executing);
+    pass_after(&scheduler, MAX_WAIT_S).await?;
+    assert!(started(&mut rx).is_empty());
+    assert_eq!(high.as_state().await?.0.stage, ActionStage::Queued);
     Ok(())
 }
 
@@ -770,5 +902,145 @@ async fn a_new_floor_and_prices_wake_waiters_without_repricing_running_actions()
         Some(update_for_worker::Update::StartAction(_))
     ));
     assert_eq!(left_kb(&scheduler).await, 1_000_000 - 926_545 - 70_000);
+    Ok(())
+}
+
+#[nativelink_test]
+async fn high_priority_alone_keeps_fifo_order() -> Result<(), Error> {
+    let scheduler = make_scheduler(&spec(None));
+    let first = add_at_priority(&scheduler, 1, 1_000, 100).await?;
+    MockClock::advance(Duration::from_millis(1));
+    let second = add_at_priority(&scheduler, 2, 1_000, 100).await?;
+    let (mut rx, _) = add_worker(&scheduler, 1_000).await?;
+    pass_after(&scheduler, 0).await?;
+    assert_eq!(started(&mut rx).len(), 1);
+    assert_eq!(first.as_state().await?.0.stage, ActionStage::Executing);
+    assert_eq!(second.as_state().await?.0.stage, ActionStage::Queued);
+    Ok(())
+}
+
+/// Each permit admits one listing or one row of that listing.
+async fn gated_admission() -> (
+    Arc<SimpleScheduler>,
+    tempfile::TempPath,
+    Arc<tokio::sync::Semaphore>,
+    Arc<tokio::sync::Semaphore>,
+    Arc<Notify>,
+) {
+    MockClock::set_time(Duration::from_secs(NOW_TIME));
+    let path = tempfile::NamedTempFile::new().unwrap().into_temp_path();
+    tokio::fs::write(&path, ENABLED).await.unwrap();
+    let notify = Arc::new(Notify::new());
+    let listing = Arc::new(tokio::sync::Semaphore::new(0));
+    let rows = Arc::new(tokio::sync::Semaphore::new(0));
+    let done = Arc::new(Notify::new());
+    let matched = done.clone();
+    let (scheduler, _) = SimpleScheduler::new_with_callback(
+        &configured(&path),
+        GatedQueueDb {
+            inner: memory_awaited_action_db_factory(0, &notify, MockInstantWrapped::default),
+            gate: rows.clone(),
+            listing_gate: Some(listing.clone()),
+        },
+        move || {
+            matched.notify_one();
+            async {}
+        },
+        notify,
+        MockInstantWrapped::default,
+        None,
+    );
+    (scheduler, path, listing, rows, done)
+}
+
+#[nativelink_test]
+async fn admission_dispatches_before_reading_a_fresh_tail() -> Result<(), Error> {
+    let (scheduler, _path, listing, rows, done) = gated_admission().await;
+    let (mut rx, _) = add_worker_with_slots(&scheduler, REGISTERED_KB, 1).await?;
+    let head = add_at_priority(&scheduler, 1, 1_000, 100).await?;
+    let _tail = add_at_priority(&scheduler, 2, 1_000, 0).await?;
+    listing.add_permits(1);
+    rows.add_permits(1);
+    tokio::time::timeout(Duration::from_secs(60), rx.recv())
+        .await
+        .expect("head dispatch waited for the gated tail")
+        .expect("worker disconnected");
+    assert_eq!(head.as_state().await?.0.stage, ActionStage::Executing);
+    rows.add_permits(1);
+    done.notified().await;
+    Ok(())
+}
+
+#[nativelink_test]
+async fn overdue_wins_capacity_reopened_during_placement() -> Result<(), Error> {
+    check_reopened_slot(true).await
+}
+
+#[nativelink_test]
+async fn newly_listed_overdue_action_wins_reopened_capacity() -> Result<(), Error> {
+    check_reopened_slot(false).await
+}
+
+async fn check_reopened_slot(previously_listed: bool) -> Result<(), Error> {
+    let (scheduler, _path, listing, rows, done) = gated_admission().await;
+    let (mut rx, _) = add_worker_with_slots(&scheduler, REGISTERED_KB, 1).await?;
+    let _busy = add_at_priority(&scheduler, 1, 1_000, 100).await?;
+    let early = if previously_listed {
+        Some(add_at_priority(&scheduler, 2, 1_000, 0).await?)
+    } else {
+        None
+    };
+    let _tail = add_at_priority(&scheduler, 4, REGISTERED_KB + 1, -1).await?;
+    listing.add_permits(1);
+    rows.add_permits(1);
+    let Some(update_for_worker::Update::StartAction(start)) = rx.recv().await.unwrap().update
+    else {
+        panic!("expected the busy action");
+    };
+    let overdue = match early {
+        Some(action) => action,
+        None => add_at_priority(&scheduler, 2, 1_000, 0).await?,
+    };
+    // Advance before the next pass takes its time snapshot.
+    MockClock::advance(Duration::from_secs(MAX_WAIT_S));
+    rows.add_permits(1 + usize::from(previously_listed));
+    done.notified().await;
+
+    let priority = add_at_priority(&scheduler, 3, 1_000, 100).await?;
+    // Read both contenders while the slot is busy and stop at the tail.
+    listing.add_permits(1);
+    rows.add_permits(2);
+    while rows.available_permits() != 0 {
+        tokio::task::yield_now().await;
+    }
+    complete(&scheduler, &start.operation_id).await?;
+    rows.add_permits(1);
+    done.notified().await;
+    assert_eq!(started(&mut rx).len(), 1);
+    assert_eq!(overdue.as_state().await?.0.stage, ActionStage::Executing);
+    assert_eq!(priority.as_state().await?.0.stage, ActionStage::Queued);
+    Ok(())
+}
+
+#[nativelink_test]
+async fn overdue_normal_fit_goes_first_while_a_forced_start_is_outstanding() -> Result<(), Error> {
+    let (scheduler, _settings) = admission_on().await?;
+    let (mut rx, _) = add_worker(&scheduler, REGISTERED_KB).await?;
+    report(&scheduler, capacity(0)).await?;
+    add_action(&scheduler, 1, 2_000).await?;
+    pass_after(&scheduler, MAX_WAIT_S).await?;
+    assert_eq!(started(&mut rx).len(), 1);
+
+    let blocked = add_at_priority(&scheduler, 2, 2_000, 0).await?;
+    MockClock::advance(Duration::from_secs(1));
+    let fits = add_at_priority(&scheduler, 3, 1_000, 0).await?;
+    MockClock::advance(Duration::from_secs(MAX_WAIT_S));
+    let landing = add_at_priority(&scheduler, 4, 1_000, 100).await?;
+    report(&scheduler, capacity(3_000)).await?;
+    pass_after(&scheduler, 0).await?;
+    assert_eq!(started(&mut rx).len(), 1);
+    assert_eq!(fits.as_state().await?.0.stage, ActionStage::Executing);
+    assert_eq!(blocked.as_state().await?.0.stage, ActionStage::Queued);
+    assert_eq!(landing.as_state().await?.0.stage, ActionStage::Queued);
     Ok(())
 }

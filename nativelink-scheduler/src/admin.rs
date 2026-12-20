@@ -51,14 +51,14 @@ pub struct QueuedDemand {
     pub client_last_seen_ms: Option<u64>,
 }
 
-/// Every queued action of the scheduler, highest priority first and then
-/// oldest, as the store yields them.
+/// Every queued action of the scheduler, earliest effective time
+/// first, as the store yields them.
 pub async fn queued_demand(scheduler: &dyn ClientStateManager) -> Result<Vec<QueuedDemand>, Error> {
     let mut stream = scheduler
         .filter_operations(OperationFilter {
             stages: OperationStageFlags::Queued,
             // The Redis backend serves the queue in one direction only, the
-            // matcher's: highest priority first, then oldest.
+            // matcher's: earliest effective time first.
             order_by_priority_direction: Some(OrderDirection::Desc),
             ..Default::default()
         })

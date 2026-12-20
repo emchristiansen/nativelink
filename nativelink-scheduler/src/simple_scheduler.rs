@@ -61,7 +61,10 @@ use tracing::{debug, error, info, info_span, warn};
 use uuid::Uuid;
 
 use crate::api_worker_scheduler::{AVOID_FALLBACK_AFTER, ApiWorkerScheduler, QueuedAction};
-use crate::awaited_action_db::{AwaitedActionDb, CLIENT_KEEPALIVE_DURATION, PeerScheduler};
+use crate::awaited_action_db::{
+    AwaitedActionDb, AwaitedActionSortKey, CLIENT_KEEPALIVE_DURATION, PeerScheduler,
+    SortedAwaitedAction,
+};
 use crate::known_platform_property_provider::KnownPlatformPropertyProvider;
 use crate::match_outcome::{MatchOutcome, PropertyShape, UnsatisfiableReason};
 use crate::memory_admission::{AdmissionSettings, MemoryAdmission, ReportedMemory, Settings};
@@ -624,7 +627,7 @@ impl SimpleScheduler {
 
         /// A listed action with what matching needs of it.
         struct Loaded {
-            operation_id: Option<OperationId>,
+            order: SortedAwaitedAction,
             action_state_result: Box<dyn ActionStateResult>,
             action_info: ActionInfoWithProps,
             /// Workers a retry of this action should not go back to, and
@@ -705,10 +708,7 @@ impl SimpleScheduler {
             };
 
             // One read of the record for what the pass needs of it.
-            let facts = action_state_result
-                .dispatch_facts()
-                .await
-                .unwrap_or_default();
+            let facts = action_state_result.dispatch_facts().await?;
             let queued_since = facts.queued_since.unwrap_or(action_info.insert_timestamp);
             let action_info = ActionInfoWithProps {
                 inner: action_info,
@@ -718,7 +718,10 @@ impl SimpleScheduler {
             };
             let affinity_key = worker_affinity.then(|| worker_affinity::key_for(&action_info));
             Ok(Some(Loaded {
-                operation_id: facts.operation_id,
+                order: SortedAwaitedAction {
+                    sort_key: AwaitedActionSortKey(facts.packed_sort_key),
+                    operation_id: facts.operation_id,
+                },
                 action_state_result,
                 action_info,
                 avoid: facts.avoid_worker_ids,
@@ -743,35 +746,31 @@ impl SimpleScheduler {
         /// Hands a matched action to its worker. `Ok(Dispatch::Sent)` means
         /// the worker was actually told; a lost assignment race is not an
         /// error but sends nothing.
-        #[expect(clippy::too_many_arguments)]
         async fn dispatch_to_worker(
-            action_state_result: &dyn ActionStateResult,
+            loaded: Loaded,
             workers: &ApiWorkerScheduler,
             matching_engine_state_manager: &dyn MatchingEngineStateManager,
             maybe_origin_event_tx: Option<&mpsc::Sender<OriginEvent>>,
             worker_id: WorkerId,
             reservation: DispatchReservation,
-            action_info: ActionInfoWithProps,
             now_fn: &(dyn Fn() -> SystemTime + Send + Sync),
         ) -> Result<Dispatch, Error> {
+            let Loaded {
+                order,
+                action_info,
+                action_state_result,
+                ..
+            } = loaded;
             let origin_metadata = action_info.origin_metadata.clone();
             let event_origin_metadata = origin_metadata.clone();
             let attach_operation_fut = async move {
-                // Extract the operation_id from the action_state.
-                let operation_id = {
-                    let (action_state, _origin_metadata) = action_state_result
-                        .as_state()
-                        .await
-                        .err_tip(|| "Failed to get action_info from as_state_result stream")?;
-                    action_state.client_operation_id.clone()
-                };
-
+                let operation_id = &order.operation_id;
                 // Tell the matching engine that the operation is being assigned to a worker.
                 let assign_result = match action_state_result.try_assign_to(&worker_id).await {
                     Ok(true) => Ok(()),
                     Ok(false) => {
                         matching_engine_state_manager
-                            .assign_operation(&operation_id, Ok(&worker_id))
+                            .assign_operation(operation_id, Ok(&worker_id))
                             .await
                     }
                     Err(err) => Err(err),
@@ -797,7 +796,7 @@ impl SimpleScheduler {
                     .map(|place| {
                         let event = SimpleScheduler::scheduler_start_execute_event(
                             &worker_id,
-                            &operation_id,
+                            operation_id,
                             &action_info,
                         );
                         let event_id = SimpleScheduler::origin_event_id(&event);
@@ -811,7 +810,7 @@ impl SimpleScheduler {
                     .unwrap_or_default()
                     .as_secs();
                 let sent = workers
-                    .worker_notify_reserved_action(worker_id, operation_id, action_info, dispatched_at, reservation)
+                    .worker_notify_reserved_action(worker_id, order, action_info, dispatched_at, reservation)
                     .await
                     .err_tip(|| {
                         "Failed to run worker_notify_run_action in SimpleScheduler::do_try_match"
@@ -849,7 +848,7 @@ impl SimpleScheduler {
         }
 
         /// Actions this pass read that found no room, in the order the
-        /// queue listed them: highest priority first, then oldest. That is
+        /// queue listed them: earliest effective time first. That is
         /// the order room is offered to them in, before the action the
         /// pass is reading, whenever the fleet's capacity changes. Parking
         /// is a push; a replay walks the list once and asks the fleet once
@@ -1021,9 +1020,8 @@ impl SimpleScheduler {
                         now,
                         Some(QueuedAction {
                             unique_qualifier: &loaded.action_info.inner.unique_qualifier,
-                            operation_id: loaded.operation_id.as_ref(),
+                            order: &loaded.order,
                             insert_timestamp: loaded.action_info.inner.insert_timestamp,
-                            priority: loaded.action_info.inner.priority,
                             avoid: &loaded.avoid,
                             avoid_nodes: &loaded.avoid_nodes,
                             queued_since: loaded.queued_since,
@@ -1050,13 +1048,12 @@ impl SimpleScheduler {
                 dispatches.push(
                     async move {
                         dispatch_to_worker(
-                            loaded.action_state_result.as_ref(),
+                            loaded,
                             workers,
                             matching_engine_state_manager,
                             maybe_origin_event_tx,
                             worker_id,
                             reservation,
-                            loaded.action_info,
                             now_fn,
                         )
                         .await
@@ -1198,9 +1195,8 @@ impl SimpleScheduler {
                         unsatisfiable_pass.now,
                         Some(QueuedAction {
                             unique_qualifier: &loaded.action_info.inner.unique_qualifier,
-                            operation_id: loaded.operation_id.as_ref(),
+                            order: &loaded.order,
                             insert_timestamp: loaded.action_info.inner.insert_timestamp,
-                            priority: loaded.action_info.inner.priority,
                             avoid: &loaded.avoid,
                             avoid_nodes: &loaded.avoid_nodes,
                             queued_since: loaded.queued_since,
@@ -1239,13 +1235,12 @@ impl SimpleScheduler {
                     dispatches.push(
                         async move {
                             dispatch_to_worker(
-                                loaded.action_state_result.as_ref(),
+                                loaded,
                                 workers,
                                 matching_engine_state_manager,
                                 maybe_origin_event_tx,
                                 worker_id,
                                 reservation,
-                                loaded.action_info,
                                 self.now_fn.as_ref(),
                             )
                             .await
