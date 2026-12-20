@@ -747,7 +747,7 @@ async fn a_record_from_an_older_scheduler_orders_at_nanosecond_resolution() -> R
 }
 
 /// During a rolling upgrade the Redis index holds 16-digit keys from older
-/// schedulers next to 32-digit keys from this one. It sorts them as strings,
+/// schedulers next to 32-digit prefixes from this one. It sorts them as strings,
 /// and the descending read serves the older entries first.
 #[nativelink_test]
 async fn index_keys_from_both_versions_serve_older_entries_first() -> Result<(), Error> {

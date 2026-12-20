@@ -703,18 +703,6 @@ pub struct QueuedAction<'a> {
     pub pass: u64,
 }
 
-impl<'a> QueuedAction<'a> {
-    fn avoidance(self, now: SystemTime) -> Avoidance<'a> {
-        Avoidance {
-            workers: self.avoid,
-            nodes: self.avoid_nodes,
-            fallback_ok: now
-                .duration_since(self.queued_since)
-                .is_ok_and(|waited| waited >= AVOID_FALLBACK_AFTER),
-        }
-    }
-}
-
 /// What a requeued action asks the matcher to keep off: the workers it
 /// failed on, their nodes, and whether the wait for another taker is over.
 #[derive(Debug, Clone, Copy)]
@@ -2365,7 +2353,13 @@ impl ApiWorkerSchedulerImpl {
         if let Some(action) = asking {
             self.note_held_action_seen(action.unique_qualifier, action.operation_id);
         }
-        let avoidance = asking.map_or(Avoidance::NONE, |action| action.avoidance(now));
+        let avoidance = asking.map_or(Avoidance::NONE, |action| Avoidance {
+            workers: action.avoid,
+            nodes: action.avoid_nodes,
+            fallback_ok: now
+                .duration_since(action.queued_since)
+                .is_ok_and(|waited| waited >= AVOID_FALLBACK_AFTER),
+        });
         let outcome = self.match_worker_for_action(
             platform_properties,
             full_worker_logging,
@@ -2388,37 +2382,6 @@ impl ApiWorkerSchedulerImpl {
             self.consider_hold(asking, platform_properties, now, full_worker_logging);
         }
         outcome
-    }
-
-    fn forced_start_outstanding(&mut self) -> bool {
-        let workers = &self.workers;
-        self.memory_release
-            .outstanding(|worker_id| workers.peek(worker_id))
-    }
-
-    /// Check the worker constraints that still apply at the memory bound.
-    /// This lookup neither reserves room nor claims the forced start.
-    fn worker_at_memory_bound(
-        &self,
-        platform_properties: &PlatformProperties,
-        action: QueuedAction<'_>,
-        avoidance: Avoidance<'_>,
-        full_worker_logging: bool,
-        allow_forced_start: bool,
-    ) -> Option<WorkerId> {
-        let admission = self.memory_admission.as_ref()?;
-        let candidates = self
-            .capability_index
-            .find_matching_workers(platform_properties, full_worker_logging);
-        let relaxed =
-            allow_forced_start.then(|| admission.without_reservation(platform_properties));
-        self.find_available_worker(
-            relaxed.as_ref().unwrap_or(platform_properties),
-            &candidates,
-            full_worker_logging,
-            Some(action.unique_qualifier),
-            avoidance,
-        )
     }
 
     /// The Memory-Admission's bound: `action` found no room and is waiting.
@@ -2447,17 +2410,25 @@ impl ApiWorkerSchedulerImpl {
         {
             return None;
         }
+        let without_memory = admission.without_reservation(platform_properties);
         let property = admission.property.clone();
         let max_wait = admission.max_wait;
-        if self.forced_start_outstanding() {
+        let workers = &self.workers;
+        if self
+            .memory_release
+            .outstanding(|worker_id| workers.peek(worker_id))
+        {
             return None;
         }
-        let worker_id = self.worker_at_memory_bound(
-            platform_properties,
-            action,
-            avoidance,
+        let candidates = self
+            .capability_index
+            .find_matching_workers(platform_properties, full_worker_logging);
+        let worker_id = self.find_available_worker(
+            &without_memory,
+            &candidates,
             full_worker_logging,
-            true,
+            Some(action.unique_qualifier),
+            avoidance,
         )?;
         let worker = self.workers.peek(&worker_id);
         let room_kb = worker.and_then(|worker| worker.available_memory_kb(&property));
@@ -4064,84 +4035,25 @@ impl ApiWorkerScheduler {
         now: SystemTime,
         asking: Option<QueuedAction<'_>>,
     ) -> (MatchOutcome, u64) {
-        let mut inner = self.inner.lock().await;
-        let (outcome, generation, _) = self.find_worker_and_reserve(
-            &mut inner,
-            platform_properties,
-            full_worker_logging,
-            now,
-            asking,
-            false,
-        );
+        let (outcome, generation, _) = self
+            .find_worker_and_reserve(platform_properties, full_worker_logging, now, asking, false)
+            .await;
         (outcome, generation)
     }
 
-    /// Probe and reserve under one lock so a blocked candidate never claims the force interlock.
-    pub(crate) async fn reserve_overdue(
-        &self,
-        properties: &PlatformProperties,
-        action: QueuedAction<'_>,
-        now: SystemTime,
-        generation: u64,
-    ) -> Option<(WorkerId, DispatchReservation)> {
-        let mut inner = self.inner.lock().await;
-        if generation != self.capacity_generation()
-            || !inner.workers.iter().any(|(_, w)| w.can_accept_work())
-            || inner
-                .cached_static_verdict(properties, None, false)
-                .is_some()
-        {
-            return None;
-        }
-        let can_force = !inner.forced_start_outstanding();
-        inner.worker_at_memory_bound(
-            properties,
-            action,
-            action.avoidance(now),
-            false,
-            can_force,
-        )?;
-        // A fresh waiter may already have claimed the head while every slot was busy.
-        inner.memory_release.reconsider_head();
-        let (MatchOutcome::Matched(id), _, Some(reservation)) =
-            self.find_worker_and_reserve(&mut inner, properties, false, now, Some(action), true)
-        else {
-            return None;
-        };
-        Some((id, reservation))
-    }
-
-    /// A changed generation gives overdue candidates another turn before ordinary placement.
     pub(crate) async fn reserve_worker_for_action(
         &self,
         platform_properties: &PlatformProperties,
         full_worker_logging: bool,
         now: SystemTime,
-        asking: QueuedAction<'_>,
-        checked_generation: Option<u64>,
-    ) -> Option<(MatchOutcome, u64, Option<DispatchReservation>)> {
-        let mut inner = self.inner.lock().await;
-        if checked_generation.is_some_and(|checked| checked != self.capacity_generation()) {
-            return None;
-        }
-        let placement = self.find_worker_and_reserve(
-            &mut inner,
-            platform_properties,
-            full_worker_logging,
-            now,
-            Some(asking),
-            true,
-        );
-        // A cancelled dispatch can return its reservation without taking the worker lock.
-        if checked_generation.is_some_and(|checked| checked != placement.1) {
-            return None;
-        }
-        Some(placement)
+        asking: Option<QueuedAction<'_>>,
+    ) -> (MatchOutcome, u64, Option<DispatchReservation>) {
+        self.find_worker_and_reserve(platform_properties, full_worker_logging, now, asking, true)
+            .await
     }
 
-    fn find_worker_and_reserve(
+    async fn find_worker_and_reserve(
         &self,
-        inner: &mut ApiWorkerSchedulerImpl,
         platform_properties: &PlatformProperties,
         full_worker_logging: bool,
         now: SystemTime,
@@ -4152,6 +4064,8 @@ impl ApiWorkerScheduler {
         self.metrics
             .find_worker_calls
             .fetch_add(1, Ordering::Relaxed);
+
+        let mut inner = self.inner.lock().await;
         let worker_count = inner.workers.len() as u64;
         let result = inner.inner_find_worker_for_action(
             platform_properties,

@@ -862,7 +862,7 @@ impl SchedulerIndexProvider for SearchStateToAwaitedAction {
     const KEY_PREFIX: &'static str = OPERATION_ID_TO_AWAITED_ACTION_KEY_PREFIX;
     const INDEX_NAME: &'static str = "state";
     const MAYBE_SORT_KEY: Option<&'static str> = Some("sort_key");
-    // The matcher walks the queue highest priority first, oldest first,
+    // The matcher walks the queue earliest effective time first,
     // which is descending over the packed sort key (see
     // `AwaitedActionSortKey`). The memory backend does the same with
     // `.rev()` over its `BTreeSet`.
@@ -982,7 +982,7 @@ impl SchedulerStoreDataProvider for UpdateOperationIdToAwaitedAction {
                 "sort_key",
                 // We encode to fixed-width hex to ensure that the sort key is
                 // lexicographically sorted.
-                Bytes::from(sorted_awaited_action.sort_key.index_field()),
+                Bytes::from(sorted_awaited_action.index_field()),
             ));
         }
         Ok(output)
@@ -1311,9 +1311,7 @@ where
         client_operation_id: &ClientOperationId,
         unique_qualifier: &ActionUniqueQualifier,
         no_event_action_timeout: Duration,
-        // TODO(palfrey) To simplify the scheduler 2024 refactor, we
-        // removed the ability to upgrade priorities of actions.
-        // we should add priority upgrades back in.
+        // Joining an operation does not change its position in the queue.
         _priority: i32,
     ) -> Result<Option<AwaitedAction>, Error> {
         // Retry once on miss: closes the RediSearch index-visibility

@@ -71,6 +71,25 @@ pub struct SortedAwaitedAction {
     pub operation_id: OperationId,
 }
 
+impl SortedAwaitedAction {
+    /// Append the same enum discriminant and byte order as OperationId::cmp.
+    /// Hex preserves case distinctions even in a case-folding text index.
+    pub(crate) fn index_field(&self) -> String {
+        use std::fmt::Write;
+        let mut key = self.sort_key.index_field();
+        match &self.operation_id {
+            OperationId::Uuid(id) => write!(key, "0{}", id.simple()).unwrap(),
+            OperationId::String(id) => {
+                key.push('1');
+                for byte in id.bytes() {
+                    write!(key, "{byte:02x}").unwrap();
+                }
+            }
+        }
+        key
+    }
+}
+
 impl PartialEq for SortedAwaitedAction {
     fn eq(&self, other: &Self) -> bool {
         self.sort_key == other.sort_key && self.operation_id == other.operation_id
@@ -181,13 +200,6 @@ impl Default for ActionListingOptions {
 /// A trait that defines the interface for an `AwaitedActionDb`.
 pub trait AwaitedActionDb: Send + Sync + MetricsComponent + Unpin + 'static {
     type Subscriber: AwaitedActionSubscriber;
-
-    /// Queue entry times in descending priority order for stores with a local queue index.
-    fn queue_times(
-        &self,
-    ) -> impl Future<Output = Option<Vec<(OperationId, std::time::SystemTime)>>> + Send {
-        async { None }
-    }
 
     /// Get the `AwaitedAction` by the client operation id.
     fn get_awaited_action_by_id(

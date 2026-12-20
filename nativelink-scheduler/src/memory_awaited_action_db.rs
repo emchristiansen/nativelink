@@ -814,11 +814,7 @@ impl<I: InstantWrapper, NowFn: Fn() -> I + Clone + Send + Sync> AwaitedActionDbI
     ) -> Result<MemoryAwaitedActionSubscriber<I, NowFn>, Error> {
         // Check to see if the action is already known and subscribe if it is.
         let subscription_result = self
-            .try_subscribe(
-                &client_operation_id,
-                &action_info.unique_qualifier,
-                action_info.priority,
-            )
+            .try_subscribe(&client_operation_id, &action_info.unique_qualifier)
             .await
             .err_tip(|| "In AwaitedActionDb::subscribe_or_add_action");
         match subscription_result {
@@ -903,7 +899,6 @@ impl<I: InstantWrapper, NowFn: Fn() -> I + Clone + Send + Sync> AwaitedActionDbI
         &mut self,
         client_operation_id: &OperationId,
         unique_qualifier: &ActionUniqueQualifier,
-        priority: i32,
     ) -> Result<Option<MemoryAwaitedActionSubscriber<I, NowFn>>, Error> {
         let unique_key = match unique_qualifier {
             ActionUniqueQualifier::Cacheable(unique_key) => unique_key,
@@ -935,19 +930,7 @@ impl<I: InstantWrapper, NowFn: Fn() -> I + Clone + Send + Sync> AwaitedActionDbI
             tx.borrow()
         );
 
-        // Promote the existing queued operation, keeping its original age.
-        // The versioned update forces an in-progress match to retry with the new order.
-        let promotion = {
-            let action = tx.borrow();
-            (matches!(action.state().stage, ActionStage::Queued)
-                && priority > action.action_info().priority)
-                .then(|| action.clone())
-        };
-        if let Some(mut promoted) = promotion {
-            promoted.set_priority(priority);
-            self.update_awaited_action(promoted)?;
-        }
-
+        // Subscribers share the original enqueue time and priority, as in the shared store.
         let maybe_connected_clients = self
             .connected_clients_for_operation_id
             .get_mut(&operation_id);
@@ -1058,27 +1041,6 @@ impl<I: InstantWrapper, NowFn: Fn() -> I + Clone + Send + Sync + 'static> Awaite
     for MemoryAwaitedActionDb<I, NowFn>
 {
     type Subscriber = MemoryAwaitedActionSubscriber<I, NowFn>;
-
-    async fn queue_times(&self) -> Option<Vec<(OperationId, std::time::SystemTime)>> {
-        let inner = self.inner.lock().await;
-        Some(
-            inner
-                .sorted_action_info_hash_keys
-                .queued
-                .iter()
-                .rev()
-                .filter_map(|key| {
-                    let tx = inner
-                        .operation_id_to_awaited_action
-                        .get(&key.operation_id)?;
-                    Some((
-                        key.operation_id.clone(),
-                        tx.borrow().state().last_transition_timestamp,
-                    ))
-                })
-                .collect(),
-        )
-    }
 
     async fn get_awaited_action_by_id(
         &self,

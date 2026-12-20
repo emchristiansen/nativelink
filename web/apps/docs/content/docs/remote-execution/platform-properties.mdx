@@ -101,6 +101,14 @@ tasks rather than resources, and `0` means unlimited.
 
 ### Memory reservations by program and command kind [#memory-reservations-by-command-kind]
 
+The simple scheduler orders actions by enqueue time minus three seconds per execution priority point.
+Priority 100 has a five-minute head start over priority 0.
+At equal effective times, the earlier actual enqueue wins, then the larger operation ID.
+A client joining an existing operation inherits its original enqueue time and priority.
+This ordering applies with or without memory admission and is independent of the platform property type named `priority`.
+A worker can still start a later action that fits while an earlier one waits for resources.
+The memory gate uses the same queue order but measures its forced-start wait in actual elapsed time.
+
 The simple scheduler leaves memory admission off by default.
 Set `memory_admission.settings_path` to a TOML file with the required fields shown below.
 The scheduler reads the file every five seconds.
@@ -154,17 +162,6 @@ Changes apply on the next matching pass, including to queued actions.
 Running actions keep their original charges.
 Setting `enabled = false` disables new charges and memory checks.
 Neither the action digest nor the cache key changes.
-
-With memory admission enabled, each matching pass first considers the oldest runnable action that has waited at least `max_wait_s` (300 seconds by default) since its latest queue entry.
-If a slot opens during placement or replay, the scheduler checks overdue actions again until it has promoted one action in that pass.
-The in-memory scheduler reads queue entry times from its index.
-For shared stores, the scheduler learns entry times as listings stream in and rechecks each candidate against its current record.
-An overdue action first seen during a pass can claim capacity that opens after the scheduler reads it.
-All other actions keep their usual priority and age order.
-The scheduler tries a normal reservation first.
-If the action needs more memory than is available, it can start only if all other requirements are met and the previous forced start has reached its reservation or finished.
-
-<SourceLink file="nativelink-scheduler/src/simple_scheduler.rs" symbol="do_try_match_inner" />
 
 When the action supplies platform properties but omits the configured memory property, the execution service waits up to 60 seconds for the Command if memory admission is enabled.
 If that optional read fails or the deadline expires, execution proceeds without retrying the read and the scheduler reserves the configured `rust_compile` amount.

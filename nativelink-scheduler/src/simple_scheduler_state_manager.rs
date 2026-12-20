@@ -2153,11 +2153,12 @@ where
                 .await
                 .err_tip(|| "In SimpleSchedulerStateManager::filter_operations")?;
 
-            #[allow(clippy::unnecessary_sort_by)]
             match order_by_priority_direction {
-                Some(OrderDirection::Asc) => all_items.sort_unstable_by_key(|(_, a)| a.sort_key()),
+                Some(OrderDirection::Asc) => all_items
+                    .sort_unstable_by(|(_, a), (_, b)| a.queue_order().cmp(&b.queue_order())),
                 Some(OrderDirection::Desc) => {
-                    all_items.sort_unstable_by_key(|(_, a)| core::cmp::Reverse(a.sort_key()));
+                    all_items
+                        .sort_unstable_by(|(_, a), (_, b)| b.queue_order().cmp(&a.queue_order()));
                 }
                 None => {}
             }
@@ -2378,10 +2379,6 @@ where
     I: InstantWrapper,
     NowFn: Fn() -> I + Clone + Send + Unpin + Sync + 'static,
 {
-    async fn queue_times(&self) -> Option<Vec<(OperationId, SystemTime)>> {
-        self.action_db.queue_times().await
-    }
-
     async fn filter_operations<'a>(
         &'a self,
         filter: OperationFilter,

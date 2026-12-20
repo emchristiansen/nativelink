@@ -15,6 +15,7 @@
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use nativelink_config::constants::QUEUE_BOOST_NANOS_PER_PRIORITY;
 use nativelink_error::{Error, ResultExt, make_input_err};
 use nativelink_metric::{
     MetricFieldData, MetricKind, MetricPublishKnownKindData, MetricsComponent,
@@ -230,6 +231,10 @@ impl AwaitedAction {
         )
     }
 
+    pub(crate) fn queue_order(&self) -> (AwaitedActionSortKey, &OperationId) {
+        (self.sort_key(), self.operation_id())
+    }
+
     pub const fn state(&self) -> &Arc<ActionState> {
         &self.state
     }
@@ -304,11 +309,6 @@ impl AwaitedAction {
         self.action_info = action_info;
     }
 
-    pub(crate) fn set_priority(&mut self, priority: i32) {
-        Arc::make_mut(&mut self.action_info).priority = priority;
-        self.sort_key = PersistedSortKey::from_action_info(&self.action_info);
-    }
-
     pub(crate) fn set_client_operation_id(&mut self, client_operation_id: OperationId) {
         Arc::make_mut(&mut self.state).client_operation_id = client_operation_id;
     }
@@ -337,28 +337,11 @@ impl TryFrom<&[u8]> for AwaitedAction {
     }
 }
 
-/// The key used to sort the awaited actions.
-///
-/// The rules for sorting are as follows:
-/// 1. priority of the action (higher runs sooner)
-/// 2. insert order of the action (older runs sooner)
-///
-/// The key packs both into one `u128`: priority in bits 64 to 95 and the
-/// insert time in nanoseconds since the epoch, inverted, in the low 64 bits,
-/// so that reading the set in descending order gives the rules above. The
-/// high 32 bits are zero. Before this the low half held whole seconds, so a
-/// burst inserted within one second had no order at all and each backend
-/// picked its own; nanoseconds order every arrival a clock can tell apart,
-/// and the operation id breaks the rest.
-///
-/// This key is not what the record carries; that is `PersistedSortKey`,
-/// which older schedulers can read. Every record, whichever version wrote
-/// it, orders by this key computed from its action info. What does differ
-/// during a rolling upgrade is the Redis index: an older scheduler writes
-/// the persisted key as 16 hex digits and this one writes this key as 32,
-/// with leading zeros, and the index sorts the strings lexicographically.
-/// Under the descending read the 16-digit entries come first, so the
-/// actions queued before the upgrade run first, which is their order anyway.
+/// Descending order gives the earliest effective enqueue time first.
+/// Effective time is insertion time minus the linear priority boost.
+/// Equal effective times favor the earlier actual arrival, then
+/// SortedAwaitedAction breaks ties by operation ID.
+/// The separate persisted record field retains its released wire layout.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[repr(transparent)]
 pub struct AwaitedActionSortKey(u128);
@@ -426,27 +409,22 @@ impl MetricsComponent for AwaitedActionSortKey {
         _kind: MetricKind,
         _field_metadata: MetricFieldData,
     ) -> Result<MetricPublishKnownKindData, nativelink_metric::Error> {
-        // The priority and the top of the timestamp; the low bits are noise
-        // for a metric.
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "the high half is what is wanted"
-        )]
-        Ok(MetricPublishKnownKindData::Counter((self.0 >> 32) as u64))
+        Ok(MetricPublishKnownKindData::Counter(
+            // Drop the tie breaker and one bit of the 65-bit score.
+            u64::try_from(self.0 >> 33).expect("queue score fits after shifting"),
+        ))
     }
 }
 
 impl AwaitedActionSortKey {
     const fn new(priority: i32, insert_nanos: u64) -> Self {
-        // Shift the signed i32 range [i32::MIN, i32::MAX] to the unsigned u32 range
-        // [0, u32::MAX] to preserve ordering when we convert to bytes for sorting.
-        let priority_u32 = i32::MIN.unsigned_abs().wrapping_add_signed(priority);
-
-        // Invert the timestamp so the larger the timestamp the lower the
-        // number: descending order reads the oldest first.
-        let timestamp = insert_nanos ^ u64::MAX;
-
-        Self(((priority_u32 as u128) << 64) | timestamp as u128)
+        // Offset both terms so even a boost crossing the epoch and the
+        // full signed priority range fit without clipping or wrapping.
+        let rank = i32::MIN.unsigned_abs().wrapping_add_signed(priority);
+        let score =
+            (!insert_nanos) as u128 + (rank as u128) * (QUEUE_BOOST_NANOS_PER_PRIORITY as u128);
+        // At equal effective time the lower priority arrived earlier.
+        Self((score << 32) | (!rank as u128))
     }
 
     fn new_with_unique_key(priority: i32, insert_timestamp: &SystemTime) -> Self {
@@ -464,24 +442,26 @@ impl AwaitedActionSortKey {
         self.0
     }
 
-    /// The key as this scheduler writes it into the Redis index.
+    /// Fixed-width prefix of the Redis index field before the operation ID.
     #[must_use]
     pub fn index_field(self) -> String {
-        format!("{:032x}", self.0)
+        // The marker sorts below every hex digit, so legacy index rows
+        // drain first even at i32::MIN during a rolling upgrade.
+        format!("-{:031x}", self.0)
     }
 }
 
 // Ensure the size of the sort key is the same as a `u128`.
 assert_eq_size!(AwaitedActionSortKey, u128);
 
-const_assert_eq!(
-    AwaitedActionSortKey::new(0x1234_5678, 0x9abc_def0_1234_5678).0,
-    // Note: Result has 0x12345678 + 0x80000000 = 0x92345678 because we need
-    // to shift the `i32::MIN` value to be represented by zero.
-    // Note: `6543210f_edcb_a987` are the inverted bits of the timestamp.
-    AwaitedActionSortKey(0x9234_5678_6543_210f_edcb_a987).0
+// At the crossover, the earlier arrival wins even at the epoch.
+const_assert!(
+    AwaitedActionSortKey::new(0, 0).0 > AwaitedActionSortKey::new(100, 300_000_000_000).0
 );
-// Ensure the priority is used as the sort key first.
+const_assert!(
+    AwaitedActionSortKey::new(0, 0).0 < AwaitedActionSortKey::new(100, 299_999_999_999).0
+);
+// Simultaneous arrivals favor higher priority.
 const_assert!(
     AwaitedActionSortKey::new(i32::MAX, 0).0 > AwaitedActionSortKey::new(i32::MAX - 1, 0).0
 );
@@ -493,7 +473,7 @@ const_assert!(
     AwaitedActionSortKey::new(i32::MIN + 1, 0).0 > AwaitedActionSortKey::new(i32::MIN, 0).0
 );
 
-// Ensure the insert timestamp is used as the sort key second, and that one
+// Ensure the insert timestamp orders equal priorities, and that one
 // nanosecond is enough to tell two arrivals apart.
 const_assert!(AwaitedActionSortKey::new(0, u64::MIN).0 > AwaitedActionSortKey::new(0, u64::MAX).0);
 const_assert!(AwaitedActionSortKey::new(0, 1_000).0 > AwaitedActionSortKey::new(0, 1_001).0);

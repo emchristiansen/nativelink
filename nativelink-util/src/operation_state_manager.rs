@@ -256,11 +256,6 @@ pub trait WorkerStateManager: Sync + Send + MetricsComponent {
 
 #[async_trait]
 pub trait MatchingEngineStateManager: Sync + Send + MetricsComponent {
-    /// Queue entry times in listing order when available without loading action records.
-    async fn queue_times(&self) -> Option<Vec<(OperationId, SystemTime)>> {
-        None
-    }
-
     /// Returns a stream of operations that match the filter.
     async fn filter_operations<'a>(
         &'a self,
