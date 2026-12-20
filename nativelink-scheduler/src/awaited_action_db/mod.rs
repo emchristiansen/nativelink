@@ -17,7 +17,7 @@ use core::ops::Bound;
 use core::time::Duration;
 use std::sync::Arc;
 
-pub use awaited_action::{AwaitedAction, AwaitedActionSortKey, PersistedSortKey};
+pub use awaited_action::{AwaitedAction, AwaitedActionSortKey};
 use futures::{Future, Stream};
 use nativelink_error::{Error, ResultExt, make_input_err};
 use nativelink_metric::MetricsComponent;
@@ -76,7 +76,7 @@ impl SortedAwaitedAction {
     /// Hex preserves case distinctions even in a case-folding text index.
     pub(crate) fn index_field(&self) -> String {
         use std::fmt::Write;
-        let mut key = self.sort_key.index_field();
+        let mut key = String::from(self.sort_key);
         match &self.operation_id {
             OperationId::Uuid(id) => write!(key, "0{}", id.simple()).unwrap(),
             OperationId::String(id) => {

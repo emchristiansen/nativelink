@@ -107,7 +107,13 @@ At equal effective times, the earlier actual enqueue wins, then the larger opera
 A client joining an existing operation inherits its original enqueue time and priority.
 This ordering applies with or without memory admission and is independent of the platform property type named `priority`.
 A worker can still start a later action that fits while an earlier one waits for resources.
+Reservation holds use the same order to decide whether running actions took capacity ahead of a waiting action.
 The memory gate uses the same queue order but measures its forced-start wait in actual elapsed time.
+
+The scheduler stores the effective key when an operation enters the queue.
+Restarting an in-memory scheduler drops its queue.
+With Redis, records with the previous numeric key fail decoding and the scheduler skips them during listing.
+There is no migration or mixed-version ordering.
 
 The simple scheduler leaves memory admission off by default.
 Set `memory_admission.settings_path` to a TOML file with the required fields shown below.

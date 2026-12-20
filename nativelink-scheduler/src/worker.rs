@@ -34,6 +34,8 @@ use tokio::sync::Notify;
 use tokio::sync::mpsc::Sender;
 use tokio::sync::mpsc::error::TrySendError;
 
+use crate::awaited_action_db::{AwaitedActionSortKey, SortedAwaitedAction};
+
 pub type WorkerTimestamp = u64;
 
 #[derive(Debug, Default)]
@@ -98,7 +100,7 @@ pub struct ActionInfoWithProps {
 pub enum WorkerUpdate {
     /// Requests that the worker begin executing this action, dispatched at
     /// this scheduler time.
-    RunAction(Box<(OperationId, ActionInfoWithProps, WorkerTimestamp)>),
+    RunAction(Box<(SortedAwaitedAction, ActionInfoWithProps, WorkerTimestamp)>),
 
     /// Request that the worker is no longer in the pool and may discard any jobs.
     Disconnect,
@@ -121,6 +123,8 @@ pub enum WorkerIdChosenBy {
 
 #[derive(Debug, MetricsComponent)]
 pub struct PendingActionInfoData {
+    /// The original enqueue key, paired with the operation ID in the worker map.
+    pub(crate) sort_key: AwaitedActionSortKey,
     #[metric]
     pub action_info: ActionInfoWithProps,
     /// The last worker timestamp observed when the scheduler sent the kill.
@@ -426,9 +430,8 @@ impl Worker {
     pub async fn notify_update(&mut self, worker_update: WorkerUpdate) -> Result<(), Error> {
         match worker_update {
             WorkerUpdate::RunAction(action) => {
-                let (operation_id, action_info, dispatched_at) = *action;
-                self.run_action(operation_id, action_info, dispatched_at)
-                    .await
+                let (order, action_info, dispatched_at) = *action;
+                self.run_action(order, action_info, dispatched_at).await
             }
             WorkerUpdate::Disconnect => {
                 self.metrics.notify_disconnect.inc();
@@ -570,7 +573,10 @@ impl Worker {
 
     async fn run_action(
         &mut self,
-        operation_id: OperationId,
+        SortedAwaitedAction {
+            operation_id,
+            sort_key,
+        }: SortedAwaitedAction,
         action_info: ActionInfoWithProps,
         dispatched_at: WorkerTimestamp,
     ) -> Result<(), Error> {
@@ -604,6 +610,7 @@ impl Worker {
                 running_action_infos.insert(
                     operation_id,
                     PendingActionInfoData {
+                        sort_key,
                         action_info,
                         kill_requested_at: None,
                         missed_reports: 0,

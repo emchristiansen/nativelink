@@ -404,7 +404,8 @@ where
             .await
             .err_tip(|| "In MatchingEngineActionStateResult::dispatch_facts")?;
         Ok(DispatchFacts {
-            operation_id: Some(awaited_action.operation_id().clone()),
+            operation_id: awaited_action.operation_id().clone(),
+            packed_sort_key: awaited_action.sort_key().as_u128(),
             avoid_worker_ids: awaited_action.avoid_worker_ids().to_vec(),
             avoid_node_names: awaited_action.avoid_node_names().to_vec(),
             queued_since: Some(awaited_action.state().last_transition_timestamp),

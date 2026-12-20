@@ -30,7 +30,7 @@ use opentelemetry::baggage::BaggageExt;
 use opentelemetry::context::Context;
 use opentelemetry_semantic_conventions::attribute::ENDUSER_ID;
 use serde::{Deserialize, Serialize};
-use static_assertions::{assert_eq_size, const_assert, const_assert_eq};
+use static_assertions::{assert_eq_size, const_assert};
 
 /// The version of the awaited action.
 /// This number will always increment by one each time
@@ -67,10 +67,9 @@ pub struct AwaitedAction {
     #[metric(help = "The operation id of the AwaitedAction")]
     operation_id: OperationId,
 
-    /// The sort key as older schedulers read it. Never used for ordering
-    /// here; see `PersistedSortKey`.
+    /// Effective queue order fixed when the action first enters the queue.
     #[metric(help = "The sort key of the AwaitedAction")]
-    sort_key: PersistedSortKey,
+    sort_key: AwaitedActionSortKey,
 
     /// The time the action was last updated.
     #[metric(help = "The last time the worker updated the AwaitedAction")]
@@ -150,7 +149,7 @@ const fn is_zero(n: &usize) -> bool {
 
 impl AwaitedAction {
     pub fn new(operation_id: OperationId, action_info: Arc<ActionInfo>, now: SystemTime) -> Self {
-        let sort_key = PersistedSortKey::from_action_info(&action_info);
+        let sort_key = AwaitedActionSortKey::from_action_info(&action_info);
         let action_state = Arc::new(ActionState {
             stage: ActionStage::Queued,
             // Note: We don't use the real client_operation_id here because
@@ -221,14 +220,8 @@ impl AwaitedAction {
         &self.operation_id
     }
 
-    /// The key this action is ordered by. Computed from the action info
-    /// rather than read from the record, so a record written by any version
-    /// of the scheduler orders the same way.
-    pub(crate) fn sort_key(&self) -> AwaitedActionSortKey {
-        AwaitedActionSortKey::new_with_unique_key(
-            self.action_info.priority,
-            &self.action_info.insert_timestamp,
-        )
+    pub(crate) const fn sort_key(&self) -> AwaitedActionSortKey {
+        self.sort_key
     }
 
     pub(crate) fn queue_order(&self) -> (AwaitedActionSortKey, &OperationId) {
@@ -341,67 +334,30 @@ impl TryFrom<&[u8]> for AwaitedAction {
 /// Effective time is insertion time minus the linear priority boost.
 /// Equal effective times favor the earlier actual arrival, then
 /// SortedAwaitedAction breaks ties by operation ID.
-/// The separate persisted record field retains its released wire layout.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(into = "String", try_from = "String")]
 #[repr(transparent)]
-pub struct AwaitedActionSortKey(u128);
+pub struct AwaitedActionSortKey(pub(crate) u128);
 
-/// The sort key in the layout every released scheduler reads: the priority
-/// above 32 bits of inverted whole seconds, as a `u64`. It is what the
-/// record carries under `sort_key`, so a record written here still loads on
-/// an older scheduler during a rolling upgrade or after a rollback; a
-/// `u128` there fails to parse as `u64` and takes queue reads and operation
-/// lookups with it. Ordering never reads it: see `AwaitedAction::sort_key`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[repr(transparent)]
-pub struct PersistedSortKey(u64);
-
-impl MetricsComponent for PersistedSortKey {
-    fn publish(
-        &self,
-        _kind: MetricKind,
-        _field_metadata: MetricFieldData,
-    ) -> Result<MetricPublishKnownKindData, nativelink_metric::Error> {
-        Ok(MetricPublishKnownKindData::Counter(self.0))
+// The record stores the same fixed-width hex as the index prefix.
+impl From<AwaitedActionSortKey> for String {
+    fn from(key: AwaitedActionSortKey) -> Self {
+        format!("{:032x}", key.0)
     }
 }
 
-impl PersistedSortKey {
-    const fn new(priority: i32, insert_seconds: u32) -> Self {
-        let priority_u32 = i32::MIN.unsigned_abs().wrapping_add_signed(priority);
-        let timestamp = insert_seconds ^ u32::MAX;
-        Self(((priority_u32 as u64) << 32) | timestamp as u64)
-    }
+impl TryFrom<String> for AwaitedActionSortKey {
+    type Error = &'static str;
 
-    pub fn from_action_info(action_info: &ActionInfo) -> Self {
-        let seconds = u32::try_from(
-            action_info
-                .insert_timestamp
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_secs(),
-        )
-        .unwrap_or(u32::MAX);
-        Self::new(action_info.priority, seconds)
-    }
-
-    /// The key as an older scheduler writes it into the Redis index.
-    #[must_use]
-    pub fn index_field(self) -> String {
-        format!("{:016x}", self.0)
-    }
-
-    #[must_use]
-    pub const fn as_u64(self) -> u64 {
-        self.0
+    fn try_from(field: String) -> Result<Self, Self::Error> {
+        if field.len() != 32 || !field.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return Err("invalid queue key");
+        }
+        u128::from_str_radix(&field, 16)
+            .map(Self)
+            .map_err(|_| "invalid queue key")
     }
 }
-
-// The released layout, bit for bit.
-const_assert_eq!(
-    PersistedSortKey::new(0x1234_5678, 0x9abc_def0).0,
-    0x9234_5678_6543_210f
-);
 
 impl MetricsComponent for AwaitedActionSortKey {
     fn publish(
@@ -427,27 +383,19 @@ impl AwaitedActionSortKey {
         Self((score << 32) | (!rank as u128))
     }
 
-    fn new_with_unique_key(priority: i32, insert_timestamp: &SystemTime) -> Self {
+    pub(crate) fn from_action_info(info: &ActionInfo) -> Self {
         let nanos = u64::try_from(
-            insert_timestamp
+            info.insert_timestamp
                 .duration_since(UNIX_EPOCH)
                 .unwrap()
                 .as_nanos(),
         )
         .unwrap_or(u64::MAX);
-        Self::new(priority, nanos)
+        Self::new(info.priority, nanos)
     }
 
     pub const fn as_u128(self) -> u128 {
         self.0
-    }
-
-    /// Fixed-width prefix of the Redis index field before the operation ID.
-    #[must_use]
-    pub fn index_field(self) -> String {
-        // The marker sorts below every hex digit, so legacy index rows
-        // drain first even at i32::MIN during a rolling upgrade.
-        format!("-{:031x}", self.0)
     }
 }
 
