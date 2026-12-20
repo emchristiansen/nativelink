@@ -290,7 +290,10 @@ fleet's size ladder: named points with `cpu_count`, `memory_kb` and
 its numbers on every dimension the class names. An action the sketch has
 nothing for takes the class picked by `class_by_mnemonic`, then
 `class_by_timeout` (Bazel test sizes arrive as timeouts), then
-`default_class`; without classes the raw `cold_start` numbers apply. With
+`default_class`; without classes the raw `cold_start` numbers apply. For a
+broad mnemonic such as `TestRunner`, the size of the mnemonic alone is the
+size of its heaviest targets. `mnemonic_fallback: false` leaves that step
+out, so a new target takes those rules until it has been measured itself. With
 `memory_escalation.ladder_kb` set to the classes' memory values, a memory
 kill steps the reservation to the next class instead of scaling it, and a
 kill at the top class fails the action.
@@ -339,6 +342,22 @@ Old keys expire after `window_days`, and full families evict their least recentl
 used entries. Monitor capacity and evictions as the number of distinct keys grows.
 The writer encodes one shard at a time without cloning the entire sketch;
 lock contention and snapshot latency still need workload measurements.
+
+With `learn_from_workers`, the same usage reports can also drive **worker
+affinity** (`worker_affinity`, Business Source License; see
+[Open source and Enterprise](/reference/oss-and-enterprise#worker-affinity-activates-from-your-config)).
+A key (target and mnemonic, else command, never a mnemonic alone) whose cold
+runs fetched at least `min_input_bytes` from the CAS is offered first to at
+most `candidates` workers (default 3) that could take it: those that ran it
+most recently, then workers its key ranks highest by rendezvous hashing. When
+none of them is free, the action waits only if one of them holds its inputs,
+but no longer than `max_wait_s` or the key's cold fetch time, and the pass
+that leaves it waiting arms its own wake-up for that moment. The wait does not
+mark the action's shape as full, so other actions still take the free worker.
+Until capacity changes, later actions of the same key wait without the
+workers being scanned again. Affinity is held in
+memory only and is not part of the snapshot: after a restart, keys converge
+again by rendezvous hash as they run.
 
 Each replica writes `historical_resource_sketch/<replica_id>` in `snapshot_store`
 every `snapshot_interval_s`. Set `replica_id` to a stable identity unique among
