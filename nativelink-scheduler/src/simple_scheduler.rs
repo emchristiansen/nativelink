@@ -442,6 +442,11 @@ impl SimpleScheduler {
         self.do_try_match(false).await
     }
 
+    /// Exercise overflow in a quiet pass with a small queue.
+    pub async fn do_try_match_with_parked_cap_for_test(&self, cap: usize) -> Result<(), Error> {
+        self.do_try_match_inner(false, cap).await
+    }
+
     /// Stands in for the fleet exchange with peer schedulers: one peer with
     /// these workers.
     pub async fn set_peer_fleet_for_test(&self, peer_fleet: Vec<PlatformProperties>) {
@@ -538,13 +543,20 @@ impl SimpleScheduler {
     // can create a map of capabilities of each worker and then try and match
     // the actions to the worker using the map lookup (ie. map reduce).
     async fn do_try_match(&self, full_worker_logging: bool) -> Result<(), Error> {
+        const PARKED_CAP: usize = 10_000;
         let match_started = Instant::now();
-        let result = self.do_try_match_inner(full_worker_logging).await;
+        let result = self
+            .do_try_match_inner(full_worker_logging, PARKED_CAP)
+            .await;
         record_matching_pass(match_started.elapsed().as_secs_f64(), result.is_ok());
         result
     }
 
-    async fn do_try_match_inner(&self, full_worker_logging: bool) -> Result<(), Error> {
+    async fn do_try_match_inner(
+        &self,
+        full_worker_logging: bool,
+        parked_cap: usize,
+    ) -> Result<(), Error> {
         struct UnsatisfiablePass<'a> {
             tracker: &'a Mutex<UnsatisfiableTracker>,
             now: SystemTime,
@@ -857,40 +869,26 @@ impl SimpleScheduler {
                 .await
         }
 
-        /// Actions this pass read that found no room, in the order the
-        /// queue listed them: earliest effective time first. That is
-        /// the order room is offered to them in, before the action the
-        /// pass is reading, whenever the fleet's capacity changes. Parking
-        /// is a push; a replay walks the list once and asks the fleet once
-        /// per property shape it meets, since every action of one shape
-        /// asks the same of a worker: a shape whose first parked action
-        /// finds no room is skipped for the rest of that replay.
+        /// Keep a bounded prefix of waiting actions in queue order.
+        /// After overflow only a fresh listing can offer room to every waiter in turn.
         #[derive(Default)]
         struct Parked {
-            /// Each with its shape, computed once at parking.
-            queue: VecDeque<(PropertyShape, Loaded)>,
+            queue: VecDeque<Loaded>,
             /// Actions that were not parked because the list was full.
             cap_dropped: u64,
         }
 
-        /// Past this many parked actions a pass stops parking, so a newer
-        /// action past that point may take room ahead of one of them. The
-        /// head of the queue, which is what a client waits on, is always
-        /// parked.
-        const PARKED_CAP: usize = 10_000;
-
         impl Parked {
-            fn park(&mut self, loaded: Loaded) {
-                if self.queue.len() >= PARKED_CAP {
+            fn park(&mut self, loaded: Loaded, cap: usize) {
+                if self.queue.len() >= cap {
                     self.cap_dropped += 1;
                     return;
                 }
-                let shape = PropertyShape::from(&loaded.action_info.platform_properties);
-                self.queue.push_back((shape, loaded));
+                self.queue.push_back(loaded);
             }
 
             fn is_empty(&self) -> bool {
-                self.queue.is_empty()
+                self.queue.is_empty() && self.cap_dropped == 0
             }
         }
 
@@ -1004,13 +1002,10 @@ impl SimpleScheduler {
             hold_pass: u64,
         ) -> Result<(), Error> {
             let mut result = Ok(());
-            let mut blocked: HashSet<PropertyShape> = HashSet::new();
+            // Only the worker matcher knows when a miss applies to the whole shape.
+            // An avoided worker or a hold can change the answer for the next action.
             let mut still_parked = VecDeque::with_capacity(parked.queue.len());
-            while let Some((shape, loaded)) = parked.queue.pop_front() {
-                if blocked.contains(&shape) {
-                    still_parked.push_back((shape, loaded));
-                    continue;
-                }
+            while let Some(loaded) = parked.queue.pop_front() {
                 let ((outcome, _, reservation), completed) = dispatches
                     .while_waiting(workers.reserve_worker_for_action(
                         &loaded.action_info.platform_properties,
@@ -1030,8 +1025,7 @@ impl SimpleScheduler {
                 result = result.merge(completed);
                 let (MatchOutcome::Matched(worker_id), Some(reservation)) = (outcome, reservation)
                 else {
-                    still_parked.push_back((shape.clone(), loaded));
-                    blocked.insert(shape);
+                    still_parked.push_back(loaded);
                     continue;
                 };
                 dispatches.push(
@@ -1120,13 +1114,13 @@ impl SimpleScheduler {
             .await;
         let mut capacity_seen = workers.capacity_generation();
         let mut queued_seen: u64 = 0;
-        let mut stream_had_error = false;
+        let mut listing_incomplete = false;
         let mut first_attempt = Some(start);
         // How long each action read has waited since its client submitted
         // it, requeues included: the pass already reads every queued action,
         // so the ages cost nothing more from the store.
         let mut queued_ages = AgeBuckets::default();
-        loop {
+        'listing: loop {
             let action_state_result = tokio::select! {
                 biased;
                 completed = dispatches.next(), if !dispatches.pending.is_empty() => {
@@ -1153,7 +1147,7 @@ impl SimpleScheduler {
                 Ok(Some(loaded)) => loaded,
                 Ok(None) => continue,
                 Err(err) => {
-                    stream_had_error = true;
+                    listing_incomplete = true;
                     result = result.merge(Err(err));
                     continue;
                 }
@@ -1198,6 +1192,12 @@ impl SimpleScheduler {
                 }
                 // Offer newly freed room to older parked actions first.
                 drop(reservation);
+                if parked.cap_dropped != 0 {
+                    // The capacity change also wakes the matcher for a new ordered pass.
+                    // Stop here before this row can jump a waiter outside the prefix.
+                    listing_incomplete = true;
+                    break 'listing;
+                }
                 capacity_seen = workers.capacity_generation();
                 result = result.merge(
                     place_parked(
@@ -1237,7 +1237,7 @@ impl SimpleScheduler {
                 // A worker could run it once one has room. The match
                 // considered holding a worker for it (`reservation_hold`).
                 MatchOutcome::WaitingForCapacity => {
-                    parked.park(loaded);
+                    parked.park(loaded, parked_cap);
                 }
                 // Nothing to wait for; a worker connecting starts a new pass,
                 // unless the no-worker clock is running.
@@ -1273,9 +1273,13 @@ impl SimpleScheduler {
                 }
             }
         }
+        drop(stream);
         result = result.merge(dispatches.drain().await);
         // Room that opened after the last action was read.
-        if !parked.is_empty() && workers.capacity_generation() != capacity_seen {
+        if parked.cap_dropped == 0
+            && !parked.queue.is_empty()
+            && workers.capacity_generation() != capacity_seen
+        {
             result = result.merge(
                 place_parked(
                     &mut parked,
@@ -1300,8 +1304,8 @@ impl SimpleScheduler {
         *self.avoid_fallback_due.lock() = parked
             .queue
             .iter()
-            .filter(|(_, loaded)| !loaded.avoid.is_empty() || !loaded.avoid_nodes.is_empty())
-            .filter_map(|(_, loaded)| loaded.queued_since.checked_add(AVOID_FALLBACK_AFTER))
+            .filter(|loaded| !loaded.avoid.is_empty() || !loaded.avoid_nodes.is_empty())
+            .filter_map(|loaded| loaded.queued_since.checked_add(AVOID_FALLBACK_AFTER))
             .min();
         // The Memory-Admission's bound still to come for an action left
         // waiting (`release_at_memory_bound`).
@@ -1314,7 +1318,7 @@ impl SimpleScheduler {
                 parked
                     .queue
                     .iter()
-                    .filter_map(|(_, loaded)| loaded.queued_since.checked_add(max_wait))
+                    .filter_map(|loaded| loaded.queued_since.checked_add(max_wait))
                     .filter(|due| *due > unsatisfiable_pass.now)
                     .min()
             });
@@ -1324,7 +1328,7 @@ impl SimpleScheduler {
         // held action directly in the store (at most `max_held_workers` point
         // reads) so actions placed by a peer or cancelled still release their
         // holds promptly while actions merely skipped by the listing keep theirs.
-        let listing_complete = !stream_had_error && listing_completeness.is_complete();
+        let listing_complete = !listing_incomplete && listing_completeness.is_complete();
         let mut confirmed_gone = HashSet::new();
         if !listing_complete {
             for (action, maybe_op_id) in workers

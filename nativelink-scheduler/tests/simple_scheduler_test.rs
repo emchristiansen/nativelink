@@ -5561,6 +5561,160 @@ impl<A: AwaitedActionDb> AwaitedActionDb for AssignmentRaceDb<A> {
     }
 }
 
+#[derive(Clone, Copy)]
+enum ReplayCase {
+    Avoidance,
+    Overflow,
+}
+
+async fn check_replay_order(case: ReplayCase) -> Result<(), Error> {
+    MockClock::set_time(Duration::from_secs(NOW_TIME + 301));
+    let notify = Arc::new(Notify::new());
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let listing = Arc::new(tokio::sync::Semaphore::new(0));
+    let resume = Arc::new(Notify::new());
+    let resume_matcher = resume.clone();
+    let (pass_tx, mut pass_rx) = mpsc::unbounded_channel();
+    let (scheduler, _workers) = SimpleScheduler::new_with_callback(
+        &SimpleSpec {
+            supported_platform_properties: Some(HashMap::from([(
+                "cpu_count".to_string(),
+                PropertyType::Minimum,
+            )])),
+            fallback_match_interval_s: -1,
+            worker_match_logging_interval_s: -1,
+            ..Default::default()
+        },
+        GatedQueueDb {
+            inner: memory_awaited_action_db_factory(0, &notify, MockInstantWrapped::default),
+            gate: gate.clone(),
+            listing_gate: Some(listing.clone()),
+        },
+        move || {
+            let resume = resume_matcher.clone();
+            let pass_tx = pass_tx.clone();
+            async move {
+                pass_tx.send(()).unwrap();
+                resume.notified().await;
+            }
+        },
+        notify,
+        MockInstantWrapped::default,
+        None,
+    );
+    let worker = WorkerId("worker".to_string());
+    let mut rx = setup_new_worker(
+        &scheduler,
+        worker.clone(),
+        PlatformProperties::new(HashMap::from([(
+            "cpu_count".to_string(),
+            PlatformPropertyValue::Minimum(2),
+        )])),
+    )
+    .await?;
+    let cpu = |n: u32| HashMap::from([("cpu_count".to_string(), n.to_string())]);
+    let a = DigestInfo::new([1; 32], 512);
+    let b = DigestInfo::new([2; 32], 512);
+    let c = DigestInfo::new([3; 32], 512);
+    let mut listeners = Vec::new();
+    let earlier = make_system_time(0) - Duration::from_secs(1);
+    // Pause the background matcher after its first listing so the next pass
+    // can run with a small parking limit.
+    if matches!(case, ReplayCase::Avoidance) {
+        listeners.push(setup_action(&scheduler, a, cpu(1), earlier).await?);
+        gate.add_permits(1);
+    }
+    listing.add_permits(1);
+    tokio::time::timeout(Duration::from_secs(60), pass_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let cap = match case {
+        ReplayCase::Avoidance => {
+            let (id, digest) = start_execute_digest(rx.try_recv().unwrap());
+            assert_eq!(digest, a);
+            scheduler
+                .update_action(
+                    &worker,
+                    &OperationId::from(id),
+                    UpdateOperationType::UpdateWithActionStage(ActionStage::Completed(
+                        ActionResult {
+                            exit_code: 9,
+                            error: Some(make_err!(Code::DeadlineExceeded, "command timed out")),
+                            ..ActionResult::default()
+                        },
+                    )),
+                )
+                .await?;
+            assert_eq!(listeners[0].as_state().await?.0.stage, ActionStage::Queued);
+            2
+        }
+        ReplayCase::Overflow => {
+            listeners.push(setup_action(&scheduler, a, cpu(2), earlier).await?);
+            1
+        }
+    };
+    for i in [4, 5] {
+        listeners.push(
+            setup_action(
+                &scheduler,
+                DigestInfo::new([i; 32], 512),
+                cpu(1),
+                earlier - Duration::from_secs(u64::from(i)),
+            )
+            .await?,
+        );
+    }
+    listeners.push(setup_action(&scheduler, b, cpu(1), make_system_time(0)).await?);
+    let mut fresh = make_base_action_info(make_system_time(301), c);
+    Arc::make_mut(&mut fresh).priority = 100;
+    Arc::make_mut(&mut fresh).platform_properties = cpu(1);
+    listeners.push(scheduler.add_action(OperationId::default(), fresh).await?);
+
+    // Both fillers run, then A and B wait while C is still behind the gate.
+    listing.add_permits(1);
+    gate.add_permits(4);
+    let pass = scheduler.do_try_match_with_parked_cap_for_test(cap);
+    tokio::pin!(pass);
+    assert!(poll!(&mut pass).is_pending());
+    assert_eq!(gate.available_permits(), 0);
+    let (id, _) = start_execute_digest(rx.try_recv().unwrap());
+    let _second = start_execute_digest(rx.try_recv().unwrap());
+    scheduler
+        .update_action(
+            &worker,
+            &OperationId::from(id),
+            UpdateOperationType::UpdateWithActionStage(ActionStage::Completed(completed_result(
+                &worker,
+            ))),
+        )
+        .await?;
+    gate.add_permits(1);
+    pass.await?;
+    // Only overflow needs a fresh listing to reach B.
+    if matches!(case, ReplayCase::Overflow) {
+        listing.add_permits(1);
+        gate.add_permits(3);
+        resume.notify_one();
+        tokio::time::timeout(Duration::from_secs(60), pass_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+    }
+    assert_eq!(start_execute_digest(rx.try_recv().unwrap()).1, b);
+    Ok(())
+}
+
+#[nativelink_test]
+async fn replay_order_skips_only_the_retry_avoiding_the_worker() -> Result<(), Error> {
+    check_replay_order(ReplayCase::Avoidance).await
+}
+
+#[nativelink_test]
+async fn replay_order_preserves_the_first_waiter_beyond_the_cap() -> Result<(), Error> {
+    check_replay_order(ReplayCase::Overflow).await
+}
+
 async fn check_lost_assignment_skips_only_the_action(park_first: bool) -> Result<(), Error> {
     MockClock::set_time(Duration::from_secs(NOW_TIME));
     let notify = Arc::new(Notify::new());

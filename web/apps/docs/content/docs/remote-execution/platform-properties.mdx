@@ -224,11 +224,13 @@ the write is the one whose properties were matched. A changed version must
 be matched again, so a memory escalation cannot dispatch with an older,
 smaller reservation.
 
-Once a property shape finds the fleet full, the matcher can reuse that
-decision until capacity changes. Retry avoidance and worker holds still
-receive individual placement decisions. A completed action releases its
-worker capacity before its result is written to the store; a refused write
-leaves the result available to the executing sweep.
+Once a property shape finds the fleet full, the matcher can reuse that decision until capacity changes.
+Retry avoidance and worker holds still receive individual placement decisions when the matcher retries waiting actions in queue order.
+The matcher remembers up to 10,000 waiting actions per pass.
+If capacity opens after more actions have had to wait, the matcher starts a fresh ordered pass before dispatching newer work.
+
+A completed action releases its worker capacity before its result is written to the store.
+A refused write leaves the result available to the executing sweep.
 
 See the matching loop in
 <SourceLink file="nativelink-scheduler/src/simple_scheduler.rs" symbol="SimpleScheduler" />;
