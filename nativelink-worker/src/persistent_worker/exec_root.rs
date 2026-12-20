@@ -46,10 +46,13 @@ use tracing::warn;
 /// orphan sweep skips it: these are not action directories.
 pub const EXEC_ROOTS_DIR: &str = ".persistent-workers";
 
-/// One persistent worker process's working directory. Removed when dropped.
+/// One persistent worker process's working directory.
+/// Drop schedules removal on the current Tokio runtime or removes it inline without one.
 #[derive(Debug)]
 pub struct ExecRoot {
     path: PathBuf,
+    #[cfg(test)]
+    removal_finished: Option<tokio::sync::oneshot::Sender<()>>,
 }
 
 impl ExecRoot {
@@ -60,7 +63,11 @@ impl ExecRoot {
             .join(uuid::Uuid::new_v4().simple().to_string());
         fs::create_dir_all(&path)
             .err_tip(|| format!("Creating persistent worker exec root {}", path.display()))?;
-        Ok(Self { path })
+        Ok(Self {
+            path,
+            #[cfg(test)]
+            removal_finished: None,
+        })
     }
 
     pub fn path(&self) -> &Path {
@@ -138,8 +145,14 @@ impl Drop for ExecRoot {
         // Off the caller's thread when there is a runtime: a large tree
         // takes a while to remove.
         if tokio::runtime::Handle::try_current().is_ok() {
+            #[cfg(test)]
+            let removal_finished = self.removal_finished.take();
             background_spawn!("persistent_worker_exec_root_removal", async move {
                 remove_exec_root(&path).await;
+                #[cfg(test)]
+                if let Some(done) = removal_finished {
+                    let _ = done.send(());
+                }
             });
         } else if let Err(err) = fs::remove_dir_all(&path)
             && err.kind() != io::ErrorKind::NotFound
@@ -335,18 +348,19 @@ mod tests {
     #[nativelink_test]
     async fn dropping_removes_the_exec_root() {
         let root = tempfile::tempdir().unwrap();
-        let exec_root = ExecRoot::create(root.path()).unwrap();
+        let mut exec_root = ExecRoot::create(root.path()).unwrap();
+        let (done, finished) = tokio::sync::oneshot::channel();
+        exec_root.removal_finished = Some(done);
         let path = exec_root.path().to_path_buf();
         write(&path.join("a/b"), "c");
         drop(exec_root);
-        let mut removed = false;
-        for _ in 0..100 {
-            removed = !path.exists();
-            if removed {
-                break;
-            }
-            tokio::time::sleep(core::time::Duration::from_millis(10)).await;
-        }
-        assert!(removed, "{} was not removed", path.display());
+        finished
+            .await
+            .expect("exec root removal task was cancelled");
+        assert!(
+            !path.try_exists().unwrap(),
+            "{} was not removed",
+            path.display()
+        );
     }
 }
