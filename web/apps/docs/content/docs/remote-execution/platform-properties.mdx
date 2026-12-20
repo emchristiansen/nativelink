@@ -155,6 +155,13 @@ Running actions keep their original charges.
 Setting `enabled = false` disables new charges and memory checks.
 Neither the action digest nor the cache key changes.
 
+With memory admission enabled, each matching pass first considers the oldest runnable action that has waited at least `max_wait_s` (300 seconds by default) since its latest queue entry.
+All other actions keep their usual priority and age order.
+The scheduler tries a normal reservation first.
+If the action needs more memory than is available, it can start only if all other requirements are met and the previous forced start has reached its reservation or finished.
+
+<SourceLink file="nativelink-scheduler/src/simple_scheduler.rs" symbol="do_try_match_inner" />
+
 When the action supplies platform properties but omits the configured memory property, the execution service waits up to 60 seconds for the Command if memory admission is enabled.
 If that optional read fails or the deadline expires, execution proceeds without retrying the read and the scheduler reserves the configured `rust_compile` amount.
 If the action supplies no platform properties, the service still reads the command to obtain them.

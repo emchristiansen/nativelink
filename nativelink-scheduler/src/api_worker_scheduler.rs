@@ -703,6 +703,18 @@ pub struct QueuedAction<'a> {
     pub pass: u64,
 }
 
+impl<'a> QueuedAction<'a> {
+    fn avoidance(self, now: SystemTime) -> Avoidance<'a> {
+        Avoidance {
+            workers: self.avoid,
+            nodes: self.avoid_nodes,
+            fallback_ok: now
+                .duration_since(self.queued_since)
+                .is_ok_and(|waited| waited >= AVOID_FALLBACK_AFTER),
+        }
+    }
+}
+
 /// What a requeued action asks the matcher to keep off: the workers it
 /// failed on, their nodes, and whether the wait for another taker is over.
 #[derive(Debug, Clone, Copy)]
@@ -2353,13 +2365,7 @@ impl ApiWorkerSchedulerImpl {
         if let Some(action) = asking {
             self.note_held_action_seen(action.unique_qualifier, action.operation_id);
         }
-        let avoidance = asking.map_or(Avoidance::NONE, |action| Avoidance {
-            workers: action.avoid,
-            nodes: action.avoid_nodes,
-            fallback_ok: now
-                .duration_since(action.queued_since)
-                .is_ok_and(|waited| waited >= AVOID_FALLBACK_AFTER),
-        });
+        let avoidance = asking.map_or(Avoidance::NONE, |action| action.avoidance(now));
         let outcome = self.match_worker_for_action(
             platform_properties,
             full_worker_logging,
@@ -2382,6 +2388,37 @@ impl ApiWorkerSchedulerImpl {
             self.consider_hold(asking, platform_properties, now, full_worker_logging);
         }
         outcome
+    }
+
+    fn forced_start_outstanding(&mut self) -> bool {
+        let workers = &self.workers;
+        self.memory_release
+            .outstanding(|worker_id| workers.peek(worker_id))
+    }
+
+    /// Check the worker constraints that still apply at the memory bound.
+    /// This lookup neither reserves room nor claims the forced start.
+    fn worker_at_memory_bound(
+        &self,
+        platform_properties: &PlatformProperties,
+        action: QueuedAction<'_>,
+        avoidance: Avoidance<'_>,
+        full_worker_logging: bool,
+        allow_forced_start: bool,
+    ) -> Option<WorkerId> {
+        let admission = self.memory_admission.as_ref()?;
+        let candidates = self
+            .capability_index
+            .find_matching_workers(platform_properties, full_worker_logging);
+        let relaxed =
+            allow_forced_start.then(|| admission.without_reservation(platform_properties));
+        self.find_available_worker(
+            relaxed.as_ref().unwrap_or(platform_properties),
+            &candidates,
+            full_worker_logging,
+            Some(action.unique_qualifier),
+            avoidance,
+        )
     }
 
     /// The Memory-Admission's bound: `action` found no room and is waiting.
@@ -2410,25 +2447,17 @@ impl ApiWorkerSchedulerImpl {
         {
             return None;
         }
-        let without_memory = admission.without_reservation(platform_properties);
         let property = admission.property.clone();
         let max_wait = admission.max_wait;
-        let workers = &self.workers;
-        if self
-            .memory_release
-            .outstanding(|worker_id| workers.peek(worker_id))
-        {
+        if self.forced_start_outstanding() {
             return None;
         }
-        let candidates = self
-            .capability_index
-            .find_matching_workers(platform_properties, full_worker_logging);
-        let worker_id = self.find_available_worker(
-            &without_memory,
-            &candidates,
-            full_worker_logging,
-            Some(action.unique_qualifier),
+        let worker_id = self.worker_at_memory_bound(
+            platform_properties,
+            action,
             avoidance,
+            full_worker_logging,
+            true,
         )?;
         let worker = self.workers.peek(&worker_id);
         let room_kb = worker.and_then(|worker| worker.available_memory_kb(&property));
@@ -4039,6 +4068,27 @@ impl ApiWorkerScheduler {
             .find_worker_and_reserve(platform_properties, full_worker_logging, now, asking, false)
             .await;
         (outcome, generation)
+    }
+
+    pub(crate) async fn runnable_at_memory_bound(
+        &self,
+        properties: &PlatformProperties,
+        action: QueuedAction<'_>,
+        now: SystemTime,
+    ) -> bool {
+        let mut inner = self.inner.lock().await;
+        if !inner.workers.iter().any(|(_, w)| w.can_accept_work())
+            || inner
+                .cached_static_verdict(properties, None, false)
+                .is_some()
+        {
+            return false;
+        }
+        // While a forced start holds the interlock, only a normal fit can go first.
+        let can_force = !inner.forced_start_outstanding();
+        inner
+            .worker_at_memory_bound(properties, action, action.avoidance(now), false, can_force)
+            .is_some()
     }
 
     pub(crate) async fn reserve_worker_for_action(

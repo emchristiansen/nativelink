@@ -41,7 +41,9 @@ use nativelink_util::action_kind::{ActionKind, ProgramName, classify};
 use nativelink_util::action_messages::{ActionResult, ActionStage, OperationId, WorkerId};
 use nativelink_util::common::DigestInfo;
 use nativelink_util::instant_wrapper::MockInstantWrapped;
-use nativelink_util::operation_state_manager::{ClientStateManager, UpdateOperationType};
+use nativelink_util::operation_state_manager::{
+    ActionStateResult, ClientStateManager, UpdateOperationType,
+};
 use nativelink_util::platform_properties::{PlatformProperties, PlatformPropertyValue};
 use pretty_assertions::assert_eq;
 use tokio::sync::{Notify, mpsc};
@@ -58,7 +60,7 @@ const NOW_TIME: u64 = 10000;
 const REGISTERED_KB: u64 = 100_000_000;
 
 /// The bound the tests run with: the default.
-const MAX_WAIT_S: u64 = 300;
+const MAX_WAIT_S: u64 = nativelink_config::constants::DEFAULT_MEMORY_ADMISSION_MAX_WAIT_S;
 
 fn spec(memory_admission: Option<MemoryAdmissionSpec>) -> SimpleSpec {
     SimpleSpec {
@@ -132,6 +134,14 @@ async fn add_worker(
     scheduler: &SimpleScheduler,
     registered_kb: u64,
 ) -> Result<(mpsc::Receiver<UpdateForWorker>, Option<MemoryAdmission>), Error> {
+    add_worker_with_slots(scheduler, registered_kb, 8).await
+}
+
+async fn add_worker_with_slots(
+    scheduler: &SimpleScheduler,
+    registered_kb: u64,
+    slots: u64,
+) -> Result<(mpsc::Receiver<UpdateForWorker>, Option<MemoryAdmission>), Error> {
     let (tx, mut rx) = mpsc::channel(64);
     let worker = Worker::new(
         worker_id(),
@@ -141,7 +151,7 @@ async fn add_worker(
         )])),
         tx,
         NOW_TIME,
-        /* max_inflight_tasks */ 8,
+        slots,
     );
     scheduler
         .add_worker(worker)
@@ -156,17 +166,28 @@ async fn add_worker(
 }
 
 async fn add_action(scheduler: &SimpleScheduler, digest_byte: u8, kb: u64) -> Result<(), Error> {
+    add_at_priority(scheduler, digest_byte, kb, 0).await?;
+    Ok(())
+}
+
+async fn add_at_priority(
+    scheduler: &SimpleScheduler,
+    digest_byte: u8,
+    kb: u64,
+    priority: i32,
+) -> Result<Box<dyn ActionStateResult>, Error> {
     let mut action_info = make_base_action_info(
         UNIX_EPOCH + MockClock::time(),
         DigestInfo::new([digest_byte; 32], 512),
     );
-    Arc::make_mut(&mut action_info).platform_properties =
-        HashMap::from([("memory_kb".to_string(), kb.to_string())]);
-    scheduler
+    let info = Arc::make_mut(&mut action_info);
+    info.platform_properties = HashMap::from([("memory_kb".to_string(), kb.to_string())]);
+    info.priority = priority;
+    let action = scheduler
         .add_action(OperationId::default(), action_info)
         .await?;
     tokio::task::yield_now().await;
-    Ok(())
+    Ok(action)
 }
 
 fn capacity(capacity_kb: u64) -> ReportedMemory {
@@ -266,6 +287,109 @@ async fn a_capacity_report_changes_matching() -> Result<(), Error> {
         1,
         "a worker that cannot read memory is admitted by its registered capacity"
     );
+    Ok(())
+}
+
+#[nativelink_test]
+async fn higher_priority_wins_before_the_bound() -> Result<(), Error> {
+    let (scheduler, _settings) = admission_on().await?;
+    let (mut rx, _) = add_worker(&scheduler, REGISTERED_KB).await?;
+    report(&scheduler, capacity(0)).await?;
+    let ordinary = add_at_priority(&scheduler, 1, 1_000, 0).await?;
+    MockClock::advance(Duration::from_secs(MAX_WAIT_S - 1));
+    let first = add_at_priority(&scheduler, 2, 1_000, 100).await?;
+    MockClock::advance(Duration::from_millis(1));
+    let second = add_at_priority(&scheduler, 3, 1_000, 100).await?;
+    report(&scheduler, capacity(1_000)).await?;
+    pass_after(&scheduler, 0).await?;
+    assert_eq!(started(&mut rx).len(), 1);
+    assert_eq!(first.as_state().await?.0.stage, ActionStage::Executing);
+    assert_eq!(ordinary.as_state().await?.0.stage, ActionStage::Queued);
+    assert_eq!(second.as_state().await?.0.stage, ActionStage::Queued);
+    Ok(())
+}
+
+#[nativelink_test]
+async fn only_the_oldest_runnable_overdue_action_precedes_priority() -> Result<(), Error> {
+    let (scheduler, _settings) = admission_on().await?;
+    // This action has waited longest, but no worker can satisfy its reservation.
+    let impossible = add_at_priority(&scheduler, 1, REGISTERED_KB + 1, 0).await?;
+    MockClock::advance(Duration::from_secs(1));
+    let oldest = add_at_priority(&scheduler, 2, 1_000, 0).await?;
+    MockClock::advance(Duration::from_secs(1));
+    let next = add_at_priority(&scheduler, 3, 1_000, 0).await?;
+    MockClock::advance(Duration::from_secs(MAX_WAIT_S));
+    // An old submission just entered this queue, so its insertion time only
+    // gives it precedence within priority 100.
+    let mut delayed = make_base_action_info(UNIX_EPOCH, DigestInfo::new([4; 32], 512));
+    Arc::make_mut(&mut delayed).priority = 100;
+    let landing = scheduler
+        .add_action(OperationId::default(), delayed)
+        .await?;
+    let later = add_at_priority(&scheduler, 5, 1_000, 100).await?;
+    // Both selected actions fit normally, and the slot limit still applies.
+    let (mut rx, _) = add_worker_with_slots(&scheduler, REGISTERED_KB, 2).await?;
+    pass_after(&scheduler, 0).await?;
+    assert_eq!(started(&mut rx).len(), 2);
+    assert_eq!(oldest.as_state().await?.0.stage, ActionStage::Executing);
+    assert_eq!(landing.as_state().await?.0.stage, ActionStage::Executing);
+    assert_eq!(later.as_state().await?.0.stage, ActionStage::Queued);
+    assert_eq!(next.as_state().await?.0.stage, ActionStage::Queued);
+    assert_eq!(impossible.as_state().await?.0.stage, ActionStage::Queued);
+    Ok(())
+}
+
+#[nativelink_test]
+async fn overdue_action_gets_the_memory_exception_across_priorities() -> Result<(), Error> {
+    let (scheduler, _settings) = admission_on().await?;
+    let (mut rx, _) = add_worker(&scheduler, REGISTERED_KB).await?;
+    report(&scheduler, capacity(1_000)).await?;
+    let ordinary = add_at_priority(&scheduler, 1, 2_000, 0).await?;
+    MockClock::advance(Duration::from_secs(1));
+    let landing = add_at_priority(&scheduler, 2, 2_000, 100).await?;
+    // A higher-priority reservation stays at the front as smaller actions backfill.
+    for digest in 3..=5 {
+        add_at_priority(&scheduler, digest, 1_000, 100).await?;
+        pass_after(&scheduler, 0).await?;
+        let running = started(&mut rx);
+        assert_eq!(running.len(), 1);
+        complete(&scheduler, &running[0]).await?;
+    }
+    pass_after(&scheduler, MAX_WAIT_S - 1).await?;
+    let forced = started(&mut rx);
+    assert_eq!(forced.len(), 1);
+    assert_eq!(ordinary.as_state().await?.0.stage, ActionStage::Executing);
+    // The other action is now overdue too, but the first has not reported its peak.
+    pass_after(&scheduler, 1).await?;
+    assert!(started(&mut rx).is_empty());
+    assert_eq!(landing.as_state().await?.0.stage, ActionStage::Queued);
+    complete(&scheduler, &forced[0]).await?;
+    pass_after(&scheduler, 0).await?;
+    assert_eq!(started(&mut rx).len(), 1);
+    assert_eq!(landing.as_state().await?.0.stage, ActionStage::Executing);
+    Ok(())
+}
+
+#[nativelink_test]
+async fn overdue_normal_fit_goes_first_while_a_forced_start_is_outstanding() -> Result<(), Error> {
+    let (scheduler, _settings) = admission_on().await?;
+    let (mut rx, _) = add_worker(&scheduler, REGISTERED_KB).await?;
+    report(&scheduler, capacity(0)).await?;
+    add_action(&scheduler, 1, 2_000).await?;
+    pass_after(&scheduler, MAX_WAIT_S).await?;
+    assert_eq!(started(&mut rx).len(), 1);
+
+    let blocked = add_at_priority(&scheduler, 2, 2_000, 0).await?;
+    MockClock::advance(Duration::from_secs(1));
+    let fits = add_at_priority(&scheduler, 3, 1_000, 0).await?;
+    MockClock::advance(Duration::from_secs(MAX_WAIT_S));
+    let landing = add_at_priority(&scheduler, 4, 1_000, 100).await?;
+    report(&scheduler, capacity(3_000)).await?;
+    pass_after(&scheduler, 0).await?;
+    assert_eq!(started(&mut rx).len(), 1);
+    assert_eq!(fits.as_state().await?.0.stage, ActionStage::Executing);
+    assert_eq!(blocked.as_state().await?.0.stage, ActionStage::Queued);
+    assert_eq!(landing.as_state().await?.0.stage, ActionStage::Queued);
     Ok(())
 }
 

@@ -17,11 +17,10 @@
 //! The worker credits only ARC bytes above c_min, rounded down to KiB, or zero if arcstats is unavailable or invalid.
 //! The scheduler's minimum ledger subtracts reservations and never adds the reported ARC credit again.
 //!
-//! The rules, from Blackboard's `docs/design/memory-admission.md`:
-//! an action that does not fit waits in the queue, in the queue's order;
-//! the head of the waiting queue starts once it has waited the bound, and
-//! the next such start waits until that action's reported memory has reached
-//! its reservation or it has ended; a started action is never touched.
+//! Each pass considers the oldest runnable action at the wait bound first across priorities.
+//! The remaining actions keep their queue order.
+//! As in Blackboard's `docs/design/memory-admission.md`, only the waiting head can start over budget.
+//! The next such start waits until that action reaches its reservation or ends.
 
 use core::time::Duration;
 use std::collections::HashMap;

@@ -660,6 +660,21 @@ impl SimpleScheduler {
             queued_since: SystemTime,
         }
 
+        impl Loaded {
+            fn queued_action(&self, pass: u64) -> QueuedAction<'_> {
+                QueuedAction {
+                    unique_qualifier: &self.action_info.inner.unique_qualifier,
+                    operation_id: self.operation_id.as_ref(),
+                    insert_timestamp: self.action_info.inner.insert_timestamp,
+                    priority: self.action_info.inner.priority,
+                    avoid: &self.avoid,
+                    avoid_nodes: &self.avoid_nodes,
+                    queued_since: self.queued_since,
+                    pass,
+                }
+            }
+        }
+
         /// Reads what matching needs of a listed action. `None` when the
         /// record cannot be read: gone from the store (eviction), or
         /// unreadable. Counted so an operator can see the store losing
@@ -859,7 +874,7 @@ impl SimpleScheduler {
         }
 
         /// Actions this pass read that found no room, in the order the
-        /// queue listed them: highest priority first, then oldest. That is
+        /// pass tried them, including any overdue action moved first. That is
         /// the order room is offered to them in, before the action the
         /// pass is reading, whenever the fleet's capacity changes. Parking
         /// is a push; a replay walks the list once and asks the fleet once
@@ -1017,16 +1032,7 @@ impl SimpleScheduler {
                         &loaded.action_info.platform_properties,
                         full_worker_logging,
                         now,
-                        Some(QueuedAction {
-                            unique_qualifier: &loaded.action_info.inner.unique_qualifier,
-                            operation_id: loaded.operation_id.as_ref(),
-                            insert_timestamp: loaded.action_info.inner.insert_timestamp,
-                            priority: loaded.action_info.inner.priority,
-                            avoid: &loaded.avoid,
-                            avoid_nodes: &loaded.avoid_nodes,
-                            queued_since: loaded.queued_since,
-                            pass: hold_pass,
-                        }),
+                        Some(loaded.queued_action(hold_pass)),
                     ))
                     .await;
                 result = result.merge(completed);
@@ -1093,7 +1099,7 @@ impl SimpleScheduler {
         };
         let no_workers_reason = UnsatisfiableReason::no_workers();
 
-        let (mut stream, listing_completeness) = self
+        let (stream, listing_completeness) = self
             .get_queued_operations()
             .await
             .err_tip(|| "Failed to get queued operations in do_try_match")?;
@@ -1129,8 +1135,54 @@ impl SimpleScheduler {
         // it, requeues included: the pass already reads every queued action,
         // so the ages cost nothing more from the store.
         let mut queued_ages = AgeBuckets::default();
+        let mut stream = stream
+            .then(|listed| {
+                load_action(
+                    listed,
+                    self.platform_property_manager.as_ref(),
+                    &self.typed_properties,
+                    self.memory_admission.as_ref(),
+                    settings.as_deref(),
+                )
+            })
+            .boxed();
+        // The oldest overdue action can be last in the priority listing.
+        // Use this pass's records once, keeping listing order for ties and every other action.
+        // Placement below still tries a normal reservation before the memory exception.
+        if let Some(admission) = self
+            .memory_admission
+            .as_ref()
+            .filter(|_| settings.is_some())
+        {
+            let mut queue: Vec<_> = stream.collect().await;
+            let mut oldest = None;
+            let now = unsatisfiable_pass.now;
+            for (index, entry) in queue.iter().enumerate() {
+                let Ok(Some(loaded)) = entry else { continue };
+                if oldest.is_none_or(|(_, since)| loaded.queued_since < since)
+                    && crate::memory_admission::waited_the_bound(
+                        admission,
+                        loaded.queued_since,
+                        now,
+                    )
+                    && workers
+                        .runnable_at_memory_bound(
+                            &loaded.action_info.platform_properties,
+                            loaded.queued_action(hold_pass),
+                            now,
+                        )
+                        .await
+                {
+                    oldest = Some((index, loaded.queued_since));
+                }
+            }
+            if let Some((index, _)) = oldest {
+                queue[..=index].rotate_right(1);
+            }
+            stream = futures::stream::iter(queue).boxed();
+        }
         loop {
-            let action_state_result = tokio::select! {
+            let loaded = tokio::select! {
                 biased;
                 completed = dispatches.next(), if !dispatches.pending.is_empty() => {
                     result = result.merge(completed);
@@ -1142,16 +1194,6 @@ impl SimpleScheduler {
                 }
             };
             queued_seen += 1;
-            let (loaded, completed) = dispatches
-                .while_waiting(load_action(
-                    action_state_result,
-                    self.platform_property_manager.as_ref(),
-                    &self.typed_properties,
-                    self.memory_admission.as_ref(),
-                    settings.as_deref(),
-                ))
-                .await;
-            result = result.merge(completed);
             let loaded = match loaded {
                 Ok(Some(loaded)) => loaded,
                 Ok(None) => continue,
@@ -1170,10 +1212,8 @@ impl SimpleScheduler {
                 oldest_queued.sort_unstable_by_key(|action| action.insert_timestamp);
                 oldest_queued.truncate(5);
             }
-            // Room that opened since the pass last placed anything belongs
-            // to the oldest action still waiting, not to this one, which is
-            // newer than everything parked. The generation is read under the
-            // placement lock, so a change cannot slip between the two.
+            // Offer newly opened room to parked actions in the order this pass tried them.
+            // Reading the generation under the placement lock prevents a missed change.
             if let Some(start) = first_attempt.take() {
                 record_matching_first_attempt(start.elapsed().as_secs_f64());
             }
@@ -1183,16 +1223,7 @@ impl SimpleScheduler {
                         &loaded.action_info.platform_properties,
                         full_worker_logging,
                         unsatisfiable_pass.now,
-                        Some(QueuedAction {
-                            unique_qualifier: &loaded.action_info.inner.unique_qualifier,
-                            operation_id: loaded.operation_id.as_ref(),
-                            insert_timestamp: loaded.action_info.inner.insert_timestamp,
-                            priority: loaded.action_info.inner.priority,
-                            avoid: &loaded.avoid,
-                            avoid_nodes: &loaded.avoid_nodes,
-                            queued_since: loaded.queued_since,
-                            pass: hold_pass,
-                        }),
+                        Some(loaded.queued_action(hold_pass)),
                     ))
                     .await;
                 result = result.merge(completed);
