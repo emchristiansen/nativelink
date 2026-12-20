@@ -31,12 +31,10 @@ where
     T: Send + 'static,
     F: Future<Output = T> + Send + 'static,
 {
-    let future = f.instrument(span);
-    let future = if let Some(ctx) = ctx {
-        future.with_context(ctx)
-    } else {
-        future.with_current_context()
-    };
+    // Entering a span makes the span's own OpenTelemetry context current, so
+    // the context is attached inside the span and must be made inside it.
+    let ctx = ctx.unwrap_or_else(|| span.in_scope(Context::current));
+    let future = f.with_context(ctx).instrument(span);
 
     #[expect(clippy::disallowed_methods, reason = "purpose of the method")]
     match BLOCKING_STATS.try_with(Arc::clone) {
@@ -50,8 +48,14 @@ where
     T: Send + 'static,
     F: Future<Output = T> + Send + 'static,
 {
-    let current_ctx = Context::current();
-    __spawn_with_span_and_context(f, span, Some(current_ctx))
+    // The span was created under the current context, so it already carries it.
+    let future = f.instrument(span).with_current_context();
+
+    #[expect(clippy::disallowed_methods, reason = "purpose of the method")]
+    match BLOCKING_STATS.try_with(Arc::clone) {
+        Ok(stats) => tokio::spawn(BLOCKING_STATS.scope(stats, future)),
+        Err(_) => tokio::spawn(future),
+    }
 }
 
 /// Sum before rounding so thousands of short waits remain visible.
@@ -212,15 +216,28 @@ where
         background_spawn!("http_executor", fut);
     }
 }
-
 #[cfg(test)]
 mod tests {
     use core::sync::atomic::Ordering;
     use std::sync::Arc;
 
     use nativelink_macro::nativelink_test;
+    use opentelemetry::Context;
+    use opentelemetry::trace::{SpanContext, TraceContextExt, TracerProvider};
+    use opentelemetry_sdk::trace::SdkTracerProvider;
+    use tracing::instrument::WithSubscriber;
+    use tracing_opentelemetry::OpenTelemetrySpanExt;
+    use tracing_subscriber::layer::SubscriberExt;
 
     use super::{BLOCKING_STATS, BlockingStats};
+    use crate::digest_hasher::{DigestHasherFunc, digest_hasher_func_from_context};
+
+    fn seen() -> (DigestHasherFunc, SpanContext) {
+        (
+            digest_hasher_func_from_context(),
+            Context::current().span().span_context().clone(),
+        )
+    }
 
     #[nativelink_test("crate")]
     async fn spawned_child_charges_blocking_io_to_parent() -> Result<(), Box<dyn core::error::Error>>
@@ -237,5 +254,30 @@ mod tests {
         assert!(stats.blocking_queue_wait.0.load(Ordering::Relaxed) > 0);
         assert!(stats.blocking_run.0.load(Ordering::Relaxed) > 0);
         Ok(())
+    }
+
+    #[nativelink_test("crate")]
+    async fn spawned_task_runs_in_its_span_with_the_context_given() {
+        let tracer = SdkTracerProvider::builder().build().tracer("test");
+        let ((given, given_span), (not_given, not_given_span)) = async {
+            let span = tracing::info_span!("given");
+            let ctx = span.in_scope(|| Context::current_with_value(DigestHasherFunc::Blake3));
+            let given_span = span.context().span().span_context().clone();
+            let given = background_spawn!(span: span, ctx: Some(ctx), fut: async { seen() });
+
+            let span = tracing::info_span!("not_given");
+            let not_given_span = span.context().span().span_context().clone();
+            let not_given = background_spawn!(span: span, ctx: None, fut: async { seen() });
+            (
+                (given.await.unwrap(), given_span),
+                (not_given.await.unwrap(), not_given_span),
+            )
+        }
+        .with_subscriber(
+            tracing_subscriber::registry().with(tracing_opentelemetry::layer().with_tracer(tracer)),
+        )
+        .await;
+        assert_eq!(given, (DigestHasherFunc::Blake3, given_span));
+        assert_eq!(not_given.1, not_given_span);
     }
 }
