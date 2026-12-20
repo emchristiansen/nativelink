@@ -109,6 +109,8 @@ This ordering applies with or without memory admission and is independent of the
 A worker can still start a later action that fits while an earlier one waits for resources.
 Reservation holds use the same order to decide whether running actions took capacity ahead of a waiting action.
 The memory gate uses the same queue order but measures its forced-start wait in actual elapsed time.
+The gate tracks the waiting head and the single outstanding forced start by operation ID.
+Uncacheable executions of the same digest therefore wait independently.
 
 The scheduler stores the effective key when an operation enters the queue.
 Restarting an in-memory scheduler drops its queue.

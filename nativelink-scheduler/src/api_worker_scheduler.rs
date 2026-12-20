@@ -2357,7 +2357,7 @@ impl ApiWorkerSchedulerImpl {
         let reservation_kb = admission.reservation_kb(platform_properties)?;
         if !self
             .memory_release
-            .is_pass_head(action.unique_qualifier, reservation_kb)
+            .is_pass_head(&action.order.operation_id, reservation_kb)
             || !crate::memory_admission::waited_the_bound(admission, action.queued_since, now)
         {
             return None;
@@ -2402,7 +2402,7 @@ impl ApiWorkerSchedulerImpl {
             "Memory-Admission: the head of the waiting queue waited the bound and starts without room; the gate's picture is wrong"
         );
         self.memory_release.started(
-            action.unique_qualifier.clone(),
+            action.order.operation_id.clone(),
             worker_id.clone(),
             reservation_kb,
         );

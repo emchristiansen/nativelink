@@ -191,6 +191,46 @@ async fn add_at_priority(
 }
 
 #[nativelink_test]
+async fn uncacheable_executions_with_the_same_digest_have_distinct_waits() -> Result<(), Error> {
+    use nativelink_util::action_messages::ActionUniqueQualifier;
+
+    let (scheduler, _settings) = admission_on().await?;
+    let (mut rx, _) = add_worker(&scheduler, REGISTERED_KB).await?;
+    report(&scheduler, capacity(0)).await?;
+    let enqueue = |priority| {
+        let mut action = make_base_action_info(
+            UNIX_EPOCH + MockClock::time(),
+            DigestInfo::new([1; 32], 512),
+        );
+        let info = Arc::make_mut(&mut action);
+        let ActionUniqueQualifier::Cacheable(key) = &info.unique_qualifier else {
+            unreachable!()
+        };
+        info.unique_qualifier = ActionUniqueQualifier::Uncacheable(key.clone());
+        info.platform_properties = HashMap::from([("memory_kb".to_string(), "1000".to_string())]);
+        info.priority = priority;
+        scheduler.add_action(OperationId::default(), action)
+    };
+    let ordinary = enqueue(0).await?;
+    MockClock::advance(Duration::from_secs(MAX_WAIT_S - 1));
+    let high = enqueue(100).await?;
+
+    // At 301 seconds the high-priority head has waited only two seconds.
+    pass_after(&scheduler, 2).await?;
+    assert!(started(&mut rx).is_empty());
+    assert_eq!(ordinary.as_state().await?.0.stage, ActionStage::Queued);
+    assert_eq!(high.as_state().await?.0.stage, ActionStage::Queued);
+
+    pass_after(&scheduler, MAX_WAIT_S - 2).await?;
+    assert_eq!(started(&mut rx).len(), 1);
+    assert_eq!(high.as_state().await?.0.stage, ActionStage::Executing);
+    pass_after(&scheduler, 1).await?;
+    assert!(started(&mut rx).is_empty());
+    assert_eq!(ordinary.as_state().await?.0.stage, ActionStage::Queued);
+    Ok(())
+}
+
+#[nativelink_test]
 async fn higher_priority_wins_before_the_bound() -> Result<(), Error> {
     let (scheduler, _settings) = admission_on().await?;
     let (mut rx, _) = add_worker(&scheduler, REGISTERED_KB).await?;
