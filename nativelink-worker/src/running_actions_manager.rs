@@ -8416,11 +8416,12 @@ mod tests {
         let (over_limit_tx, mut over_limit_rx) = oneshot::channel();
         let (near_tx, near_rx) = watch::channel(false);
         let memory = Arc::new(ActionMemoryWatch::default());
+        let disk_limit_kb = 1;
         let sampler = start_action_resource_usage_sampler(
             child.id(),
             Ceilings {
                 memory_limit_kb: None,
-                disk_limit_kb: Some(1),
+                disk_limit_kb: Some(disk_limit_kb),
                 over_limit_tx: Some(over_limit_tx),
                 watch: memory.clone(),
                 pod_near_limit: Some(near_rx),
@@ -8429,7 +8430,7 @@ mod tests {
             Some((dir.path().to_path_buf(), since)),
             Arc::new(ProcessTableCache::new(RESOURCE_USAGE_SAMPLE_INTERVAL)),
         );
-        // The first pass walks the empty directory; the file comes after it.
+        // Let the first pass walk the empty directory.
         tokio::time::timeout(Duration::from_secs(5), async {
             while memory.last_memory_kb() == 0 {
                 tokio::time::sleep(Duration::from_millis(10)).await;
@@ -8437,7 +8438,11 @@ mod tests {
         })
         .await?;
         tokio::time::sleep(Duration::from_millis(100)).await;
-        std::fs::write(dir.path().join("out"), vec![1u8; 64 * 1024])?;
+        // ZFS can compress a single 64 KiB file to the 1 KiB limit.
+        // Four separate files exceed it even at one 512-byte block each.
+        for i in 0..4 {
+            std::fs::write(dir.path().join(format!("out-{i}")), [1u8; 16 * 1024])?;
+        }
 
         let mut samples = 0;
         for _ in 0..150 {
@@ -8455,8 +8460,12 @@ mod tests {
         // 1.5 s at the sampler's own 250 ms is six samples.
         assert!(samples > 20, "{samples} memory samples in 1.5 s");
         assert!(breach.is_none(), "walked again within 1.5 s: {breach:?}");
-        // The final walk sees the file, so only the cadence kept it unseen.
-        assert!(usage.is_some_and(|usage| usage.peak_disk_kb >= 64));
+        // An earlier walk would have triggered the same limit.
+        let peak_disk_kb = usage.expect("sampler finished").peak_disk_kb;
+        assert!(
+            peak_disk_kb > disk_limit_kb,
+            "final walk saw {peak_disk_kb} KiB"
+        );
         Ok(())
     }
 }
