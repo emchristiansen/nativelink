@@ -19,7 +19,7 @@ use std::time::SystemTime;
 use async_trait::async_trait;
 use bitflags::bitflags;
 use futures::{Stream, StreamExt};
-use nativelink_error::Error;
+use nativelink_error::{Code, Error, make_err};
 use nativelink_metric::MetricsComponent;
 
 use crate::action_messages::{
@@ -60,10 +60,13 @@ pub trait ActionStateResult: Send + Sync + 'static {
         Ok(None)
     }
     /// What a matching pass needs of a queued action beyond its info, in
-    /// one read of the record. Empty where the implementation does not
-    /// track it.
+    /// one read of the record.
+    /// Only matching-engine results support dispatch.
     async fn dispatch_facts(&self) -> Result<DispatchFacts, Error> {
-        Ok(DispatchFacts::default())
+        Err(make_err!(
+            Code::Unimplemented,
+            "No queued operation to dispatch"
+        ))
     }
 
     /// Assigns the queued record this result describes, using its listed
@@ -78,11 +81,12 @@ pub trait ActionStateResult: Send + Sync + 'static {
 
 /// The facts a matching pass reads of a queued action, together, so a pass
 /// over the queue borrows each record once.
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Clone)]
 pub struct DispatchFacts {
-    /// The scheduler's operation id for this action, when the listing
-    /// knows it without an extra read.
-    pub operation_id: Option<OperationId>,
+    /// The scheduler's operation id breaks ties in queue order.
+    pub operation_id: OperationId,
+    /// The scheduler's opaque queue key, packed at enqueue.
+    pub packed_sort_key: u128,
     /// Workers a retry of this action should not go back to while another
     /// can take it: the ones it failed or timed out on.
     pub avoid_worker_ids: Vec<WorkerId>,

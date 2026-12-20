@@ -17,7 +17,7 @@ use core::ops::Bound;
 use core::time::Duration;
 use std::sync::Arc;
 
-pub use awaited_action::{AwaitedAction, AwaitedActionSortKey, PersistedSortKey};
+pub use awaited_action::{AwaitedAction, AwaitedActionSortKey};
 use futures::{Future, Stream};
 use nativelink_error::{Error, ResultExt, make_input_err};
 use nativelink_metric::MetricsComponent;
@@ -69,6 +69,25 @@ pub struct SortedAwaitedAction {
     pub sort_key: AwaitedActionSortKey,
     #[metric(help = "The operation id")]
     pub operation_id: OperationId,
+}
+
+impl SortedAwaitedAction {
+    /// Append the same enum discriminant and byte order as OperationId::cmp.
+    /// Hex preserves case distinctions even in a case-folding text index.
+    pub(crate) fn index_field(&self) -> String {
+        use std::fmt::Write;
+        let mut key = String::from(self.sort_key);
+        match &self.operation_id {
+            OperationId::Uuid(id) => write!(key, "0{}", id.simple()).unwrap(),
+            OperationId::String(id) => {
+                key.push('1');
+                for byte in id.bytes() {
+                    write!(key, "{byte:02x}").unwrap();
+                }
+            }
+        }
+        key
+    }
 }
 
 impl PartialEq for SortedAwaitedAction {

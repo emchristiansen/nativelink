@@ -13,7 +13,7 @@
 // limitations under the License.
 
 //! The queue order the matcher sees must be the same on every backend:
-//! highest priority first, then oldest first. The memory backend reverses
+//! earliest effective time first. The memory backend reverses
 //! its `BTreeSet`; the Redis backend sorts the index. This runs one scenario
 //! through both so they cannot disagree again.
 
@@ -25,12 +25,11 @@ use std::time::SystemTime;
 
 use futures::StreamExt;
 use nativelink_config::stores::{EvictionPolicy, RedisSpec};
-use nativelink_error::{Code, Error};
+use nativelink_error::Error;
 use nativelink_macro::nativelink_test;
 use nativelink_redis_tester::FakeRedisBackend;
 use nativelink_scheduler::awaited_action_db::{
-    AwaitedAction, AwaitedActionDb, AwaitedActionSubscriber, PersistedSortKey,
-    SortedAwaitedActionState,
+    AwaitedActionDb, AwaitedActionSubscriber, SortedAwaitedActionState,
 };
 use nativelink_scheduler::memory_awaited_action_db::MemoryAwaitedActionDb;
 use nativelink_scheduler::store_awaited_action_db::StoreAwaitedActionDb;
@@ -71,36 +70,27 @@ fn action(seed: u8, priority: i32, insert_ms: u64) -> Arc<ActionInfo> {
     })
 }
 
-/// Queue four actions out of order and read them back the way the matcher
+/// Queue actions out of order and read them back the way the matcher
 /// does. Returns `(priority, insert_ms)` per action in dispatch order.
 async fn queued_order<Db: AwaitedActionDb>(db: &Db) -> Result<Vec<(i32, u64)>, Error> {
-    // Inserted newest-first and low-priority-first on purpose: the order the
-    // backend returns must not depend on insertion order. Two of them arrive
-    // within the same second, half a second apart.
-    db.add_action(
-        OperationId::from("client-a"),
-        action(1, 0, 100_000),
-        Duration::from_mins(1),
-    )
-    .await?;
-    db.add_action(
-        OperationId::from("client-d"),
-        action(4, 0, 50_500),
-        Duration::from_mins(1),
-    )
-    .await?;
-    db.add_action(
-        OperationId::from("client-b"),
-        action(2, 0, 50_000),
-        Duration::from_mins(1),
-    )
-    .await?;
-    db.add_action(
-        OperationId::from("client-c"),
-        action(3, 5, 150_000),
-        Duration::from_mins(1),
-    )
-    .await?;
+    // Priority 100 gets 300 seconds, priority 5 gets 15 seconds.
+    // One high-priority arrival ties the ordinary action exactly.
+    for (seed, priority, ms) in [
+        (1, 0, 100_000),
+        (2, 100, 400_001),
+        (3, 100, 400_000),
+        (4, 100, 399_999),
+        (5, 5, 115_001),
+        (6, 0, 100_500),
+        (7, 0, 100_000),
+    ] {
+        db.add_action(
+            OperationId::from(format!("client-{seed}")),
+            action(seed, priority, ms),
+            Duration::from_mins(1),
+        )
+        .await?;
+    }
 
     let stream = db
         .get_range_of_actions(
@@ -112,6 +102,7 @@ async fn queued_order<Db: AwaitedActionDb>(db: &Db) -> Result<Vec<(i32, u64)>, E
         .await?;
     let mut stream = core::pin::pin!(stream);
     let mut order = Vec::new();
+    let mut tied_ids = Vec::new();
     while let Some(subscriber) = stream.next().await {
         let awaited = subscriber?.borrow().await?;
         let info = awaited.action_info();
@@ -122,16 +113,29 @@ async fn queued_order<Db: AwaitedActionDb>(db: &Db) -> Result<Vec<(i32, u64)>, E
                 .as_millis(),
         )
         .unwrap();
+        if (info.priority, ms) == (0, 100_000) {
+            tied_ids.push(awaited.operation_id().clone());
+        }
         order.push((info.priority, ms));
     }
+    assert_eq!(tied_ids.len(), 2);
+    assert!(tied_ids[0] > tied_ids[1]);
     Ok(order)
 }
 
-/// Highest priority first, then oldest first, down to the sub-second arrival.
-const EXPECTED: [(i32, u64); 4] = [(5, 150_000), (0, 50_000), (0, 50_500), (0, 100_000)];
+/// At both effective-time ties the older enqueue wins.
+const EXPECTED: [(i32, u64); 7] = [
+    (100, 399_999),
+    (0, 100_000),
+    (0, 100_000),
+    (100, 400_000),
+    (5, 115_001),
+    (100, 400_001),
+    (0, 100_500),
+];
 
 #[nativelink_test]
-async fn memory_backend_serves_highest_priority_then_oldest() -> Result<(), Error> {
+async fn memory_backend_serves_effective_queue_order() -> Result<(), Error> {
     let db = MemoryAwaitedActionDb::new(
         &EvictionPolicy::default(),
         Arc::new(Notify::new()),
@@ -142,7 +146,8 @@ async fn memory_backend_serves_highest_priority_then_oldest() -> Result<(), Erro
 }
 
 #[nativelink_test]
-async fn memory_backend_promotes_a_shared_queued_action() -> Result<(), Error> {
+async fn memory_backend_keeps_the_original_key_when_a_higher_priority_client_joins()
+-> Result<(), Error> {
     let db = MemoryAwaitedActionDb::new(
         &EvictionPolicy::default(),
         Arc::new(Notify::new()),
@@ -163,7 +168,7 @@ async fn memory_backend_promotes_a_shared_queued_action() -> Result<(), Error> {
             timeout,
         )
         .await?;
-    let stale = shared_author.borrow().await?;
+    let original = shared_author.borrow().await?;
     let landing = db
         .add_action(
             OperationId::from("landing"),
@@ -179,18 +184,14 @@ async fn memory_backend_promotes_a_shared_queued_action() -> Result<(), Error> {
         )
         .await?;
 
-    let promoted = landing.borrow().await?;
-    assert_eq!(promoted.operation_id(), stale.operation_id());
-    assert_eq!(promoted.action_info().priority, 100);
+    let joined = landing.borrow().await?;
+    assert_eq!(joined.operation_id(), original.operation_id());
+    assert_eq!(joined.action_info().priority, 0);
     assert_eq!(
-        promoted.action_info().insert_timestamp,
-        stale.action_info().insert_timestamp
+        joined.action_info().insert_timestamp,
+        original.action_info().insert_timestamp
     );
-    assert_eq!(later_author.borrow().await?.action_info().priority, 100);
-    assert_eq!(
-        db.update_awaited_action(stale).await.unwrap_err().code,
-        Code::Aborted
-    );
+    assert_eq!(later_author.borrow().await?.action_info().priority, 0);
 
     let queued = db
         .get_range_of_actions(
@@ -203,9 +204,9 @@ async fn memory_backend_promotes_a_shared_queued_action() -> Result<(), Error> {
     let mut queued = core::pin::pin!(queued);
     let first = queued.next().await.unwrap()?.borrow().await?;
     let second = queued.next().await.unwrap()?.borrow().await?;
-    assert_eq!(first.operation_id(), promoted.operation_id());
+    assert_eq!(second.operation_id(), joined.operation_id());
     assert_eq!(
-        second.operation_id(),
+        first.operation_id(),
         older_author.borrow().await?.operation_id()
     );
     assert!(queued.next().await.is_none());
@@ -247,7 +248,7 @@ async fn memory_backend_keeps_the_worker_for_a_shared_executing_action() -> Resu
 }
 
 #[nativelink_test]
-async fn redis_backend_serves_highest_priority_then_oldest() -> Result<(), Error> {
+async fn redis_backend_serves_effective_queue_order() -> Result<(), Error> {
     let fake_redis_backend: FakeRedisBackend<RedisSubscriptionManager> = FakeRedisBackend::new();
     let fake_redis_port = fake_redis_backend.clone().run().await;
     let spec = RedisSpec {
@@ -300,111 +301,5 @@ async fn memory_backend_mints_operation_ids_from_the_given_fn() -> Result<(), Er
             &OperationId::from(expected)
         );
     }
-    Ok(())
-}
-
-/// During a rolling upgrade the Redis index holds sort keys in two widths.
-/// A scheduler before the nanosecond key writes 16 hex digits, this one 32
-/// with leading zeros, and the index sorts the strings, so every action an
-/// older scheduler queued comes first, each block by priority and then age.
-/// That is the documented order (`AwaitedActionSortKey`), not a defect; this
-/// pins it, including its cost: a high-priority action queued after the
-/// upgrade waits behind a low-priority one queued before it.
-#[nativelink_test]
-async fn redis_index_serves_older_schedulers_keys_first_during_an_upgrade() -> Result<(), Error> {
-    let fake_redis_backend: FakeRedisBackend<RedisSubscriptionManager> = FakeRedisBackend::new();
-    let fake_redis_port = fake_redis_backend.clone().run().await;
-    let store = RedisStore::new_standard(RedisSpec {
-        addresses: vec![format!("redis://127.0.0.1:{fake_redis_port}")],
-        experimental_pub_sub_channel: Some("queue_order_upgrade_channel".to_string()),
-        ..Default::default()
-    })
-    .await?;
-    fake_redis_backend.set_subscription_manager(store.subscription_manager().await?);
-    let db = StoreAwaitedActionDb::new(
-        store,
-        Arc::new(Notify::new()),
-        MockInstantWrapped::default,
-        OperationId::default,
-        60,
-        60,
-        false,
-    )
-    .await?;
-
-    // (seed, priority, insert_ms, queued by an older scheduler)
-    let queued = [
-        (1, 0, 100_000, true),
-        (2, 5, 150_000, false),
-        (3, 0, 50_000, false),
-        (4, 3, 120_000, true),
-        (5, 0, 50_500, false),
-    ];
-    for (seed, priority, insert_ms, _) in queued {
-        db.add_action(
-            OperationId::from(format!("client-{seed}")),
-            action(seed, priority, insert_ms),
-            Duration::from_mins(1),
-        )
-        .await?;
-    }
-    // An older scheduler's records carry the 16-digit key in the index.
-    let older: Vec<u8> = queued
-        .iter()
-        .filter(|(.., older)| *older)
-        .map(|(seed, ..)| *seed)
-        .collect();
-    for fields in fake_redis_backend.table.lock().unwrap().values_mut() {
-        let Some(redis::Value::BulkString(data)) = fields.get("data") else {
-            continue;
-        };
-        let Ok(awaited) = AwaitedAction::try_from(data.as_slice()) else {
-            continue;
-        };
-        let info = awaited.action_info();
-        if older.contains(&info.command_digest.packed_hash()[0]) {
-            fields.insert(
-                "sort_key".to_string(),
-                redis::Value::BulkString(
-                    PersistedSortKey::from_action_info(info)
-                        .index_field()
-                        .into_bytes(),
-                ),
-            );
-        }
-    }
-
-    let stream = db
-        .get_range_of_actions(
-            SortedAwaitedActionState::Queued,
-            Bound::Unbounded,
-            Bound::Unbounded,
-            true,
-        )
-        .await?;
-    let mut stream = core::pin::pin!(stream);
-    let mut order = Vec::new();
-    while let Some(subscriber) = stream.next().await {
-        let awaited = subscriber?.borrow().await?;
-        let info = awaited.action_info();
-        let ms = info
-            .insert_timestamp
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .unwrap()
-            .as_millis();
-        order.push((info.priority, u64::try_from(ms).unwrap()));
-    }
-    assert_eq!(
-        order,
-        [
-            // Queued before the upgrade: priority, then age.
-            (3, 120_000),
-            (0, 100_000),
-            // Queued after it, the priority-5 action included.
-            (5, 150_000),
-            (0, 50_000),
-            (0, 50_500),
-        ]
-    );
     Ok(())
 }
