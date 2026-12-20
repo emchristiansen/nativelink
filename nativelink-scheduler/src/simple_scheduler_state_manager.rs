@@ -404,7 +404,8 @@ where
             .await
             .err_tip(|| "In MatchingEngineActionStateResult::dispatch_facts")?;
         Ok(DispatchFacts {
-            operation_id: Some(awaited_action.operation_id().clone()),
+            operation_id: awaited_action.operation_id().clone(),
+            packed_sort_key: awaited_action.sort_key().as_u128(),
             avoid_worker_ids: awaited_action.avoid_worker_ids().to_vec(),
             avoid_node_names: awaited_action.avoid_node_names().to_vec(),
             queued_since: Some(awaited_action.state().last_transition_timestamp),
@@ -2153,11 +2154,12 @@ where
                 .await
                 .err_tip(|| "In SimpleSchedulerStateManager::filter_operations")?;
 
-            #[allow(clippy::unnecessary_sort_by)]
             match order_by_priority_direction {
-                Some(OrderDirection::Asc) => all_items.sort_unstable_by_key(|(_, a)| a.sort_key()),
+                Some(OrderDirection::Asc) => all_items
+                    .sort_unstable_by(|(_, a), (_, b)| a.queue_order().cmp(&b.queue_order())),
                 Some(OrderDirection::Desc) => {
-                    all_items.sort_unstable_by_key(|(_, a)| core::cmp::Reverse(a.sort_key()));
+                    all_items
+                        .sort_unstable_by(|(_, a), (_, b)| b.queue_order().cmp(&a.queue_order()));
                 }
                 None => {}
             }

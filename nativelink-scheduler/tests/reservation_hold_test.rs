@@ -869,11 +869,9 @@ async fn an_action_passed_over_here_is_held_for_once_its_owner_had_its_turn() ->
     Ok(())
 }
 
-/// Newer actions that are more urgent are placed first by the order of the
-/// queue, which is not the heavy actions being passed over: no worker is
-/// held until actions no more urgent than they are have taken that room.
+/// Priority 100 buys 300 seconds of queue credit against the waiting priority-zero action.
 #[nativelink_test]
-async fn more_urgent_newer_actions_do_not_pass_one_over() -> Result<(), Error> {
+async fn reservation_hold_follows_effective_queue_order() -> Result<(), Error> {
     let scheduler = make_scheduler(Options {
         max_held_workers: 2,
         ..Options::default()
@@ -884,7 +882,7 @@ async fn more_urgent_newer_actions_do_not_pass_one_over() -> Result<(), Error> {
     let (heavy_worker, other, medium_on_other) =
         a_heavy_action_running_and_two_queued(&scheduler, &mut listeners, &mut a, &mut b).await?;
     let other_rx = if heavy_worker == "a" { &mut b } else { &mut a };
-    pass_after(&scheduler, HOLD_AFTER_S).await?;
+    pass_after(&scheduler, 299).await?;
 
     let mut urgent = Vec::new();
     for (index, digest) in [(0, 9), (1, 10), (2, 11)] {
@@ -896,7 +894,7 @@ async fn more_urgent_newer_actions_do_not_pass_one_over() -> Result<(), Error> {
                 other_rx,
                 &medium_on_other[index],
                 digest,
-                DEFAULT_PRIORITY + 1,
+                100,
             )
             .await?,
         );
@@ -905,11 +903,11 @@ async fn more_urgent_newer_actions_do_not_pass_one_over() -> Result<(), Error> {
     assert_eq!(
         held(&scheduler).await,
         Vec::<String>::new(),
-        "more urgent actions placed first are the queue's order"
+        "priority 100 at 299 seconds ranks ahead of the waiting action"
     );
 
-    // The same room given to newer actions no more urgent than the heavy
-    // ones is their being passed over.
+    // At 301 seconds the same priority ranks behind the waiting action.
+    pass_after(&scheduler, 1).await?;
     for (index, digest) in [(0, 12), (1, 13)] {
         a_newer_medium_action_takes_a_quarter(
             &scheduler,
@@ -918,7 +916,7 @@ async fn more_urgent_newer_actions_do_not_pass_one_over() -> Result<(), Error> {
             other_rx,
             &urgent[index],
             digest,
-            DEFAULT_PRIORITY,
+            100,
         )
         .await?;
     }

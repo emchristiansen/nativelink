@@ -32,7 +32,7 @@ use nativelink_config::constants::MIN_MEMORY_ADMISSION_MAX_WAIT_S;
 use nativelink_config::schedulers::MemoryAdmissionSpec;
 use nativelink_proto::com::github::trace_machina::nativelink::remote_execution::MemoryAdmission as MemoryAdmissionProto;
 use nativelink_util::action_kind::{ActionKind, ProgramName, TargetKey};
-use nativelink_util::action_messages::{ActionUniqueQualifier, WorkerId};
+use nativelink_util::action_messages::{OperationId, WorkerId};
 use nativelink_util::platform_properties::{PlatformProperties, PlatformPropertyValue};
 use nativelink_util::task::JoinHandleDropGuard;
 use nativelink_util::{spawn, spawn_blocking};
@@ -272,7 +272,7 @@ enum ForcedStage {
 /// The one action started at the bound that the next such start waits for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ForcedStart {
-    action: ActionUniqueQualifier,
+    operation_id: OperationId,
     worker_id: WorkerId,
     reservation_kb: u64,
     stage: ForcedStage,
@@ -283,7 +283,7 @@ struct ForcedStart {
 pub struct MemoryRelease {
     /// The first action this pass found waiting for room: the head of the
     /// waiting queue, the only one that may start at the bound.
-    pass_head: Option<ActionUniqueQualifier>,
+    pass_head: Option<OperationId>,
     /// The Memory-Reservation of the head the last pass found, kept past
     /// the pass: a capacity report that brings a worker's room up to it
     /// wakes the matcher however small the rise (`wakes_matcher`).
@@ -291,17 +291,6 @@ pub struct MemoryRelease {
     /// The last action started at the bound, until it holds its whole
     /// reservation or has ended.
     forced: Option<ForcedStart>,
-}
-
-/// Where `action` is on `worker`, if it is running there.
-fn running_on<'a>(
-    worker: &'a Worker,
-    action: &ActionUniqueQualifier,
-) -> Option<&'a crate::worker::PendingActionInfoData> {
-    worker
-        .running_action_infos
-        .values()
-        .find(|pending| &pending.action_info.inner.unique_qualifier == action)
 }
 
 impl MemoryRelease {
@@ -314,7 +303,7 @@ impl MemoryRelease {
             && forced.stage == ForcedStage::Dispatching
         {
             if find_worker(&forced.worker_id)
-                .and_then(|worker| running_on(worker, &forced.action))
+                .and_then(|worker| worker.running_action_infos.get(&forced.operation_id))
                 .is_some()
             {
                 forced.stage = ForcedStage::Running;
@@ -324,14 +313,14 @@ impl MemoryRelease {
         }
     }
 
-    /// Whether `action` is the head of the waiting queue in this pass: the
-    /// first action found waiting is.
-    pub fn is_pass_head(&mut self, action: &ActionUniqueQualifier, reservation_kb: u64) -> bool {
+    /// Only the first waiting operation in a pass can start at the bound.
+    /// Uncacheable executions can share a qualifier but have distinct operation IDs.
+    pub fn is_pass_head(&mut self, operation_id: &OperationId, reservation_kb: u64) -> bool {
         if self.pass_head.is_none() {
-            self.pass_head = Some(action.clone());
+            self.pass_head = Some(operation_id.clone());
             self.head_reservation_kb = Some(reservation_kb);
         }
-        self.pass_head.as_ref() == Some(action)
+        self.pass_head.as_ref() == Some(operation_id)
     }
 
     /// Whether a worker's room moving from `before_kb` to `after_kb` on a
@@ -352,7 +341,7 @@ impl MemoryRelease {
             return false;
         };
         let held_back = match find_worker(&forced.worker_id)
-            .and_then(|worker| running_on(worker, &forced.action))
+            .and_then(|worker| worker.running_action_infos.get(&forced.operation_id))
         {
             Some(pending) => pending.reported_peak_memory_kb < forced.reservation_kb,
             None => forced.stage == ForcedStage::Dispatching,
@@ -370,20 +359,17 @@ impl MemoryRelease {
     pub fn reached_by(&self, worker: &Worker) -> bool {
         self.forced.as_ref().is_some_and(|forced| {
             forced.worker_id == worker.id
-                && running_on(worker, &forced.action)
+                && worker
+                    .running_action_infos
+                    .get(&forced.operation_id)
                     .is_some_and(|pending| pending.reported_peak_memory_kb >= forced.reservation_kb)
         })
     }
 
     /// Records the action just started at the bound.
-    pub fn started(
-        &mut self,
-        action: ActionUniqueQualifier,
-        worker_id: WorkerId,
-        reservation_kb: u64,
-    ) {
+    pub fn started(&mut self, operation_id: OperationId, worker_id: WorkerId, reservation_kb: u64) {
         self.forced = Some(ForcedStart {
-            action,
+            operation_id,
             worker_id,
             reservation_kb,
             stage: ForcedStage::Dispatching,

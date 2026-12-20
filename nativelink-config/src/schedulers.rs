@@ -393,15 +393,12 @@ pub struct SimpleSpec {
     /// would fit it idle and offers it nothing else until a worker takes
     /// the action, it leaves the queue, or `max_hold_s` passes. An action
     /// one completion would make room for is waiting its turn and gets no
-    /// hold while turns are given. It gets one once the turn is not
-    /// coming: some worker that could run it has, since the action had
-    /// waited `hold_after_s`, given actions that joined the queue later
-    /// and are no more urgent enough room to have held it, whether they
-    /// joined before that moment or after. That is the case for every
-    /// queued action of a size while one of that size still runs
-    /// somewhere. An action no connected worker would fit even idle gets
-    /// no hold. Each scheduler replica holds only workers connected to
-    /// it; replicas sharing a queue take turns per action, by a hash of
+    /// hold while turns are given.
+    /// Once the hold is due, a worker may have given enough room to run this action to work behind it in effective queue order.
+    /// That counts as passing the action over even if those jobs arrived before the hold was due.
+    /// An action no connected worker would fit even idle gets no hold.
+    /// Each scheduler replica holds only workers connected to it.
+    /// Replicas sharing a queue take turns per action, by a hash of
     /// the action over the replicas whose workers would fit it as the
     /// fleet census last read them, so one worker is held for it
     /// fleet-wide. A replica whose own workers go on giving such room
