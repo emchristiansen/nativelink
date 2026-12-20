@@ -2378,6 +2378,10 @@ where
     I: InstantWrapper,
     NowFn: Fn() -> I + Clone + Send + Unpin + Sync + 'static,
 {
+    async fn queue_times(&self) -> Option<Vec<(OperationId, SystemTime)>> {
+        self.action_db.queue_times().await
+    }
+
     async fn filter_operations<'a>(
         &'a self,
         filter: OperationFilter,

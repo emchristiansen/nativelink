@@ -4064,46 +4064,84 @@ impl ApiWorkerScheduler {
         now: SystemTime,
         asking: Option<QueuedAction<'_>>,
     ) -> (MatchOutcome, u64) {
-        let (outcome, generation, _) = self
-            .find_worker_and_reserve(platform_properties, full_worker_logging, now, asking, false)
-            .await;
+        let mut inner = self.inner.lock().await;
+        let (outcome, generation, _) = self.find_worker_and_reserve(
+            &mut inner,
+            platform_properties,
+            full_worker_logging,
+            now,
+            asking,
+            false,
+        );
         (outcome, generation)
     }
 
-    pub(crate) async fn runnable_at_memory_bound(
+    /// Probe and reserve under one lock so a blocked candidate never claims the force interlock.
+    pub(crate) async fn reserve_overdue(
         &self,
         properties: &PlatformProperties,
         action: QueuedAction<'_>,
         now: SystemTime,
-    ) -> bool {
+        generation: u64,
+    ) -> Option<(WorkerId, DispatchReservation)> {
         let mut inner = self.inner.lock().await;
-        if !inner.workers.iter().any(|(_, w)| w.can_accept_work())
+        if generation != self.capacity_generation()
+            || !inner.workers.iter().any(|(_, w)| w.can_accept_work())
             || inner
                 .cached_static_verdict(properties, None, false)
                 .is_some()
         {
-            return false;
+            return None;
         }
-        // While a forced start holds the interlock, only a normal fit can go first.
         let can_force = !inner.forced_start_outstanding();
-        inner
-            .worker_at_memory_bound(properties, action, action.avoidance(now), false, can_force)
-            .is_some()
+        inner.worker_at_memory_bound(
+            properties,
+            action,
+            action.avoidance(now),
+            false,
+            can_force,
+        )?;
+        // A fresh waiter may already have claimed the head while every slot was busy.
+        inner.memory_release.reconsider_head();
+        let (MatchOutcome::Matched(id), _, Some(reservation)) =
+            self.find_worker_and_reserve(&mut inner, properties, false, now, Some(action), true)
+        else {
+            return None;
+        };
+        Some((id, reservation))
     }
 
+    /// A changed generation gives overdue candidates another turn before ordinary placement.
     pub(crate) async fn reserve_worker_for_action(
         &self,
         platform_properties: &PlatformProperties,
         full_worker_logging: bool,
         now: SystemTime,
-        asking: Option<QueuedAction<'_>>,
-    ) -> (MatchOutcome, u64, Option<DispatchReservation>) {
-        self.find_worker_and_reserve(platform_properties, full_worker_logging, now, asking, true)
-            .await
+        asking: QueuedAction<'_>,
+        checked_generation: Option<u64>,
+    ) -> Option<(MatchOutcome, u64, Option<DispatchReservation>)> {
+        let mut inner = self.inner.lock().await;
+        if checked_generation.is_some_and(|checked| checked != self.capacity_generation()) {
+            return None;
+        }
+        let placement = self.find_worker_and_reserve(
+            &mut inner,
+            platform_properties,
+            full_worker_logging,
+            now,
+            Some(asking),
+            true,
+        );
+        // A cancelled dispatch can return its reservation without taking the worker lock.
+        if checked_generation.is_some_and(|checked| checked != placement.1) {
+            return None;
+        }
+        Some(placement)
     }
 
-    async fn find_worker_and_reserve(
+    fn find_worker_and_reserve(
         &self,
+        inner: &mut ApiWorkerSchedulerImpl,
         platform_properties: &PlatformProperties,
         full_worker_logging: bool,
         now: SystemTime,
@@ -4114,8 +4152,6 @@ impl ApiWorkerScheduler {
         self.metrics
             .find_worker_calls
             .fetch_add(1, Ordering::Relaxed);
-
-        let mut inner = self.inner.lock().await;
         let worker_count = inner.workers.len() as u64;
         let result = inner.inner_find_worker_for_action(
             platform_properties,

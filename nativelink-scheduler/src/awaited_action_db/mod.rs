@@ -182,6 +182,13 @@ impl Default for ActionListingOptions {
 pub trait AwaitedActionDb: Send + Sync + MetricsComponent + Unpin + 'static {
     type Subscriber: AwaitedActionSubscriber;
 
+    /// Queue entry times in descending priority order for stores with a local queue index.
+    fn queue_times(
+        &self,
+    ) -> impl Future<Output = Option<Vec<(OperationId, std::time::SystemTime)>>> + Send {
+        async { None }
+    }
+
     /// Get the `AwaitedAction` by the client operation id.
     fn get_awaited_action_by_id(
         &self,

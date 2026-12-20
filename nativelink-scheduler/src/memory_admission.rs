@@ -323,6 +323,11 @@ impl MemoryRelease {
         }
     }
 
+    /// Give the runnable overdue action the next opportunity to request a forced start.
+    pub(crate) fn reconsider_head(&mut self) {
+        self.pass_head = None;
+    }
+
     /// Whether `action` is the head of the waiting queue in this pass: the
     /// first action found waiting is.
     pub fn is_pass_head(&mut self, action: &ActionUniqueQualifier, reservation_kb: u64) -> bool {

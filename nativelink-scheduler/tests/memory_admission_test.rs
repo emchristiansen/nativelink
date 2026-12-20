@@ -47,7 +47,7 @@ use nativelink_util::operation_state_manager::{
 use nativelink_util::platform_properties::{PlatformProperties, PlatformPropertyValue};
 use pretty_assertions::assert_eq;
 use tokio::sync::{Notify, mpsc};
-use utils::scheduler_utils::make_base_action_info;
+use utils::scheduler_utils::{GatedQueueDb, make_base_action_info};
 
 mod utils {
     pub(crate) mod scheduler_utils;
@@ -287,6 +287,110 @@ async fn a_capacity_report_changes_matching() -> Result<(), Error> {
         1,
         "a worker that cannot read memory is admitted by its registered capacity"
     );
+    Ok(())
+}
+
+/// Each permit admits one listing or one row of that listing.
+async fn gated_admission() -> (
+    Arc<SimpleScheduler>,
+    tempfile::TempPath,
+    Arc<tokio::sync::Semaphore>,
+    Arc<tokio::sync::Semaphore>,
+    Arc<Notify>,
+) {
+    MockClock::set_time(Duration::from_secs(NOW_TIME));
+    let path = tempfile::NamedTempFile::new().unwrap().into_temp_path();
+    tokio::fs::write(&path, ENABLED).await.unwrap();
+    let notify = Arc::new(Notify::new());
+    let listing = Arc::new(tokio::sync::Semaphore::new(0));
+    let rows = Arc::new(tokio::sync::Semaphore::new(0));
+    let done = Arc::new(Notify::new());
+    let matched = done.clone();
+    let (scheduler, _) = SimpleScheduler::new_with_callback(
+        &configured(&path),
+        GatedQueueDb {
+            inner: memory_awaited_action_db_factory(0, &notify, MockInstantWrapped::default),
+            gate: rows.clone(),
+            listing_gate: Some(listing.clone()),
+        },
+        move || {
+            matched.notify_one();
+            async {}
+        },
+        notify,
+        MockInstantWrapped::default,
+        None,
+    );
+    (scheduler, path, listing, rows, done)
+}
+
+#[nativelink_test]
+async fn admission_dispatches_before_reading_a_fresh_tail() -> Result<(), Error> {
+    let (scheduler, _path, listing, rows, done) = gated_admission().await;
+    let (mut rx, _) = add_worker_with_slots(&scheduler, REGISTERED_KB, 1).await?;
+    let head = add_at_priority(&scheduler, 1, 1_000, 100).await?;
+    let _tail = add_at_priority(&scheduler, 2, 1_000, 0).await?;
+    listing.add_permits(1);
+    rows.add_permits(1);
+    tokio::time::timeout(Duration::from_secs(60), rx.recv())
+        .await
+        .expect("head dispatch waited for the gated tail")
+        .expect("worker disconnected");
+    assert_eq!(head.as_state().await?.0.stage, ActionStage::Executing);
+    rows.add_permits(1);
+    done.notified().await;
+    Ok(())
+}
+
+#[nativelink_test]
+async fn overdue_wins_capacity_reopened_during_placement() -> Result<(), Error> {
+    check_reopened_slot(true).await
+}
+
+#[nativelink_test]
+async fn newly_listed_overdue_action_wins_reopened_capacity() -> Result<(), Error> {
+    check_reopened_slot(false).await
+}
+
+async fn check_reopened_slot(previously_listed: bool) -> Result<(), Error> {
+    let (scheduler, _path, listing, rows, done) = gated_admission().await;
+    let (mut rx, _) = add_worker_with_slots(&scheduler, REGISTERED_KB, 1).await?;
+    let _busy = add_at_priority(&scheduler, 1, 1_000, 100).await?;
+    let early = if previously_listed {
+        Some(add_at_priority(&scheduler, 2, 1_000, 0).await?)
+    } else {
+        None
+    };
+    let _tail = add_at_priority(&scheduler, 4, REGISTERED_KB + 1, -1).await?;
+    // The gated store has no local age index, so the first listing supplies the queue times.
+    listing.add_permits(1);
+    rows.add_permits(1);
+    let Some(update_for_worker::Update::StartAction(start)) = rx.recv().await.unwrap().update
+    else {
+        panic!("expected the busy action");
+    };
+    let overdue = match early {
+        Some(action) => action,
+        None => add_at_priority(&scheduler, 2, 1_000, 0).await?,
+    };
+    // Advance before the next pass takes its time snapshot.
+    MockClock::advance(Duration::from_secs(MAX_WAIT_S));
+    rows.add_permits(1 + usize::from(previously_listed));
+    done.notified().await;
+
+    let priority = add_at_priority(&scheduler, 3, 1_000, 100).await?;
+    // Read both contenders while the slot is busy and stop at the tail.
+    listing.add_permits(1);
+    rows.add_permits(2);
+    while rows.available_permits() != 0 {
+        tokio::task::yield_now().await;
+    }
+    complete(&scheduler, &start.operation_id).await?;
+    rows.add_permits(1);
+    done.notified().await;
+    assert_eq!(started(&mut rx).len(), 1);
+    assert_eq!(overdue.as_state().await?.0.stage, ActionStage::Executing);
+    assert_eq!(priority.as_state().await?.0.stage, ActionStage::Queued);
     Ok(())
 }
 

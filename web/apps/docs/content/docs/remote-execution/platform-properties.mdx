@@ -156,6 +156,10 @@ Setting `enabled = false` disables new charges and memory checks.
 Neither the action digest nor the cache key changes.
 
 With memory admission enabled, each matching pass first considers the oldest runnable action that has waited at least `max_wait_s` (300 seconds by default) since its latest queue entry.
+If a slot opens during placement or replay, the scheduler checks overdue actions again until it has promoted one action in that pass.
+The in-memory scheduler reads queue entry times from its index.
+For shared stores, the scheduler learns entry times as listings stream in and rechecks each candidate against its current record.
+An overdue action first seen during a pass can claim capacity that opens after the scheduler reads it.
 All other actions keep their usual priority and age order.
 The scheduler tries a normal reservation first.
 If the action needs more memory than is available, it can start only if all other requirements are met and the previous forced start has reached its reservation or finished.

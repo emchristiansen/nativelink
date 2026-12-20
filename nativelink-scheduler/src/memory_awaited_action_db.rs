@@ -1059,6 +1059,27 @@ impl<I: InstantWrapper, NowFn: Fn() -> I + Clone + Send + Sync + 'static> Awaite
 {
     type Subscriber = MemoryAwaitedActionSubscriber<I, NowFn>;
 
+    async fn queue_times(&self) -> Option<Vec<(OperationId, std::time::SystemTime)>> {
+        let inner = self.inner.lock().await;
+        Some(
+            inner
+                .sorted_action_info_hash_keys
+                .queued
+                .iter()
+                .rev()
+                .filter_map(|key| {
+                    let tx = inner
+                        .operation_id_to_awaited_action
+                        .get(&key.operation_id)?;
+                    Some((
+                        key.operation_id.clone(),
+                        tx.borrow().state().last_transition_timestamp,
+                    ))
+                })
+                .collect(),
+        )
+    }
+
     async fn get_awaited_action_by_id(
         &self,
         client_operation_id: &OperationId,

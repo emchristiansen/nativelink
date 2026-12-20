@@ -248,6 +248,9 @@ pub struct SimpleScheduler {
     /// reservation.
     memory_release_due: Mutex<Option<SystemTime>>,
 
+    /// Stores without a local queue index supply these hints as the listing streams.
+    queue_times: Mutex<Vec<(OperationId, SystemTime)>>,
+
     /// Typed platform properties by the hash of the raw ones. Typing is a
     /// lookup and a parse per property per queued action per pass, and the
     /// raw properties of a queued action rarely change (an escalation is
@@ -873,14 +876,8 @@ impl SimpleScheduler {
                 .await
         }
 
-        /// Actions this pass read that found no room, in the order the
-        /// pass tried them, including any overdue action moved first. That is
-        /// the order room is offered to them in, before the action the
-        /// pass is reading, whenever the fleet's capacity changes. Parking
-        /// is a push; a replay walks the list once and asks the fleet once
-        /// per property shape it meets, since every action of one shape
-        /// asks the same of a worker: a shape whose first parked action
-        /// finds no room is skipped for the rest of that replay.
+        /// Actions waiting for capacity stay in listing order behind the single promotion.
+        /// Replay skips a property shape once it has failed to find room.
         #[derive(Default)]
         struct Parked {
             /// Each with its shape, computed once at parking.
@@ -1004,66 +1001,183 @@ impl SimpleScheduler {
             }
         }
 
-        /// Offers the room that opened since the pass last looked to the
-        /// parked actions in listing order. Every parked action that found
-        /// a worker leaves the list, whatever its dispatch came to.
-        #[expect(clippy::too_many_arguments)]
-        async fn place_parked<'a>(
-            parked: &mut Parked,
-            dispatches: &mut Dispatches<'a>,
-            workers: &'a ApiWorkerScheduler,
-            matching_engine_state_manager: &'a dyn MatchingEngineStateManager,
-            maybe_origin_event_tx: Option<&'a mpsc::Sender<OriginEvent>>,
+        struct PlacementPass<'a> {
+            scheduler: &'a SimpleScheduler,
+            settings: Option<&'a Settings>,
             full_worker_logging: bool,
             now: SystemTime,
-            now_fn: &'a (dyn Fn() -> SystemTime + Send + Sync),
             hold_pass: u64,
-        ) -> Result<(), Error> {
-            let mut result = Ok(());
-            let mut blocked: HashSet<PropertyShape> = HashSet::new();
-            let mut still_parked = VecDeque::with_capacity(parked.queue.len());
-            while let Some((shape, loaded)) = parked.queue.pop_front() {
-                if blocked.contains(&shape) {
-                    still_parked.push_back((shape, loaded));
-                    continue;
-                }
-                let ((outcome, _, reservation), completed) = dispatches
-                    .while_waiting(workers.reserve_worker_for_action(
-                        &loaded.action_info.platform_properties,
-                        full_worker_logging,
-                        now,
-                        Some(loaded.queued_action(hold_pass)),
-                    ))
-                    .await;
-                result = result.merge(completed);
-                let (MatchOutcome::Matched(worker_id), Some(reservation)) = (outcome, reservation)
-                else {
-                    still_parked.push_back((shape.clone(), loaded));
-                    blocked.insert(shape);
-                    continue;
-                };
+            overdue: Vec<(OperationId, SystemTime)>,
+            checked: Option<u64>,
+            promoted: Option<OperationId>,
+        }
+
+        impl<'a> PlacementPass<'a> {
+            fn dispatch(
+                &self,
+                dispatches: &mut Dispatches<'a>,
+                loaded: Loaded,
+                worker_id: WorkerId,
+                reservation: DispatchReservation,
+                parked: bool,
+            ) {
+                let scheduler = self.scheduler;
                 dispatches.push(
                     async move {
                         dispatch_to_worker(
                             loaded.action_state_result.as_ref(),
-                            workers,
-                            matching_engine_state_manager,
-                            maybe_origin_event_tx,
+                            scheduler.worker_scheduler.as_ref(),
+                            scheduler.matching_engine_state_manager.as_ref(),
+                            scheduler.maybe_origin_event_tx.as_ref(),
                             worker_id,
                             reservation,
                             loaded.action_info,
-                            now_fn,
+                            scheduler.now_fn.as_ref(),
                         )
                         .await
                     },
-                    true,
+                    parked,
                 );
-                if dispatches.pending.len() >= MAX_DISPATCHES {
-                    result = result.merge(dispatches.next().await);
+            }
+
+            /// Read one candidate at a time and recheck its queue entry after a possible retry.
+            async fn try_overdue(
+                &self,
+                generation: u64,
+            ) -> Result<Option<(Loaded, WorkerId, DispatchReservation)>, Error> {
+                let scheduler = self.scheduler;
+                let workers = &scheduler.worker_scheduler;
+                if !workers.any_worker_can_accept_work().await {
+                    return Ok(None);
+                }
+                for (id, since) in &self.overdue {
+                    if generation != workers.capacity_generation() {
+                        break;
+                    }
+                    let mut stream = scheduler
+                        .matching_engine_state_manager
+                        .filter_operations(OperationFilter {
+                            stages: OperationStageFlags::Queued,
+                            operation_id: Some(id.clone()),
+                            ..Default::default()
+                        })
+                        .await?;
+                    let Some(listed) = stream.next().await else {
+                        continue;
+                    };
+                    let Some(loaded) = load_action(
+                        listed,
+                        scheduler.platform_property_manager.as_ref(),
+                        &scheduler.typed_properties,
+                        scheduler.memory_admission.as_ref(),
+                        self.settings,
+                    )
+                    .await?
+                    else {
+                        continue;
+                    };
+                    if loaded.queued_since == *since
+                        && loaded.operation_id.as_ref() == Some(id)
+                        && let Some((worker, reservation)) = workers
+                            .reserve_overdue(
+                                &loaded.action_info.platform_properties,
+                                loaded.queued_action(self.hold_pass),
+                                self.now,
+                                generation,
+                            )
+                            .await
+                    {
+                        return Ok(Some((loaded, worker, reservation)));
+                    }
+                }
+                Ok(None)
+            }
+
+            /// Both ordinary placement and replay must use the generation checked for overdue work.
+            async fn reserve(
+                &mut self,
+                dispatches: &mut Dispatches<'a>,
+                loaded: &Loaded,
+            ) -> (
+                Option<(MatchOutcome, u64, Option<DispatchReservation>)>,
+                Result<(), Error>,
+            ) {
+                let workers = &self.scheduler.worker_scheduler;
+                let mut result = Ok(());
+                loop {
+                    let generation = workers.capacity_generation();
+                    if !self.overdue.is_empty() && self.checked != Some(generation) {
+                        self.checked = Some(generation);
+                        self.overdue.sort_by_key(|(_, since)| *since);
+                        let (promotion, completed) =
+                            dispatches.while_waiting(self.try_overdue(generation)).await;
+                        result = result.merge(completed);
+                        match promotion {
+                            Ok(Some((action, worker, reservation))) => {
+                                self.promoted = action.operation_id.clone();
+                                self.overdue.clear();
+                                self.checked = None;
+                                self.dispatch(dispatches, action, worker, reservation, false);
+                                if dispatches.pending.len() >= MAX_DISPATCHES {
+                                    result = result.merge(dispatches.next().await);
+                                }
+                            }
+                            Ok(None) => {}
+                            Err(err) => result = result.merge(Err(err)),
+                        }
+                    }
+                    if self.promoted.is_some() && self.promoted == loaded.operation_id {
+                        return (None, result);
+                    }
+                    let (attempt, completed) = dispatches
+                        .while_waiting(workers.reserve_worker_for_action(
+                            &loaded.action_info.platform_properties,
+                            self.full_worker_logging,
+                            self.now,
+                            loaded.queued_action(self.hold_pass),
+                            self.checked,
+                        ))
+                        .await;
+                    result = result.merge(completed);
+                    if attempt.is_some() {
+                        return (attempt, result);
+                    }
                 }
             }
-            parked.queue = still_parked;
-            result
+
+            async fn place_parked(
+                &mut self,
+                parked: &mut Parked,
+                dispatches: &mut Dispatches<'a>,
+            ) -> Result<(), Error> {
+                let mut result = Ok(());
+                let mut blocked: HashSet<PropertyShape> = HashSet::new();
+                let mut still_parked = VecDeque::with_capacity(parked.queue.len());
+                while let Some((shape, loaded)) = parked.queue.pop_front() {
+                    if blocked.contains(&shape) {
+                        still_parked.push_back((shape, loaded));
+                        continue;
+                    }
+                    let (attempt, completed) = self.reserve(dispatches, &loaded).await;
+                    result = result.merge(completed);
+                    let Some((outcome, _, reservation)) = attempt else {
+                        continue;
+                    };
+                    let (MatchOutcome::Matched(worker_id), Some(reservation)) =
+                        (outcome, reservation)
+                    else {
+                        still_parked.push_back((shape.clone(), loaded));
+                        blocked.insert(shape);
+                        continue;
+                    };
+                    self.dispatch(dispatches, loaded, worker_id, reservation, true);
+                    if dispatches.pending.len() >= MAX_DISPATCHES {
+                        result = result.merge(dispatches.next().await);
+                    }
+                }
+                parked.queue = still_parked;
+                result
+            }
         }
 
         let mut result = Ok(());
@@ -1114,9 +1228,7 @@ impl SimpleScheduler {
 
         let workers = self.worker_scheduler.as_ref();
         let matching_engine_state_manager = self.matching_engine_state_manager.as_ref();
-        let maybe_origin_event_tx = self.maybe_origin_event_tx.as_ref();
         let mut parked = Parked::default();
-        let mut dispatches = Dispatches::default();
         let mut oldest_queued = Vec::new();
         // One snapshot covers this pass, including parked actions and dispatches in flight.
         // Already dispatched actions keep their original reservations until they finish.
@@ -1127,6 +1239,7 @@ impl SimpleScheduler {
         let hold_pass = workers
             .begin_pass_holds(settings.as_ref().map(|value| value.floor_kb))
             .await;
+        let mut dispatches = Dispatches::default();
         let mut capacity_seen = workers.capacity_generation();
         let mut queued_seen: u64 = 0;
         let mut stream_had_error = false;
@@ -1146,42 +1259,42 @@ impl SimpleScheduler {
                 )
             })
             .boxed();
-        // The oldest overdue action can be last in the priority listing.
-        // Use this pass's records once, keeping listing order for ties and every other action.
-        // Placement below still tries a normal reservation before the memory exception.
+        // A shared store has no local queue index.
+        // Keep only its streamed IDs and stage timestamps, including rows beyond the parking cap.
+        let mut next_times = None;
+        let mut overdue = Vec::new();
         if let Some(admission) = self
             .memory_admission
             .as_ref()
             .filter(|_| settings.is_some())
         {
-            let mut queue: Vec<_> = stream.collect().await;
-            let mut oldest = None;
-            let now = unsatisfiable_pass.now;
-            for (index, entry) in queue.iter().enumerate() {
-                let Ok(Some(loaded)) = entry else { continue };
-                if oldest.is_none_or(|(_, since)| loaded.queued_since < since)
-                    && crate::memory_admission::waited_the_bound(
-                        admission,
-                        loaded.queued_since,
-                        now,
-                    )
-                    && workers
-                        .runnable_at_memory_bound(
-                            &loaded.action_info.platform_properties,
-                            loaded.queued_action(hold_pass),
-                            now,
-                        )
-                        .await
-                {
-                    oldest = Some((index, loaded.queued_since));
-                }
-            }
-            if let Some((index, _)) = oldest {
-                queue[..=index].rotate_right(1);
-            }
-            stream = futures::stream::iter(queue).boxed();
+            overdue = matching_engine_state_manager
+                .queue_times()
+                .await
+                .unwrap_or_else(|| {
+                    next_times = Some(Vec::new());
+                    self.queue_times.lock().clone()
+                });
+            overdue.retain(|(_, since)| {
+                crate::memory_admission::waited_the_bound(admission, *since, unsatisfiable_pass.now)
+            });
         }
-        loop {
+        let mut indexed: HashSet<_> = if next_times.is_some() {
+            overdue.iter().cloned().collect()
+        } else {
+            HashSet::new()
+        };
+        let mut pass = PlacementPass {
+            scheduler: self,
+            settings: settings.as_deref(),
+            now: unsatisfiable_pass.now,
+            full_worker_logging,
+            hold_pass,
+            overdue,
+            checked: None,
+            promoted: None,
+        };
+        'listing: loop {
             let loaded = tokio::select! {
                 biased;
                 completed = dispatches.next(), if !dispatches.pending.is_empty() => {
@@ -1203,6 +1316,11 @@ impl SimpleScheduler {
                     continue;
                 }
             };
+            if let Some(times) = &mut next_times
+                && let Some(id) = &loaded.operation_id
+            {
+                times.push((id.clone(), loaded.queued_since));
+            }
             queued_ages.observe_since(
                 loaded.action_info.inner.insert_timestamp,
                 unsatisfiable_pass.now,
@@ -1218,15 +1336,11 @@ impl SimpleScheduler {
                 record_matching_first_attempt(start.elapsed().as_secs_f64());
             }
             let (outcome, reservation) = loop {
-                let ((outcome, generation, reservation), completed) = dispatches
-                    .while_waiting(workers.reserve_worker_for_action(
-                        &loaded.action_info.platform_properties,
-                        full_worker_logging,
-                        unsatisfiable_pass.now,
-                        Some(loaded.queued_action(hold_pass)),
-                    ))
-                    .await;
+                let (attempt, completed) = pass.reserve(&mut dispatches, &loaded).await;
                 result = result.merge(completed);
+                let Some((outcome, generation, reservation)) = attempt else {
+                    continue 'listing;
+                };
                 if generation == capacity_seen || parked.is_empty() {
                     capacity_seen = generation;
                     break (outcome, reservation);
@@ -1234,45 +1348,33 @@ impl SimpleScheduler {
                 // Offer newly freed room to older parked actions first.
                 drop(reservation);
                 capacity_seen = workers.capacity_generation();
-                result = result.merge(
-                    place_parked(
-                        &mut parked,
-                        &mut dispatches,
-                        workers,
-                        matching_engine_state_manager,
-                        maybe_origin_event_tx,
-                        full_worker_logging,
-                        unsatisfiable_pass.now,
-                        self.now_fn.as_ref(),
-                        hold_pass,
-                    )
-                    .await,
-                );
+                result = result.merge(pass.place_parked(&mut parked, &mut dispatches).await);
             };
 
             match outcome {
                 MatchOutcome::Matched(worker_id) => {
                     let reservation = reservation.expect("a matched worker is reserved");
-                    dispatches.push(
-                        async move {
-                            dispatch_to_worker(
-                                loaded.action_state_result.as_ref(),
-                                workers,
-                                matching_engine_state_manager,
-                                maybe_origin_event_tx,
-                                worker_id,
-                                reservation,
-                                loaded.action_info,
-                                self.now_fn.as_ref(),
-                            )
-                            .await
-                        },
-                        false,
-                    );
+                    pass.dispatch(&mut dispatches, loaded, worker_id, reservation, false);
                 }
                 // A worker could run it once one has room. The match
                 // considered holding a worker for it (`reservation_hold`).
                 MatchOutcome::WaitingForCapacity => {
+                    // A shared store can reveal an overdue action for the first time mid-pass.
+                    // Include it on the next capacity change even if parking is already full.
+                    if next_times.is_some()
+                        && pass.promoted.is_none()
+                        && let (Some(admission), Some(id)) =
+                            (&self.memory_admission, &loaded.operation_id)
+                        && crate::memory_admission::waited_the_bound(
+                            admission,
+                            loaded.queued_since,
+                            pass.now,
+                        )
+                        && indexed.insert((id.clone(), loaded.queued_since))
+                    {
+                        pass.overdue.push((id.clone(), loaded.queued_since));
+                        pass.checked.get_or_insert(capacity_seen);
+                    }
                     parked.park(loaded);
                 }
                 // Nothing to wait for; a worker connecting starts a new pass,
@@ -1312,20 +1414,7 @@ impl SimpleScheduler {
         result = result.merge(dispatches.drain().await);
         // Room that opened after the last action was read.
         if !parked.is_empty() && workers.capacity_generation() != capacity_seen {
-            result = result.merge(
-                place_parked(
-                    &mut parked,
-                    &mut dispatches,
-                    workers,
-                    matching_engine_state_manager,
-                    maybe_origin_event_tx,
-                    full_worker_logging,
-                    unsatisfiable_pass.now,
-                    self.now_fn.as_ref(),
-                    hold_pass,
-                )
-                .await,
-            );
+            result = result.merge(pass.place_parked(&mut parked, &mut dispatches).await);
         }
         result = result.merge(dispatches.drain().await);
         let placement = &dispatches.placement;
@@ -1361,6 +1450,16 @@ impl SimpleScheduler {
         // reads) so actions placed by a peer or cancelled still release their
         // holds promptly while actions merely skipped by the listing keep theirs.
         let listing_complete = !stream_had_error && listing_completeness.is_complete();
+        if let Some(times) = next_times {
+            let mut hints = self.queue_times.lock();
+            if listing_complete {
+                *hints = times;
+            } else {
+                let seen: HashSet<_> = times.iter().map(|(id, _)| id).collect();
+                hints.retain(|(id, _)| !seen.contains(id));
+                hints.extend(times);
+            }
+        }
         let mut confirmed_gone = HashSet::new();
         if !listing_complete {
             for (action, maybe_op_id) in workers
@@ -2044,6 +2143,7 @@ impl SimpleScheduler {
                     .map(MemoryAdmission::from_spec),
                 admission_settings,
                 memory_release_due: Mutex::new(None),
+                queue_times: Mutex::default(),
                 last_unsatisfiable_backlog: AtomicUsize::new(0),
                 now_fn: scheduler_now_fn,
             }
