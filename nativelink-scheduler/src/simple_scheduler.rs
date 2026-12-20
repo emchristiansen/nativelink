@@ -1020,6 +1020,7 @@ impl SimpleScheduler {
                             queued_since: loaded.queued_since,
                             pass: hold_pass,
                         }),
+                        None,
                     ))
                     .await;
                 result = result.merge(completed);
@@ -1120,7 +1121,7 @@ impl SimpleScheduler {
         // it, requeues included: the pass already reads every queued action,
         // so the ages cost nothing more from the store.
         let mut queued_ages = AgeBuckets::default();
-        'listing: loop {
+        loop {
             let action_state_result = tokio::select! {
                 biased;
                 completed = dispatches.next(), if !dispatches.pending.is_empty() => {
@@ -1183,22 +1184,21 @@ impl SimpleScheduler {
                             queued_since: loaded.queued_since,
                             pass: hold_pass,
                         }),
+                        (!parked.is_empty()).then_some(capacity_seen),
                     ))
                     .await;
                 result = result.merge(completed);
+                if parked.cap_dropped != 0 {
+                    // The worker notification queues a fresh ordered pass after this one.
+                    // Keep the cutoff fixed so only that pass can use reopened workers.
+                    break (outcome, reservation);
+                }
                 if generation == capacity_seen || parked.is_empty() {
                     capacity_seen = generation;
                     break (outcome, reservation);
                 }
                 // Offer newly freed room to older parked actions first.
-                drop(reservation);
-                if parked.cap_dropped != 0 {
-                    // The capacity change also wakes the matcher for a new ordered pass.
-                    // Stop here before this row can jump a waiter outside the prefix.
-                    listing_incomplete = true;
-                    break 'listing;
-                }
-                capacity_seen = workers.capacity_generation();
+                capacity_seen = generation;
                 result = result.merge(
                     place_parked(
                         &mut parked,
@@ -1213,6 +1213,10 @@ impl SimpleScheduler {
                     )
                     .await,
                 );
+                // The cutoff allowed a reservation only on a worker that stayed available.
+                if reservation.is_some() {
+                    break (outcome, reservation);
+                }
             };
 
             match outcome {

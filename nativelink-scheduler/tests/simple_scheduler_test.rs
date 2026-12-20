@@ -5565,6 +5565,7 @@ impl<A: AwaitedActionDb> AwaitedActionDb for AssignmentRaceDb<A> {
 enum ReplayCase {
     Avoidance,
     Overflow,
+    Churn,
 }
 
 async fn check_replay_order(case: ReplayCase) -> Result<(), Error> {
@@ -5649,12 +5650,17 @@ async fn check_replay_order(case: ReplayCase) -> Result<(), Error> {
             assert_eq!(listeners[0].as_state().await?.0.stage, ActionStage::Queued);
             2
         }
-        ReplayCase::Overflow => {
+        ReplayCase::Overflow | ReplayCase::Churn => {
             listeners.push(setup_action(&scheduler, a, cpu(2), earlier).await?);
             1
         }
     };
-    for i in [4, 5] {
+    let fillers = if matches!(case, ReplayCase::Churn) {
+        1
+    } else {
+        2
+    };
+    for i in 4..4 + fillers {
         listeners.push(
             setup_action(
                 &scheduler,
@@ -5665,12 +5671,46 @@ async fn check_replay_order(case: ReplayCase) -> Result<(), Error> {
             .await?,
         );
     }
-    listeners.push(setup_action(&scheduler, b, cpu(1), make_system_time(0)).await?);
+    let b_cpu = if matches!(case, ReplayCase::Churn) {
+        2
+    } else {
+        1
+    };
+    listeners.push(setup_action(&scheduler, b, cpu(b_cpu), make_system_time(0)).await?);
     let mut fresh = make_base_action_info(make_system_time(301), c);
     Arc::make_mut(&mut fresh).priority = 100;
     Arc::make_mut(&mut fresh).platform_properties = cpu(1);
     listeners.push(scheduler.add_action(OperationId::default(), fresh).await?);
 
+    if matches!(case, ReplayCase::Churn) {
+        let other = WorkerId("incompatible".to_string());
+        let _other_rx =
+            setup_new_worker(&scheduler, other.clone(), PlatformProperties::default()).await?;
+        // One filler leaves one CPU free throughout.
+        // A parks and B overflows before each unrelated change just ahead of C.
+        for attempt in 0..3 {
+            listing.add_permits(1);
+            gate.add_permits(if attempt == 0 { 3 } else { 2 });
+            let pass = scheduler.do_try_match_with_parked_cap_for_test(cap);
+            tokio::pin!(pass);
+            assert!(poll!(&mut pass).is_pending());
+            assert_eq!(gate.available_permits(), 0);
+            if attempt == 0 {
+                assert_eq!(
+                    start_execute_digest(rx.try_recv().unwrap()).1,
+                    DigestInfo::new([4; 32], 512)
+                );
+            }
+            scheduler.set_drain_worker(&other, attempt % 2 == 0).await?;
+            gate.add_permits(1);
+            pass.await?;
+            if let Ok(update) = rx.try_recv() {
+                assert_eq!(start_execute_digest(update).1, c);
+                return Ok(());
+            }
+        }
+        panic!("unrelated worker churn starved C for three capped passes");
+    }
     // Both fillers run, then A and B wait while C is still behind the gate.
     listing.add_permits(1);
     gate.add_permits(4);
@@ -5713,6 +5753,11 @@ async fn replay_order_skips_only_the_retry_avoiding_the_worker() -> Result<(), E
 #[nativelink_test]
 async fn replay_order_preserves_the_first_waiter_beyond_the_cap() -> Result<(), Error> {
     check_replay_order(ReplayCase::Overflow).await
+}
+
+#[nativelink_test]
+async fn replay_order_progresses_despite_unrelated_churn_after_overflow() -> Result<(), Error> {
+    check_replay_order(ReplayCase::Churn).await
 }
 
 async fn check_lost_assignment_skips_only_the_action(park_first: bool) -> Result<(), Error> {

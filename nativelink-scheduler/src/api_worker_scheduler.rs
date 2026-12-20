@@ -1181,7 +1181,7 @@ impl ApiWorkerSchedulerImpl {
         // and a pass not in flight starts. `capacity_changed` by hand,
         // since `worker` still borrows the map.
         if resumed || more_room || idle_decline_lifted {
-            self.capacity_generation.fetch_add(1, Ordering::Relaxed);
+            worker.note_capacity_change(&self.capacity_generation);
             self.worker_change_notify.notify_one();
         }
 
@@ -1243,7 +1243,7 @@ impl ApiWorkerSchedulerImpl {
         } else {
             record_worker_connected();
         }
-        self.capacity_changed();
+        self.capacity_changed(&worker_id);
         res
     }
 
@@ -1260,7 +1260,7 @@ impl ApiWorkerSchedulerImpl {
         self.fleet_changed();
         self.local_fleet_change_notify.notify_one();
 
-        self.capacity_changed();
+        self.capacity_changed(worker_id);
         result
     }
 
@@ -1284,8 +1284,12 @@ impl ApiWorkerSchedulerImpl {
 
     /// Something about the fleet's room to run actions changed: a worker
     /// joined, left, paused, resumed, drained or finished an action.
-    fn capacity_changed(&self) {
-        self.capacity_generation.fetch_add(1, Ordering::Relaxed);
+    fn capacity_changed(&self, worker_id: &WorkerId) {
+        if let Some(worker) = self.workers.peek(worker_id) {
+            worker.note_capacity_change(&self.capacity_generation);
+        } else {
+            self.capacity_generation.fetch_add(1, Ordering::Relaxed);
+        }
         self.worker_change_notify.notify_one();
     }
 
@@ -1371,7 +1375,7 @@ impl ApiWorkerSchedulerImpl {
             // A draining worker takes nothing, its holder included.
             self.end_hold(worker_id, "released");
         }
-        self.capacity_changed();
+        self.capacity_changed(worker_id);
         Ok(())
     }
 
@@ -1462,7 +1466,7 @@ impl ApiWorkerSchedulerImpl {
         info!(?worker_id, action = ?hold.action, outcome, "Worker hold ended");
         record_worker_hold(outcome);
         record_held_workers(self.holds.len());
-        self.capacity_changed();
+        self.capacity_changed(worker_id);
     }
 
     /// Ends the hold for `action`, if any, for `outcome`.
@@ -2114,6 +2118,7 @@ impl ApiWorkerSchedulerImpl {
         full_worker_logging: bool,
         asking: Option<&ActionUniqueQualifier>,
         avoidance: Avoidance<'_>,
+        capacity_through: Option<u64>,
     ) -> Option<WorkerId> {
         // The workers this action failed or timed out on, and the others on
         // their nodes, are offered it last: only when no other worker has
@@ -2151,6 +2156,7 @@ impl ApiWorkerSchedulerImpl {
                 &others,
                 full_worker_logging,
                 asking,
+                capacity_through,
             ) {
                 return Some(worker_id);
             }
@@ -2170,7 +2176,13 @@ impl ApiWorkerSchedulerImpl {
                 );
             }
         }
-        self.pick_available_worker(platform_properties, candidates, full_worker_logging, asking)
+        self.pick_available_worker(
+            platform_properties,
+            candidates,
+            full_worker_logging,
+            asking,
+            capacity_through,
+        )
     }
 
     fn pick_available_worker(
@@ -2179,6 +2191,7 @@ impl ApiWorkerSchedulerImpl {
         candidates: &HashSet<WorkerId>,
         full_worker_logging: bool,
         asking: Option<&ActionUniqueQualifier>,
+        capacity_through: Option<u64>,
     ) -> Option<WorkerId> {
         // Check function for availability AND dynamic Minimum property verification.
         // The index only does presence checks for Minimum properties since their
@@ -2250,6 +2263,7 @@ impl ApiWorkerSchedulerImpl {
 
             // Verify Minimum properties at runtime (their values are dynamic)
             platform_properties.is_satisfied_by(&w.available_properties(), full_worker_logging)
+                && capacity_through.is_none_or(|limit| w.capacity_unchanged_since(limit))
         };
 
         // Now check constraints on filtered candidates.
@@ -2301,6 +2315,7 @@ impl ApiWorkerSchedulerImpl {
         full_worker_logging: bool,
         now: SystemTime,
         asking: Option<QueuedAction<'_>>,
+        capacity_through: Option<u64>,
     ) -> MatchOutcome {
         if let Some(action) = asking {
             self.note_held_action_seen(action.unique_qualifier, Some(&action.order.operation_id));
@@ -2318,6 +2333,7 @@ impl ApiWorkerSchedulerImpl {
             now,
             asking.map(|action| action.unique_qualifier),
             avoidance,
+            capacity_through,
         );
         if matches!(outcome, MatchOutcome::WaitingForCapacity) {
             if let Some(action) = asking
@@ -2327,6 +2343,7 @@ impl ApiWorkerSchedulerImpl {
                     avoidance,
                     now,
                     full_worker_logging,
+                    capacity_through,
                 )
             {
                 return MatchOutcome::Matched(worker_id);
@@ -2349,6 +2366,7 @@ impl ApiWorkerSchedulerImpl {
         avoidance: Avoidance<'_>,
         now: SystemTime,
         full_worker_logging: bool,
+        capacity_through: Option<u64>,
     ) -> Option<WorkerId> {
         let admission = self
             .memory_admission
@@ -2381,6 +2399,7 @@ impl ApiWorkerSchedulerImpl {
             full_worker_logging,
             Some(action.unique_qualifier),
             avoidance,
+            capacity_through,
         )?;
         let worker = self.workers.peek(&worker_id);
         let room_kb = worker.and_then(|worker| worker.available_memory_kb(&property));
@@ -2450,7 +2469,7 @@ impl ApiWorkerSchedulerImpl {
                 .memory_release
                 .report_wakes_matcher(before_kb, after_kb)
         {
-            self.capacity_changed();
+            self.capacity_changed(worker_id);
         }
     }
 
@@ -2462,6 +2481,7 @@ impl ApiWorkerSchedulerImpl {
         now: SystemTime,
         asking: Option<&ActionUniqueQualifier>,
         avoidance: Avoidance<'_>,
+        capacity_through: Option<u64>,
     ) -> MatchOutcome {
         if let Some(action) = asking {
             self.note_held_action_seen(action, None);
@@ -2494,7 +2514,11 @@ impl ApiWorkerSchedulerImpl {
         {
             return MatchOutcome::WaitingForCapacity;
         }
-        let cache_on_miss = cache_shape.filter(|_| avoidance.is_empty() || avoidance.fallback_ok);
+        // A pass excluding reopened workers cannot establish a fleet-wide miss.
+        let cache_on_miss = cache_shape.filter(|_| {
+            capacity_through.is_none_or(|limit| limit == generation)
+                && (avoidance.is_empty() || avoidance.fallback_ok)
+        });
 
         // Do a fast check to see if any workers are available at all for work allocation
         let candidates = if self.workers.iter().any(|(_, w)| w.can_accept_work()) {
@@ -2510,6 +2534,7 @@ impl ApiWorkerSchedulerImpl {
                 full_worker_logging,
                 asking,
                 avoidance,
+                capacity_through,
             ) {
                 return MatchOutcome::Matched(worker_id);
             }
@@ -2667,7 +2692,7 @@ impl ApiWorkerSchedulerImpl {
         // reached its reservation here: the next start at the bound may go,
         // so the matcher looks again.
         if self.admission_floor_kb.is_some() && self.memory_release.reached_by(worker) {
-            self.capacity_changed();
+            self.capacity_changed(worker_id);
         }
     }
 
@@ -2929,7 +2954,7 @@ impl ApiWorkerSchedulerImpl {
             if was_paused != worker.is_paused {
                 record_worker_state("paused", worker.is_paused);
             }
-            self.capacity_changed();
+            self.capacity_changed(worker_id);
             if let Some(failed) = outcome {
                 self.note_worker_outcome(worker_id, failed);
             }
@@ -3471,7 +3496,7 @@ impl ApiWorkerSchedulerImpl {
         }
         // Note: Calling this many time is very cheap, it'll only trigger `do_try_match` once.
         // TODO(palfrey) This should be moved to inside the Workers struct.
-        self.capacity_changed();
+        self.capacity_changed(worker_id);
         result
     }
 }
@@ -3994,7 +4019,14 @@ impl ApiWorkerScheduler {
         asking: Option<QueuedAction<'_>>,
     ) -> (MatchOutcome, u64) {
         let (outcome, generation, _) = self
-            .find_worker_and_reserve(platform_properties, full_worker_logging, now, asking, false)
+            .find_worker_and_reserve(
+                platform_properties,
+                full_worker_logging,
+                now,
+                asking,
+                false,
+                None,
+            )
             .await;
         (outcome, generation)
     }
@@ -4005,9 +4037,17 @@ impl ApiWorkerScheduler {
         full_worker_logging: bool,
         now: SystemTime,
         asking: Option<QueuedAction<'_>>,
+        capacity_through: Option<u64>,
     ) -> (MatchOutcome, u64, Option<DispatchReservation>) {
-        self.find_worker_and_reserve(platform_properties, full_worker_logging, now, asking, true)
-            .await
+        self.find_worker_and_reserve(
+            platform_properties,
+            full_worker_logging,
+            now,
+            asking,
+            true,
+            capacity_through,
+        )
+        .await
     }
 
     async fn find_worker_and_reserve(
@@ -4017,6 +4057,7 @@ impl ApiWorkerScheduler {
         now: SystemTime,
         asking: Option<QueuedAction<'_>>,
         reserve: bool,
+        capacity_through: Option<u64>,
     ) -> (MatchOutcome, u64, Option<DispatchReservation>) {
         let start = Instant::now();
         self.metrics
@@ -4030,6 +4071,7 @@ impl ApiWorkerScheduler {
             full_worker_logging,
             now,
             asking,
+            capacity_through,
         );
         let generation = inner.capacity_generation.load(Ordering::Relaxed);
 
@@ -4953,6 +4995,7 @@ mod peer_census_trusted_tests {
                 now,
                 Some(&other_action),
                 Avoidance::NONE,
+                None,
             ),
             MatchOutcome::WaitingForCapacity
         );
@@ -4971,6 +5014,7 @@ mod peer_census_trusted_tests {
                 now,
                 Some(&held_action),
                 Avoidance::NONE,
+                None,
             ),
             MatchOutcome::Matched(w1.clone())
         );
@@ -4984,6 +5028,7 @@ mod peer_census_trusted_tests {
                 now,
                 Some(&other_action),
                 Avoidance::NONE,
+                None,
             ),
             MatchOutcome::Matched(w1.clone())
         );
@@ -5002,6 +5047,7 @@ mod peer_census_trusted_tests {
                     nodes: &[],
                     fallback_ok: false,
                 },
+                None,
             ),
             MatchOutcome::WaitingForCapacity
         );
@@ -5018,6 +5064,7 @@ mod peer_census_trusted_tests {
                 now,
                 Some(&other_action),
                 Avoidance::NONE,
+                None,
             ),
             MatchOutcome::Matched(w1)
         );

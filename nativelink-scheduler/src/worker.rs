@@ -40,6 +40,8 @@ pub type WorkerTimestamp = u64;
 
 #[derive(Debug, Default)]
 struct DispatchReservations {
+    /// Fleet generation when this worker last gained room.
+    last_change: u64,
     next_id: u64,
     actions: HashMap<u64, PlatformProperties>,
 }
@@ -69,9 +71,13 @@ impl DispatchReservation {
 
 impl Drop for DispatchReservation {
     fn drop(&mut self) {
-        self.reservations.lock().actions.remove(&self.id);
+        let mut reservations = self.reservations.lock();
+        reservations.actions.remove(&self.id);
         if !self.committed {
-            self.capacity_generation.fetch_add(1, Ordering::Relaxed);
+            reservations.last_change = self
+                .capacity_generation
+                .fetch_add(1, Ordering::Relaxed)
+                .wrapping_add(1);
             self.notify.notify_one();
         }
     }
@@ -669,6 +675,15 @@ impl Worker {
             reduce_platform_properties(&mut available, properties, waived);
         }
         Cow::Owned(available)
+    }
+
+    pub(crate) fn note_capacity_change(&self, generation: &AtomicU64) {
+        let mut reservations = self.dispatch_reservations.lock();
+        reservations.last_change = generation.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+    }
+
+    pub(crate) fn capacity_unchanged_since(&self, generation: u64) -> bool {
+        self.dispatch_reservations.lock().last_change <= generation
     }
 
     pub(crate) fn reserve_dispatch(
