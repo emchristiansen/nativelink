@@ -286,6 +286,7 @@ It chooses destination paths and checks mount compatibility with declared output
 <SourceLink file="nativelink-worker/src/running_actions_manager.rs" symbol="collect_download_links" />
 
 Ordinary staged hardlinks share their source inode with the worker cache.
+The worker keeps each source pinned through linking even when another file in the same tree is still downloading.
 Inputs that need a custom mode or timestamp get a private copy before the worker applies those attributes.
 <SourceLink file="nativelink-worker/src/running_actions_manager.rs" symbol="materialize_inline_nodes" />
 

@@ -95,7 +95,8 @@ the merge rule, the ordering rule and the retry rule.
 
 A worker fetches the action's inputs from the CAS, materialises them into a
 directory, runs the command, uploads the outputs, and reports back.
-The worker pins source blobs and looks up resident files together in batches of up to 64.
+The worker reserves the whole input tree and resolves up to 64 plain files at a time.
+As slots open, it looks up the next files together and refreshes each resident file’s cache age at lookup.
 It keeps the pins until the hardlinks exist, including for blobs fetched after a miss.
 With a filesystem fast tier, the worker can reuse a decoded input directory across actions.
 It checks that the digest is still resident and refreshes cache recency before reuse.

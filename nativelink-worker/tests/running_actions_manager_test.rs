@@ -1409,9 +1409,7 @@ mod tests {
             )
             .await?;
         // Pause the inline read after executable resolution and before the hardlink batch.
-        let (entered, paused) = oneshot::channel();
-        let (resume, released) = oneshot::channel();
-        *slow_store.pause_read.lock().unwrap() = Some((inline, entered, released));
+        let (paused, resume) = slow_store.pause_read(inline);
         let prepare = action.clone().prepare_action();
         tokio::pin!(prepare);
         tokio::select! {
@@ -6053,11 +6051,10 @@ exit 0
 
     /// A memory store that counts the reads in flight against it, standing
     /// in for the CAS or the object store a worker fetches inputs from.
-    /// Unix only, with the one test that drives it.
     #[cfg(target_family = "unix")]
     #[derive(Debug)]
     struct MeteredSlowStore {
-        pause_read: Mutex<Option<(DigestInfo, oneshot::Sender<()>, oneshot::Receiver<()>)>>,
+        paused_reads: Mutex<HashMap<DigestInfo, (oneshot::Sender<()>, oneshot::Receiver<()>)>>,
         inner: Arc<MemoryStore>,
         in_flight: AtomicU64,
         max_in_flight: AtomicU64,
@@ -6067,11 +6064,21 @@ exit 0
     impl MeteredSlowStore {
         fn new() -> Arc<Self> {
             Arc::new(Self {
-                pause_read: Mutex::new(None),
+                paused_reads: Mutex::new(HashMap::new()),
                 inner: MemoryStore::new(&MemorySpec::default()),
                 in_flight: AtomicU64::new(0),
                 max_in_flight: AtomicU64::new(0),
             })
+        }
+
+        fn pause_read(&self, digest: DigestInfo) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+            let (entered, started) = oneshot::channel();
+            let (resume, released) = oneshot::channel();
+            self.paused_reads
+                .lock()
+                .unwrap()
+                .insert(digest, (entered, released));
+            (started, resume)
         }
 
         fn max_in_flight(&self) -> u64 {
@@ -6127,18 +6134,11 @@ exit 0
             offset: u64,
             length: Option<u64>,
         ) -> Result<(), Error> {
-            let pause = {
-                let mut gate = self.pause_read.lock().unwrap();
-                if gate
-                    .as_ref()
-                    .is_some_and(|(digest, _, _)| key == StoreKey::Digest(*digest))
-                {
-                    gate.take()
-                } else {
-                    None
-                }
+            let pause = match &key {
+                StoreKey::Digest(digest) => self.paused_reads.lock().unwrap().remove(digest),
+                StoreKey::Str(_) => None,
             };
-            if let Some((_, entered, resume)) = pause {
+            if let Some((entered, resume)) = pause {
                 entered.send(()).unwrap();
                 resume.await.unwrap();
             }
@@ -6310,6 +6310,46 @@ exit 0
 
     #[cfg(target_family = "unix")]
     #[nativelink_test]
+    async fn plain_files_refill_while_the_first_miss_is_blocked()
+    -> Result<(), Box<dyn core::error::Error>> {
+        let (fast, slow, cas) = metered_cas(None).await?;
+        let root = seed_tree(&slow, 1, 65).await?;
+        let digest = |position| DigestInfo::new(digest_bytes(1, position), 32);
+        for position in 2..=64 {
+            cas.populate_fast_store(digest(position).into()).await?;
+        }
+        let (first, release_first) = slow.pause_read(digest(1));
+        let (last, release_last) = slow.pause_read(digest(65));
+        let dir = make_temp_path("download_dir");
+        fs::create_dir_all(&dir).await?;
+        let downloads = Semaphore::new(2);
+        let stage = download_to_directory_bounded(
+            cas.as_ref(),
+            fast.as_pin(),
+            &root,
+            &dir,
+            &downloads,
+            &[],
+        );
+        let observe = async {
+            // Neither read can complete until both have started.
+            tokio::time::timeout(Duration::from_mins(1), async {
+                first.await.unwrap();
+                last.await.unwrap();
+            })
+            .await
+            .expect("the free slot should admit file 65 before file 1 finishes");
+            release_last.send(()).unwrap();
+            release_first.send(()).unwrap();
+        };
+        let (result, ()) = tokio::join!(stage, observe);
+        result?;
+        assert_tree_downloaded(&dir, 1, 65).await?;
+        Ok(())
+    }
+
+    #[cfg(target_family = "unix")]
+    #[nativelink_test]
     async fn warm_batch_repairs_a_retired_source() -> Result<(), Error> {
         retire_warm_source(false).await
     }
@@ -6331,9 +6371,7 @@ exit 0
             .as_ref()
             .update_oneshot(tool, vec![2].into())
             .await?;
-        let (entered, resolved) = oneshot::channel();
-        let (resume, paused) = oneshot::channel();
-        *slow.pause_read.lock().unwrap() = Some((tool, entered, paused));
+        let (resolved, resume) = slow.pause_read(tool);
         let stage = stage_tree(
             &slow.inner,
             &cas,
@@ -6434,9 +6472,7 @@ exit 0
                 .update_oneshot(blob(byte), vec![byte].into())
                 .await?;
         }
-        let (entered, resolved) = oneshot::channel();
-        let (resume, paused) = oneshot::channel();
-        *slow.pause_read.lock().unwrap() = Some((blob(2), entered, paused));
+        let (resolved, resume) = slow.pause_read(blob(2));
         let first = stage_tree(
             &slow.inner,
             &cas,

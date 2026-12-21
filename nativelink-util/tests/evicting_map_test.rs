@@ -2143,6 +2143,37 @@ async fn a_companion_of_a_key_not_resident_is_retiring() -> Result<(), Error> {
 }
 
 #[nativelink_test]
+async fn batch_pins_expire_a_refilled_hit_while_the_first_miss_waits() -> Result<(), Error> {
+    let map = EvictingMap::<DigestInfo, DigestInfo, BytesWrapper, MockInstantWrapped>::new(
+        &EvictionPolicy {
+            max_seconds: 5,
+            ..Default::default()
+        },
+        MockInstantWrapped::default(),
+    );
+    let mut keys = [DigestInfo::try_new(HASH2, 0)?; 65];
+    keys[0] = DigestInfo::try_new(HASH1, 0)?;
+    keys[64] = DigestInfo::try_new(HASH3, 0)?;
+    let value = BytesWrapper::from(Bytes::from_static(b"resident"));
+    map.insert(keys[1], value.clone()).await;
+    map.insert(keys[64], value.clone()).await;
+    map.lease_keys(&keys);
+    let batch = map.get_leased(&keys[..64]);
+    assert!(batch[0].is_none());
+    assert!(batch[1..].iter().all(Option::is_some));
+    // A hit frees a slot for file 65 before the first download finishes.
+    assert_eq!(map.get_leased(&keys[64..]), vec![Some(value.clone())]);
+    MockClock::advance(Duration::from_secs(10));
+    map.insert(keys[0], value.clone()).await;
+    assert!(map.is_resident(&keys[64]));
+    map.release_keys(keys.iter()).await;
+    // A fresh entry at the front can defer physical removal until the next lookup.
+    assert_eq!(map.get(&keys[64]).await, None);
+    assert_eq!(map.get(&keys[0]).await, Some(value));
+    Ok(())
+}
+
+#[nativelink_test]
 async fn batch_pins_refresh_the_65th_file_after_delayed_resolution() -> Result<(), Error> {
     let map = EvictingMap::<DigestInfo, DigestInfo, BytesWrapper, MockInstantWrapped>::new(
         &EvictionPolicy {

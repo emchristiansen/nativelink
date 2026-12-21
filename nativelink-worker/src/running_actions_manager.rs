@@ -2228,55 +2228,68 @@ async fn resolve_plain_files(
     private_inode_libraries: &[String],
     downloads: &Semaphore,
 ) -> Result<Vec<PendingLink>, Error> {
+    let resolve = |file: PendingFile, resident: Option<Arc<FileEntryImpl>>| async move {
+        let file_entry = if let Some(entry) = resident {
+            record_input_file(&file.digest, true);
+            entry
+        } else if let Ok(entry) = filesystem_store
+            .get_file_entry_for_digest(&file.digest)
+            .await
+        {
+            record_input_file(&file.digest, true);
+            entry
+        } else {
+            let _permit = acquire_download_permit(downloads).await?;
+            let entry = fetch_and_resolve(
+                file.digest,
+                || cas_store.populate_fast_store(file.digest.into()),
+                || filesystem_store.get_file_entry_for_digest(&file.digest),
+            )
+            .await
+            .err_tip(|| "During hard link")?;
+            record_input_file(&file.digest, false);
+            entry
+        };
+        // TODO: add a test for #2051: deadlock with large number of files
+        let src_path = file_entry
+            .get_file_path_locked(|src| async move { Ok(src) })
+            .await
+            .err_tip(|| format!("for digest {}", file.digest))?;
+        Ok::<_, Error>(PendingLink {
+            src: PathBuf::from(src_path),
+            private_inode: is_private_inode_library(&file.dst, private_inode_libraries),
+            dst: PathBuf::from(file.dst),
+            digest: file.digest,
+            executable: false,
+            _keepalive: Some(file_entry),
+        })
+    };
+
     let mut links = Vec::with_capacity(files.len());
     let mut files = files.into_iter();
-    while files.len() != 0 {
-        let batch: Vec<_> = files
-            .by_ref()
-            .take(DOWNLOAD_TO_DIRECTORY_CONCURRENCY)
-            .collect();
-        let digests: Vec<_> = batch.iter().map(|file| file.digest).collect();
-        let entries = filesystem_store.get_pinned(&digests)?;
-        let mut tasks = Vec::with_capacity(batch.len());
-        for (file, resident) in batch.into_iter().zip(entries) {
-            tasks.push(async move {
-                let file_entry = if let Some(entry) = resident {
-                    record_input_file(&file.digest, true);
-                    entry
-                } else if let Ok(entry) = filesystem_store
-                    .get_file_entry_for_digest(&file.digest)
-                    .await
-                {
-                    record_input_file(&file.digest, true);
-                    entry
-                } else {
-                    let _permit = acquire_download_permit(downloads).await?;
-                    let entry = fetch_and_resolve(
-                        file.digest,
-                        || cas_store.populate_fast_store(file.digest.into()),
-                        || filesystem_store.get_file_entry_for_digest(&file.digest),
-                    )
-                    .await
-                    .err_tip(|| "During hard link")?;
-                    record_input_file(&file.digest, false);
-                    entry
-                };
-                // TODO: add a test for #2051: deadlock with large number of files
-                let src_path = file_entry
-                    .get_file_path_locked(|src| async move { Ok(src) })
-                    .await
-                    .err_tip(|| format!("for digest {}", file.digest))?;
-                Ok::<_, Error>(PendingLink {
-                    src: PathBuf::from(src_path),
-                    private_inode: is_private_inode_library(&file.dst, private_inode_libraries),
-                    dst: PathBuf::from(file.dst),
-                    digest: file.digest,
-                    executable: false,
-                    _keepalive: Some(file_entry),
-                })
-            });
+    let mut pending = FuturesUnordered::new();
+    while files.len() != 0 || !pending.is_empty() {
+        if files.len() != 0 {
+            // Refresh only the files entering the window, under one map lock.
+            let slots = DOWNLOAD_TO_DIRECTORY_CONCURRENCY - pending.len();
+            let digests: Vec<_> = files
+                .as_slice()
+                .iter()
+                .take(slots)
+                .map(|file| file.digest)
+                .collect();
+            let entries = filesystem_store.get_pinned(&digests)?;
+            for (resident, file) in entries.into_iter().zip(files.by_ref()) {
+                pending.push(resolve(file, resident));
+            }
         }
-        links.extend(collect_links(tasks).await?);
+        // Wait for one completion, then drain only what is ready so a slow
+        // download cannot prevent other slots from being refilled.
+        let mut ready = pending.next().await;
+        while let Some(link) = ready {
+            links.push(link?);
+            ready = pending.next().now_or_never().flatten();
+        }
     }
     Ok(links)
 }
