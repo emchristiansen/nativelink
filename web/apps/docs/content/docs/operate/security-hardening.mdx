@@ -372,6 +372,12 @@ Containerising the worker helps only as far as your container runtime is a
 boundary. The shipped Compose executor runs `privileged: true` precisely so
 `unshare` works, which removes most of what the container was giving you.
 
+Use read-only input symlinks only with trusted actions that can read files through cache paths.
+An argument prefix controls cache reuse and provides no authorization.
+An output overlapping a selection or a working directory inside it excludes that selection.
+Invalid output paths and persistent workers disable all selections.
+The worker cannot detect writes through aliases or undeclared outputs.
+
 ## What to do, in order [#what-to-do-in-order]
 
 | Step | Why |

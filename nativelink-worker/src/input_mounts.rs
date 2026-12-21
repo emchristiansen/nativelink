@@ -16,6 +16,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 use futures::future::BoxFuture;
+use nativelink_config::cas_server::ReadonlyInput;
 use nativelink_error::{Code, Error, ResultExt, make_err};
 use nativelink_proto::build::bazel::remote::execution::v2::{Command, Directory};
 use nativelink_store::ac_utils::get_and_decode_digest;
@@ -34,8 +35,8 @@ const WILDCARD: &str = "*";
 #[derive(Debug)]
 pub struct InputMounts {
     cache: Arc<DirectoryCache>,
-    /// The selection paths, split into components.
-    patterns: Vec<Vec<String>>,
+    /// The same command-compatible selections drive the CAS probe and the input walk.
+    pub(crate) paths: Vec<String>,
     root: PathBuf,
     /// Whether a selected subtree is exposed as a symlink to its cache entry
     /// (the directory cache seals its entries) rather than as a bind mount.
@@ -52,6 +53,44 @@ pub enum Selection {
     MountPoint,
     /// Selected for a symlink: create a symlink to this prepared tree.
     Symlink(PathBuf),
+}
+
+/// Flatten all groups at startup for overlap validation, or just the groups
+/// admitted by this command at execution time.
+pub(crate) fn selected_paths(
+    selections: &[ReadonlyInput],
+    command: Option<&Command>,
+) -> Vec<String> {
+    let mut result = Vec::new();
+    for selection in selections {
+        match selection {
+            ReadonlyInput::Path(path) => result.push(path.clone()),
+            ReadonlyInput::ForCommand { arguments, paths } => {
+                if command.is_none_or(|cmd| matches_arguments(arguments, &cmd.arguments)) {
+                    result.extend_from_slice(paths);
+                }
+            }
+        }
+    }
+    result
+}
+
+fn matches_arguments(prefix: &[Option<String>], args: &[String]) -> bool {
+    prefix.len() <= args.len()
+        && prefix.iter().zip(args).all(|(expected, actual)| {
+            expected.as_ref().is_none_or(|expected| {
+                let mut parts = actual.split('/');
+                expected.split('/').all(|part| {
+                    parts.next().is_some_and(|value| {
+                        if part == WILDCARD {
+                            !matches!(value, "" | "." | "..")
+                        } else {
+                            part == value
+                        }
+                    })
+                }) && parts.next().is_none()
+            })
+        })
 }
 
 /// Validates that mount paths are canonical, nonempty, and non-overlapping.
@@ -145,9 +184,9 @@ fn patterns_overlap(a: &str, b: &str) -> bool {
 
 /// Whether `path` and `pattern` agree on every component they both have, so
 /// that one is, or may be, inside the other.
-fn prefix_matches(pattern: &[String], path: &Path) -> bool {
+fn prefix_matches(pattern: &str, path: &Path) -> bool {
     pattern
-        .iter()
+        .split('/')
         .zip(path.components())
         .all(|(pattern, component)| match component {
             Component::Normal(name) => name
@@ -158,13 +197,13 @@ fn prefix_matches(pattern: &[String], path: &Path) -> bool {
 }
 
 /// Whether `pattern` selects exactly `path`.
-fn selects(pattern: &[String], path: &Path) -> bool {
-    path.components().count() == pattern.len() && prefix_matches(pattern, path)
+fn selects(pattern: &str, path: &Path) -> bool {
+    prefix_matches(pattern, path) && path.components().count() == pattern.split('/').count()
 }
 
 /// Whether `path` is a selected directory or lies inside one.
-fn inside(pattern: &[String], path: &Path) -> bool {
-    path.components().count() >= pattern.len() && prefix_matches(pattern, path)
+fn inside(pattern: &str, path: &Path) -> bool {
+    prefix_matches(pattern, path) && path.components().count() >= pattern.split('/').count()
 }
 
 // Outputs are relative to the command's working directory and may use `..`
@@ -202,45 +241,38 @@ impl InputMounts {
         root: &Path,
         command: &Command,
     ) -> Option<Arc<Self>> {
-        let patterns: Vec<Vec<String>> = paths
-            .iter()
-            .map(|path| path.split('/').map(str::to_owned).collect())
-            .collect();
-        let cwd = &command.working_directory;
-        if !cwd.is_empty() && !is_canonical_relative(cwd) {
-            return None;
-        }
-        if patterns
-            .iter()
-            .any(|pattern| inside(pattern, Path::new(cwd)))
-        {
-            return None;
-        }
-        for output in command
-            .output_paths
-            .iter()
-            .chain(&command.output_files)
-            .chain(&command.output_directories)
-        {
-            // Empty output paths designate the whole working directory.
-            let output = resolve_output(cwd, output)?;
-            if patterns
-                .iter()
-                .any(|pattern| prefix_matches(pattern, &output))
-            {
-                return None;
-            }
-        }
+        let paths = compatible_paths(paths.to_vec(), command)?;
         let symlinks = cache.seals_entries();
         Some(Arc::new(Self {
             cache,
-            patterns,
+            paths,
             root: root.to_owned(),
             symlinks,
             prepared: Mutex::new(Vec::new()),
         }))
     }
+}
 
+fn compatible_paths(mut paths: Vec<String>, command: &Command) -> Option<Vec<String>> {
+    let cwd = &command.working_directory;
+    if !cwd.is_empty() && !is_canonical_relative(cwd) {
+        return None;
+    }
+    paths.retain(|pattern| !inside(pattern, Path::new(cwd)));
+    for output in command
+        .output_paths
+        .iter()
+        .chain(&command.output_files)
+        .chain(&command.output_directories)
+    {
+        // Empty output paths designate the whole working directory.
+        let output = resolve_output(cwd, output)?;
+        paths.retain(|pattern| !prefix_matches(pattern, &output));
+    }
+    (!paths.is_empty()).then_some(paths)
+}
+
+impl InputMounts {
     /// Prepares and pins a selected subtree before the input walk descends into it.
     /// Returns how the caller materializes the directory at `path`: an empty
     /// mount point, a symlink to the prepared tree, or, when the path is not
@@ -257,11 +289,7 @@ impl InputMounts {
         let Ok(relative) = path.strip_prefix(&self.root) else {
             return Ok(Selection::Ordinary);
         };
-        if !self
-            .patterns
-            .iter()
-            .any(|pattern| selects(pattern, relative))
-        {
+        if !self.paths.iter().any(|pattern| selects(pattern, relative)) {
             return Ok(Selection::Ordinary);
         }
         let directory = match self.cache.prepare_for_mount(digest, lease).await {
@@ -354,5 +382,59 @@ impl InputMounts {
                     .map_err(Error::from)
             })
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn selection(command: &Command) -> Option<Vec<String>> {
+        let groups = [
+            ReadonlyInput::Path("toolchain/*/lib".into()),
+            ReadonlyInput::ForCommand {
+                arguments: vec![None, Some("art/*/check".into()), Some("file".into())],
+                paths: vec!["art/*/modules/Board".into()],
+            },
+        ];
+        compatible_paths(selected_paths(&groups, Some(command)), command)
+    }
+
+    #[test]
+    fn disjoint_selections_survive_output_conflicts() {
+        let mut command = Command {
+            arguments: vec!["nu".into(), "art/hash/check".into(), "file".into()],
+            output_paths: vec!["art/hash/results".into()],
+            ..Default::default()
+        };
+        assert_eq!(selection(&command).unwrap().len(), 2);
+        command
+            .output_files
+            .push("art/hash/modules/Board/a.olean".into());
+        assert_eq!(selection(&command).unwrap(), ["toolchain/*/lib"]);
+        command.output_files.clear();
+        command.output_directories.push("toolchain".into());
+        assert_eq!(selection(&command).unwrap(), ["art/*/modules/Board"]);
+        command.output_paths.push("art/hash/out/../modules".into());
+        assert!(selection(&command).is_none());
+    }
+
+    #[test]
+    fn conditions_and_cwd_apply_independently_and_invalid_outputs_fail_closed() {
+        let mut command = Command::default();
+        for args in [
+            vec!["nu", "art/hash/check", "collect"],
+            vec!["nu", "art/hash/check"],
+            vec!["nu", "art/hash/other", "file"],
+            vec!["nu", "art/a/b/check", "file"],
+        ] {
+            command.arguments = args.into_iter().map(str::to_owned).collect();
+            assert_eq!(selection(&command).unwrap(), ["toolchain/*/lib"]);
+        }
+        command.arguments = vec!["nu".into(), "art/hash/check".into(), "file".into()];
+        command.working_directory = "art/hash/modules/Board".into();
+        assert_eq!(selection(&command).unwrap(), ["toolchain/*/lib"]);
+        command.output_paths.push("../../../../../bad".into());
+        assert!(selection(&command).is_none());
     }
 }

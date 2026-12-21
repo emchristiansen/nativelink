@@ -243,6 +243,13 @@ is what the Redis-backed state manager is for.
 [Scheduler internals](/explanations/scheduler-internals) covers what that
 changes and what it costs.
 
+A Linux worker can share sealed directory cache entries across actions with `experimental_readonly_input_symlinks`.
+A string selects a path for all commands.
+An object with `arguments` and `paths` restricts its paths to commands whose argument list starts with that prefix.
+A null entry skips one argument, and a whole `*` path component matches a single name.
+For example, `{"arguments":["check","file"],"paths":["sdk/*/lib"]}` selects libraries for `check file` while leaving `check build` unchanged.
+The worker stages each conflicting selection normally and keeps disjoint selections available.
+
 ## Why Rust, why this shape [#why-rust-why-this-shape]
 
 Three properties drove the design, and all three are operational rather than

@@ -1553,8 +1553,8 @@ pub async fn new_local_worker(
         ));
     }
 
-    let running_actions_manager =
-        Arc::new(RunningActionsManagerImpl::new(RunningActionsManagerArgs {
+    let running_actions_manager = Arc::new(RunningActionsManagerImpl::new(
+        RunningActionsManagerArgs {
             root_action_directory: config.work_directory.clone(),
             execution_configuration: ExecutionConfiguration {
                 max_captured_output_bytes: config.max_captured_output_bytes,
@@ -1611,13 +1611,14 @@ pub async fn new_local_worker(
             #[cfg(target_os = "linux")]
             // A sealing directory cache makes these paths symlinks, not mounts.
             readonly_input_mounts: if config.experimental_readonly_input_symlinks.is_empty() {
-                config.experimental_readonly_input_mounts.clone()
+                config.experimental_readonly_input_mounts.iter().map(|p| p.as_str().into()).collect()
             } else {
                 config.experimental_readonly_input_symlinks.clone()
             },
             #[cfg(target_os = "linux")]
             use_namespaces,
-        })?);
+        },
+    )?);
     // Started now, not at the first action, so its mode is logged at startup.
     running_actions_manager.ensure_memory_pressure_monitor();
     // What actions leave behind is reaped here; see `crate::reaper`.
