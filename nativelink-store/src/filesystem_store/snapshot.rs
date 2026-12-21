@@ -123,6 +123,33 @@ impl Hint {
 }
 
 impl Snapshot {
+    // A scan can reuse generations absent from the surviving names.
+    // Fence the old manifest durably before admitting any such writes.
+    pub(super) fn load(root: &Path, eligible: bool) -> io::Result<Option<Self>> {
+        if eligible {
+            match Self::open(root) {
+                Ok(snapshot) => return Ok(Some(snapshot)),
+                Err(err) if err.kind() == io::ErrorKind::NotFound => (),
+                Err(err) => warn!(?err, "Cannot load filesystem snapshot; scanning metadata"),
+            }
+        }
+        let dir = directory(root);
+        match fs::symlink_metadata(&dir) {
+            Ok(meta) if meta.is_dir() => (),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Ok(_) => return Err(invalid()),
+            Err(err) => return Err(err),
+        }
+        match fs::remove_file(dir.join("current")) {
+            Ok(()) => (),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => (),
+            Err(err) => return Err(err),
+        }
+        // Also finish a previous attempt whose unlink succeeded but sync failed.
+        File::open(dir)?.sync_all()?;
+        Ok(None)
+    }
+
     pub(super) fn open(root: &Path) -> io::Result<Self> {
         let dir = directory(root);
         if !fs::symlink_metadata(&dir)?.is_dir() {

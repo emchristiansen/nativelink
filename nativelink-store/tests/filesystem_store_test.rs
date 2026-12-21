@@ -8435,3 +8435,37 @@ async fn snapshot_generation_floor_survives_retirement_and_torn_publication() ->
     assert!(store.get_file_entry_for_digest(&digest).await?.generation() > old);
     Ok(())
 }
+
+#[cfg(unix)]
+#[nativelink_test]
+async fn snapshot_fallback_fences_old_manifest_before_reusing_generations() -> Result<(), Error> {
+    let spec = store_spec(None);
+    let key = DigestInfo::try_new(HASH1, 5)?;
+    let boot = || FilesystemStore::<FileEntryImpl>::new_with_disk_probe_for_test(
+        &spec, ScriptedProbe::lengths(),
+    );
+    let first = boot().await?;
+    first.update_oneshot(key, "first".into()).await?;
+    let old = first.get_file_entry_for_digest(&key).await?.generation();
+    first.checkpoint_for_test().await?;
+    drop(first);
+
+    let root = Path::new(&spec.content_path);
+    let shard = root.join(DIGEST_FOLDER_V2).join(digest_shard(&key));
+    std::fs::remove_file(shard.join(format!("{key}-{old}")))?;
+    let dir = PathBuf::from(format!("{}.nativelink-snapshot", spec.content_path));
+    let slot = dir.join("entries.1");
+    let hidden = dir.join("unavailable");
+    std::fs::rename(&slot, &hidden)?;
+    let fallback = boot().await?;
+    assert!(!dir.join("current").try_exists()?);
+    fallback.update_oneshot(key, "again".into()).await?;
+    drop(fallback);
+
+    std::fs::rename(hidden, slot)?;
+    let probe = ScriptedProbe::lengths();
+    let last = FilesystemStore::<FileEntryImpl>::new_with_disk_probe_for_test(&spec, probe.clone()).await?;
+    assert_eq!(probe.readings_of(5), 1);
+    assert_eq!(last.get_part_unchunked(key, 0, None).await?, "again");
+    Ok(())
+}

@@ -6393,18 +6393,14 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
         }
         let scan_started = Instant::now();
         #[cfg(unix)]
-        let snapshot = if migrate && bounds.max_seconds == 0 {
+        let snapshot = {
             let root = PathBuf::from(&spec.content_path);
-            match spawn_blocking!("filesystem_snapshot_open", move || Snapshot::open(&root)).await {
-                Ok(Ok(snapshot)) => Some(Arc::new(snapshot)),
-                Ok(Err(err)) if err.kind() == std::io::ErrorKind::NotFound => None,
-                failure => {
-                    warn!(?failure, "Cannot load filesystem snapshot; scanning metadata");
-                    None
-                }
-            }
-        } else {
-            None
+            let eligible = migrate && bounds.max_seconds == 0;
+            spawn_blocking!("filesystem_snapshot_open", move || Snapshot::load(&root, eligible))
+                .await
+                .map_err(Error::from)?
+                .err_tip(|| "Cannot invalidate an unused filesystem snapshot")?
+                .map(Arc::new)
         };
         #[cfg(unix)]
         let publisher = Publisher::new(snapshot.as_deref());
