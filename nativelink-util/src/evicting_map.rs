@@ -1505,7 +1505,11 @@ where
     /// Copy metadata and signed access time under a single lock without
     /// refreshing recency or holding a reference across checkpoint I/O.
     pub fn peek_with_age<R>(&self, key: &Q, project: impl FnOnce(&T, i32) -> R) -> Option<R> {
-        self.state.lock().lru.peek(key).map(|item| project(&item.data, item.seconds_since_anchor))
+        self.state
+            .lock()
+            .lru
+            .peek(key)
+            .map(|item| project(&item.data, item.seconds_since_anchor))
     }
 
     /// Reports whether `key` has an entry, expired or not, without promoting

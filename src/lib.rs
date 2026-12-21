@@ -234,10 +234,9 @@ pub struct Server {
 
 impl Server {
     /// Kill local actions, refuse new filesystem store work and return the
-    /// signal exit code at once, waiting for nothing: no client, read, write,
-    /// retirement or deletion. The caller exits the process with the code, so
-    /// every connection drops. Nothing is written for the next start, which
-    /// scans the content directories (see `FilesystemStore::new`).
+    /// signal exit code without draining clients, transfers or retirement.
+    /// Filesystem stores seal only already prepared checkpoint manifests.
+    /// The caller exits the process with the code, so every connection drops.
     pub fn finish_signal_shutdown(
         &mut self,
         shutdown_tx: &broadcast::Sender<ShutdownGuard>,

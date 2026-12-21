@@ -1,4 +1,4 @@
-// Copyright 2024 Trace Machina, Inc. All rights reserved.
+// Copyright 2026 Trace Machina, Inc. All rights reserved.
 //
 // Licensed under the Functional Source License, Version 1.1, Apache 2.0 Future License (the "License");
 // you may not use this file except in compliance with the License.
@@ -21,8 +21,8 @@ use std::fs::{self, File};
 use std::io::{self, BufWriter, Write};
 use std::os::unix::fs::{DirEntryExt, FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::SystemTime;
 
 use parking_lot::Mutex;
@@ -30,8 +30,8 @@ use serde::{Deserialize, Serialize};
 use tracing::warn;
 
 use super::{
-    AllocationTiming, FileEntry, FileType, FilesystemStore, HashMap, PathType,
-    Version, all_digest_shards, key_and_generation_from_file_v2, DIGEST_FOLDER_V2, STR_FOLDER_V2,
+    AllocationTiming, DIGEST_FOLDER_V2, FileEntry, FileType, FilesystemStore, HashMap, PathType,
+    STR_FOLDER_V2, Version, all_digest_shards, key_and_generation_from_file_v2,
 };
 
 const FORMAT: u32 = 1;
@@ -102,16 +102,32 @@ pub(super) struct Snapshot {
 
 #[derive(Debug)]
 pub(super) struct Hint {
-    pub inode: u64,
-    pub accessed: SystemTime,
-    pub size: u64,
-    pub allocated: u64,
-    pub settled: bool,
+    pub(super) inode: u64,
+    accessed: SystemTime,
+    size: u64,
+    allocated: u64,
+    settled: bool,
+}
+
+impl Hint {
+    pub(super) fn restore(&self, file_name: String) -> super::ScannedFile {
+        super::ScannedFile {
+            file_name,
+            atime: self.accessed,
+            data_size: self.size,
+            allocated_bytes: self.allocated,
+            is_file: true,
+            settled: self.settled,
+        }
+    }
 }
 
 impl Snapshot {
     pub(super) fn open(root: &Path) -> io::Result<Self> {
         let dir = directory(root);
+        if !fs::symlink_metadata(&dir)?.is_dir() {
+            return Err(invalid());
+        }
         let path = dir.join("current");
         if fs::metadata(&path)?.len() > 1024 * 1024 {
             return Err(invalid());
@@ -122,18 +138,27 @@ impl Snapshot {
             return Err(invalid());
         }
         let manifest: Manifest = serde_json::from_slice(body)?;
-        if manifest.format != FORMAT || manifest.directory != identity(root)?
-            || manifest.next_generation == 0 {
+        if manifest.format != FORMAT
+            || manifest.directory != identity(root)?
+            || manifest.next_generation == 0
+        {
             return Err(invalid());
         }
         let file = File::open(data(&dir, manifest.slot))?;
         let len = file.metadata()?.len();
         for block in manifest.blocks.values() {
-            if block.offset.checked_add(block.bytes).is_none_or(|end| end > len) {
+            if block
+                .offset
+                .checked_add(block.bytes)
+                .is_none_or(|end| end > len)
+            {
                 return Err(invalid());
             }
         }
-        Ok(Self { manifest: Arc::new(manifest), file })
+        Ok(Self {
+            manifest: Arc::new(manifest),
+            file,
+        })
     }
 
     pub(super) fn next_generation(&self) -> u64 {
@@ -141,9 +166,18 @@ impl Snapshot {
     }
 
     // Read one folder at a time. A bad block costs a scan of that folder;
-    // its bytes are never interpreted before authentication by the checksum.
-    pub(super) fn folder(&self, name: &str) -> io::Result<HashMap<String, Hint>> {
-        let Some(block) = self.manifest.blocks.get(name) else { return Ok(HashMap::new()) };
+    // check its bytes before interpreting any records.
+    pub(super) fn folder(&self, name: &str) -> HashMap<String, Hint> {
+        self.read_folder(name).unwrap_or_else(|err| {
+            warn!(name, ?err, "Invalid snapshot block; scanning folder metadata");
+            HashMap::new()
+        })
+    }
+
+    fn read_folder(&self, name: &str) -> io::Result<HashMap<String, Hint>> {
+        let Some(block) = self.manifest.blocks.get(name) else {
+            return Ok(HashMap::new());
+        };
         let mut bytes = Vec::new();
         let len = usize::try_from(block.bytes).map_err(|_| invalid())?;
         bytes.try_reserve_exact(len).map_err(|_| invalid())?;
@@ -152,7 +186,14 @@ impl Snapshot {
         if *blake3::hash(&bytes).as_bytes() != block.hash {
             return Err(invalid());
         }
-        let mut entries = HashMap::with_capacity(len / 100);
+        let mut entries = HashMap::new();
+        let count = usize::try_from(block.count).map_err(|_| invalid())?;
+        if count > len / 34 {
+            return Err(invalid());
+        }
+        entries.try_reserve(count).map_err(|_| invalid())?;
+        // Each entry is a byte-length-prefixed UTF-8 V2 name (including
+        // generation), four little-endian u64s and a settlement flag.
         let mut input = bytes.as_slice();
         while !input.is_empty() {
             let len = usize::from(input[0]);
@@ -162,16 +203,32 @@ impl Snapshot {
                 return Err(invalid());
             }
             let (fields, rest) = rest.split_at_checked(33).ok_or_else(invalid)?;
-            let number = |i| u64::from_le_bytes(fields[i..i+8].try_into().expect("checked record"));
-            let accessed = SystemTime::UNIX_EPOCH.checked_add(std::time::Duration::from_secs(number(8))).ok_or_else(invalid)?;
-            entries.insert(name.to_owned(), Hint {
-                inode: number(0), accessed, size: number(16), allocated: number(24), settled: fields[32] == 1,
-            });
+            let number =
+                |i| u64::from_le_bytes(fields[i..i + 8].try_into().expect("checked record"));
+            let accessed = SystemTime::UNIX_EPOCH
+                .checked_add(std::time::Duration::from_secs(number(8)))
+                .ok_or_else(invalid)?;
+            if fields[32] > 1 {
+                return Err(invalid());
+            }
+            entries.insert(
+                name.to_owned(),
+                Hint {
+                    inode: number(0),
+                    accessed,
+                    size: number(16),
+                    allocated: number(24),
+                    settled: fields[32] == 1,
+                },
+            );
             input = rest;
         }
         if entries.len() as u64 != block.count {
             return Err(invalid());
         }
+        // A crash can leave an initial ZFS reading behind for a file
+        // whose allocation has changed. Discover those files afresh.
+        entries.retain(|_, hint| hint.settled);
         Ok(entries)
     }
 }
@@ -184,22 +241,33 @@ pub(super) struct Publisher {
 
 impl Publisher {
     pub(super) fn new(snapshot: Option<&Snapshot>) -> Self {
-        Self { current: Mutex::new(snapshot.map(|s| s.manifest.clone())) }
+        Self {
+            current: Mutex::new(snapshot.map(|s| s.manifest.clone())),
+        }
     }
 
     pub(super) fn checkpoint<Fe: FileEntry>(&self, store: &FilesystemStore<Fe>) -> io::Result<()> {
         let root = Path::new(&store.shared_context.content_path);
         let dir = directory(root);
         fs::create_dir_all(&dir)?;
+        if !fs::symlink_metadata(&dir)?.is_dir() {
+            return Err(invalid());
+        }
         let slot = !self.current.lock().as_ref().is_some_and(|m| m.slot);
         let mut manifest = Manifest {
-            format: FORMAT, directory: identity(root)?, next_generation: 0, slot, blocks: HashMap::new(),
+            format: FORMAT,
+            directory: identity(root)?,
+            next_generation: 0,
+            slot,
+            blocks: HashMap::new(),
         };
         let mut writer = BufWriter::new(temporary(&dir, "writing")?);
         let mut offset = 0;
         let mut total = 0;
-        for folder in [DIGEST_FOLDER_V2.to_owned(), STR_FOLDER_V2.to_owned()].into_iter()
-            .chain(all_digest_shards().map(|s| format!("{DIGEST_FOLDER_V2}/{s}"))) {
+        for folder in [DIGEST_FOLDER_V2.to_owned(), STR_FOLDER_V2.to_owned()]
+            .into_iter()
+            .chain(all_digest_shards().map(|s| format!("{DIGEST_FOLDER_V2}/{s}")))
+        {
             let (ty, version) = match folder.as_str() {
                 STR_FOLDER_V2 => (FileType::String, Version::V2),
                 DIGEST_FOLDER_V2 => (FileType::Digest, Version::V2),
@@ -213,23 +281,58 @@ impl Publisher {
                     return Err(io::ErrorKind::Interrupted.into());
                 }
                 let item = item?;
-                let Ok(name) = item.file_name().into_string() else { continue };
-                let Ok((key, generation)) = key_and_generation_from_file_v2(&name, ty) else { continue };
-                let Ok(len) = u8::try_from(name.len()) else { continue };
+                let Ok(name) = item.file_name().into_string() else {
+                    continue;
+                };
+                let Ok((key, generation)) = key_and_generation_from_file_v2(&name, ty) else {
+                    continue;
+                };
+                // Migration can reuse generation zero for a legacy name.
+                if generation.inner() == 0 || !item.file_type()?.is_file() {
+                    continue;
+                }
+                let Ok(len) = u8::try_from(name.len()) else {
+                    continue;
+                };
                 let key = key.into_owned();
                 // Never take the path lock blocking under the map lock.
                 // Busy, unpublished and retiring paths just miss the hint.
-                let Some((size, allocated, settled, seconds)) = store.evicting_map.peek_with_age(&key, |entry, seconds| {
-                    let path = entry.get_encoded_file_path().try_read()?;
-                    if !matches!(path.path_type, PathType::Content) || path.version != version
-                        || entry.generation() != generation { return None; }
-                    let settled = store.disk_probe.allocation_timing() == AllocationTiming::AtWrite
-                        || path.settled.load(Ordering::Acquire);
-                    Some((entry.data_size(), entry.residence().stored_size(), settled, seconds))
-                }).flatten() else { continue };
-                let atime = store.anchor_seconds.saturating_add_signed(i64::from(seconds));
-                for part in [&[len][..], name.as_bytes(), &item.ino().to_le_bytes(), &atime.to_le_bytes(),
-                    &size.to_le_bytes(), &allocated.to_le_bytes(), &[u8::from(settled)]] {
+                let Some((size, allocated, settled, seconds)) = store
+                    .evicting_map
+                    .peek_with_age(&key, |entry, seconds| {
+                        let path = entry.get_encoded_file_path().try_read()?;
+                        if !matches!(path.path_type, PathType::Content)
+                            || path.version != version
+                            || entry.generation() != generation
+                        {
+                            return None;
+                        }
+                        let settled = store.disk_probe.allocation_timing()
+                            == AllocationTiming::AtWrite
+                            || path.settled.load(Ordering::Acquire);
+                        Some((
+                            entry.data_size(),
+                            entry.residence().stored_size(),
+                            settled,
+                            seconds,
+                        ))
+                    })
+                    .flatten()
+                else {
+                    continue;
+                };
+                let atime = store
+                    .anchor_seconds
+                    .saturating_add_signed(i64::from(seconds));
+                for part in [
+                    &[len][..],
+                    name.as_bytes(),
+                    &item.ino().to_le_bytes(),
+                    &atime.to_le_bytes(),
+                    &size.to_le_bytes(),
+                    &allocated.to_le_bytes(),
+                    &[u8::from(settled)],
+                ] {
                     writer.write_all(part)?;
                     hash.update(part);
                     offset += part.len() as u64;
@@ -238,11 +341,21 @@ impl Publisher {
             }
             if count > 0 {
                 total += count;
-                manifest.blocks.insert(folder, Block { offset: start, count, bytes: offset-start, hash: *hash.finalize().as_bytes() });
+                manifest.blocks.insert(
+                    folder,
+                    Block {
+                        offset: start,
+                        count,
+                        bytes: offset - start,
+                        hash: *hash.finalize().as_bytes(),
+                    },
+                );
             }
         }
         writer.flush()?;
         writer.get_ref().sync_all()?;
+        // Publish the allocation floor after sampling the last generation.
+        // A subsequent boot must reserve even the IDs of absent records.
         let mut current = self.current.lock();
         if store.stopping.is_cancelled() {
             return Err(io::ErrorKind::Interrupted.into());
@@ -257,7 +370,9 @@ impl Publisher {
     }
 
     pub(super) fn stop(&self, root: &Path, next: u64) {
-        let Some(current) = self.current.try_lock() else { return };
+        let Some(current) = self.current.try_lock() else {
+            return;
+        };
         if let Some(manifest) = current.as_ref() {
             let mut stopped = (**manifest).clone();
             stopped.next_generation = next;

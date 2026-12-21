@@ -250,3 +250,18 @@ pub const ZFS_SUPER_MAGIC: i64 = 0x2fc1_2fc1;
 /// Prepare a new generation in the background, outside the signal handler.
 /// Five minutes matches the existing optional content census interval.
 pub const SNAPSHOT_PERIOD: Duration = Duration::from_mins(5);
+
+/// Per store, share at most 512 background metadata reads every 8 ms
+/// between discovery and allocation settlement. Zero interval disables pacing.
+/// The workstation's 2026-12-20 cold scan issued about 96,000 discovery
+/// reads/s (25,537,412 CAS entries in 267 s), before settlement.
+/// Start at two thirds of that combined, in sub-1% bursts, and remeasure
+/// on storage with different metadata costs. Foreground reads never wait here.
+pub const METADATA_BURST: usize = 512;
+pub const METADATA_INTERVAL: Duration = Duration::from_millis(8);
+
+/// Preserve the existing concurrency ceilings independently of the rate.
+/// Eight blocking tasks cover sixteen 16-shard batches; the flat loader
+/// historically allows up to 200 metadata futures.
+pub const SHARD_SCAN_PARALLELISM: usize = 8;
+pub const SIMULTANEOUS_METADATA_READS: usize = 200;
