@@ -589,6 +589,37 @@ async fn leased_key_batch_release_preserves_reference_counts() -> Result<(), Err
 }
 
 #[nativelink_test]
+async fn batch_pins_preserve_order_and_refresh_leased_entries() -> Result<(), Error> {
+    let map = EvictingMap::<DigestInfo, DigestInfo, BytesWrapper, MockInstantWrapped>::new(
+        &EvictionPolicy {
+            max_seconds: 5,
+            ..Default::default()
+        },
+        MockInstantWrapped::default(),
+    );
+    let hit = DigestInfo::try_new(HASH1, 0)?;
+    let miss = DigestInfo::try_new(HASH2, 0)?;
+    let value = BytesWrapper::from(Bytes::from_static(b"resident"));
+    map.insert(hit, value.clone()).await;
+    MockClock::advance(Duration::from_secs(10));
+
+    let mut keys = [hit; 66];
+    keys[63] = miss;
+    let entries = map.lease_and_get(&keys);
+    assert_eq!(entries.len(), keys.len());
+    for (key, entry) in keys.iter().zip(entries) {
+        assert_eq!(entry.as_ref(), (*key == hit).then_some(&value));
+    }
+    map.insert(miss, Bytes::new().into()).await;
+    map.release_keys(keys.iter()).await;
+    assert_eq!(map.get(&hit).await, Some(value));
+    MockClock::advance(Duration::from_secs(10));
+    assert_eq!(map.get(&hit).await, None);
+    assert_eq!(map.get(&miss).await, None);
+    Ok(())
+}
+
+#[nativelink_test]
 async fn leased_key_survives_ttl_until_released() -> Result<(), Error> {
     const DATA: &str = "12345678";
     let evicting_map = EvictingMap::<DigestInfo, DigestInfo, BytesWrapper, MockInstantWrapped>::new(

@@ -936,6 +936,34 @@ mod tests {
     }
 
     #[nativelink_test]
+    async fn decoded_inputs_follow_cas_residency() -> Result<(), Box<dyn core::error::Error>> {
+        let (fast, slow, cas, _) = setup_stores().await?;
+        let dir = Directory {
+            files: vec![FileNode {
+                name: "source".into(),
+                digest: Some(DigestInfo::new([3; 32], 1).into()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let bytes = dir.encode_to_vec();
+        let key = DigestInfo::new([4; 32], bytes.len() as u64);
+        slow.as_ref().update_oneshot(key, bytes.into()).await?;
+        let first = cas.input_directory(key).await?;
+        assert_eq!(*first, dir);
+        assert!(Arc::ptr_eq(&first, &cas.input_directory(key).await?));
+
+        assert!(fast.as_pin().remove(key.into()).await?);
+        let refilled = cas.input_directory(key).await?;
+        assert_eq!(*refilled, dir);
+        assert!(!Arc::ptr_eq(&first, &refilled));
+        assert!(fast.as_pin().remove(key.into()).await?);
+        assert!(slow.remove_entry(key.into()).await);
+        assert!(cas.input_directory(key).await.is_err());
+        Ok(())
+    }
+
+    #[nativelink_test]
     async fn with_phases_reads_the_result_metadata() -> Result<(), Box<dyn core::error::Error>> {
         let at = |secs: u64| SystemTime::UNIX_EPOCH + Duration::from_secs(1_000 + secs);
         let result = ActionResult {

@@ -1811,9 +1811,16 @@ fn download_to_directory_with_mounts<'a>(
         cas_store.touch_slow_store(files.iter().map(|file| StoreKey::Digest(file.digest)));
 
         let digests: Vec<_> = files.iter().map(|file| file.digest).collect();
-        let _pins = filesystem_store.get_ref().pin_digests(&digests);
-        let (exec_files, plain_files): (Vec<_>, Vec<_>) =
-            files.into_iter().partition(|file| file.executable);
+        let (_pins, entries) = filesystem_store.get_ref().pin_and_get(&digests)?;
+        let mut exec_files = Vec::new();
+        let mut plain_files = Vec::new();
+        for (file, resident) in files.into_iter().zip(entries) {
+            if file.executable {
+                exec_files.push(file);
+            } else {
+                plain_files.push((file, resident));
+            }
+        }
         let mut links = resolve_plain_files(
             cas_store,
             filesystem_store,
@@ -2225,14 +2232,17 @@ async fn relink_evicted_input(
 async fn resolve_plain_files(
     cas_store: &FastSlowStore,
     filesystem_store: Pin<&FilesystemStore>,
-    files: Vec<PendingFile>,
+    files: Vec<(PendingFile, Option<Arc<FileEntryImpl>>)>,
     private_inode_libraries: &[String],
     downloads: &Semaphore,
 ) -> Result<Vec<PendingLink>, Error> {
     let mut tasks = Vec::with_capacity(files.len());
-    for file in files {
+    for (file, resident) in files {
         tasks.push(async move {
-            let file_entry = if let Ok(entry) = filesystem_store
+            let file_entry = if let Some(entry) = resident {
+                record_input_file(&file.digest, true);
+                entry
+            } else if let Ok(entry) = filesystem_store
                 .get_file_entry_for_digest(&file.digest)
                 .await
             {
@@ -2370,7 +2380,8 @@ fn collect_download_links<'a>(
         // deadlock a tree deeper than the pool.
         let directory = {
             let _permit = acquire_download_permit(downloads).await?;
-            get_and_decode_digest::<ProtoDirectory>(cas_store, digest.into())
+            cas_store
+                .input_directory(*digest)
                 .await
                 .err_tip(|| "Converting digest to Directory")?
         };
@@ -2378,15 +2389,16 @@ fn collect_download_links<'a>(
         let mut pending_files = Vec::new();
         let mut inline_nodes = Vec::new();
 
-        for file in directory.files {
+        for file in &directory.files {
             let digest: DigestInfo = file
                 .digest
+                .as_ref()
                 .err_tip(|| "Expected Digest to exist in Directory::file::digest")?
                 .try_into()
                 .err_tip(|| "In Directory::file::digest")?;
             let dest = format!("{}/{}", current_directory, file.name);
             let is_executable = file.is_executable;
-            let (mtime, custom_unix_mode) = match file.node_properties {
+            let (mtime, custom_unix_mode) = match &file.node_properties {
                 Some(properties) => (properties.mtime, properties.unix_mode),
                 None => (None, None),
             };
@@ -2414,9 +2426,10 @@ fn collect_download_links<'a>(
             });
         }
 
-        for sub_directory in directory.directories {
+        for sub_directory in &directory.directories {
             let digest: DigestInfo = sub_directory
                 .digest
+                .as_ref()
                 .err_tip(|| "Expected Digest to exist in Directory::directories::digest")?
                 .try_into()
                 .err_tip(|| "In Directory::file::digest")?;
@@ -2499,9 +2512,9 @@ fn collect_download_links<'a>(
         }
 
         #[cfg(target_family = "unix")]
-        for symlink_node in directory.symlinks {
+        for symlink_node in &directory.symlinks {
             inline_nodes.push(InlineNode::Symlink {
-                target: symlink_node.target,
+                target: symlink_node.target.clone(),
                 dst: format!("{}/{}", current_directory, symlink_node.name),
             });
         }

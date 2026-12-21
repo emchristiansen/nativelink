@@ -1474,8 +1474,11 @@ where
             (removal_futures, data_to_unref)
         };
 
-        // Perform the async callbacks outside of the lock
-        self.flush_cache_size_metrics();
+        // A hit changes only recency.
+        // Only eviction needs a second lock acquisition to publish size deltas.
+        if !data_to_unref.is_empty() {
+            self.flush_cache_size_metrics();
+        }
         run_removal_callbacks(removal_futures).await;
         unref_all(&data_to_unref).await;
     }
@@ -1598,10 +1601,10 @@ where
             }
         };
 
-        // Drain remove_callbacks and unref the reaped entry outside the lock.
-        self.flush_cache_size_metrics();
-        run_removal_callbacks(removal_futures).await;
+        // Only an expired entry changes size or schedules removal callbacks.
         if let Some(d) = expired_data {
+            self.flush_cache_size_metrics();
+            run_removal_callbacks(removal_futures).await;
             d.unref().await;
         }
 
@@ -1770,6 +1773,25 @@ where
     /// are used for deliberate deletion and filesystem self-healing.
     pub fn lease_key(&self, key: K) {
         self.state.lock().lease(key);
+    }
+
+    /// Pin before reading each entry, including misses, under one lock per short batch.
+    /// A lease suppresses TTL and count eviction in `get`, so no retirement is due here.
+    /// Explicit removal is still possible after the lock is released.
+    pub fn lease_and_get(&self, keys: &[K]) -> Vec<Option<T>> {
+        let mut hits = Vec::with_capacity(keys.len());
+        for batch in keys.chunks(64) {
+            let mut state = self.state.lock();
+            let now = self.elapsed_seconds();
+            for key in batch {
+                state.lease(key.clone());
+                hits.push(state.lru.get_mut(key.borrow()).map(|entry| {
+                    entry.seconds_since_anchor = now;
+                    entry.data.clone()
+                }));
+            }
+        }
+        hits
     }
 
     /// Release one lease and trim any entries that were retained while the

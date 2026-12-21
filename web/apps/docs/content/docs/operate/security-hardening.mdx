@@ -281,6 +281,10 @@ it means any publicly-trusted certificate for that hostname is accepted.
 
 ## The sandbox is not a security boundary [#the-sandbox-is-not-a-security-boundary]
 
+The worker can share decoded directory metadata by digest across actions.
+It chooses destination paths and checks mount compatibility with declared outputs separately for each action.
+<SourceLink file="nativelink-worker/src/running_actions_manager.rs" symbol="collect_download_links" />
+
 Ordinary staged hardlinks share their source inode with the worker cache.
 Inputs that need a custom mode or timestamp get a private copy before the worker applies those attributes.
 <SourceLink file="nativelink-worker/src/running_actions_manager.rs" symbol="materialize_inline_nodes" />

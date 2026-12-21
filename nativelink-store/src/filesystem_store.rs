@@ -6300,6 +6300,35 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
         }
     }
 
+    /// Reserve all input digests and return resident files in the same order.
+    /// Keep the guard through linking, including while populating misses.
+    /// A suspect size still goes through the single-file self-healing path.
+    pub fn pin_and_get<'a>(
+        &'a self,
+        digests: &'a [DigestInfo],
+    ) -> Result<(impl Drop + 'a, Vec<Option<Arc<Fe>>>), Error> {
+        let _work = self.admit()?;
+        let keys: Vec<_> = digests
+            .iter()
+            .map(|d| StoreKeyBorrow::from(StoreKey::Digest(*d)))
+            .collect();
+        let mut entries = self.evicting_map.lease_and_get(&keys);
+        let pins = DigestPins {
+            store: self,
+            digests,
+        };
+        for (entry, digest) in entries.iter_mut().zip(digests) {
+            if is_zero_digest(digest)
+                || entry
+                    .as_ref()
+                    .is_some_and(|e| e.data_size() != digest.size_bytes())
+            {
+                *entry = None;
+            }
+        }
+        Ok((pins, entries))
+    }
+
     /// Release a batch of action-input leases and trim retained entries once.
     ///
     /// The entries the release evicts are retired by the store's
