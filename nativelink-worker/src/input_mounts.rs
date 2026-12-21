@@ -207,10 +207,9 @@ fn inside(pattern: &str, path: &Path) -> bool {
 }
 
 // Outputs are relative to the command's working directory and may use `..`
-// (for example Chromium's ../clang-crashreports). Normalize lexically within
-// the input root before checking overlap. Symlink aliases remain a workload
-// constraint; resolving them would require walking the input tree on every hit.
-fn resolve_output(cwd: &str, output: &str) -> Option<PathBuf> {
+// (for example Chromium's ../clang-crashreports).
+// Report each path before backing out so normalization cannot hide a traversal.
+fn resolve_output(cwd: &str, output: &str, mut before_pop: impl FnMut(&Path)) -> Option<PathBuf> {
     if output.contains(['\\', '\0']) {
         return None;
     }
@@ -220,6 +219,7 @@ fn resolve_output(cwd: &str, output: &str) -> Option<PathBuf> {
             Component::Normal(part) => path.push(part),
             Component::CurDir => {}
             Component::ParentDir => {
+                before_pop(&path);
                 if !path.pop() {
                     return None;
                 }
@@ -266,7 +266,11 @@ fn compatible_paths(mut paths: Vec<String>, command: &Command) -> Option<Vec<Str
         .chain(&command.output_directories)
     {
         // Empty output paths designate the whole working directory.
-        let output = resolve_output(cwd, output)?;
+        let output = resolve_output(cwd, output, |via| {
+            // The worker creates output parents using the original spelling.
+            // Following a selected link before `..` would enter the shared cache.
+            paths.retain(|pattern| !inside(pattern, via));
+        })?;
         paths.retain(|pattern| !prefix_matches(pattern, &output));
     }
     (!paths.is_empty()).then_some(paths)
@@ -340,7 +344,7 @@ impl InputMounts {
         let Some(program) = program.to_str() else {
             return Ok(None);
         };
-        let Some(relative) = resolve_output(cwd, program) else {
+        let Some(relative) = resolve_output(cwd, program, |_| {}) else {
             return Ok(None);
         };
         let candidate = self.root.join(relative);
@@ -417,6 +421,20 @@ mod tests {
         assert_eq!(selection(&command).unwrap(), ["art/*/modules/Board"]);
         command.output_paths.push("art/hash/out/../modules".into());
         assert!(selection(&command).is_none());
+    }
+
+    #[test]
+    fn backing_out_excludes_only_selections_actually_entered() {
+        let mut command = Command {
+            arguments: vec!["nu".into(), "art/hash/check".into(), "file".into()],
+            output_files: vec!["toolchain/x/../y/result".into()],
+            ..Default::default()
+        };
+        assert_eq!(selection(&command).unwrap().len(), 2);
+        command
+            .output_directories
+            .push("toolchain/x/lib/sub/../../result".into());
+        assert_eq!(selection(&command).unwrap(), ["art/*/modules/Board"]);
     }
 
     #[test]
