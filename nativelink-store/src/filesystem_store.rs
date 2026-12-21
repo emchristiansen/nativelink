@@ -6300,23 +6300,29 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
         }
     }
 
-    /// Reserve all input digests and return resident files in the same order.
-    /// Keep the guard through linking, including while populating misses.
-    /// A suspect size still goes through the single-file self-healing path.
-    pub fn pin_and_get<'a>(
-        &'a self,
-        digests: &'a [DigestInfo],
-    ) -> Result<(impl Drop + 'a, Vec<Option<Arc<Fe>>>), Error> {
+    /// Reserve the whole input tree through linking, including misses.
+    pub fn pin_inputs<'a>(&'a self, digests: &'a [DigestInfo]) -> Result<impl Drop + 'a, Error> {
         let _work = self.admit()?;
         let keys: Vec<_> = digests
             .iter()
             .map(|d| StoreKeyBorrow::from(StoreKey::Digest(*d)))
             .collect();
-        let mut entries = self.evicting_map.lease_and_get(&keys);
-        let pins = DigestPins {
+        self.evicting_map.lease_keys(&keys);
+        Ok(DigestPins {
             store: self,
             digests,
-        };
+        })
+    }
+
+    /// Read a batch under the tree's pins as resolution reaches it.
+    /// A suspect size still goes through the single-file self-healing path.
+    pub fn get_pinned(&self, digests: &[DigestInfo]) -> Result<Vec<Option<Arc<Fe>>>, Error> {
+        let _work = self.admit()?;
+        let keys: Vec<_> = digests
+            .iter()
+            .map(|d| StoreKeyBorrow::from(StoreKey::Digest(*d)))
+            .collect();
+        let mut entries = self.evicting_map.get_leased(&keys);
         for (entry, digest) in entries.iter_mut().zip(digests) {
             if is_zero_digest(digest)
                 || entry
@@ -6326,7 +6332,7 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
                 *entry = None;
             }
         }
-        Ok((pins, entries))
+        Ok(entries)
     }
 
     /// Release a batch of action-input leases and trim retained entries once.

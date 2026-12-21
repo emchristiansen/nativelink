@@ -1811,16 +1811,8 @@ fn download_to_directory_with_mounts<'a>(
         cas_store.touch_slow_store(files.iter().map(|file| StoreKey::Digest(file.digest)));
 
         let digests: Vec<_> = files.iter().map(|file| file.digest).collect();
-        let (_pins, entries) = filesystem_store.get_ref().pin_and_get(&digests)?;
-        let mut exec_files = Vec::new();
-        let mut plain_files = Vec::new();
-        for (file, resident) in files.into_iter().zip(entries) {
-            if file.executable {
-                exec_files.push(file);
-            } else {
-                plain_files.push((file, resident));
-            }
-        }
+        let _pins = filesystem_store.get_ref().pin_inputs(&digests)?;
+        let (exec_files, plain_files) = files.into_iter().partition(|file| file.executable);
         let mut links = resolve_plain_files(
             cas_store,
             filesystem_store,
@@ -2232,50 +2224,61 @@ async fn relink_evicted_input(
 async fn resolve_plain_files(
     cas_store: &FastSlowStore,
     filesystem_store: Pin<&FilesystemStore>,
-    files: Vec<(PendingFile, Option<Arc<FileEntryImpl>>)>,
+    files: Vec<PendingFile>,
     private_inode_libraries: &[String],
     downloads: &Semaphore,
 ) -> Result<Vec<PendingLink>, Error> {
-    let mut tasks = Vec::with_capacity(files.len());
-    for (file, resident) in files {
-        tasks.push(async move {
-            let file_entry = if let Some(entry) = resident {
-                record_input_file(&file.digest, true);
-                entry
-            } else if let Ok(entry) = filesystem_store
-                .get_file_entry_for_digest(&file.digest)
-                .await
-            {
-                record_input_file(&file.digest, true);
-                entry
-            } else {
-                let _permit = acquire_download_permit(downloads).await?;
-                let entry = fetch_and_resolve(
-                    file.digest,
-                    || cas_store.populate_fast_store(file.digest.into()),
-                    || filesystem_store.get_file_entry_for_digest(&file.digest),
-                )
-                .await
-                .err_tip(|| "During hard link")?;
-                record_input_file(&file.digest, false);
-                entry
-            };
-            // TODO: add a test for #2051: deadlock with large number of files
-            let src_path = file_entry
-                .get_file_path_locked(|src| async move { Ok(src) })
-                .await
-                .err_tip(|| format!("for digest {}", file.digest))?;
-            Ok::<_, Error>(PendingLink {
-                src: PathBuf::from(src_path),
-                private_inode: is_private_inode_library(&file.dst, private_inode_libraries),
-                dst: PathBuf::from(file.dst),
-                digest: file.digest,
-                executable: false,
-                _keepalive: Some(file_entry),
-            })
-        });
+    let mut links = Vec::with_capacity(files.len());
+    let mut files = files.into_iter();
+    while files.len() != 0 {
+        let batch: Vec<_> = files
+            .by_ref()
+            .take(DOWNLOAD_TO_DIRECTORY_CONCURRENCY)
+            .collect();
+        let digests: Vec<_> = batch.iter().map(|file| file.digest).collect();
+        let entries = filesystem_store.get_pinned(&digests)?;
+        let mut tasks = Vec::with_capacity(batch.len());
+        for (file, resident) in batch.into_iter().zip(entries) {
+            tasks.push(async move {
+                let file_entry = if let Some(entry) = resident {
+                    record_input_file(&file.digest, true);
+                    entry
+                } else if let Ok(entry) = filesystem_store
+                    .get_file_entry_for_digest(&file.digest)
+                    .await
+                {
+                    record_input_file(&file.digest, true);
+                    entry
+                } else {
+                    let _permit = acquire_download_permit(downloads).await?;
+                    let entry = fetch_and_resolve(
+                        file.digest,
+                        || cas_store.populate_fast_store(file.digest.into()),
+                        || filesystem_store.get_file_entry_for_digest(&file.digest),
+                    )
+                    .await
+                    .err_tip(|| "During hard link")?;
+                    record_input_file(&file.digest, false);
+                    entry
+                };
+                // TODO: add a test for #2051: deadlock with large number of files
+                let src_path = file_entry
+                    .get_file_path_locked(|src| async move { Ok(src) })
+                    .await
+                    .err_tip(|| format!("for digest {}", file.digest))?;
+                Ok::<_, Error>(PendingLink {
+                    src: PathBuf::from(src_path),
+                    private_inode: is_private_inode_library(&file.dst, private_inode_libraries),
+                    dst: PathBuf::from(file.dst),
+                    digest: file.digest,
+                    executable: false,
+                    _keepalive: Some(file_entry),
+                })
+            });
+        }
+        links.extend(collect_links(tasks).await?);
     }
-    collect_links(tasks).await
+    Ok(links)
 }
 
 /// Whether the input at `dst` is a library that `names` gives an inode of its

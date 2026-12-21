@@ -605,7 +605,8 @@ async fn batch_pins_preserve_order_and_refresh_leased_entries() -> Result<(), Er
 
     let mut keys = [hit; 66];
     keys[63] = miss;
-    let entries = map.lease_and_get(&keys);
+    map.lease_keys(&keys);
+    let entries = map.get_leased(&keys);
     assert_eq!(entries.len(), keys.len());
     for (key, entry) in keys.iter().zip(entries) {
         assert_eq!(entry.as_ref(), (*key == hit).then_some(&value));
@@ -2138,5 +2139,48 @@ async fn a_companion_of_a_key_not_resident_is_retiring() -> Result<(), Error> {
     assert_eq!(map.retiring(), retiring(1, 10));
     drop(map.set_companion_size(key, None));
     assert_eq!(map.retiring(), retiring(0, 0));
+    Ok(())
+}
+
+#[nativelink_test]
+async fn batch_pins_refresh_the_65th_file_after_delayed_resolution() -> Result<(), Error> {
+    let map = EvictingMap::<DigestInfo, DigestInfo, BytesWrapper, MockInstantWrapped>::new(
+        &EvictionPolicy {
+            max_seconds: 5,
+            ..Default::default()
+        },
+        MockInstantWrapped::default(),
+    );
+    let mut keys = [DigestInfo::try_new(HASH1, 0)?; 65];
+    keys[64] = DigestInfo::try_new(HASH2, 0)?;
+    let value = BytesWrapper::from(Bytes::from_static(b"resident"));
+    map.insert(keys[64], value.clone()).await;
+    map.lease_keys(&keys);
+    assert!(map.get_leased(&keys[..64]).iter().all(Option::is_none));
+    MockClock::advance(Duration::from_secs(10));
+    assert_eq!(map.get_leased(&keys[64..]), vec![Some(value.clone())]);
+    map.release_keys(keys.iter()).await;
+    assert_eq!(map.get(&keys[64]).await, Some(value));
+    Ok(())
+}
+
+#[nativelink_test]
+async fn batch_pins_do_not_refresh_unreached_executable_on_plain_failure() -> Result<(), Error> {
+    let map = EvictingMap::<DigestInfo, DigestInfo, BytesWrapper, MockInstantWrapped>::new(
+        &EvictionPolicy {
+            max_seconds: 5,
+            ..Default::default()
+        },
+        MockInstantWrapped::default(),
+    );
+    let plain = DigestInfo::try_new(HASH1, 0)?;
+    let tool = DigestInfo::try_new(HASH2, 0)?;
+    map.insert(tool, Bytes::from_static(b"tool").into()).await;
+    MockClock::advance(Duration::from_secs(10));
+    map.lease_keys(&[plain, tool]);
+    assert_eq!(map.get_leased(&[plain]), vec![None]);
+    // The missing plain input aborts the action before executable resolution.
+    map.release_keys([&plain, &tool]).await;
+    assert_eq!(map.get(&tool).await, None);
     Ok(())
 }

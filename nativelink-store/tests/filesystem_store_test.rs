@@ -8238,7 +8238,8 @@ async fn a_file_left_short_of_its_digest_is_dropped_on_first_use() -> Result<(),
     .await?;
 
     let batch = [digest];
-    let (pins, entries) = store.pin_and_get(&batch)?;
+    let pins = store.pin_inputs(&batch)?;
+    let entries = store.get_pinned(&batch)?;
     assert!(entries[0].is_none());
     let err = store.get_file_entry_for_digest(&digest).await.unwrap_err();
     assert_eq!(err.code, Code::NotFound, "{err:?}");

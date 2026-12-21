@@ -1775,17 +1775,30 @@ where
         self.state.lock().lease(key);
     }
 
-    /// Pin before reading each entry, including misses, under one lock per short batch.
-    /// A lease suppresses TTL and count eviction in `get`, so no retirement is due here.
-    /// Explicit removal is still possible after the lock is released.
-    pub fn lease_and_get(&self, keys: &[K]) -> Vec<Option<T>> {
+    /// Reserve all occurrences, including misses, without refreshing unread entries.
+    pub fn lease_keys(&self, keys: &[K]) {
+        for batch in keys.chunks(64) {
+            let mut state = self.state.lock();
+            for key in batch {
+                state.lease(key.clone());
+            }
+        }
+    }
+
+    /// Refresh only the leased entries whose resolution is starting now.
+    /// Explicit removal can still turn a reservation into a miss.
+    pub fn get_leased(&self, keys: &[K]) -> Vec<Option<T>> {
         let mut hits = Vec::with_capacity(keys.len());
         for batch in keys.chunks(64) {
             let mut state = self.state.lock();
             let now = self.elapsed_seconds();
             for key in batch {
-                state.lease(key.clone());
-                hits.push(state.lru.get_mut(key.borrow()).map(|entry| {
+                let key = key.borrow();
+                if !state.is_leased(key) {
+                    hits.push(None);
+                    continue;
+                }
+                hits.push(state.lru.get_mut(key).map(|entry| {
                     entry.seconds_since_anchor = now;
                     entry.data.clone()
                 }));
