@@ -1778,6 +1778,54 @@ async fn readonly_mount_paths_and_output_fallback() -> Result<(), Error> {
     Ok(())
 }
 
+#[cfg(unix)]
+#[nativelink_test]
+async fn output_parent_traversal_stays_in_the_action_root() -> Result<(), Error> {
+    use nativelink_proto::build::bazel::remote::execution::v2::Command;
+    use nativelink_worker::input_mounts::{InputMounts, Selection};
+
+    let store = MemoryStore::new(&MemorySpec::default());
+    let empty = ProtoDirectory::default();
+    let digest = proto_digest(&empty);
+    store
+        .update_oneshot(digest, empty.encode_to_vec().into())
+        .await?;
+    let cache_root = PathBuf::from(make_temp_path("traversal_cache"));
+    let cache = DirectoryCache::new(
+        DirectoryCacheConfig {
+            cache_root: cache_root.clone(),
+            seal_entries: true,
+            ..Default::default()
+        },
+        make_cas_store(store).await,
+    )
+    .await?;
+    let root = PathBuf::from(make_temp_path("traversal_action"));
+    let output = "b/../a/result";
+    let command = Command {
+        output_paths: vec![output.into()],
+        ..Default::default()
+    };
+    let paths = ["a", "b", "c"].map(str::to_owned);
+    let mounts = InputMounts::for_command(Arc::new(cache), &paths, &root, &command).unwrap();
+    for name in paths {
+        let path = root.join(&name);
+        match mounts.prepare(&path, digest, None).await? {
+            Selection::Ordinary => tokio::fs::create_dir_all(path).await?,
+            Selection::Symlink(target) => tokio::fs::symlink(target, path).await?,
+            Selection::MountPoint => panic!("expected a sealed cache"),
+        }
+    }
+    let result = root.join(output);
+    tokio::fs::create_dir_all(result.parent().unwrap()).await?;
+    tokio::fs::write(result, b"output").await?;
+    assert!(!cache_root.join("a").exists());
+    assert_eq!(tokio::fs::read(root.join("a/result")).await?, b"output");
+    assert!(!root.join("b").is_symlink());
+    assert!(root.join("c").is_symlink());
+    Ok(())
+}
+
 #[nativelink_test]
 async fn mount_selection_requires_an_input_directory() -> Result<(), Error> {
     use nativelink_worker::input_mounts::has_mountable_inputs;

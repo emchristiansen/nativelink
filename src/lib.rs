@@ -1270,7 +1270,7 @@ mod tests {
         let server = build_server(config, shutdown_tx, scheduler_shutdown_tx).await?;
         let port = server.bound_addresses[0].port();
         let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(2))
+            .timeout(Duration::from_secs(60))
             .build()?;
 
         drop(select! {

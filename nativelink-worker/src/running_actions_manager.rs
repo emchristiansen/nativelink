@@ -4055,7 +4055,7 @@ impl RunningActionImpl {
         #[cfg(target_os = "linux")]
         let mount_paths = &manager.readonly_input_mounts;
         #[cfg(not(target_os = "linux"))]
-        let mount_paths: &[String] = &[];
+        let mount_paths: &[nativelink_config::cas_server::ReadonlyInput] = &[];
         if mount_paths.is_empty() {
             return None;
         }
@@ -4076,17 +4076,17 @@ impl RunningActionImpl {
         let mut input_mounts = match (&command, &manager.directory_cache) {
             (Some(command), Some(cache)) => InputMounts::for_command(
                 cache.clone(),
-                mount_paths,
+                &crate::input_mounts::selected_paths(mount_paths, Some(command)),
                 Path::new(&self.work_directory),
                 command,
             ),
             _ => None,
         };
-        if input_mounts.is_some() {
+        if let Some(mounts) = &input_mounts {
             match crate::input_mounts::has_mountable_inputs(
                 &manager.cas_store,
                 self.action_info.input_root_digest,
-                mount_paths,
+                &mounts.paths,
                 self.input_lease
                     .as_deref()
                     .map(|lease| -> &dyn crate::directory_cache::DigestLease { lease }),
@@ -6760,7 +6760,7 @@ pub struct RunningActionsManagerArgs<'a> {
     /// filesystem tier, `max_bytes` / `max_count` for a memory tier).
     pub active_input_leases: bool,
     #[cfg(target_os = "linux")]
-    pub readonly_input_mounts: Vec<String>,
+    pub readonly_input_mounts: Vec<nativelink_config::cas_server::ReadonlyInput>,
     #[cfg(target_os = "linux")]
     pub use_namespaces: UseNamespaces,
 }
@@ -6848,7 +6848,7 @@ pub struct RunningActionsManagerImpl {
     /// the store behind them struggling.
     input_pool_hint: Option<InputPoolHint>,
     #[cfg(target_os = "linux")]
-    readonly_input_mounts: Vec<String>,
+    readonly_input_mounts: Vec<nativelink_config::cas_server::ReadonlyInput>,
     persistent_worker_pool: PersistentWorkerPool,
     /// Retires idle persistent workers; ends with the manager.
     _persistent_worker_sweeper: JoinHandleDropGuard<()>,
@@ -6886,7 +6886,10 @@ impl RunningActionsManagerImpl {
     ) -> Result<Self, Error> {
         #[cfg(target_os = "linux")]
         {
-            crate::input_mounts::validate_paths(&args.readonly_input_mounts)?;
+            crate::input_mounts::validate_paths(&crate::input_mounts::selected_paths(
+                &args.readonly_input_mounts,
+                None,
+            ))?;
             // A sealing directory cache exposes the selected subtrees as
             // symlinks, which need no namespaces.
             let symlinks = args
