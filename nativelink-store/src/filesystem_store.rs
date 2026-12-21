@@ -3020,7 +3020,7 @@ impl MetadataPacer {
     }
 
     fn reserve(&self) -> Option<Instant> {
-        if METADATA_INTERVAL.is_zero() {
+        if !crate::constants::PACE_METADATA || METADATA_INTERVAL.is_zero() {
             return None;
         }
         let mut window = self.window.lock();
@@ -3887,16 +3887,25 @@ impl FileEntry for FileEntryImpl {
         async move {
             let path = self.encoded_file_path.read().await;
             let name = path.get_file_path().to_os_string();
-            let file = fs::open_file(&name, offset, length)
-                .await
-                .err_tip(|| format!("Failed to open file in filesystem store {}", name.display()))?;
+            let file = fs::open_file(&name, offset, length).await.err_tip(|| {
+                format!("Failed to open file in filesystem store {}", name.display())
+            })?;
             #[cfg(unix)]
             if let Some(inode) = path.snapshot_inode {
                 use std::os::unix::fs::MetadataExt;
                 // Check the descriptor we will read, even for a range request.
-                let meta = file.get_ref().as_ref().metadata().await.map_err(Error::from)?;
+                let meta = file
+                    .get_ref()
+                    .as_ref()
+                    .metadata()
+                    .await
+                    .map_err(Error::from)?;
                 if !meta.is_file() || meta.ino() != inode || meta.len() != self.data_size {
-                    return Err(make_err!(Code::NotFound, "Snapshot file changed: {}", name.display()));
+                    return Err(make_err!(
+                        Code::NotFound,
+                        "Snapshot file changed: {}",
+                        name.display()
+                    ));
                 }
                 path.snapshot_verified.store(true, Ordering::Release);
             }
@@ -4975,7 +4984,12 @@ async fn add_files_to_cache<Fe: FileEntry>(
         .chain(live.into_iter().map(|entry| (false, entry)))
     {
         let ScannedFile {
-            file_name, atime, data_size, allocated_bytes, snapshot_inode, ..
+            file_name,
+            atime,
+            data_size,
+            allocated_bytes,
+            snapshot_inode,
+            ..
         } = file;
         restored += u64::from(snapshot_inode.is_some());
         let (folder, file_type, version) = &folders[folder_index];
@@ -6415,11 +6429,13 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
         let snapshot = {
             let root = PathBuf::from(&spec.content_path);
             let eligible = migrate && bounds.max_seconds == 0;
-            spawn_blocking!("filesystem_snapshot_open", move || Snapshot::load(&root, eligible))
-                .await
-                .map_err(Error::from)?
-                .err_tip(|| "Cannot invalidate an unused filesystem snapshot")?
-                .map(Arc::new)
+            spawn_blocking!("filesystem_snapshot_open", move || Snapshot::load(
+                &root, eligible
+            ))
+            .await
+            .map_err(Error::from)?
+            .err_tip(|| "Cannot invalidate an unused filesystem snapshot")?
+            .map(Arc::new)
         };
         #[cfg(unix)]
         let publisher = Publisher::new(snapshot.as_deref());
@@ -6589,9 +6605,9 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
         let mut entries = self.evicting_map.get_leased(&keys);
         for (entry, digest) in entries.iter_mut().zip(digests) {
             if is_zero_digest(digest)
-                || entry
-                    .as_ref()
-                    .is_some_and(|e| e.data_size() != digest.size_bytes() || needs_snapshot_check(e.as_ref()))
+                || entry.as_ref().is_some_and(|e| {
+                    e.data_size() != digest.size_bytes() || needs_snapshot_check(e.as_ref())
+                })
             {
                 *entry = None;
             }
@@ -7419,11 +7435,17 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
     }
 
     // The synchronous pinned fast path sends unverified entries here too.
-    async fn verify_snapshot_entry(&self, key: &StoreKey<'static>, entry: &Arc<Fe>) -> Result<(), Error> {
+    async fn verify_snapshot_entry(
+        &self,
+        key: &StoreKey<'static>,
+        entry: &Arc<Fe>,
+    ) -> Result<(), Error> {
         if needs_snapshot_check(entry.as_ref()) {
             if let Err(err) = entry.read_file_part(0, 0).await {
                 if err.code == Code::NotFound {
-                    self.evicting_map.remove_if(key, |current| Arc::ptr_eq(current, entry)).await;
+                    self.evicting_map
+                        .remove_if(key, |current| Arc::ptr_eq(current, entry))
+                        .await;
                 }
                 return Err(err);
             }
@@ -8043,8 +8065,11 @@ impl<Fe: FileEntry> StoreDriver for FilesystemStore<Fe> {
         // releasing the map lock and use the exact entry that supplied the size.
         if !pending.is_empty() {
             let mut checks = pending.into_iter().peekable();
-            for (index, (key, result)) in own_keys.iter().zip(results.iter_mut())
-                .filter(|(_, size)| size.is_some()).enumerate()
+            for (index, (key, result)) in own_keys
+                .iter()
+                .zip(results.iter_mut())
+                .filter(|(_, size)| size.is_some())
+                .enumerate()
             {
                 if let Some((_, entry)) = checks.next_if(|(hit, _)| *hit == index)
                     && let Err(err) = self.verify_snapshot_entry(key, &entry).await
@@ -8267,8 +8292,14 @@ impl<Fe: FileEntry> StoreDriver for FilesystemStore<Fe> {
                 .err_tip(|| "Failed to read data in filesystem store")?;
             if buf.is_empty() {
                 if read_limit - temp_file.limit() < expected {
-                    self.evicting_map.remove_if(&owned_key, |current| Arc::ptr_eq(current, &entry)).await;
-                    return Err(make_err!(Code::NotFound, "Unexpected EOF for {}", owned_key.as_str()));
+                    self.evicting_map
+                        .remove_if(&owned_key, |current| Arc::ptr_eq(current, &entry))
+                        .await;
+                    return Err(make_err!(
+                        Code::NotFound,
+                        "Unexpected EOF for {}",
+                        owned_key.as_str()
+                    ));
                 }
                 break;
             }
@@ -9130,5 +9161,16 @@ mod write_trace_tests {
             end_of(&trace),
             (WritePhase::Ended, Some("inserted".to_owned()))
         );
+    }
+}
+
+#[cfg(test)]
+mod metadata_pacing_tests {
+    #[test]
+    fn fallback_does_not_wait_after_a_burst_by_default() {
+        let pacer = super::MetadataPacer::new();
+        for _ in 0..=super::METADATA_BURST {
+            assert!(pacer.reserve().is_none());
+        }
     }
 }

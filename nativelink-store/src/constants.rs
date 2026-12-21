@@ -258,6 +258,9 @@ pub const SNAPSHOT_PERIOD: Duration = Duration::from_mins(5);
 /// Start at two thirds of that combined, in sub-1% bursts, and remeasure
 /// on storage with different metadata costs. Foreground reads never wait here.
 pub const METADATA_BURST: usize = 512;
+/// The optional interval is 8 ms (512 reads per burst).
+/// Leave pacing off unless Eric approves delaying fallback startup.
+pub const PACE_METADATA: bool = false;
 pub const METADATA_INTERVAL: Duration = Duration::from_millis(8);
 
 /// Preserve the existing concurrency ceilings independently of the rate.

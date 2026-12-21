@@ -84,14 +84,25 @@ fn temporary(dir: &Path, name: &str) -> io::Result<File> {
 
 // The manifest is the commit point. Neither a torn data file nor a crash
 // between the two renames can change the previously published slot.
-fn publish(dir: &Path, manifest: &Manifest) -> io::Result<()> {
-    let bytes = serde_json::to_vec(manifest)?;
+fn sync_directory(dir: &Path) -> io::Result<()> {
+    File::open(dir)?.sync_all()
+}
+
+fn publish(
+    dir: &Path,
+    manifest: Manifest,
+    current: &mut Option<Arc<Manifest>>,
+    sync: impl FnOnce(&Path) -> io::Result<()>,
+) -> io::Result<()> {
+    let bytes = serde_json::to_vec(&manifest)?;
     let mut out = temporary(dir, "sealing")?;
     out.write_all(blake3::hash(&bytes).as_bytes())?;
     out.write_all(&bytes)?;
     out.sync_all()?;
     fs::rename(dir.join("sealing"), dir.join("current"))?;
-    File::open(dir)?.sync_all()
+    // The rename is visible even if the durability barrier fails.
+    *current = Some(Arc::new(manifest));
+    sync(dir)
 }
 
 #[derive(Debug)]
@@ -262,25 +273,34 @@ impl Snapshot {
 
 #[derive(Debug, Default)]
 pub(super) struct Publisher {
-    // Held only for publication, never during the directory walks.
+    // Shutdown needs only the current manifest, never the writer lock.
     current: Mutex<Option<Arc<Manifest>>>,
+    writer: Mutex<()>,
 }
 
 impl Publisher {
     pub(super) fn new(snapshot: Option<&Snapshot>) -> Self {
         Self {
             current: Mutex::new(snapshot.map(|s| s.manifest.clone())),
+            writer: Mutex::new(()),
         }
     }
 
+    fn inactive_slot(&self, dir: &Path) -> io::Result<bool> {
+        // Finish any ambiguous commit before recycling the old durable slot.
+        sync_directory(dir)?;
+        Ok(!self.current.lock().as_ref().is_some_and(|m| m.slot))
+    }
+
     pub(super) fn checkpoint<Fe: FileEntry>(&self, store: &FilesystemStore<Fe>) -> io::Result<()> {
+        let _writer = self.writer.lock();
         let root = Path::new(&store.shared_context.content_path);
         let dir = directory(root);
         fs::create_dir_all(&dir)?;
         if !fs::symlink_metadata(&dir)?.is_dir() {
             return Err(invalid());
         }
-        let slot = !self.current.lock().as_ref().is_some_and(|m| m.slot);
+        let slot = self.inactive_slot(&dir)?;
         let mut manifest = Manifest {
             format: FORMAT,
             directory: identity(root)?,
@@ -390,22 +410,60 @@ impl Publisher {
         fs::rename(dir.join("writing"), data(&dir, slot))?;
         File::open(&dir)?.sync_all()?;
         manifest.next_generation = store.next_generation.load(Ordering::Acquire);
-        publish(&dir, &manifest)?;
-        *current = Some(Arc::new(manifest));
+        publish(&dir, manifest, &mut current, sync_directory)?;
         tracing::info!(?root, total, "Published filesystem snapshot");
         Ok(())
     }
 
     pub(super) fn stop(&self, root: &Path, next: u64) {
-        let Some(current) = self.current.try_lock() else {
+        let Some(mut current) = self.current.try_lock() else {
             return;
         };
         if let Some(manifest) = current.as_ref() {
             let mut stopped = (**manifest).clone();
             stopped.next_generation = next;
-            if let Err(err) = publish(&directory(root), &stopped) {
+            if let Err(err) = publish(&directory(root), stopped, &mut current, sync_directory) {
                 warn!(?root, ?err, "Could not seal filesystem snapshot");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn snapshot_failed_manifest_sync_protects_visible_slot_on_retry() -> io::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path().join("content");
+        fs::create_dir(&root)?;
+        let dir = directory(&root);
+        fs::create_dir(&dir)?;
+        let publisher = Publisher::default();
+        let slot = publisher.inactive_slot(&dir)?;
+        fs::write(data(&dir, slot), b"committed")?;
+        let manifest = Manifest {
+            format: FORMAT,
+            directory: identity(&root)?,
+            next_generation: 17,
+            slot,
+            blocks: HashMap::new(),
+        };
+        let failed = publish(&dir, manifest, &mut publisher.current.lock(), |_| {
+            Err(io::Error::other("injected directory sync failure"))
+        });
+        assert!(failed.is_err());
+        let retry = publisher.inactive_slot(&dir)?;
+        assert_ne!(slot, retry);
+        fs::write(dir.join("writing"), b"uncommitted")?;
+        fs::rename(dir.join("writing"), data(&dir, retry))?;
+        // Crash before the retry can replace the manifest.
+        let visible = Snapshot::open(&root)?;
+        assert_eq!(visible.next_generation(), 17);
+        assert_eq!(fs::read(data(&dir, visible.manifest.slot))?, b"committed");
+        Snapshot::load(&root, false)?;
+        assert!(Snapshot::load(&root, true)?.is_none());
+        Ok(())
     }
 }

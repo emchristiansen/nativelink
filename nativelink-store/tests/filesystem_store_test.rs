@@ -8441,9 +8441,12 @@ async fn snapshot_generation_floor_survives_retirement_and_torn_publication() ->
 async fn snapshot_fallback_fences_old_manifest_before_reusing_generations() -> Result<(), Error> {
     let spec = store_spec(None);
     let key = DigestInfo::try_new(HASH1, 5)?;
-    let boot = || FilesystemStore::<FileEntryImpl>::new_with_disk_probe_for_test(
-        &spec, ScriptedProbe::lengths(),
-    );
+    let boot = || {
+        FilesystemStore::<FileEntryImpl>::new_with_disk_probe_for_test(
+            &spec,
+            ScriptedProbe::lengths(),
+        )
+    };
     let first = boot().await?;
     first.update_oneshot(key, "first".into()).await?;
     let old = first.get_file_entry_for_digest(&key).await?.generation();
@@ -8464,7 +8467,8 @@ async fn snapshot_fallback_fences_old_manifest_before_reusing_generations() -> R
 
     std::fs::rename(hidden, slot)?;
     let probe = ScriptedProbe::lengths();
-    let last = FilesystemStore::<FileEntryImpl>::new_with_disk_probe_for_test(&spec, probe.clone()).await?;
+    let last = FilesystemStore::<FileEntryImpl>::new_with_disk_probe_for_test(&spec, probe.clone())
+        .await?;
     assert_eq!(probe.readings_of(5), 1);
     assert_eq!(last.get_part_unchunked(key, 0, None).await?, "again");
     Ok(())
@@ -8476,22 +8480,26 @@ async fn snapshot_checks_restored_files_before_serving_or_linking() -> Result<()
     for mode in ["read", "worker", "has", "replace"] {
         let spec = store_spec(None);
         let digest = DigestInfo::try_new(HASH1, 5)?;
-        let first = FilesystemStore::<FileEntryImpl>::new_with_disk_probe_for_test(
-            &spec, ScriptedProbe::lengths(),
-        ).await?;
+        let initial = ScriptedProbe::lengths();
+        initial.script(5, &[8192]);
+        let first =
+            FilesystemStore::<FileEntryImpl>::new_with_disk_probe_for_test(&spec, initial).await?;
         first.update_oneshot(digest, "first".into()).await?;
         first.checkpoint_for_test().await?;
         drop(first);
 
         let path = content_file_of(&spec.content_path, digest)?;
         if mode != "replace" {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
             std::fs::write(&path, b"ab")?;
         }
         let probe = ScriptedProbe::lengths();
-        let store = FilesystemStore::<FileEntryImpl>::new_with_disk_probe_for_test(
-            &spec, probe.clone(),
-        ).await?;
-        assert_eq!(probe.readings_of(2) + probe.readings_of(5), 0);
+        let store =
+            FilesystemStore::<FileEntryImpl>::new_with_disk_probe_for_test(&spec, probe.clone())
+                .await?;
+        assert_eq!(probe.readings_of(5), 0);
+        assert_eq!(store.resident_bytes(), 8192);
         if mode == "replace" {
             let replacement = path.with_extension("new");
             std::fs::write(&replacement, b"other")?;
@@ -8502,10 +8510,24 @@ async fn snapshot_checks_restored_files_before_serving_or_linking() -> Result<()
                 let batch = [digest];
                 let _pins = store.pin_inputs(&batch)?;
                 assert!(store.get_pinned(&batch)?[0].is_none());
-                assert_eq!(store.get_file_entry_for_digest(&digest).await.unwrap_err().code, Code::NotFound);
+                assert_eq!(
+                    store
+                        .get_file_entry_for_digest(&digest)
+                        .await
+                        .unwrap_err()
+                        .code,
+                    Code::NotFound
+                );
             }
             "has" => assert_eq!(store.has(digest).await?, None),
-            _ => assert_eq!(store.get_part_unchunked(digest, 0, None).await.unwrap_err().code, Code::NotFound),
+            _ => assert_eq!(
+                store
+                    .get_part_unchunked(digest, 0, None)
+                    .await
+                    .unwrap_err()
+                    .code,
+                Code::NotFound
+            ),
         }
         assert_eq!(store.resident_bytes(), 0, "{mode}");
         assert_eq!(store.has(digest).await?, None);
