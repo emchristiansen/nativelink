@@ -46,7 +46,7 @@ use tokio::sync::OnceCell;
 use tracing::{debug, info, trace, warn};
 
 use crate::constants::{SLOW_TOUCH_INTERVAL, SLOW_TOUCH_MAX_KEYS_PER_BATCH};
-use crate::filesystem_store::FilesystemStore;
+use crate::filesystem_store::{FileEntry, FilesystemStore};
 
 // TODO(palfrey) This store needs to be evaluated for more efficient memory usage,
 // there are many copies happening internally.
@@ -454,6 +454,11 @@ impl FastSlowStore {
                 .and_then(|(key, dir)| (*key == digest).then(|| Arc::clone(dir)));
             if let Some(dir) = cached
                 && matches!(self.fast_store.has(digest).await, Ok(Some(size)) if size == digest.size_bytes())
+                // The index can outlive the file.
+                // Fall through to the normal read on failure so ENOENT retires only the stale generation.
+                && let Some(store) = self.fast_store.downcast_ref::<FilesystemStore>(Some(digest.into()))
+                && let Ok(entry) = store.get_file_entry_for_digest(&digest).await
+                && matches!(entry.get_file_path_locked(fs::metadata).await, Ok(meta) if meta.is_file() && meta.len() == digest.size_bytes())
             {
                 self.touch_slow_store([digest.into()]);
                 return Ok(dir);

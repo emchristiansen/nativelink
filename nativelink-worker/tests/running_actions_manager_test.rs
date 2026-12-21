@@ -953,13 +953,22 @@ mod tests {
         assert_eq!(*first, dir);
         assert!(Arc::ptr_eq(&first, &cas.input_directory(key).await?));
 
-        assert!(fast.as_pin().remove(key.into()).await?);
+        fast.get_file_entry_for_digest(&key)
+            .await?
+            .get_file_path_locked(|path| async move { fs::remove_file(path).await })
+            .await?;
+        assert_eq!(fast.as_ref().has(key).await?, Some(key.size_bytes()));
         let refilled = cas.input_directory(key).await?;
         assert_eq!(*refilled, dir);
         assert!(!Arc::ptr_eq(&first, &refilled));
-        assert!(fast.as_pin().remove(key.into()).await?);
+        fast.get_file_entry_for_digest(&key)
+            .await?
+            .get_file_path_locked(|path| async move { fs::remove_file(path).await })
+            .await?;
+        assert_eq!(fast.as_ref().has(key).await?, Some(key.size_bytes()));
         assert!(slow.remove_entry(key.into()).await);
         assert!(cas.input_directory(key).await.is_err());
+        assert_eq!(fast.as_ref().has(key).await?, None);
         Ok(())
     }
 
