@@ -1811,9 +1811,8 @@ fn download_to_directory_with_mounts<'a>(
         cas_store.touch_slow_store(files.iter().map(|file| StoreKey::Digest(file.digest)));
 
         let digests: Vec<_> = files.iter().map(|file| file.digest).collect();
-        let _pins = filesystem_store.get_ref().pin_digests(&digests);
-        let (exec_files, plain_files): (Vec<_>, Vec<_>) =
-            files.into_iter().partition(|file| file.executable);
+        let _pins = filesystem_store.get_ref().pin_inputs(&digests)?;
+        let (exec_files, plain_files) = files.into_iter().partition(|file| file.executable);
         let mut links = resolve_plain_files(
             cas_store,
             filesystem_store,
@@ -2229,43 +2228,70 @@ async fn resolve_plain_files(
     private_inode_libraries: &[String],
     downloads: &Semaphore,
 ) -> Result<Vec<PendingLink>, Error> {
-    let mut tasks = Vec::with_capacity(files.len());
-    for file in files {
-        tasks.push(async move {
-            let file_entry = if let Ok(entry) = filesystem_store
-                .get_file_entry_for_digest(&file.digest)
-                .await
-            {
-                record_input_file(&file.digest, true);
-                entry
-            } else {
-                let _permit = acquire_download_permit(downloads).await?;
-                let entry = fetch_and_resolve(
-                    file.digest,
-                    || cas_store.populate_fast_store(file.digest.into()),
-                    || filesystem_store.get_file_entry_for_digest(&file.digest),
-                )
-                .await
-                .err_tip(|| "During hard link")?;
-                record_input_file(&file.digest, false);
-                entry
-            };
-            // TODO: add a test for #2051: deadlock with large number of files
-            let src_path = file_entry
-                .get_file_path_locked(|src| async move { Ok(src) })
-                .await
-                .err_tip(|| format!("for digest {}", file.digest))?;
-            Ok::<_, Error>(PendingLink {
-                src: PathBuf::from(src_path),
-                private_inode: is_private_inode_library(&file.dst, private_inode_libraries),
-                dst: PathBuf::from(file.dst),
-                digest: file.digest,
-                executable: false,
-                _keepalive: Some(file_entry),
-            })
-        });
+    let resolve = |file: PendingFile, resident: Option<Arc<FileEntryImpl>>| async move {
+        let file_entry = if let Some(entry) = resident {
+            record_input_file(&file.digest, true);
+            entry
+        } else if let Ok(entry) = filesystem_store
+            .get_file_entry_for_digest(&file.digest)
+            .await
+        {
+            record_input_file(&file.digest, true);
+            entry
+        } else {
+            let _permit = acquire_download_permit(downloads).await?;
+            let entry = fetch_and_resolve(
+                file.digest,
+                || cas_store.populate_fast_store(file.digest.into()),
+                || filesystem_store.get_file_entry_for_digest(&file.digest),
+            )
+            .await
+            .err_tip(|| "During hard link")?;
+            record_input_file(&file.digest, false);
+            entry
+        };
+        // TODO: add a test for #2051: deadlock with large number of files
+        let src_path = file_entry
+            .get_file_path_locked(|src| async move { Ok(src) })
+            .await
+            .err_tip(|| format!("for digest {}", file.digest))?;
+        Ok::<_, Error>(PendingLink {
+            src: PathBuf::from(src_path),
+            private_inode: is_private_inode_library(&file.dst, private_inode_libraries),
+            dst: PathBuf::from(file.dst),
+            digest: file.digest,
+            executable: false,
+            _keepalive: Some(file_entry),
+        })
+    };
+
+    let mut links = Vec::with_capacity(files.len());
+    let mut files = files.into_iter();
+    let mut pending = FuturesUnordered::new();
+    while files.len() != 0 || !pending.is_empty() {
+        if files.len() != 0 {
+            // Refresh only the files entering the window, under one map lock.
+            let slots = DOWNLOAD_TO_DIRECTORY_CONCURRENCY - pending.len();
+            let digests: Vec<_> = files
+                .as_slice()
+                .iter()
+                .take(slots)
+                .map(|file| file.digest)
+                .collect();
+            let entries = filesystem_store.get_pinned(&digests)?;
+            for (resident, file) in entries.into_iter().zip(files.by_ref()) {
+                pending.push(resolve(file, resident));
+            }
+        }
+        // Wait for one completion, then drain only what is ready so a slow
+        // download cannot prevent other slots from being refilled.
+        let mut ready = pending.next().await;
+        while let Some(link) = ready {
+            links.push(link?);
+            ready = pending.next().now_or_never().flatten();
+        }
     }
-    collect_links(tasks).await
+    Ok(links)
 }
 
 /// Whether the input at `dst` is a library that `names` gives an inode of its
@@ -2370,7 +2396,8 @@ fn collect_download_links<'a>(
         // deadlock a tree deeper than the pool.
         let directory = {
             let _permit = acquire_download_permit(downloads).await?;
-            get_and_decode_digest::<ProtoDirectory>(cas_store, digest.into())
+            cas_store
+                .input_directory(*digest)
                 .await
                 .err_tip(|| "Converting digest to Directory")?
         };
@@ -2378,15 +2405,16 @@ fn collect_download_links<'a>(
         let mut pending_files = Vec::new();
         let mut inline_nodes = Vec::new();
 
-        for file in directory.files {
+        for file in &directory.files {
             let digest: DigestInfo = file
                 .digest
+                .as_ref()
                 .err_tip(|| "Expected Digest to exist in Directory::file::digest")?
                 .try_into()
                 .err_tip(|| "In Directory::file::digest")?;
             let dest = format!("{}/{}", current_directory, file.name);
             let is_executable = file.is_executable;
-            let (mtime, custom_unix_mode) = match file.node_properties {
+            let (mtime, custom_unix_mode) = match &file.node_properties {
                 Some(properties) => (properties.mtime, properties.unix_mode),
                 None => (None, None),
             };
@@ -2414,9 +2442,10 @@ fn collect_download_links<'a>(
             });
         }
 
-        for sub_directory in directory.directories {
+        for sub_directory in &directory.directories {
             let digest: DigestInfo = sub_directory
                 .digest
+                .as_ref()
                 .err_tip(|| "Expected Digest to exist in Directory::directories::digest")?
                 .try_into()
                 .err_tip(|| "In Directory::file::digest")?;
@@ -2499,9 +2528,9 @@ fn collect_download_links<'a>(
         }
 
         #[cfg(target_family = "unix")]
-        for symlink_node in directory.symlinks {
+        for symlink_node in &directory.symlinks {
             inline_nodes.push(InlineNode::Symlink {
-                target: symlink_node.target,
+                target: symlink_node.target.clone(),
                 dst: format!("{}/{}", current_directory, symlink_node.name),
             });
         }

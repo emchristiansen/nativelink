@@ -84,9 +84,7 @@ mod tests {
     use nativelink_store::ac_utils::compute_buf_digest;
     use nativelink_store::ac_utils::{get_and_decode_digest, serialize_and_upload_message};
     use nativelink_store::fast_slow_store::FastSlowStore;
-    #[cfg(target_family = "unix")]
-    use nativelink_store::filesystem_store::FileEntry;
-    use nativelink_store::filesystem_store::FilesystemStore;
+    use nativelink_store::filesystem_store::{FileEntry, FilesystemStore};
     use nativelink_store::memory_store::MemoryStore;
     #[cfg(target_family = "unix")]
     use nativelink_util::action_messages::DirectoryInfo;
@@ -936,6 +934,43 @@ mod tests {
     }
 
     #[nativelink_test]
+    async fn decoded_inputs_follow_cas_residency() -> Result<(), Box<dyn core::error::Error>> {
+        let (fast, slow, cas, _) = setup_stores().await?;
+        let dir = Directory {
+            files: vec![FileNode {
+                name: "source".into(),
+                digest: Some(DigestInfo::new([3; 32], 1).into()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let bytes = dir.encode_to_vec();
+        let key = DigestInfo::new([4; 32], bytes.len() as u64);
+        slow.as_ref().update_oneshot(key, bytes.into()).await?;
+        let first = cas.input_directory(key).await?;
+        assert_eq!(*first, dir);
+        assert!(Arc::ptr_eq(&first, &cas.input_directory(key).await?));
+
+        fast.get_file_entry_for_digest(&key)
+            .await?
+            .get_file_path_locked(|path| async move { fs::remove_file(path).await })
+            .await?;
+        assert_eq!(fast.as_ref().has(key).await?, Some(key.size_bytes()));
+        let refilled = cas.input_directory(key).await?;
+        assert_eq!(*refilled, dir);
+        assert!(!Arc::ptr_eq(&first, &refilled));
+        fast.get_file_entry_for_digest(&key)
+            .await?
+            .get_file_path_locked(|path| async move { fs::remove_file(path).await })
+            .await?;
+        assert_eq!(fast.as_ref().has(key).await?, Some(key.size_bytes()));
+        assert!(slow.remove_entry(key.into()).await);
+        assert!(cas.input_directory(key).await.is_err());
+        assert_eq!(fast.as_ref().has(key).await?, None);
+        Ok(())
+    }
+
+    #[nativelink_test]
     async fn with_phases_reads_the_result_metadata() -> Result<(), Box<dyn core::error::Error>> {
         let at = |secs: u64| SystemTime::UNIX_EPOCH + Duration::from_secs(1_000 + secs);
         let result = ActionResult {
@@ -1374,9 +1409,7 @@ mod tests {
             )
             .await?;
         // Pause the inline read after executable resolution and before the hardlink batch.
-        let (entered, paused) = oneshot::channel();
-        let (resume, released) = oneshot::channel();
-        *slow_store.pause_read.lock().unwrap() = Some((inline, entered, released));
+        let (paused, resume) = slow_store.pause_read(inline);
         let prepare = action.clone().prepare_action();
         tokio::pin!(prepare);
         tokio::select! {
@@ -6018,11 +6051,10 @@ exit 0
 
     /// A memory store that counts the reads in flight against it, standing
     /// in for the CAS or the object store a worker fetches inputs from.
-    /// Unix only, with the one test that drives it.
     #[cfg(target_family = "unix")]
     #[derive(Debug)]
     struct MeteredSlowStore {
-        pause_read: Mutex<Option<(DigestInfo, oneshot::Sender<()>, oneshot::Receiver<()>)>>,
+        paused_reads: Mutex<HashMap<DigestInfo, (oneshot::Sender<()>, oneshot::Receiver<()>)>>,
         inner: Arc<MemoryStore>,
         in_flight: AtomicU64,
         max_in_flight: AtomicU64,
@@ -6032,11 +6064,21 @@ exit 0
     impl MeteredSlowStore {
         fn new() -> Arc<Self> {
             Arc::new(Self {
-                pause_read: Mutex::new(None),
+                paused_reads: Mutex::new(HashMap::new()),
                 inner: MemoryStore::new(&MemorySpec::default()),
                 in_flight: AtomicU64::new(0),
                 max_in_flight: AtomicU64::new(0),
             })
+        }
+
+        fn pause_read(&self, digest: DigestInfo) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+            let (entered, started) = oneshot::channel();
+            let (resume, released) = oneshot::channel();
+            self.paused_reads
+                .lock()
+                .unwrap()
+                .insert(digest, (entered, released));
+            (started, resume)
         }
 
         fn max_in_flight(&self) -> u64 {
@@ -6092,18 +6134,11 @@ exit 0
             offset: u64,
             length: Option<u64>,
         ) -> Result<(), Error> {
-            let pause = {
-                let mut gate = self.pause_read.lock().unwrap();
-                if gate
-                    .as_ref()
-                    .is_some_and(|(digest, _, _)| key == StoreKey::Digest(*digest))
-                {
-                    gate.take()
-                } else {
-                    None
-                }
+            let pause = match &key {
+                StoreKey::Digest(digest) => self.paused_reads.lock().unwrap().remove(digest),
+                StoreKey::Str(_) => None,
             };
-            if let Some((_, entered, resume)) = pause {
+            if let Some((entered, resume)) = pause {
                 entered.send(()).unwrap();
                 resume.await.unwrap();
             }
@@ -6273,6 +6308,149 @@ exit 0
         Ok(())
     }
 
+    #[cfg(target_family = "unix")]
+    #[nativelink_test]
+    async fn plain_files_refill_while_the_first_miss_is_blocked()
+    -> Result<(), Box<dyn core::error::Error>> {
+        let (fast, slow, cas) = metered_cas(None).await?;
+        let root = seed_tree(&slow, 1, 65).await?;
+        let digest = |position| DigestInfo::new(digest_bytes(1, position), 32);
+        for position in 2..=64 {
+            cas.populate_fast_store(digest(position).into()).await?;
+        }
+        let (first, release_first) = slow.pause_read(digest(1));
+        let (last, release_last) = slow.pause_read(digest(65));
+        let dir = make_temp_path("download_dir");
+        fs::create_dir_all(&dir).await?;
+        let downloads = Semaphore::new(2);
+        let stage = download_to_directory_bounded(
+            cas.as_ref(),
+            fast.as_pin(),
+            &root,
+            &dir,
+            &downloads,
+            &[],
+        );
+        let observe = async {
+            // Neither read can complete until both have started.
+            tokio::time::timeout(Duration::from_mins(1), async {
+                first.await.unwrap();
+                last.await.unwrap();
+            })
+            .await
+            .expect("the free slot should admit file 65 before file 1 finishes");
+            release_last.send(()).unwrap();
+            release_first.send(()).unwrap();
+        };
+        let (result, ()) = tokio::join!(stage, observe);
+        result?;
+        assert_tree_downloaded(&dir, 1, 65).await?;
+        Ok(())
+    }
+
+    #[cfg(target_family = "unix")]
+    #[nativelink_test]
+    async fn warm_batch_repairs_a_retired_source() -> Result<(), Error> {
+        retire_warm_source(false).await
+    }
+
+    #[cfg(target_family = "unix")]
+    #[nativelink_test]
+    async fn warm_batch_releases_the_replacement_after_failed_repair() -> Result<(), Error> {
+        retire_warm_source(true).await
+    }
+
+    #[cfg(target_family = "unix")]
+    async fn retire_warm_source(fail_repair: bool) -> Result<(), Error> {
+        let (fast, slow, cas) = metered_cas(holds_small_files(6)).await?;
+        let blob = |byte| DigestInfo::new([byte; 32], 1);
+        let plain = blob(1);
+        let tool = blob(2);
+        fast.as_ref().update_oneshot(plain, vec![1].into()).await?;
+        slow.inner
+            .as_ref()
+            .update_oneshot(tool, vec![2].into())
+            .await?;
+        let (resolved, resume) = slow.pause_read(tool);
+        let stage = stage_tree(
+            &slow.inner,
+            &cas,
+            &fast,
+            vec![
+                FileNode {
+                    name: "plain".into(),
+                    digest: Some(plain.into()),
+                    ..Default::default()
+                },
+                FileNode {
+                    name: "tool".into(),
+                    digest: Some(tool.into()),
+                    is_executable: true,
+                    ..Default::default()
+                },
+            ],
+        );
+        // Executable resolution starts after every plain path has been captured.
+        let replace = async {
+            resolved.await.unwrap();
+            let old = fast.get_file_entry_for_digest(&plain).await?;
+            assert!(fast.as_pin().remove(plain.into()).await?);
+            let retired = old
+                .get_file_path_locked(|path| async move { Ok(path) })
+                .await?;
+            drop(old);
+            // Only the pending link now keeps the retired inode alive.
+            assert_eq!(fs::read(&retired).await?, [1]);
+            fast.as_ref().update_oneshot(plain, vec![1].into()).await?;
+            let replacement = fast.get_file_entry_for_digest(&plain).await?;
+            let path = replacement
+                .get_file_path_locked(|path| async move { Ok(path) })
+                .await?;
+            let inode = fs::metadata(&path).await?.ino();
+            if fail_repair {
+                // Leave the replacement indexed so every repair sees a missing source.
+                fs::remove_file(path).await?;
+            }
+            resume.send(()).unwrap();
+            Ok::<_, Error>((retired, inode))
+        };
+        let (result, replaced) = tokio::time::timeout(Duration::from_secs(60), async {
+            tokio::join!(stage, replace)
+        })
+        .await
+        .expect("staging did not reach or resume from the executable fetch");
+        let (retired, inode) = replaced?;
+        if fail_repair {
+            let err = result.unwrap_err();
+            assert_eq!(err.code, Code::NotFound, "{err:?}");
+            assert!(
+                err.to_string().contains("Could not make hardlink"),
+                "{err:?}"
+            );
+        } else {
+            let path = format!("{}/plain", result?);
+            assert_eq!(fs::read(&path).await?, [1]);
+            assert_eq!(fs::metadata(&path).await?.ino(), inode);
+        }
+        // The last entry drop queues deletion independently of the retirement drain.
+        tokio::time::timeout(Duration::from_secs(60), async {
+            while Path::new(&retired).try_exists()? {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            Ok::<_, Error>(())
+        })
+        .await
+        .expect("retired source still exists after the pending link was dropped")?;
+        assert_eq!(fast.as_ref().has(plain).await?, Some(1));
+        for byte in 3..=12 {
+            fast.as_ref()
+                .update_oneshot(blob(byte), vec![byte].into())
+                .await?;
+        }
+        assert_eq!(fast.as_ref().has(plain).await?, None);
+        Ok(())
+    }
+
     /// Stop the first action's executable fetch after its plain source is resolved.
     /// The competing action fills the one-entry store before the first batch links.
     #[cfg(target_family = "unix")]
@@ -6294,9 +6472,7 @@ exit 0
                 .update_oneshot(blob(byte), vec![byte].into())
                 .await?;
         }
-        let (entered, resolved) = oneshot::channel();
-        let (resume, paused) = oneshot::channel();
-        *slow.pause_read.lock().unwrap() = Some((blob(2), entered, paused));
+        let (resolved, resume) = slow.pause_read(blob(2));
         let first = stage_tree(
             &slow.inner,
             &cas,

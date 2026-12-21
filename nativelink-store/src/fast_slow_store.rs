@@ -20,7 +20,7 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use core::time::Duration;
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, OnceLock, Weak};
 
 use async_trait::async_trait;
 use futures::stream::{FuturesUnordered, StreamExt};
@@ -28,9 +28,11 @@ use futures::{FutureExt, join, try_join};
 use nativelink_config::stores::{FastSlowSpec, StoreDirection};
 use nativelink_error::{Code, Error, ErrorContext, ResultExt, make_err};
 use nativelink_metric::MetricsComponent;
+use nativelink_proto::build::bazel::remote::execution::v2::Directory;
 use nativelink_util::buf_channel::{
     DropCloserReadHalf, DropCloserWriteHalf, make_buf_channel_pair,
 };
+use nativelink_util::common::DigestInfo;
 use nativelink_util::digest_hasher::digest_hasher_func_from_context;
 use nativelink_util::health_utils::{HealthStatusIndicator, default_health_status_indicator};
 use nativelink_util::metrics::{record_store_tier_io, record_store_tier_read};
@@ -44,13 +46,19 @@ use tokio::sync::OnceCell;
 use tracing::{debug, info, trace, warn};
 
 use crate::constants::{SLOW_TOUCH_INTERVAL, SLOW_TOUCH_MAX_KEYS_PER_BATCH};
-use crate::filesystem_store::FilesystemStore;
+use crate::filesystem_store::{FileEntry, FilesystemStore};
 
 // TODO(palfrey) This store needs to be evaluated for more efficient memory usage,
 // there are many copies happening internally.
 
 type Loader = Arc<OnceCell<()>>;
 type MaybeSize = Option<u64>;
+
+// Direct mapping bounds the number of decoded messages without a shared LRU lock.
+// A collision replaces a slot, never the full digest comparison.
+type DirectorySlot = Mutex<Option<(DigestInfo, Arc<Directory>)>>;
+const DIRECTORY_SLOTS: usize = 16384;
+const MAX_CACHED_DIRECTORY_BYTES: u64 = 4096;
 
 // TODO(palfrey) We should consider copying the data in the background to allow the
 // client to hang up while the data is buffered. An alternative is to possibly make a
@@ -92,6 +100,7 @@ pub struct FastSlowStore {
     /// Keys whose slow-tier entry a fast-tier hit marked as used recently;
     /// see [`Self::touch_slow_store`].
     slow_touches: Mutex<SlowTouchWindows>,
+    directories: OnceLock<Box<[DirectorySlot]>>,
     /// When a cache tier's error was last logged, in ms since `start`.
     last_cache_warning_ms: AtomicU64,
     /// Until when the cache tier is skipped after an error, in ms since
@@ -413,12 +422,58 @@ impl FastSlowStore {
             leader_inactivity_timeout: (spec.leader_inactivity_timeout_s > 0)
                 .then(|| Duration::from_secs(spec.leader_inactivity_timeout_s as u64)),
             slow_touches: Mutex::new(SlowTouchWindows::new()),
+            directories: OnceLock::new(),
             last_cache_warning_ms: AtomicU64::new(0),
             cache_skipped_until_ms: AtomicU64::new(0),
             cache_slow_streak: AtomicU64::new(0),
             cache_slow_streak_since_ms: AtomicU64::new(0),
             start: tokio::time::Instant::now(),
         })
+    }
+
+    /// Reuse only immutable CAS metadata, never destinations or mount decisions.
+    /// A fast-tier presence check refreshes the LRU and disk atime on every hit.
+    /// Expiry, eviction or a failed check sends the reader through normal CAS recovery.
+    pub async fn input_directory(&self, digest: DigestInfo) -> Result<Arc<Directory>, Error> {
+        let slot = (digest.size_bytes() <= MAX_CACHED_DIRECTORY_BYTES
+            && self
+                .fast_store
+                .downcast_ref::<FilesystemStore>(Some(digest.into()))
+                .is_some())
+        .then(|| {
+            let slots = self
+                .directories
+                .get_or_init(|| (0..DIRECTORY_SLOTS).map(|_| Mutex::new(None)).collect());
+            let hash = digest.packed_hash();
+            &slots[usize::from(u16::from_le_bytes([hash[0], hash[1]])) % DIRECTORY_SLOTS]
+        });
+        if let Some(slot) = slot {
+            let cached = slot
+                .lock()
+                .as_ref()
+                .and_then(|(key, dir)| (*key == digest).then(|| Arc::clone(dir)));
+            if let Some(dir) = cached
+                && matches!(self.fast_store.has(digest).await, Ok(Some(size)) if size == digest.size_bytes())
+                // The index can outlive the file.
+                // Fall through to the normal read on failure so ENOENT retires only the stale generation.
+                && let Some(store) = self.fast_store.downcast_ref::<FilesystemStore>(Some(digest.into()))
+                && let Ok(entry) = store.get_file_entry_for_digest(&digest).await
+                && matches!(entry.get_file_path_locked(fs::metadata).await, Ok(meta) if meta.is_file() && meta.len() == digest.size_bytes())
+            {
+                self.touch_slow_store([digest.into()]);
+                return Ok(dir);
+            }
+        }
+        let (dir, size) =
+            crate::ac_utils::get_size_and_decode_digest::<Directory>(self, digest).await?;
+        let dir = Arc::new(dir);
+        if let Some(slot) = slot
+            && size == digest.size_bytes()
+            && dir.files.len() + dir.directories.len() + dir.symlinks.len() <= 64
+        {
+            *slot.lock() = Some((digest, Arc::clone(&dir)));
+        }
+        Ok(dir)
     }
 
     fn register_in_flight_slow_write(&self, key: StoreKey<'_>) -> InFlightSlowWriteGuard {
