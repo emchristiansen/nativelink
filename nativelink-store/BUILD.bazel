@@ -27,6 +27,7 @@ rust_library(
         "src/external_store.rs",
         "src/fast_slow_store.rs",
         "src/filesystem_store.rs",
+        "src/filesystem_store/snapshot.rs",
         "src/gcs_client/client.rs",
         "src/gcs_client/mocks.rs",
         "src/gcs_client/mod.rs",

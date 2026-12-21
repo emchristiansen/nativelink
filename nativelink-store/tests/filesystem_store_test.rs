@@ -8248,3 +8248,289 @@ async fn a_file_left_short_of_its_digest_is_dropped_on_first_use() -> Result<(),
     assert!(list_file_names(&dir).await?.is_empty());
     Ok(())
 }
+
+#[cfg(unix)]
+#[nativelink_test]
+async fn snapshot_round_trip_preserves_logical_and_disk_sizes_and_eviction() -> Result<(), Error> {
+    let spec = store_spec(None);
+    let digest = DigestInfo::try_new(HASH1, 91)?;
+    let probe = ScriptedProbe::lengths();
+    probe.script(5, &[8192]);
+    let store =
+        FilesystemStore::<FileEntryImpl>::new_with_disk_probe_for_test(&spec, probe).await?;
+    store.update_oneshot(digest, "first".into()).await?;
+    store
+        .update_oneshot(StoreKey::new_str("action"), "second".into())
+        .await?;
+    store.checkpoint_for_test().await?;
+    store.stop_mutations();
+    drop(store);
+
+    let probe = ScriptedProbe::lengths();
+    let mut bounded = spec;
+    bounded.eviction_policy = disk_bound(4 * MIN_FILE_DISK_BYTES);
+    let store =
+        FilesystemStore::<FileEntryImpl>::new_with_disk_probe_for_test(&bounded, probe.clone())
+            .await?;
+    assert_eq!(probe.readings_of(5), 0);
+    assert_eq!(probe.readings_of(6), 0);
+    assert_eq!(store.resident_bytes(), 8192 + MIN_FILE_DISK_BYTES);
+    assert_eq!(store.has(digest).await?, Some(5));
+    store
+        .update_oneshot(StoreKey::new_str("third"), "3".into())
+        .await?;
+    assert_eq!(store.has(StoreKey::new_str("action")).await?, None);
+    assert_eq!(store.has(digest).await?, Some(5));
+    assert_eq!(store.resident_bytes(), 8192 + MIN_FILE_DISK_BYTES);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[nativelink_test]
+async fn snapshot_crash_keeps_new_publications_and_forgets_removed_names() -> Result<(), Error> {
+    let spec = store_spec(None);
+    let store = FilesystemStore::<FileEntryImpl>::new_with_disk_probe_for_test(
+        &spec,
+        ScriptedProbe::lengths(),
+    )
+    .await?;
+    let key = StoreKey::new_str("action");
+    store.update_oneshot(key.borrow(), "v1".into()).await?;
+    store
+        .update_oneshot(StoreKey::new_str("lost"), "gone".into())
+        .await?;
+    store.checkpoint_for_test().await?;
+    store
+        .update_oneshot(key.borrow(), "new-value".into())
+        .await?;
+    drop(store);
+    let dir = Path::new(&spec.content_path).join(STR_FOLDER_V2);
+    let lost = std::fs::read_dir(&dir)?
+        .flatten()
+        .find(|e| e.file_name().to_string_lossy().starts_with("lost-"))
+        .unwrap();
+    std::fs::remove_file(lost.path())?;
+    std::fs::write(
+        format!("{}.nativelink-snapshot/writing", spec.content_path),
+        b"torn",
+    )?;
+    let store = FilesystemStore::<FileEntryImpl>::new_with_disk_probe_for_test(
+        &spec,
+        ScriptedProbe::lengths(),
+    )
+    .await?;
+    assert_eq!(store.has(key).await?, Some(9));
+    assert_eq!(store.has(StoreKey::new_str("lost")).await?, None);
+    assert_eq!(store.resident_bytes(), MIN_FILE_DISK_BYTES);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[nativelink_test]
+async fn snapshot_corruption_and_replaced_directory_fall_back_to_metadata() -> Result<(), Error> {
+    for mode in ["identity", "manifest", "truncated", "checksum"] {
+        let spec = store_spec(None);
+        let store = FilesystemStore::<FileEntryImpl>::new_with_disk_probe_for_test(
+            &spec,
+            ScriptedProbe::lengths(),
+        )
+        .await?;
+        store
+            .update_oneshot(StoreKey::new_str("action"), "first".into())
+            .await?;
+        store.checkpoint_for_test().await?;
+        drop(store);
+        let root = Path::new(&spec.content_path);
+        let dir = std::path::PathBuf::from(format!("{}.nativelink-snapshot", spec.content_path));
+        match mode {
+            "identity" => {
+                let old = root.with_extension("old");
+                std::fs::rename(root, &old)?;
+                std::fs::create_dir(root)?;
+                std::fs::rename(old.join(STR_FOLDER_V2), root.join(STR_FOLDER_V2))?;
+            }
+            "manifest" => std::fs::write(dir.join("current"), b"truncated")?,
+            "truncated" => std::fs::write(dir.join("entries.1"), b"corrupt")?,
+            _ => {
+                let path = dir.join("entries.1");
+                let mut bytes = std::fs::read(&path)?;
+                let last = bytes.len() - 1;
+                bytes[last] ^= 1;
+                std::fs::write(path, bytes)?;
+            }
+        }
+        let probe = ScriptedProbe::lengths();
+        let store =
+            FilesystemStore::<FileEntryImpl>::new_with_disk_probe_for_test(&spec, probe.clone())
+                .await?;
+        assert_eq!(probe.readings_of(5), 1, "{mode}");
+        assert_eq!(store.has(StoreKey::new_str("action")).await?, Some(5));
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[nativelink_test]
+async fn snapshot_only_reuses_final_zfs_charges() -> Result<(), Error> {
+    let spec = store_spec(None);
+    let probe = ScriptedProbe::new(AllocationTiming::AtGroupSync);
+    probe.set_groups(groups(10));
+    probe.script(5, &[1024, 8192]);
+    let store =
+        FilesystemStore::<FileEntryImpl>::new_with_disk_probe_for_test(&spec, probe.clone())
+            .await?;
+    let digest = DigestInfo::try_new(HASH1, 5)?;
+    store.update_oneshot(digest, "first".into()).await?;
+    probe.set_groups(groups(12));
+    let now = Instant::now();
+    store.settle_pass_for_test(now).await?;
+    store.settle_pass_for_test(now + REREAD_AFTER).await?;
+    store
+        .update_oneshot(StoreKey::new_str("pending"), "second".into())
+        .await?;
+    store.checkpoint_for_test().await?;
+    drop(store);
+
+    let probe = ScriptedProbe::new(AllocationTiming::AtGroupSync);
+    probe.set_groups(groups(13));
+    let store =
+        FilesystemStore::<FileEntryImpl>::new_with_disk_probe_for_test(&spec, probe.clone())
+            .await?;
+    assert_eq!(store.resident_bytes(), 8192 + MIN_FILE_DISK_BYTES);
+    assert_eq!(probe.readings_of(5), 0);
+    assert_eq!(probe.readings_of(6), 1);
+    assert_eq!(store.settle_accounting().unsettled_files, 1);
+    assert_eq!(store.settle_accounting().unsettled_logical_bytes, 6);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[nativelink_test]
+async fn snapshot_generation_floor_survives_retirement_and_torn_publication() -> Result<(), Error> {
+    let spec = store_spec(None);
+    let digest = DigestInfo::try_new(HASH1, 5)?;
+    let store = FilesystemStore::<FileEntryImpl>::new_with_disk_probe_for_test(
+        &spec,
+        ScriptedProbe::lengths(),
+    )
+    .await?;
+    store.update_oneshot(digest, "first".into()).await?;
+    let old = store.get_file_entry_for_digest(&digest).await?.generation();
+    store.checkpoint_for_test().await?;
+    drop(store);
+    let root = Path::new(&spec.content_path);
+    let shard = root.join(DIGEST_FOLDER_V2).join(digest_shard(&digest));
+    std::fs::remove_file(shard.join(format!("{digest}-{old}")))?;
+    std::fs::write(
+        format!("{}.nativelink-snapshot/sealing", spec.content_path),
+        b"torn",
+    )?;
+    let store = FilesystemStore::<FileEntryImpl>::new_with_disk_probe_for_test(
+        &spec,
+        ScriptedProbe::lengths(),
+    )
+    .await?;
+    assert_eq!(store.has(digest).await?, None);
+    store.update_oneshot(digest, "again".into()).await?;
+    assert!(store.get_file_entry_for_digest(&digest).await?.generation() > old);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[nativelink_test]
+async fn snapshot_fallback_fences_old_manifest_before_reusing_generations() -> Result<(), Error> {
+    let spec = store_spec(None);
+    let key = DigestInfo::try_new(HASH1, 5)?;
+    let boot = || {
+        FilesystemStore::<FileEntryImpl>::new_with_disk_probe_for_test(
+            &spec,
+            ScriptedProbe::lengths(),
+        )
+    };
+    let first = boot().await?;
+    first.update_oneshot(key, "first".into()).await?;
+    let old = first.get_file_entry_for_digest(&key).await?.generation();
+    first.checkpoint_for_test().await?;
+    drop(first);
+
+    let root = Path::new(&spec.content_path);
+    let shard = root.join(DIGEST_FOLDER_V2).join(digest_shard(&key));
+    std::fs::remove_file(shard.join(format!("{key}-{old}")))?;
+    let dir = std::path::PathBuf::from(format!("{}.nativelink-snapshot", spec.content_path));
+    let slot = dir.join("entries.1");
+    let hidden = dir.join("unavailable");
+    std::fs::rename(&slot, &hidden)?;
+    let fallback = boot().await?;
+    assert!(!dir.join("current").try_exists()?);
+    fallback.update_oneshot(key, "again".into()).await?;
+    drop(fallback);
+
+    std::fs::rename(hidden, slot)?;
+    let probe = ScriptedProbe::lengths();
+    let last = FilesystemStore::<FileEntryImpl>::new_with_disk_probe_for_test(&spec, probe.clone())
+        .await?;
+    assert_eq!(probe.readings_of(5), 1);
+    assert_eq!(last.get_part_unchunked(key, 0, None).await?, "again");
+    Ok(())
+}
+
+#[cfg(unix)]
+#[nativelink_test]
+async fn snapshot_checks_restored_files_before_serving_or_linking() -> Result<(), Error> {
+    for mode in ["read", "worker", "has", "replace"] {
+        let spec = store_spec(None);
+        let digest = DigestInfo::try_new(HASH1, 5)?;
+        let initial = ScriptedProbe::lengths();
+        initial.script(5, &[8192]);
+        let first =
+            FilesystemStore::<FileEntryImpl>::new_with_disk_probe_for_test(&spec, initial).await?;
+        first.update_oneshot(digest, "first".into()).await?;
+        first.checkpoint_for_test().await?;
+        drop(first);
+
+        let path = content_file_of(&spec.content_path, digest)?;
+        if mode != "replace" {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+            std::fs::write(&path, b"ab")?;
+        }
+        let probe = ScriptedProbe::lengths();
+        let store =
+            FilesystemStore::<FileEntryImpl>::new_with_disk_probe_for_test(&spec, probe.clone())
+                .await?;
+        assert_eq!(probe.readings_of(5), 0);
+        assert_eq!(store.resident_bytes(), 8192);
+        if mode == "replace" {
+            let replacement = path.with_extension("new");
+            std::fs::write(&replacement, b"other")?;
+            std::fs::rename(replacement, &path)?;
+        }
+        match mode {
+            "worker" => {
+                let batch = [digest];
+                let _pins = store.pin_inputs(&batch)?;
+                assert!(store.get_pinned(&batch)?[0].is_none());
+                assert_eq!(
+                    store
+                        .get_file_entry_for_digest(&digest)
+                        .await
+                        .unwrap_err()
+                        .code,
+                    Code::NotFound
+                );
+            }
+            "has" => assert_eq!(store.has(digest).await?, None),
+            _ => assert_eq!(
+                store
+                    .get_part_unchunked(digest, 0, None)
+                    .await
+                    .unwrap_err()
+                    .code,
+                Code::NotFound
+            ),
+        }
+        assert_eq!(store.resident_bytes(), 0, "{mode}");
+        assert_eq!(store.has(digest).await?, None);
+    }
+    Ok(())
+}

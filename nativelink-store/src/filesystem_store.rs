@@ -12,6 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#[cfg(unix)]
+mod snapshot;
+#[cfg(unix)]
+use snapshot::{Publisher, Snapshot};
+
 use core::cmp;
 use core::fmt::{Debug, Display, Formatter};
 use core::pin::Pin;
@@ -66,10 +71,10 @@ use crate::cas_utils::is_zero_digest;
 use crate::constants::{
     ATIME_TOUCH_QUEUE_CAPACITY, FILESYSTEM_ATIME_TOUCH_INTERVAL, FILESYSTEM_CONTENT_CENSUS_EVERY,
     FILESYSTEM_CONTENT_CENSUS_LOOKUP_BATCH, FILESYSTEM_CONTENT_CENSUS_SAMPLE,
-    FILESYSTEM_RETIREMENT_BACKLOG_SAMPLE_EVERY, FILESYSTEM_RETIREMENT_PARALLELISM,
-    MIN_FILE_DISK_BYTES, READY_RETIREMENT_JOBS, RETIREMENT_BACKGROUND_UNITS,
-    RETIREMENT_DRAIN_BATCH, SETTLE_MAX_READS, SETTLE_PASS_PERIOD,
-    SETTLE_REREAD_INTERVAL, SETTLE_TIME, ZFS_SUPER_MAGIC,
+    FILESYSTEM_RETIREMENT_BACKLOG_SAMPLE_EVERY, FILESYSTEM_RETIREMENT_PARALLELISM, METADATA_BURST,
+    METADATA_INTERVAL, MIN_FILE_DISK_BYTES, READY_RETIREMENT_JOBS, RETIREMENT_BACKGROUND_UNITS,
+    RETIREMENT_DRAIN_BATCH, SETTLE_MAX_READS, SETTLE_PASS_PERIOD, SETTLE_REREAD_INTERVAL,
+    SETTLE_TIME, SHARD_SCAN_PARALLELISM, SIMULTANEOUS_METADATA_READS, ZFS_SUPER_MAGIC,
 };
 use crate::durability::DurabilityBarrier;
 
@@ -2320,6 +2325,9 @@ impl Display for Generation {
 /// such as BEP -see Issue #1108
 #[derive(Debug)]
 pub struct EncodedFilePath {
+    settled: AtomicBool,
+    snapshot_inode: Option<u64>,
+    snapshot_verified: AtomicBool,
     shared_context: Arc<SharedContext>,
     path_type: PathType,
     key: StoreKey<'static>,
@@ -2347,6 +2355,9 @@ impl EncodedFilePath {
             key,
             generation,
             version,
+            settled: AtomicBool::new(false),
+            snapshot_inode: None,
+            snapshot_verified: AtomicBool::new(false),
             // Counted nowhere until its first reading, which the store
             // takes once the file is written or found.
             residence: Arc::new(Residence::new(UnlinkReport::ByStore, 0)),
@@ -2986,10 +2997,49 @@ impl SettleSignal {
 /// at its insert. The file is re-read every [`SETTLE_REREAD_INTERVAL`] until
 /// two consecutive re-readings agree or it has been re-read
 /// [`SETTLE_MAX_READS`] times; its last re-reading then stands. The pass
-/// opens no file and takes no entry lock: it stats the file's content path
-/// and updates one counted size under the map's lock.
+/// stats the content path and corrects one size under the map lock.
+/// On agreement it tries the path lock without waiting to mark the reading
+/// reusable by the next checkpoint.
 pub struct SettleQueue<Fe> {
+    pacer: Arc<MetadataPacer>,
     state: parking_lot::Mutex<SettleState<Fe>>,
+}
+
+// Reserve before dispatch, releasing the lock before any sleep or I/O.
+// No unused credit carries across an idle interval.
+#[derive(Debug)]
+struct MetadataPacer {
+    window: parking_lot::Mutex<(Instant, usize)>,
+}
+
+impl MetadataPacer {
+    fn new() -> Self {
+        Self {
+            window: parking_lot::Mutex::new((Instant::now(), 0)),
+        }
+    }
+
+    fn reserve(&self) -> Option<Instant> {
+        if !crate::constants::PACE_METADATA || METADATA_INTERVAL.is_zero() {
+            return None;
+        }
+        let mut window = self.window.lock();
+        let now = Instant::now();
+        if now >= window.0 + METADATA_INTERVAL {
+            *window = (now, 0);
+        } else if window.1 == METADATA_BURST {
+            window.0 += METADATA_INTERVAL;
+            window.1 = 0;
+        }
+        window.1 += 1;
+        (window.0 > now).then_some(window.0)
+    }
+
+    fn wait_blocking(&self) {
+        if let Some(at) = self.reserve() {
+            std::thread::sleep(at.saturating_duration_since(Instant::now()));
+        }
+    }
 }
 
 struct SettleState<Fe> {
@@ -3042,6 +3092,7 @@ impl<Fe> Debug for SettleQueue<Fe> {
 impl<Fe> SettleQueue<Fe> {
     fn new() -> Self {
         Self {
+            pacer: Arc::new(MetadataPacer::new()),
             state: parking_lot::Mutex::new(SettleState {
                 awaiting_signal: VecDeque::new(),
                 rereading: VecDeque::new(),
@@ -3093,7 +3144,13 @@ impl<Fe> SettleQueue<Fe> {
 
     /// Takes the files due at `now` under `signal`, logging the signal if it
     /// differs from the last pass's.
-    fn take_due(&self, signal: SettleSignal, now: Instant, content_path: &str) -> Vec<UnsettledFile<Fe>> {
+    fn take_due(
+        &self,
+        signal: SettleSignal,
+        now: Instant,
+        content_path: &str,
+        remaining: &mut (usize, usize),
+    ) -> Vec<UnsettledFile<Fe>> {
         let mut state = self.state.lock();
         match state.last_signal {
             Some(last) if last == signal.kind() => {}
@@ -3111,19 +3168,29 @@ impl<Fe> SettleQueue<Fe> {
         }
         state.last_signal = Some(signal.kind());
         let mut due = Vec::new();
-        while state
-            .awaiting_signal
-            .front()
-            .is_some_and(|file| signal.is_due(&file.reading, now))
+        while due.len() < METADATA_BURST
+            && remaining.0 > 0
+            && state
+                .awaiting_signal
+                .front()
+                .is_some_and(|file| signal.is_due(&file.reading, now))
         {
+            remaining.0 -= 1;
             let file = state.awaiting_signal.pop_front().expect("front was just seen");
             state.awaiting_logical_bytes = state.awaiting_logical_bytes.saturating_sub(file.logical_size);
             due.push(file);
         }
-        while state.rereading.front().is_some_and(|file| match file.progress {
-            SettleProgress::Rereading { next_due, .. } => next_due <= now,
-            SettleProgress::AwaitingSignal => true,
-        }) {
+        while due.len() < METADATA_BURST
+            && remaining.1 > 0
+            && state
+                .rereading
+                .front()
+                .is_some_and(|file| match file.progress {
+                    SettleProgress::Rereading { next_due, .. } => next_due <= now,
+                    SettleProgress::AwaitingSignal => true,
+                })
+        {
+            remaining.1 -= 1;
             due.extend(state.rereading.pop_front());
         }
         due
@@ -3193,17 +3260,37 @@ impl<Fe: FileEntry> SettleQueue<Fe> {
         // so each re-reading is timed by the clock at its stat: `now` plus
         // the time the pass has run, which keeps `now` an injected clock.
         let started = Instant::now();
-        for file in self.take_due(signal, now, &shared_context.content_path) {
-            let path = Self::path_of(&file.target, shared_context);
-            let read_at = now + started.elapsed();
-            let rereading = match std::fs::metadata(&path) {
-                Ok(metadata) => {
-                    Rereading::Read(counted_disk_size(probe.allocated_bytes(Path::new(&path), &metadata)))
-                }
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => Rereading::NotFound,
-                Err(err) => Rereading::Failed(err),
-            };
-            self.apply(file, rereading, read_at, &shared_context.content_path, evicting_map, retirement);
+        // Only consider entries present at the beginning of this pass.
+        // A requeued in-flight file must not spin in this same pass.
+        let mut remaining = {
+            let state = self.state.lock();
+            (state.awaiting_signal.len(), state.rereading.len())
+        };
+        loop {
+            let due = self.take_due(signal, now, &shared_context.content_path, &mut remaining);
+            if due.is_empty() {
+                break;
+            }
+            for file in due {
+                self.pacer.wait_blocking();
+                let path = Self::path_of(&file.target, shared_context);
+                let read_at = now + started.elapsed();
+                let rereading = match std::fs::metadata(&path) {
+                    Ok(metadata) => Rereading::Read(counted_disk_size(
+                        probe.allocated_bytes(Path::new(&path), &metadata),
+                    )),
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => Rereading::NotFound,
+                    Err(err) => Rereading::Failed(err),
+                };
+                self.apply(
+                    file,
+                    rereading,
+                    read_at,
+                    &shared_context.content_path,
+                    evicting_map,
+                    retirement,
+                );
+            }
         }
     }
 
@@ -3267,6 +3354,12 @@ impl<Fe: FileEntry> SettleQueue<Fe> {
             SettleProgress::Rereading { reads, last, .. } => {
                 if reading.is_some() && reading == last {
                     // Two consecutive re-readings agree: settled.
+                    if let SettleTarget::Entry { entry, .. } = &file.target
+                        && let Some(entry) = entry.upgrade()
+                        && let Some(path) = entry.get_encoded_file_path().try_read()
+                    {
+                        path.settled.store(true, Ordering::Release);
+                    }
                     return;
                 }
                 reads + 1
@@ -3496,6 +3589,12 @@ pub trait FileEntry: LenEntry + Send + Sync + Debug + 'static {
         &self,
         handler: F,
     ) -> impl Future<Output = Result<T, Error>> + Send;
+}
+
+fn needs_snapshot_check(entry: &impl FileEntry) -> bool {
+    entry.get_encoded_file_path().try_read().is_none_or(|path| {
+        path.snapshot_inode.is_some() && !path.snapshot_verified.load(Ordering::Acquire)
+    })
 }
 
 pub struct FileEntryImpl {
@@ -3785,17 +3884,33 @@ impl FileEntry for FileEntryImpl {
         offset: u64,
         length: u64,
     ) -> impl Future<Output = Result<Take<FileSlot>, Error>> + Send {
-        self.get_file_path_locked(move |full_content_path| async move {
-            let file = fs::open_file(&full_content_path, offset, length)
-                .await
-                .err_tip(|| {
-                    format!(
-                        "Failed to open file in filesystem store {}",
-                        full_content_path.display()
-                    )
-                })?;
+        async move {
+            let path = self.encoded_file_path.read().await;
+            let name = path.get_file_path().to_os_string();
+            let file = fs::open_file(&name, offset, length).await.err_tip(|| {
+                format!("Failed to open file in filesystem store {}", name.display())
+            })?;
+            #[cfg(unix)]
+            if let Some(inode) = path.snapshot_inode {
+                use std::os::unix::fs::MetadataExt;
+                // Check the descriptor we will read, even for a range request.
+                let meta = file
+                    .get_ref()
+                    .as_ref()
+                    .metadata()
+                    .await
+                    .map_err(Error::from)?;
+                if !meta.is_file() || meta.ino() != inode || meta.len() != self.data_size {
+                    return Err(make_err!(
+                        Code::NotFound,
+                        "Snapshot file changed: {}",
+                        name.display()
+                    ));
+                }
+                path.snapshot_verified.store(true, Ordering::Release);
+            }
             Ok(file)
-        })
+        }
     }
 
     async fn get_file_path_locked<
@@ -4224,10 +4339,15 @@ pub fn key_and_generation_from_file_v2(
     Ok((key, generation))
 }
 
-/// One content file found at startup: its name, last access time, length,
-/// allocated bytes (`st_blocks` × 512, from the same metadata) and whether it
-/// is a file (rather than a per-version folder).
-type ScannedFile = (String, SystemTime, u64, u64, bool);
+/// One directory entry, read from disk or matched to a checkpoint record.
+struct ScannedFile {
+    file_name: String,
+    atime: SystemTime,
+    data_size: u64,
+    allocated_bytes: u64,
+    is_file: bool,
+    snapshot_inode: Option<u64>,
+}
 
 /// A [`ScannedFile`] tagged with the index of the folder it was found in.
 type FolderScannedFile = (usize, ScannedFile);
@@ -4268,17 +4388,17 @@ fn generation_for_sort(file_name: &str, version: Version) -> u64 {
 fn split_superseded_generations(
     mut file_infos: Vec<FolderScannedFile>,
 ) -> (Vec<FolderScannedFile>, Vec<FolderScannedFile>) {
-    file_infos.sort_unstable_by(|(_, (a, ..)), (_, (b, ..))| {
-        v2_key_and_generation(a).cmp(&v2_key_and_generation(b))
+    file_infos.sort_unstable_by(|(_, a), (_, b)| {
+        v2_key_and_generation(&a.file_name).cmp(&v2_key_and_generation(&b.file_name))
     });
     let mut newest = Vec::with_capacity(file_infos.len());
     let mut older = Vec::new();
     let mut file_infos = file_infos.into_iter().peekable();
     while let Some(info) = file_infos.next() {
-        let key = v2_key_and_generation(&info.1.0).0;
+        let key = v2_key_and_generation(&info.1.file_name).0;
         let has_newer = file_infos
             .peek()
-            .is_some_and(|next| v2_key_and_generation(&next.1.0).0 == key);
+            .is_some_and(|next| v2_key_and_generation(&next.1.file_name).0 == key);
         if has_newer {
             older.push(info);
         } else {
@@ -4316,9 +4436,6 @@ pub fn seconds_since_anchor_for_atime(
 /// and enough that a large cache is read on several threads at once.
 const SHARD_SCAN_BATCH: usize = 16;
 
-/// The number of shard batches the startup scan reads at the same time.
-const SHARD_SCAN_PARALLELISM: usize = 8;
-
 /// Why the startup scan deletes a file it finds in a shard rather than load it.
 #[derive(Debug, Clone, Copy)]
 enum StrayShardFile {
@@ -4352,6 +4469,8 @@ fn remove_stray_shard_file(path: &Path, why: StrayShardFile) {
 /// that is not a regular file is left alone.
 async fn scan_shard_batch(
     batch: Vec<(usize, String)>,
+    pacer: Arc<MetadataPacer>,
+    #[cfg(unix)] snapshot: Option<Arc<Snapshot>>,
     probe: Arc<dyn DiskProbe>,
 ) -> Result<Vec<FolderScannedFile>, Error> {
     fs::call_with_permit(move |_permit| {
@@ -4366,8 +4485,24 @@ async fn scan_shard_batch(
                         .append(format!("Failed reading shard folder {path} in filesystem store")));
                 }
             };
+            #[cfg(unix)]
+            let hints = snapshot.as_ref().map(|s| {
+                s.folder(&format!("{DIGEST_FOLDER_V2}/{shard}"))
+            });
             for entry in entries {
                 let entry = entry.map_err(Error::from)?;
+                #[cfg(unix)]
+                if let Some(hints) = &hints
+                    && let Ok(name) = entry.file_name().into_string()
+                    && name.starts_with(&shard)
+                    && let Some(hint) = hints.get(&name)
+                    && std::os::unix::fs::DirEntryExt::ino(&entry) == hint.inode
+                    && entry.file_type().is_ok_and(|ty| ty.is_file())
+                {
+                    found.push((folder_index, hint.restore(name)));
+                    continue;
+                }
+                pacer.wait_blocking();
                 let metadata = entry
                     .metadata()
                     .err_tip(|| "Failed to get metadata in filesystem store")?;
@@ -4393,7 +4528,14 @@ async fn scan_shard_batch(
                 let allocated = probe.allocated_bytes(&entry.path(), &metadata);
                 found.push((
                     folder_index,
-                    (file_name, atime, metadata.len(), allocated, true),
+                    ScannedFile {
+                        file_name,
+                        atime,
+                        data_size: metadata.len(),
+                        allocated_bytes: allocated,
+                        is_file: true,
+                        snapshot_inode: None,
+                    },
                 ));
             }
         }
@@ -4401,10 +4543,6 @@ async fn scan_shard_batch(
     })
     .await
 }
-
-/// The number of files to read the metadata for at the same time when running
-/// `add_files_to_cache`.
-const SIMULTANEOUS_METADATA_READS: usize = 200;
 
 type FsEvictingMap<'a, Fe> =
     EvictingMap<StoreKeyBorrow, StoreKey<'a>, Arc<Fe>, SystemTime, RemoveCallbackHolder>;
@@ -4453,6 +4591,7 @@ async fn add_files_to_cache<Fe: FileEntry>(
     settle: &SettleQueue<Fe>,
     rename_fn: fn(&OsStr, &OsStr) -> Result<(), std::io::Error>,
     migrate: bool,
+    #[cfg(unix)] snapshot: Option<Arc<Snapshot>>,
 ) -> Result<Generation, Error> {
     #[expect(clippy::too_many_arguments)]
     async fn process_entry<Fe: FileEntry>(
@@ -4467,6 +4606,7 @@ async fn add_files_to_cache<Fe: FileEntry>(
         anchor_time: &SystemTime,
         shared_context: &Arc<SharedContext>,
         retire: bool,
+        snapshot_inode: Option<u64>,
     ) -> Result<Generation, Error> {
         let (key, generation) = match version {
             Version::Flat | Version::V1 => {
@@ -4477,20 +4617,19 @@ async fn add_files_to_cache<Fe: FileEntry>(
             }
         };
 
-        let file_entry = Arc::new(Fe::create(
-            data_size,
+        let mut path = EncodedFilePath::new(
+            shared_context.clone(),
+            PathType::Content,
+            key.borrow().into_owned(),
             generation,
-            RwLock::new(EncodedFilePath::new(
-                shared_context.clone(),
-                PathType::Content,
-                key.borrow().into_owned(),
-                generation,
-                version,
-                )),
-        ));
-        // A found file follows the rule of a written one: it counts its
-        // reading at once, and the settle pass corrects it, whether or not it
-        // is in the map yet (lattice rule 2).
+            version,
+        );
+        let settled = snapshot_inode.is_some();
+        path.snapshot_inode = snapshot_inode;
+        path.settled.store(settled, Ordering::Relaxed);
+        let file_entry = Arc::new(Fe::create(data_size, generation, RwLock::new(path)));
+        // Count the first reading before insertion. Only a checkpoint of
+        // final allocation can skip the settle pass (lattice rule 2).
         let reading = FirstReading {
             counted_size: counted_disk_size(allocated_bytes),
             open_group: scan.open_group,
@@ -4499,17 +4638,19 @@ async fn add_files_to_cache<Fe: FileEntry>(
         file_entry
             .residence()
             .record_first_reading(reading.counted_size);
-        scan.settle.enroll(
-            scan.probe.allocation_timing(),
-            SettleTarget::Entry {
-                key: key.borrow().into_owned(),
-                entry: Arc::downgrade(&file_entry),
-                generation,
-                version,
-            },
-            reading,
-            data_size,
-        );
+        if !settled {
+            scan.settle.enroll(
+                scan.probe.allocation_timing(),
+                SettleTarget::Entry {
+                    key: key.borrow().into_owned(),
+                    entry: Arc::downgrade(&file_entry),
+                    generation,
+                    version,
+                },
+                reading,
+                data_size,
+            );
+        }
         if retire {
             // A newer generation of this key is on disk: drop this file
             // without letting it into the map, where it could only add
@@ -4540,6 +4681,8 @@ async fn add_files_to_cache<Fe: FileEntry>(
 
     async fn read_files(
         folder: Option<&str>,
+        pacer: &MetadataPacer,
+        #[cfg(unix)] snapshot: Option<&Arc<Snapshot>>,
         shared_context: &SharedContext,
         probe: &Arc<dyn DiskProbe>,
     ) -> Result<Vec<ScannedFile>, Error> {
@@ -4563,11 +4706,37 @@ async fn add_files_to_cache<Fe: FileEntry>(
             }
         };
 
+        #[cfg(unix)]
+        let hints = if let (Some(snapshot), Some(folder)) = (snapshot, folder) {
+            let snapshot = snapshot.clone();
+            let name = folder.to_owned();
+            match spawn_blocking!("filesystem_snapshot_folder", move || snapshot.folder(&name)).await {
+                Ok(hints) => Some(hints),
+                Err(err) => {
+                    warn!(?err, "Cannot read snapshot block; scanning metadata");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        #[cfg(unix)]
+        let hints = hints.as_ref();
         let read_dir_stream = ReadDirStream::new(dir_handle);
         read_dir_stream
             .map(|dir_entry| async move {
                 let dir_entry = dir_entry.unwrap();
                 let file_name = dir_entry.file_name().into_string().unwrap();
+                #[cfg(unix)]
+                if let Some(hint) = hints.and_then(|h| h.get(&file_name))
+                    && dir_entry.ino() == hint.inode
+                    && dir_entry.file_type().await.is_ok_and(|ty| ty.is_file())
+                {
+                    return Ok(hint.restore(file_name));
+                }
+                if let Some(at) = pacer.reserve() {
+                    tokio::time::sleep_until(at.into()).await;
+                }
                 let metadata = dir_entry
                     .metadata()
                     .await
@@ -4593,13 +4762,14 @@ async fn add_files_to_cache<Fe: FileEntry>(
                     .or_else(|_| metadata.modified())
                     .unwrap_or(SystemTime::UNIX_EPOCH);
                 let allocated = probe.allocated_bytes(&dir_entry.path(), &metadata);
-                Result::<ScannedFile, Error>::Ok((
+                Result::<ScannedFile, Error>::Ok(ScannedFile {
                     file_name,
                     atime,
-                    metadata.len(),
-                    allocated,
+                    data_size: metadata.len(),
+                    allocated_bytes: allocated,
                     is_file,
-                ))
+                    snapshot_inode: None,
+                })
             })
             .buffer_unordered(SIMULTANEOUS_METADATA_READS)
             .try_collect()
@@ -4624,15 +4794,24 @@ async fn add_files_to_cache<Fe: FileEntry>(
     /// way files were stored on disk. Previously all files were in a single
     /// folder regardless of the [`StoreKey`] type.
     async fn migrate_old_cache_1(
+        pacer: &MetadataPacer,
         shared_context: &Arc<SharedContext>,
         probe: &Arc<dyn DiskProbe>,
         rename_fn: fn(&OsStr, &OsStr) -> Result<(), std::io::Error>,
     ) -> Result<(), Error> {
-        let file_infos = read_files(None, shared_context, probe).await?;
+        let file_infos = read_files(
+            None,
+            pacer,
+            #[cfg(unix)]
+            None,
+            shared_context,
+            probe,
+        )
+        .await?;
         let from_path = &shared_context.content_path;
         let to_path = format!("{}/{DIGEST_FOLDER_V2}", shared_context.content_path);
 
-        for (file_name, ..) in file_infos.into_iter().filter(|x| x.4) {
+        for ScannedFile { file_name, .. } in file_infos.into_iter().filter(|x| x.is_file) {
             migrate_file(
                 &OsString::from(format!("{from_path}/{file_name}")),
                 &OsString::from(format!("{to_path}/{file_name}-0")),
@@ -4644,6 +4823,7 @@ async fn add_files_to_cache<Fe: FileEntry>(
 
     /// Moves [`Version::V1`] folders into [`Version::V2`].
     async fn migrate_old_cache_2(
+        pacer: &MetadataPacer,
         shared_context: &Arc<SharedContext>,
         probe: &Arc<dyn DiskProbe>,
         rename_fn: fn(&OsStr, &OsStr) -> Result<(), std::io::Error>,
@@ -4652,11 +4832,19 @@ async fn add_files_to_cache<Fe: FileEntry>(
             (DIGEST_FOLDER_V1, DIGEST_FOLDER_V2),
             (STR_FOLDER_V1, STR_FOLDER_V2),
         ] {
-            let file_infos = read_files(Some(legacy_folder), shared_context, probe).await?;
+            let file_infos = read_files(
+                Some(legacy_folder),
+                pacer,
+                #[cfg(unix)]
+                None,
+                shared_context,
+                probe,
+            )
+            .await?;
             let from_path = format!("{}/{legacy_folder}", shared_context.content_path);
             let to_path = format!("{}/{folder}", shared_context.content_path);
 
-            for (file_name, ..) in file_infos.into_iter().filter(|x| x.4) {
+            for ScannedFile { file_name, .. } in file_infos.into_iter().filter(|x| x.is_file) {
                 migrate_file(
                     &OsString::from(format!("{from_path}/{file_name}")),
                     &OsString::from(format!("{to_path}/{file_name}-0")),
@@ -4688,8 +4876,8 @@ async fn add_files_to_cache<Fe: FileEntry>(
     };
 
     if migrate {
-        migrate_old_cache_1(shared_context, probe, rename_fn).await?;
-        migrate_old_cache_2(shared_context, probe, rename_fn).await?;
+        migrate_old_cache_1(&settle.pacer, shared_context, probe, rename_fn).await?;
+        migrate_old_cache_2(&settle.pacer, shared_context, probe, rename_fn).await?;
     }
 
     // The flat `d2` folder, then its 256 shards: files written before the
@@ -4727,11 +4915,18 @@ async fn add_files_to_cache<Fe: FileEntry>(
             ));
             continue;
         }
-        let file_infos = read_files(Some(folder), shared_context, probe)
-            .await?
-            .into_iter()
-            .filter(|x| x.4)
-            .map(|info| (folder_index, info));
+        let file_infos = read_files(
+            Some(folder),
+            &settle.pacer,
+            #[cfg(unix)]
+            snapshot.as_ref(),
+            shared_context,
+            probe,
+        )
+        .await?
+        .into_iter()
+        .filter(|x| x.is_file)
+        .map(|info| (folder_index, info));
         match (version, file_type) {
             (Version::V2 | Version::V2Sharded, FileType::Digest) => {
                 generational_digests.extend(file_infos);
@@ -4750,7 +4945,15 @@ async fn add_files_to_cache<Fe: FileEntry>(
         .map(<[_]>::to_vec)
         .collect();
     let scanned: Vec<Vec<FolderScannedFile>> = futures::stream::iter(shard_batches)
-        .map(|batch| scan_shard_batch(batch, probe.clone()))
+        .map(|batch| {
+            scan_shard_batch(
+                batch,
+                settle.pacer.clone(),
+                #[cfg(unix)]
+                snapshot.clone(),
+                probe.clone(),
+            )
+        })
         .buffer_unordered(SHARD_SCAN_PARALLELISM)
         .try_collect()
         .await?;
@@ -4761,24 +4964,34 @@ async fn add_files_to_cache<Fe: FileEntry>(
         superseded.extend(older);
     }
 
+    let mut restored = 0_u64;
     // Each insert becomes the newest entry of the evicting map, so the load
     // order IS the eviction order after a restart. Load the least recently
     // accessed file first, across all folders, so it is the first evicted.
     // Ties (relatime keeps atime coarse) fall back to the write order. The
-    // atime comes from the stat the directory scan already made.
-    live.sort_by_cached_key(|(folder_index, (file_name, atime, ..))| {
-        (
-            *atime,
-            generation_for_sort(file_name, folders[*folder_index].2),
-        )
+    // atime comes from the map checkpoint or the directory scan.
+    live.sort_by_cached_key(|(index, file)| {
+        (file.atime, generation_for_sort(&file.file_name, folders[*index].2))
     });
 
+    #[cfg(unix)]
+    let mut max_generation = snapshot.as_ref().map_or(0, |s| s.next_generation() - 1);
+    #[cfg(not(unix))]
     let mut max_generation = 0;
-    for (retire, (folder_index, (file_name, atime, data_size, allocated_bytes, _))) in superseded
+    for (retire, (folder_index, file)) in superseded
         .into_iter()
         .map(|entry| (true, entry))
         .chain(live.into_iter().map(|entry| (false, entry)))
     {
+        let ScannedFile {
+            file_name,
+            atime,
+            data_size,
+            allocated_bytes,
+            snapshot_inode,
+            ..
+        } = file;
+        restored += u64::from(snapshot_inode.is_some());
         let (folder, file_type, version) = &folders[folder_index];
         let result = process_entry(
             evicting_map,
@@ -4792,6 +5005,7 @@ async fn add_files_to_cache<Fe: FileEntry>(
             anchor_time,
             shared_context,
             retire,
+            snapshot_inode,
         )
         .await;
 
@@ -4813,6 +5027,7 @@ async fn add_files_to_cache<Fe: FileEntry>(
             }
         }
     }
+    info!(restored, "Reused settled filesystem snapshot readings");
     Ok(Generation::new(max_generation.checked_add(1).ok_or_else(
         || {
             make_err!(
@@ -5852,6 +6067,10 @@ pub struct FilesystemStore<Fe: FileEntry = FileEntryImpl> {
     write_semaphore: Option<Arc<Semaphore>>,
     /// A monotonic counter by which we stamp newly added files.
     next_generation: AtomicU64,
+    #[cfg(unix)]
+    publisher: Publisher,
+    #[cfg(unix)]
+    anchor_seconds: u64,
     /// See [`DurabilityBarrier`]: amortizes device-wide durability barriers on
     /// platforms that require it (macOS) and compiles to a zero-sized `sync_all`
     /// wrapper elsewhere.
@@ -6101,8 +6320,7 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
             .await
         }
 
-        // Every start scans the content directories, which are the record of
-        // what the store holds; a stop writes nothing for it. Earlier builds
+        // Directory membership is always authoritative. Earlier builds
         // wrote an index checkpoint at a clean stop: remove what one left.
         remove_leftover_checkpoint(&spec.content_path).await;
         let anchor_time = SystemTime::now();
@@ -6207,6 +6425,24 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
             );
         }
         let scan_started = Instant::now();
+        #[cfg(unix)]
+        let snapshot = {
+            let root = PathBuf::from(&spec.content_path);
+            let eligible = migrate && bounds.max_seconds == 0;
+            spawn_blocking!("filesystem_snapshot_open", move || Snapshot::load(
+                &root, eligible
+            ))
+            .await
+            .map_err(Error::from)?
+            .err_tip(|| "Cannot invalidate an unused filesystem snapshot")?
+            .map(Arc::new)
+        };
+        #[cfg(unix)]
+        let publisher = Publisher::new(snapshot.as_deref());
+        #[cfg(unix)]
+        if let Some(snapshot) = &snapshot {
+            info!(content_path = %spec.content_path, next = snapshot.next_generation(), "Reconciling filesystem snapshot");
+        }
         let next_generation = add_files_to_cache(
             &evicting_map,
             &anchor_time,
@@ -6215,6 +6451,8 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
             &settle,
             rename_fn,
             migrate,
+            #[cfg(unix)]
+            snapshot,
         )
         .await?;
         tracing::warn!(
@@ -6237,7 +6475,11 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
         let durability = DurabilityBarrier::for_content_path(&shared_context.content_path).await;
 
         let atime_writer = AtimeWriter::start();
-        Ok(Arc::new_cyclic(|weak_self| Self {
+        let store = Arc::new_cyclic(|weak_self| Self {
+            #[cfg(unix)]
+            publisher,
+            #[cfg(unix)]
+            anchor_seconds: unix_seconds(anchor_time),
             shared_context,
             evicting_map,
             disk_probe,
@@ -6258,7 +6500,29 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
             executable_variants_enabled,
             atime_touch_stats: atime_writer.stats.clone(),
             atime_writer,
-        }))
+        });
+        #[cfg(unix)]
+        if migrate && bounds.max_seconds == 0 && settle_runner == SettlePassRunner::Background {
+            let weak = Arc::downgrade(&store);
+            background_spawn!("filesystem_snapshot", async move {
+                loop {
+                    tokio::time::sleep(crate::constants::SNAPSHOT_PERIOD).await;
+                    let Some(store) = weak.upgrade() else { return };
+                    if store.stopping.is_cancelled() {
+                        return;
+                    }
+                    match spawn_blocking!("snapshot_write", move || store
+                        .publisher
+                        .checkpoint(&store))
+                    .await
+                    {
+                        Ok(Ok(())) => (),
+                        result => warn!(?result, "Filesystem checkpoint failed"),
+                    }
+                }
+            });
+        }
+        Ok(store)
     }
 
     fn admit(&self) -> Result<async_lock::RwLockReadGuardArc<()>, Error> {
@@ -6269,9 +6533,25 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
     }
 
     /// Refuses new disk work and interrupts uploads and downloads in
-    /// progress, without waiting for anything. Used when the process stops.
+    /// progress. Seal the latest prepared snapshot without walking the map
+    /// or waiting on an in-progress checkpoint.
     pub fn stop_mutations(&self) {
         self.stopping.cancel();
+        #[cfg(unix)]
+        self.publisher.stop(
+            Path::new(&self.shared_context.content_path),
+            self.next_generation.load(Ordering::Acquire),
+        );
+    }
+
+    /// Run the periodic writer deterministically in filesystem-store tests.
+    #[cfg(unix)]
+    pub async fn checkpoint_for_test(self: &Arc<Self>) -> Result<(), Error> {
+        let store = self.clone();
+        spawn_blocking!("test_snapshot", move || store.publisher.checkpoint(&store))
+            .await
+            .map_err(Error::from)?
+            .map_err(Error::from)
     }
 
     pub fn get_arc(&self) -> Option<Arc<Self>> {
@@ -6325,9 +6605,9 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
         let mut entries = self.evicting_map.get_leased(&keys);
         for (entry, digest) in entries.iter_mut().zip(digests) {
             if is_zero_digest(digest)
-                || entry
-                    .as_ref()
-                    .is_some_and(|e| e.data_size() != digest.size_bytes())
+                || entry.as_ref().is_some_and(|e| {
+                    e.data_size() != digest.size_bytes() || needs_snapshot_check(e.as_ref())
+                })
             {
                 *entry = None;
             }
@@ -7154,6 +7434,25 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
         .err_tip(|| "executable-variant spawn_blocking join failed")?
     }
 
+    // The synchronous pinned fast path sends unverified entries here too.
+    async fn verify_snapshot_entry(
+        &self,
+        key: &StoreKey<'static>,
+        entry: &Arc<Fe>,
+    ) -> Result<(), Error> {
+        if needs_snapshot_check(entry.as_ref()) {
+            if let Err(err) = entry.read_file_part(0, 0).await {
+                if err.code == Code::NotFound {
+                    self.evicting_map
+                        .remove_if(key, |current| Arc::ptr_eq(current, entry))
+                        .await;
+                }
+                return Err(err);
+            }
+        }
+        Ok(())
+    }
+
     pub async fn get_file_entry_for_digest(&self, digest: &DigestInfo) -> Result<Arc<Fe>, Error> {
         let _work = self.admit()?;
         // Zero-digest blobs have no backing file on disk (FilesystemStore
@@ -7176,6 +7475,7 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
             .get(&key)
             .await
             .ok_or_else(|| make_err!(Code::NotFound, "{digest} not found in filesystem store. This may indicate the file was evicted due to cache pressure. Consider increasing 'max_disk_bytes' in your filesystem store's eviction_policy configuration."))?;
+        self.verify_snapshot_entry(&key, &entry).await?;
         // Writes check their length, so an entry indexed short came from the
         // startup scan. Dropped here, not by the scan: an action cache keys
         // values of any length by digest.
@@ -7748,13 +8048,39 @@ impl<Fe: FileEntry> StoreDriver for FilesystemStore<Fe> {
         // treats them alike.
         let now_seconds = unix_seconds(SystemTime::now());
         let mut atime_due = Vec::new();
+        let mut pending = Vec::new();
+        let mut hits = 0;
         self.evicting_map
             .sizes_for_keys_visiting(own_keys.iter(), results, false /* peek */, |entry| {
+                if needs_snapshot_check(entry.as_ref()) {
+                    pending.push((hits, entry.clone()));
+                }
+                hits += 1;
                 if entry.atime_touch_record().claim(now_seconds) {
                     atime_due.push(Arc::downgrade(entry));
                 }
             })
             .await;
+        // The visitor runs once per hit, in request order. Open only after
+        // releasing the map lock and use the exact entry that supplied the size.
+        if !pending.is_empty() {
+            let mut checks = pending.into_iter().peekable();
+            for (index, (key, result)) in own_keys
+                .iter()
+                .zip(results.iter_mut())
+                .filter(|(_, size)| size.is_some())
+                .enumerate()
+            {
+                if let Some((_, entry)) = checks.next_if(|(hit, _)| *hit == index)
+                    && let Err(err) = self.verify_snapshot_entry(key, &entry).await
+                {
+                    if err.code != Code::NotFound {
+                        return Err(err);
+                    }
+                    *result = None;
+                }
+            }
+        }
         if !atime_due.is_empty() {
             self.atime_writer.offer(atime_due);
         }
@@ -7933,6 +8259,7 @@ impl<Fe: FileEntry> StoreDriver for FilesystemStore<Fe> {
             )
         })?;
         let read_limit = length.unwrap_or(u64::MAX);
+        let expected = entry.data_size().saturating_sub(offset).min(read_limit);
         let mut temp_file = match entry.read_file_part(offset, read_limit).await {
             Ok(file) => file,
             Err(err) => {
@@ -7964,6 +8291,16 @@ impl<Fe: FileEntry> StoreDriver for FilesystemStore<Fe> {
                 .await
                 .err_tip(|| "Failed to read data in filesystem store")?;
             if buf.is_empty() {
+                if read_limit - temp_file.limit() < expected {
+                    self.evicting_map
+                        .remove_if(&owned_key, |current| Arc::ptr_eq(current, &entry))
+                        .await;
+                    return Err(make_err!(
+                        Code::NotFound,
+                        "Unexpected EOF for {}",
+                        owned_key.as_str()
+                    ));
+                }
                 break;
             }
             tokio::select! {
@@ -8824,5 +9161,16 @@ mod write_trace_tests {
             end_of(&trace),
             (WritePhase::Ended, Some("inserted".to_owned()))
         );
+    }
+}
+
+#[cfg(test)]
+mod metadata_pacing_tests {
+    #[test]
+    fn fallback_does_not_wait_after_a_burst_by_default() {
+        let pacer = super::MetadataPacer::new();
+        for _ in 0..=super::METADATA_BURST {
+            assert!(pacer.reserve().is_none());
+        }
     }
 }
