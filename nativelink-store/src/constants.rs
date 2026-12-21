@@ -246,3 +246,7 @@ pub const SETTLE_MAX_READS: u32 = 4;
 /// 0x2fc12fc2; the measured value is used. Re-check it against `stat -f` if
 /// ZFS stores stop being detected.
 pub const ZFS_SUPER_MAGIC: i64 = 0x2fc1_2fc1;
+
+/// Prepare a new generation in the background, outside the signal handler.
+/// Five minutes matches the existing optional content census interval.
+pub const SNAPSHOT_PERIOD: Duration = Duration::from_mins(5);

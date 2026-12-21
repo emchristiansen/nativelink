@@ -8248,3 +8248,111 @@ async fn a_file_left_short_of_its_digest_is_dropped_on_first_use() -> Result<(),
     assert!(list_file_names(&dir).await?.is_empty());
     Ok(())
 }
+
+#[cfg(unix)]
+#[nativelink_test]
+async fn snapshot_round_trip_preserves_logical_and_disk_sizes_and_eviction() -> Result<(), Error> {
+    let spec = store_spec(None);
+    let digest = DigestInfo::try_new(HASH1, 91)?;
+    let probe = ScriptedProbe::lengths();
+    probe.script(5, &[8192]);
+    let store = FilesystemStore::<FileEntryImpl>::new_with_disk_probe_for_test(&spec, probe).await?;
+    store.update_oneshot(digest, "first".into()).await?;
+    store.update_oneshot(StoreKey::new_str("action"), "second".into()).await?;
+    store.checkpoint_for_test().await?;
+    store.stop_mutations();
+    drop(store);
+
+    let probe = ScriptedProbe::lengths();
+    let mut bounded = spec;
+    bounded.eviction_policy = disk_bound(4 * MIN_FILE_DISK_BYTES);
+    let store = FilesystemStore::<FileEntryImpl>::new_with_disk_probe_for_test(&bounded, probe.clone()).await?;
+    assert_eq!(probe.readings_of(5), 0);
+    assert_eq!(probe.readings_of(6), 0);
+    assert_eq!(store.resident_bytes(), 8192 + MIN_FILE_DISK_BYTES);
+    assert_eq!(store.has(digest).await?, Some(5));
+    store.update_oneshot(StoreKey::new_str("third"), "3".into()).await?;
+    assert_eq!(store.has(StoreKey::new_str("action")).await?, None);
+    assert_eq!(store.has(digest).await?, Some(5));
+    assert_eq!(store.resident_bytes(), 8192 + MIN_FILE_DISK_BYTES);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[nativelink_test]
+async fn snapshot_crash_keeps_new_publications_and_forgets_removed_names() -> Result<(), Error> {
+    let spec = store_spec(None);
+    let store = FilesystemStore::<FileEntryImpl>::new_with_disk_probe_for_test(&spec, ScriptedProbe::lengths()).await?;
+    let key = StoreKey::new_str("action");
+    store.update_oneshot(key.borrow(), "v1".into()).await?;
+    store.update_oneshot(StoreKey::new_str("lost"), "gone".into()).await?;
+    store.checkpoint_for_test().await?;
+    store.update_oneshot(key.borrow(), "new-value".into()).await?;
+    drop(store);
+    let dir = Path::new(&spec.content_path).join(STR_FOLDER_V2);
+    let lost = std::fs::read_dir(&dir)?.flatten().find(|e| e.file_name().to_string_lossy().starts_with("lost-")).unwrap();
+    std::fs::remove_file(lost.path())?;
+    std::fs::write(format!("{}.nativelink-snapshot/writing", spec.content_path), b"torn")?;
+    let store = FilesystemStore::<FileEntryImpl>::new_with_disk_probe_for_test(&spec, ScriptedProbe::lengths()).await?;
+    assert_eq!(store.has(key).await?, Some(9));
+    assert_eq!(store.has(StoreKey::new_str("lost")).await?, None);
+    assert_eq!(store.resident_bytes(), MIN_FILE_DISK_BYTES);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[nativelink_test]
+async fn snapshot_corruption_and_replaced_directory_fall_back_to_metadata() -> Result<(), Error> {
+    for mode in ["identity", "manifest", "block"] {
+        let spec = store_spec(None);
+        let store = FilesystemStore::<FileEntryImpl>::new_with_disk_probe_for_test(&spec, ScriptedProbe::lengths()).await?;
+        store.update_oneshot(StoreKey::new_str("action"), "first".into()).await?;
+        store.checkpoint_for_test().await?;
+        drop(store);
+        let root = Path::new(&spec.content_path);
+        let dir = std::path::PathBuf::from(format!("{}.nativelink-snapshot", spec.content_path));
+        match mode {
+            "identity" => {
+                let old = root.with_extension("old");
+                std::fs::rename(root, &old)?;
+                std::fs::create_dir(root)?;
+                std::fs::rename(old.join(STR_FOLDER_V2), root.join(STR_FOLDER_V2))?;
+            }
+            "manifest" => std::fs::write(dir.join("current"), b"truncated")?,
+            _ => std::fs::write(dir.join("entries.1"), b"corrupt")?,
+        }
+        let probe = ScriptedProbe::lengths();
+        let store = FilesystemStore::<FileEntryImpl>::new_with_disk_probe_for_test(&spec, probe.clone()).await?;
+        assert_eq!(probe.readings_of(5), 1, "{mode}");
+        assert_eq!(store.has(StoreKey::new_str("action")).await?, Some(5));
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[nativelink_test]
+async fn snapshot_only_reuses_final_zfs_charges() -> Result<(), Error> {
+    let spec = store_spec(None);
+    let probe = ScriptedProbe::new(AllocationTiming::AtGroupSync);
+    probe.set_groups(groups(10));
+    probe.script(5, &[1024, 8192]);
+    let store = FilesystemStore::<FileEntryImpl>::new_with_disk_probe_for_test(&spec, probe.clone()).await?;
+    let digest = DigestInfo::try_new(HASH1, 5)?;
+    store.update_oneshot(digest, "first".into()).await?;
+    probe.set_groups(groups(12));
+    let now = Instant::now();
+    store.settle_pass_for_test(now).await?;
+    store.settle_pass_for_test(now + REREAD_AFTER).await?;
+    store.update_oneshot(StoreKey::new_str("pending"), "second".into()).await?;
+    store.checkpoint_for_test().await?;
+    drop(store);
+
+    let probe = ScriptedProbe::new(AllocationTiming::AtGroupSync);
+    probe.set_groups(groups(13));
+    let store = FilesystemStore::<FileEntryImpl>::new_with_disk_probe_for_test(&spec, probe.clone()).await?;
+    assert_eq!(store.resident_bytes(), 8192 + MIN_FILE_DISK_BYTES);
+    assert_eq!(probe.readings_of(5), 0);
+    assert_eq!(store.settle_accounting().unsettled_files, 1);
+    assert_eq!(store.settle_accounting().unsettled_logical_bytes, 6);
+    Ok(())
+}
