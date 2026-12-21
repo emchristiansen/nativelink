@@ -8453,7 +8453,7 @@ async fn snapshot_fallback_fences_old_manifest_before_reusing_generations() -> R
     let root = Path::new(&spec.content_path);
     let shard = root.join(DIGEST_FOLDER_V2).join(digest_shard(&key));
     std::fs::remove_file(shard.join(format!("{key}-{old}")))?;
-    let dir = PathBuf::from(format!("{}.nativelink-snapshot", spec.content_path));
+    let dir = std::path::PathBuf::from(format!("{}.nativelink-snapshot", spec.content_path));
     let slot = dir.join("entries.1");
     let hidden = dir.join("unavailable");
     std::fs::rename(&slot, &hidden)?;
@@ -8467,5 +8467,48 @@ async fn snapshot_fallback_fences_old_manifest_before_reusing_generations() -> R
     let last = FilesystemStore::<FileEntryImpl>::new_with_disk_probe_for_test(&spec, probe.clone()).await?;
     assert_eq!(probe.readings_of(5), 1);
     assert_eq!(last.get_part_unchunked(key, 0, None).await?, "again");
+    Ok(())
+}
+
+#[cfg(unix)]
+#[nativelink_test]
+async fn snapshot_checks_restored_files_before_serving_or_linking() -> Result<(), Error> {
+    for mode in ["read", "worker", "has", "replace"] {
+        let spec = store_spec(None);
+        let digest = DigestInfo::try_new(HASH1, 5)?;
+        let first = FilesystemStore::<FileEntryImpl>::new_with_disk_probe_for_test(
+            &spec, ScriptedProbe::lengths(),
+        ).await?;
+        first.update_oneshot(digest, "first".into()).await?;
+        first.checkpoint_for_test().await?;
+        drop(first);
+
+        let path = content_file_of(&spec.content_path, digest)?;
+        if mode != "replace" {
+            std::fs::write(&path, b"ab")?;
+        }
+        let probe = ScriptedProbe::lengths();
+        let store = FilesystemStore::<FileEntryImpl>::new_with_disk_probe_for_test(
+            &spec, probe.clone(),
+        ).await?;
+        assert_eq!(probe.readings_of(2) + probe.readings_of(5), 0);
+        if mode == "replace" {
+            let replacement = path.with_extension("new");
+            std::fs::write(&replacement, b"other")?;
+            std::fs::rename(replacement, &path)?;
+        }
+        match mode {
+            "worker" => {
+                let batch = [digest];
+                let _pins = store.pin_inputs(&batch)?;
+                assert!(store.get_pinned(&batch)?[0].is_none());
+                assert_eq!(store.get_file_entry_for_digest(&digest).await.unwrap_err().code, Code::NotFound);
+            }
+            "has" => assert_eq!(store.has(digest).await?, None),
+            _ => assert_eq!(store.get_part_unchunked(digest, 0, None).await.unwrap_err().code, Code::NotFound),
+        }
+        assert_eq!(store.resident_bytes(), 0, "{mode}");
+        assert_eq!(store.has(digest).await?, None);
+    }
     Ok(())
 }

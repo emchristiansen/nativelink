@@ -117,7 +117,7 @@ impl Hint {
             data_size: self.size,
             allocated_bytes: self.allocated,
             is_file: true,
-            settled: self.settled,
+            snapshot_inode: Some(self.inode),
         }
     }
 }

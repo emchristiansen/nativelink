@@ -2326,6 +2326,8 @@ impl Display for Generation {
 #[derive(Debug)]
 pub struct EncodedFilePath {
     settled: AtomicBool,
+    snapshot_inode: Option<u64>,
+    snapshot_verified: AtomicBool,
     shared_context: Arc<SharedContext>,
     path_type: PathType,
     key: StoreKey<'static>,
@@ -2354,6 +2356,8 @@ impl EncodedFilePath {
             generation,
             version,
             settled: AtomicBool::new(false),
+            snapshot_inode: None,
+            snapshot_verified: AtomicBool::new(false),
             // Counted nowhere until its first reading, which the store
             // takes once the file is written or found.
             residence: Arc::new(Residence::new(UnlinkReport::ByStore, 0)),
@@ -3587,6 +3591,12 @@ pub trait FileEntry: LenEntry + Send + Sync + Debug + 'static {
     ) -> impl Future<Output = Result<T, Error>> + Send;
 }
 
+fn needs_snapshot_check(entry: &impl FileEntry) -> bool {
+    entry.get_encoded_file_path().try_read().is_none_or(|path| {
+        path.snapshot_inode.is_some() && !path.snapshot_verified.load(Ordering::Acquire)
+    })
+}
+
 pub struct FileEntryImpl {
     /// The file's logical length, which reads and `has` report.
     data_size: u64,
@@ -3874,17 +3884,24 @@ impl FileEntry for FileEntryImpl {
         offset: u64,
         length: u64,
     ) -> impl Future<Output = Result<Take<FileSlot>, Error>> + Send {
-        self.get_file_path_locked(move |full_content_path| async move {
-            let file = fs::open_file(&full_content_path, offset, length)
+        async move {
+            let path = self.encoded_file_path.read().await;
+            let name = path.get_file_path().to_os_string();
+            let file = fs::open_file(&name, offset, length)
                 .await
-                .err_tip(|| {
-                    format!(
-                        "Failed to open file in filesystem store {}",
-                        full_content_path.display()
-                    )
-                })?;
+                .err_tip(|| format!("Failed to open file in filesystem store {}", name.display()))?;
+            #[cfg(unix)]
+            if let Some(inode) = path.snapshot_inode {
+                use std::os::unix::fs::MetadataExt;
+                // Check the descriptor we will read, even for a range request.
+                let meta = file.get_ref().as_ref().metadata().await.map_err(Error::from)?;
+                if !meta.is_file() || meta.ino() != inode || meta.len() != self.data_size {
+                    return Err(make_err!(Code::NotFound, "Snapshot file changed: {}", name.display()));
+                }
+                path.snapshot_verified.store(true, Ordering::Release);
+            }
             Ok(file)
-        })
+        }
     }
 
     async fn get_file_path_locked<
@@ -4320,7 +4337,7 @@ struct ScannedFile {
     data_size: u64,
     allocated_bytes: u64,
     is_file: bool,
-    settled: bool,
+    snapshot_inode: Option<u64>,
 }
 
 /// A [`ScannedFile`] tagged with the index of the folder it was found in.
@@ -4508,7 +4525,7 @@ async fn scan_shard_batch(
                         data_size: metadata.len(),
                         allocated_bytes: allocated,
                         is_file: true,
-                        settled: false,
+                        snapshot_inode: None,
                     },
                 ));
             }
@@ -4580,7 +4597,7 @@ async fn add_files_to_cache<Fe: FileEntry>(
         anchor_time: &SystemTime,
         shared_context: &Arc<SharedContext>,
         retire: bool,
-        settled: bool,
+        snapshot_inode: Option<u64>,
     ) -> Result<Generation, Error> {
         let (key, generation) = match version {
             Version::Flat | Version::V1 => {
@@ -4591,13 +4608,15 @@ async fn add_files_to_cache<Fe: FileEntry>(
             }
         };
 
-        let path = EncodedFilePath::new(
+        let mut path = EncodedFilePath::new(
             shared_context.clone(),
             PathType::Content,
             key.borrow().into_owned(),
             generation,
             version,
         );
+        let settled = snapshot_inode.is_some();
+        path.snapshot_inode = snapshot_inode;
         path.settled.store(settled, Ordering::Relaxed);
         let file_entry = Arc::new(Fe::create(data_size, generation, RwLock::new(path)));
         // Count the first reading before insertion. Only a checkpoint of
@@ -4740,7 +4759,7 @@ async fn add_files_to_cache<Fe: FileEntry>(
                     data_size: metadata.len(),
                     allocated_bytes: allocated,
                     is_file,
-                    settled: false,
+                    snapshot_inode: None,
                 })
             })
             .buffer_unordered(SIMULTANEOUS_METADATA_READS)
@@ -4956,9 +4975,9 @@ async fn add_files_to_cache<Fe: FileEntry>(
         .chain(live.into_iter().map(|entry| (false, entry)))
     {
         let ScannedFile {
-            file_name, atime, data_size, allocated_bytes, settled, ..
+            file_name, atime, data_size, allocated_bytes, snapshot_inode, ..
         } = file;
-        restored += u64::from(settled);
+        restored += u64::from(snapshot_inode.is_some());
         let (folder, file_type, version) = &folders[folder_index];
         let result = process_entry(
             evicting_map,
@@ -4972,7 +4991,7 @@ async fn add_files_to_cache<Fe: FileEntry>(
             anchor_time,
             shared_context,
             retire,
-            settled,
+            snapshot_inode,
         )
         .await;
 
@@ -6572,7 +6591,7 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
             if is_zero_digest(digest)
                 || entry
                     .as_ref()
-                    .is_some_and(|e| e.data_size() != digest.size_bytes())
+                    .is_some_and(|e| e.data_size() != digest.size_bytes() || needs_snapshot_check(e.as_ref()))
             {
                 *entry = None;
             }
@@ -7399,6 +7418,19 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
         .err_tip(|| "executable-variant spawn_blocking join failed")?
     }
 
+    // The synchronous pinned fast path sends unverified entries here too.
+    async fn verify_snapshot_entry(&self, key: &StoreKey<'static>, entry: &Arc<Fe>) -> Result<(), Error> {
+        if needs_snapshot_check(entry.as_ref()) {
+            if let Err(err) = entry.read_file_part(0, 0).await {
+                if err.code == Code::NotFound {
+                    self.evicting_map.remove_if(key, |current| Arc::ptr_eq(current, entry)).await;
+                }
+                return Err(err);
+            }
+        }
+        Ok(())
+    }
+
     pub async fn get_file_entry_for_digest(&self, digest: &DigestInfo) -> Result<Arc<Fe>, Error> {
         let _work = self.admit()?;
         // Zero-digest blobs have no backing file on disk (FilesystemStore
@@ -7421,6 +7453,7 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
             .get(&key)
             .await
             .ok_or_else(|| make_err!(Code::NotFound, "{digest} not found in filesystem store. This may indicate the file was evicted due to cache pressure. Consider increasing 'max_disk_bytes' in your filesystem store's eviction_policy configuration."))?;
+        self.verify_snapshot_entry(&key, &entry).await?;
         // Writes check their length, so an entry indexed short came from the
         // startup scan. Dropped here, not by the scan: an action cache keys
         // values of any length by digest.
@@ -7993,13 +8026,36 @@ impl<Fe: FileEntry> StoreDriver for FilesystemStore<Fe> {
         // treats them alike.
         let now_seconds = unix_seconds(SystemTime::now());
         let mut atime_due = Vec::new();
+        let mut pending = Vec::new();
+        let mut hits = 0;
         self.evicting_map
             .sizes_for_keys_visiting(own_keys.iter(), results, false /* peek */, |entry| {
+                if needs_snapshot_check(entry.as_ref()) {
+                    pending.push((hits, entry.clone()));
+                }
+                hits += 1;
                 if entry.atime_touch_record().claim(now_seconds) {
                     atime_due.push(Arc::downgrade(entry));
                 }
             })
             .await;
+        // The visitor runs once per hit, in request order. Open only after
+        // releasing the map lock and use the exact entry that supplied the size.
+        if !pending.is_empty() {
+            let mut checks = pending.into_iter().peekable();
+            for (index, (key, result)) in own_keys.iter().zip(results.iter_mut())
+                .filter(|(_, size)| size.is_some()).enumerate()
+            {
+                if let Some((_, entry)) = checks.next_if(|(hit, _)| *hit == index)
+                    && let Err(err) = self.verify_snapshot_entry(key, &entry).await
+                {
+                    if err.code != Code::NotFound {
+                        return Err(err);
+                    }
+                    *result = None;
+                }
+            }
+        }
         if !atime_due.is_empty() {
             self.atime_writer.offer(atime_due);
         }
@@ -8178,6 +8234,7 @@ impl<Fe: FileEntry> StoreDriver for FilesystemStore<Fe> {
             )
         })?;
         let read_limit = length.unwrap_or(u64::MAX);
+        let expected = entry.data_size().saturating_sub(offset).min(read_limit);
         let mut temp_file = match entry.read_file_part(offset, read_limit).await {
             Ok(file) => file,
             Err(err) => {
@@ -8209,6 +8266,10 @@ impl<Fe: FileEntry> StoreDriver for FilesystemStore<Fe> {
                 .await
                 .err_tip(|| "Failed to read data in filesystem store")?;
             if buf.is_empty() {
+                if read_limit - temp_file.limit() < expected {
+                    self.evicting_map.remove_if(&owned_key, |current| Arc::ptr_eq(current, &entry)).await;
+                    return Err(make_err!(Code::NotFound, "Unexpected EOF for {}", owned_key.as_str()));
+                }
                 break;
             }
             tokio::select! {
