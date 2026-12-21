@@ -1688,6 +1688,29 @@ pub struct Buck2FileCaptureConfig {
     pub finalize_timeout_s: usize,
 }
 
+/// A string selects one path for all commands.
+/// An object selects its `paths` only when the command starts with its `arguments` array.
+/// Each null skips one argument, and a whole `*` component matches one name.
+/// For example, `{"arguments":["check","file"],"paths":["sdk"]}` selects `sdk` for `check file`.
+#[derive(Deserialize, Serialize, Debug, Clone)]
+#[serde(untagged, deny_unknown_fields)]
+#[cfg_attr(feature = "dev-schema", derive(JsonSchema))]
+pub enum ReadonlyInput {
+    Path(String),
+    ForCommand {
+        /// Match from argv[0].
+        arguments: Vec<Option<String>>,
+        /// The same canonical paths as unconditional selections.
+        paths: Vec<String>,
+    },
+}
+
+impl From<&str> for ReadonlyInput {
+    fn from(path: &str) -> Self {
+        Self::Path(path.to_owned())
+    }
+}
+
 #[expect(
     clippy::struct_excessive_bools,
     reason = "independent on/off switches of one worker; a nested struct per flag would not read better"
@@ -2026,8 +2049,8 @@ pub struct LocalWorkerConfig {
     /// Requires `directory_cache`, `use_namespaces: true`, and
     /// `use_mount_namespace: true`.
     ///
-    /// Actions declaring overlapping outputs, working inside a selected subtree,
-    /// or using a persistent worker fall back to ordinary materialization.
+    /// An output or working directory conflict excludes only the affected selection.
+    /// Persistent workers and invalid paths disable all selections.
     /// Output paths reached through symlink aliases cannot be checked for
     /// overlap. Use this only with trusted workloads that do not modify the
     /// selected trees; read-only input mounts are not a security boundary.
@@ -2074,9 +2097,10 @@ pub struct LocalWorkerConfig {
     /// leads out of the subtree, which would resolve against the cache
     /// instead of the action's input root, is not linked: it is materialized
     /// the ordinary way. A command that walks `..` out of a selected directory
-    /// or compares real paths reaches the cache path. Actions declaring
-    /// overlapping outputs, working inside a selected subtree, or using a
-    /// persistent worker fall back to ordinary materialization.
+    /// or compares real paths reaches the cache path.
+    /// Each selection is checked independently against outputs and the working directory.
+    /// Persistent workers and invalid paths disable all selections.
+    /// An entry can also group paths under an argument prefix condition.
     ///
     /// Cache entries remain pinned until action cleanup and may temporarily
     /// exceed the cache's eviction budget. Their files share inodes with the
@@ -2085,7 +2109,7 @@ pub struct LocalWorkerConfig {
     ///
     /// Default: [] (disabled)
     #[serde(default)]
-    pub experimental_readonly_input_symlinks: Vec<String>,
+    pub experimental_readonly_input_symlinks: Vec<ReadonlyInput>,
 
     /// Whether to use namespaces to isolate the execution. This is only available
     /// on Linux. It is highly recommended as it avoids a number of issues with
