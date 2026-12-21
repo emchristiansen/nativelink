@@ -6300,6 +6300,41 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
         }
     }
 
+    /// Reserve the whole input tree through linking, including misses.
+    pub fn pin_inputs<'a>(&'a self, digests: &'a [DigestInfo]) -> Result<impl Drop + 'a, Error> {
+        let _work = self.admit()?;
+        let keys: Vec<_> = digests
+            .iter()
+            .map(|d| StoreKeyBorrow::from(StoreKey::Digest(*d)))
+            .collect();
+        self.evicting_map.lease_keys(&keys);
+        Ok(DigestPins {
+            store: self,
+            digests,
+        })
+    }
+
+    /// Read a batch under the tree's pins as resolution reaches it.
+    /// A suspect size still goes through the single-file self-healing path.
+    pub fn get_pinned(&self, digests: &[DigestInfo]) -> Result<Vec<Option<Arc<Fe>>>, Error> {
+        let _work = self.admit()?;
+        let keys: Vec<_> = digests
+            .iter()
+            .map(|d| StoreKeyBorrow::from(StoreKey::Digest(*d)))
+            .collect();
+        let mut entries = self.evicting_map.get_leased(&keys);
+        for (entry, digest) in entries.iter_mut().zip(digests) {
+            if is_zero_digest(digest)
+                || entry
+                    .as_ref()
+                    .is_some_and(|e| e.data_size() != digest.size_bytes())
+            {
+                *entry = None;
+            }
+        }
+        Ok(entries)
+    }
+
     /// Release a batch of action-input leases and trim retained entries once.
     ///
     /// The entries the release evicts are retired by the store's
