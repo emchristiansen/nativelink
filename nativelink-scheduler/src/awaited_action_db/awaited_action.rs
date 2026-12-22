@@ -15,7 +15,6 @@
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use nativelink_config::constants::QUEUE_BOOST_NANOS_PER_PRIORITY;
 use nativelink_error::{Error, ResultExt, make_input_err};
 use nativelink_metric::{
     MetricFieldData, MetricKind, MetricPublishKnownKindData, MetricsComponent,
@@ -67,7 +66,7 @@ pub struct AwaitedAction {
     #[metric(help = "The operation id of the AwaitedAction")]
     operation_id: OperationId,
 
-    /// Effective queue order fixed when the action first enters the queue.
+    /// Queue order fixed when the action first enters the queue.
     #[metric(help = "The sort key of the AwaitedAction")]
     sort_key: AwaitedActionSortKey,
 
@@ -330,10 +329,9 @@ impl TryFrom<&[u8]> for AwaitedAction {
     }
 }
 
-/// Descending order gives the earliest effective enqueue time first.
-/// Effective time is insertion time minus the linear priority boost.
-/// Equal effective times favor the earlier actual arrival, then
-/// SortedAwaitedAction breaks ties by operation ID.
+/// Strict priority order (Eric, 2026-12-07, and the Orchestrator's r824).
+/// Descending keys serve higher priorities first, then older arrivals.
+/// `SortedAwaitedAction` breaks remaining ties by operation ID.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(into = "String", try_from = "String")]
 #[repr(transparent)]
@@ -366,7 +364,7 @@ impl MetricsComponent for AwaitedActionSortKey {
         _field_metadata: MetricFieldData,
     ) -> Result<MetricPublishKnownKindData, nativelink_metric::Error> {
         Ok(MetricPublishKnownKindData::Counter(
-            // Drop the tie breaker and one bit of the 65-bit score.
+            // Include room for the 97-bit keys stored by earlier versions.
             u64::try_from(self.0 >> 33).expect("queue score fits after shifting"),
         ))
     }
@@ -374,13 +372,10 @@ impl MetricsComponent for AwaitedActionSortKey {
 
 impl AwaitedActionSortKey {
     const fn new(priority: i32, insert_nanos: u64) -> Self {
-        // Offset both terms so even a boost crossing the epoch and the
-        // full signed priority range fit without clipping or wrapping.
+        // Map signed priorities to ascending unsigned ranks. The low 64 bits
+        // reverse arrival time without letting age override a priority bit.
         let rank = i32::MIN.unsigned_abs().wrapping_add_signed(priority);
-        let score =
-            (!insert_nanos) as u128 + (rank as u128) * (QUEUE_BOOST_NANOS_PER_PRIORITY as u128);
-        // At equal effective time the lower priority arrived earlier.
-        Self((score << 32) | (!rank as u128))
+        Self(((rank as u128) << 64) | (!insert_nanos as u128))
     }
 
     pub(crate) fn from_action_info(info: &ActionInfo) -> Self {
@@ -402,13 +397,8 @@ impl AwaitedActionSortKey {
 // Ensure the size of the sort key is the same as a `u128`.
 assert_eq_size!(AwaitedActionSortKey, u128);
 
-// At the crossover, the earlier arrival wins even at the epoch.
-const_assert!(
-    AwaitedActionSortKey::new(0, 0).0 > AwaitedActionSortKey::new(100, 300_000_000_000).0
-);
-const_assert!(
-    AwaitedActionSortKey::new(0, 0).0 < AwaitedActionSortKey::new(100, 299_999_999_999).0
-);
+// Even the latest arrival beats the earliest at the next lower priority.
+const_assert!(AwaitedActionSortKey::new(1, u64::MAX).0 > AwaitedActionSortKey::new(0, 0).0);
 // Simultaneous arrivals favor higher priority.
 const_assert!(
     AwaitedActionSortKey::new(i32::MAX, 0).0 > AwaitedActionSortKey::new(i32::MAX - 1, 0).0

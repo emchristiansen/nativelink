@@ -182,7 +182,7 @@ async fn test_inner_update_awaited_action() -> Result<(), Error> {
     assert_eq!(
         update.0,
         Bytes::from(
-            "{\"version\":0,\"action_info\":{\"action_kind\":\"Other\",\"program\":\"quint-check.nu\",\"command_digest\":\"0101010101010101010101010101010101010101010101010101010101010101-10\",\"input_root_digest\":\"0202020202020202020202020202020202020202020202020202020202020202-10\",\"timeout\":{\"secs\":1,\"nanos\":0},\"platform_properties\":{},\"priority\":0,\"load_timestamp\":{\"secs_since_epoch\":0,\"nanos_since_epoch\":0},\"insert_timestamp\":{\"secs_since_epoch\":0,\"nanos_since_epoch\":0},\"unique_qualifier\":{\"Uncacheable\":{\"instance_name\":\"foo\",\"digest_function\":\"Sha256\",\"digest\":\"0303030303030303030303030303030303030303030303030303030303030303-10\"}}},\"operation_id\":{\"String\":\"DEMO_OPERATION_ID\"},\"sort_key\":\"0000000159682effffffffff7fffffff\",\"last_worker_updated_timestamp\":{\"secs_since_epoch\":0,\"nanos_since_epoch\":0},\"last_client_keepalive_timestamp\":{\"secs_since_epoch\":0,\"nanos_since_epoch\":0},\"worker_id\":null,\"state\":{\"stage\":\"Queued\",\"last_transition_timestamp\":{\"secs_since_epoch\":0,\"nanos_since_epoch\":0},\"client_operation_id\":{\"String\":\"DEMO_OPERATION_ID\"},\"action_digest\":\"0303030303030303030303030303030303030303030303030303030303030303-10\"},\"maybe_origin_metadata\":null,\"attempts\":0,\"worker_losses\":0,\"escalations\":0,\"store_losses\":0}"
+            "{\"version\":0,\"action_info\":{\"action_kind\":\"Other\",\"program\":\"quint-check.nu\",\"command_digest\":\"0101010101010101010101010101010101010101010101010101010101010101-10\",\"input_root_digest\":\"0202020202020202020202020202020202020202020202020202020202020202-10\",\"timeout\":{\"secs\":1,\"nanos\":0},\"platform_properties\":{},\"priority\":0,\"load_timestamp\":{\"secs_since_epoch\":0,\"nanos_since_epoch\":0},\"insert_timestamp\":{\"secs_since_epoch\":0,\"nanos_since_epoch\":0},\"unique_qualifier\":{\"Uncacheable\":{\"instance_name\":\"foo\",\"digest_function\":\"Sha256\",\"digest\":\"0303030303030303030303030303030303030303030303030303030303030303-10\"}}},\"operation_id\":{\"String\":\"DEMO_OPERATION_ID\"},\"sort_key\":\"0000000080000000ffffffffffffffff\",\"last_worker_updated_timestamp\":{\"secs_since_epoch\":0,\"nanos_since_epoch\":0},\"last_client_keepalive_timestamp\":{\"secs_since_epoch\":0,\"nanos_since_epoch\":0},\"worker_id\":null,\"state\":{\"stage\":\"Queued\",\"last_transition_timestamp\":{\"secs_since_epoch\":0,\"nanos_since_epoch\":0},\"client_operation_id\":{\"String\":\"DEMO_OPERATION_ID\"},\"action_digest\":\"0303030303030303030303030303030303030303030303030303030303030303-10\"},\"maybe_origin_metadata\":null,\"attempts\":0,\"worker_losses\":0,\"escalations\":0,\"store_losses\":0}"
         ),
         "{update:#?}"
     );
@@ -706,21 +706,24 @@ fn queued_at(insert_timestamp: SystemTime, priority: i32) -> AwaitedAction {
     AwaitedAction::new(OperationId::default(), action_info, insert_timestamp)
 }
 
-/// A stored operation retains its effective time and the nanosecond tie breaker.
+/// Stored keys retain strict priority and nanosecond ordering within a priority.
 #[nativelink_test]
-async fn stored_queue_key_preserves_effective_order() -> Result<(), Error> {
+async fn stored_queue_key_preserves_strict_priority_order() -> Result<(), Error> {
     let first = SystemTime::UNIX_EPOCH + Duration::from_millis(1_700_000_000_100);
-    let second = first + Duration::from_secs(300) + Duration::from_nanos(1);
+    let second = first + Duration::from_secs(600);
     let reload = |action: AwaitedAction| -> Result<AwaitedAction, Error> {
         let bytes = serde_json::to_vec(&action).expect("a record serializes");
         AwaitedAction::try_from(bytes.as_slice())
     };
-    let first = reload(queued_at(first, 0))?;
-    let second = reload(queued_at(second, 100))?;
+    let ordinary = reload(queued_at(first, 0))?;
+    let urgent = reload(queued_at(second, 100))?;
+    let later = reload(queued_at(second + Duration::from_nanos(1), 100))?;
     // The descending read serves the larger key first.
     assert!(
-        SortedAwaitedAction::from(&first).sort_key > SortedAwaitedAction::from(&second).sort_key,
-        "the action queued first must be served first"
+        SortedAwaitedAction::from(&urgent).sort_key > SortedAwaitedAction::from(&later).sort_key
+    );
+    assert!(
+        SortedAwaitedAction::from(&later).sort_key > SortedAwaitedAction::from(&ordinary).sort_key
     );
     Ok(())
 }

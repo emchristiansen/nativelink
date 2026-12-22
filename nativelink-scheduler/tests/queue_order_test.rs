@@ -13,7 +13,7 @@
 // limitations under the License.
 
 //! The queue order the matcher sees must be the same on every backend:
-//! earliest effective time first. The memory backend reverses
+//! highest priority first, then oldest first. The memory backend reverses
 //! its `BTreeSet`; the Redis backend sorts the index. This runs one scenario
 //! through both so they cannot disagree again.
 
@@ -73,17 +73,14 @@ fn action(seed: u8, priority: i32, insert_ms: u64) -> Arc<ActionInfo> {
 /// Queue actions out of order and read them back the way the matcher
 /// does. Returns `(priority, insert_ms)` per action in dispatch order.
 async fn queued_order<Db: AwaitedActionDb>(db: &Db) -> Result<Vec<(i32, u64)>, Error> {
-    // Priority 100 gets 300 seconds, priority 5 gets 15 seconds.
-    // One high-priority arrival ties the ordinary action exactly.
-    for (seed, priority, ms) in [
-        (1, 0, 100_000),
-        (2, 100, 400_001),
-        (3, 100, 400_000),
-        (4, 100, 399_999),
-        (5, 5, 115_001),
-        (6, 0, 100_500),
-        (7, 0, 100_000),
-    ] {
+    // A landing arrives an hour after a backlog of ordinary actions.
+    let backlog = (1..=64u8).map(|seed| (seed, 0, u64::from(seed) * 1_000));
+    for (seed, priority, ms) in backlog.chain([
+        (65, 100, 3_700_001),
+        (66, 100, 3_700_000),
+        (67, 5, 100_000),
+        (68, 0, 64_000),
+    ]) {
         db.add_action(
             OperationId::from(format!("client-{seed}")),
             action(seed, priority, ms),
@@ -113,7 +110,7 @@ async fn queued_order<Db: AwaitedActionDb>(db: &Db) -> Result<Vec<(i32, u64)>, E
                 .as_millis(),
         )
         .unwrap();
-        if (info.priority, ms) == (0, 100_000) {
+        if (info.priority, ms) == (0, 64_000) {
             tied_ids.push(awaited.operation_id().clone());
         }
         order.push((info.priority, ms));
@@ -123,25 +120,21 @@ async fn queued_order<Db: AwaitedActionDb>(db: &Db) -> Result<Vec<(i32, u64)>, E
     Ok(order)
 }
 
-/// At both effective-time ties the older enqueue wins.
-const EXPECTED: [(i32, u64); 7] = [
-    (100, 399_999),
-    (0, 100_000),
-    (0, 100_000),
-    (100, 400_000),
-    (5, 115_001),
-    (100, 400_001),
-    (0, 100_500),
-];
+fn expected_order() -> Vec<(i32, u64)> {
+    let mut expected = vec![(100, 3_700_000), (100, 3_700_001), (5, 100_000)];
+    expected.extend((1..=64).map(|i| (0, i * 1_000)));
+    expected.push((0, 64_000));
+    expected
+}
 
 #[nativelink_test]
-async fn memory_backend_serves_effective_queue_order() -> Result<(), Error> {
+async fn memory_backend_serves_strict_priority_order() -> Result<(), Error> {
     let db = MemoryAwaitedActionDb::new(
         &EvictionPolicy::default(),
         Arc::new(Notify::new()),
         MockInstantWrapped::default,
     );
-    assert_eq!(queued_order(&db).await?, EXPECTED);
+    assert_eq!(queued_order(&db).await?, expected_order());
     Ok(())
 }
 
@@ -248,7 +241,7 @@ async fn memory_backend_keeps_the_worker_for_a_shared_executing_action() -> Resu
 }
 
 #[nativelink_test]
-async fn redis_backend_serves_effective_queue_order() -> Result<(), Error> {
+async fn redis_backend_serves_strict_priority_order() -> Result<(), Error> {
     let fake_redis_backend: FakeRedisBackend<RedisSubscriptionManager> = FakeRedisBackend::new();
     let fake_redis_port = fake_redis_backend.clone().run().await;
     let spec = RedisSpec {
@@ -269,7 +262,7 @@ async fn redis_backend_serves_effective_queue_order() -> Result<(), Error> {
         false,
     )
     .await?;
-    assert_eq!(queued_order(&db).await?, EXPECTED);
+    assert_eq!(queued_order(&db).await?, expected_order());
     Ok(())
 }
 

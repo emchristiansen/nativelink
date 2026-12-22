@@ -869,9 +869,9 @@ async fn an_action_passed_over_here_is_held_for_once_its_owner_had_its_turn() ->
     Ok(())
 }
 
-/// Priority 100 buys 300 seconds of queue credit against the waiting priority-zero action.
+/// Higher-priority work never counts as passing over a waiting lower-priority action.
 #[nativelink_test]
-async fn reservation_hold_follows_effective_queue_order() -> Result<(), Error> {
+async fn reservation_hold_follows_strict_priority_order() -> Result<(), Error> {
     let scheduler = make_scheduler(Options {
         max_held_workers: 2,
         ..Options::default()
@@ -882,7 +882,7 @@ async fn reservation_hold_follows_effective_queue_order() -> Result<(), Error> {
     let (heavy_worker, other, medium_on_other) =
         a_heavy_action_running_and_two_queued(&scheduler, &mut listeners, &mut a, &mut b).await?;
     let other_rx = if heavy_worker == "a" { &mut b } else { &mut a };
-    pass_after(&scheduler, 299).await?;
+    pass_after(&scheduler, 301).await?;
 
     let mut urgent = Vec::new();
     for (index, digest) in [(0, 9), (1, 10), (2, 11)] {
@@ -903,10 +903,10 @@ async fn reservation_hold_follows_effective_queue_order() -> Result<(), Error> {
     assert_eq!(
         held(&scheduler).await,
         Vec::<String>::new(),
-        "priority 100 at 299 seconds ranks ahead of the waiting action"
+        "priority 100 at 301 seconds ranks ahead of the waiting action"
     );
 
-    // At 301 seconds the same priority ranks behind the waiting action.
+    // New arrivals at the waiting action’s own priority rank behind it.
     pass_after(&scheduler, 1).await?;
     for (index, digest) in [(0, 12), (1, 13)] {
         a_newer_medium_action_takes_a_quarter(
@@ -916,7 +916,7 @@ async fn reservation_hold_follows_effective_queue_order() -> Result<(), Error> {
             other_rx,
             &urgent[index],
             digest,
-            100,
+            DEFAULT_PRIORITY,
         )
         .await?;
     }

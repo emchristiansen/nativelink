@@ -52,8 +52,8 @@ use tokio::sync::Notify;
 const INSTANCE_NAME: &str = "temporary_index_instance";
 const STATE_INDEX_PREFIX: &str = "aa__state_sort_key_";
 
-/// Earliest effective time first, as `queue_order_test` pins.
-const EXPECTED: [(i32, u64); 4] = [(0, 50_000), (0, 50_500), (0, 100_000), (5, 150_000)];
+/// Highest priority first, then oldest first, as `queue_order_test` pins.
+const EXPECTED: [(i32, u64); 4] = [(5, 150_000), (0, 50_000), (0, 50_500), (0, 100_000)];
 
 fn test_url() -> Option<String> {
     std::env::var("NATIVELINK_REDIS_TEST_URL").ok()

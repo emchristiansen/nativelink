@@ -101,9 +101,9 @@ tasks rather than resources, and `0` means unlimited.
 
 ### Memory reservations by program and command kind [#memory-reservations-by-command-kind]
 
-The simple scheduler orders actions by enqueue time minus three seconds per execution priority point.
-Priority 100 has a five-minute head start over priority 0.
-At equal effective times, the earlier actual enqueue wins, then the larger operation ID.
+The simple scheduler serves higher execution priorities first, regardless of how long lower priorities have waited.
+Within a priority, the earliest enqueue time wins, then the larger operation ID.
+A continuous stream of higher-priority actions can keep lower-priority actions waiting indefinitely.
 A client joining an existing operation inherits its original enqueue time and priority.
 This ordering applies with or without memory admission and is independent of the platform property type named `priority`.
 A worker can still start a later action that fits while an earlier one waits for resources.
@@ -112,10 +112,10 @@ The memory gate uses the same queue order but measures its forced-start wait in 
 The gate tracks the waiting head and the single outstanding forced start by operation ID.
 Uncacheable executions of the same digest therefore wait independently.
 
-The scheduler stores the effective key when an operation enters the queue.
+The scheduler stores the sort key when an operation enters the queue.
 Restarting an in-memory scheduler drops its queue.
-With Redis, records with the previous numeric key fail decoding and the scheduler skips them during listing.
-There is no migration or mixed-version ordering.
+Redis retains the keys of existing operations, including keys computed with the previous time-based priority boost.
+Drain the Redis queue before upgrading to avoid mixing the two orderings.
 
 The simple scheduler leaves memory admission off by default.
 Set `memory_admission.settings_path` to a TOML file with the required fields shown below.
