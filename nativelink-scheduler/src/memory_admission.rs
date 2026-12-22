@@ -52,8 +52,30 @@ pub(crate) struct Settings {
     reservations_kb: Reservations,
     #[serde(default)]
     reservations_by_program_kb: HashMap<ProgramName, u64>,
+    /// Under `[reservations_by_target_kb]`, use the worker's kind and quoted target.
+    /// Each target has either a single figure or separate figures by program.
+    /// ```toml
+    /// Link."pkg:bin" = 8000000
+    /// Other.":lean4-root"."lean-check.nu" = 5000000
+    /// ```
     #[serde(default)]
-    reservations_by_target_kb: HashMap<TargetKey, u64>,
+    reservations_by_target_kb: HashMap<ActionKind, HashMap<TargetKey, TargetReservation>>,
+}
+
+#[derive(Debug, PartialEq, Eq, serde::Deserialize)]
+#[serde(untagged)]
+enum TargetReservation {
+    AllPrograms(u64),
+    ByProgram(HashMap<ProgramName, u64>),
+}
+
+impl TargetReservation {
+    fn for_program(&self, program: Option<&ProgramName>) -> Option<u64> {
+        match self {
+            Self::AllPrograms(kb) => Some(*kb),
+            Self::ByProgram(programs) => programs.get(program?).copied(),
+        }
+    }
 }
 
 #[derive(Debug, PartialEq, Eq, serde::Deserialize)]
@@ -83,12 +105,12 @@ impl Settings {
         target: Option<&TargetKey>,
     ) -> u64 {
         // Explicit reservations bypass this lookup.
-        // Only compiles and links try the target before program and kind.
-        // Tests share the target key but should not reserve the compiler's peak memory.
-        if matches!(kind, ActionKind::RustCompile | ActionKind::Link)
-            && let Some(kb) = target.and_then(|key| self.reservations_by_target_kb.get(key))
+        if let Some(target) = target
+            && let Some(targets) = self.reservations_by_target_kb.get(&kind)
+            && let Some(reservation) = targets.get(target)
+            && let Some(kb) = reservation.for_program(program)
         {
-            return *kb;
+            return kb;
         }
         if let Some(kb) = program.and_then(|name| self.reservations_by_program_kb.get(name)) {
             return *kb;
