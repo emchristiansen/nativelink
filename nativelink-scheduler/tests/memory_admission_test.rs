@@ -23,6 +23,7 @@ use std::sync::Arc;
 use std::time::UNIX_EPOCH;
 
 use mock_instant::thread_local::MockClock;
+use nativelink_config::constants::LANDING_HEAD_MAX_WAIT_S;
 use nativelink_config::schedulers::{MemoryAdmissionSpec, PropertyType, SimpleSpec};
 use nativelink_error::{Error, ResultExt};
 use nativelink_macro::nativelink_test;
@@ -93,6 +94,7 @@ fn configured(path: &std::path::Path) -> SimpleSpec {
         settings_path: path.to_str().unwrap().to_owned(),
         property: "memory_kb".to_string(),
         max_wait_s: MAX_WAIT_S,
+        landing_head_max_wait_s: None,
     }))
 }
 
@@ -281,6 +283,72 @@ async fn priority_barrier_allows_equal_priority_backfill() -> Result<(), Error> 
     assert_eq!(started(&mut rx).len(), 1);
     assert_eq!(head.as_state().await?.0.stage, ActionStage::Queued);
     assert_eq!(fits.as_state().await?.0.stage, ActionStage::Executing);
+    Ok(())
+}
+
+#[nativelink_test]
+async fn memory_bound_and_wake_follow_the_head_priority() -> Result<(), Error> {
+    let path = tempfile::NamedTempFile::new().unwrap().into_temp_path();
+    tokio::fs::write(&path, ENABLED).await.unwrap();
+    let defaults = serde_json::json!({ "settings_path": &*path });
+    let mut landing = defaults.clone();
+    landing["landing_head_max_wait_s"] = LANDING_HEAD_MAX_WAIT_S.into();
+    let mut custom = defaults.clone();
+    custom["max_wait_s"] = "2m".into();
+    let mut clamped = defaults.clone();
+    clamped["landing_head_max_wait_s"] = 1.into();
+    for (config, priority, seconds) in [
+        (&landing, 100, 60),
+        (&landing, 101, 60),
+        (&landing, 99, 300),
+        (&landing, 0, 300),
+        (&defaults, 100, 300),
+        (&defaults, 0, 300),
+        (&custom, 100, 120),
+        (&clamped, 100, 60),
+    ] {
+        let admission = serde_json::from_value(config.clone()).unwrap();
+        let scheduler = make_scheduler(&spec(Some(admission)));
+        pass_after(&scheduler, 0).await?;
+        let (mut rx, _) = add_worker(&scheduler, REGISTERED_KB).await?;
+        report(&scheduler, capacity(0)).await?;
+        add_at_priority(&scheduler, 1, 1_000, priority).await?;
+        pass_after(&scheduler, 0).await?;
+        assert_eq!(
+            scheduler.next_wake_for_test(),
+            Some(Duration::from_secs(seconds))
+        );
+        pass_after(&scheduler, seconds - 1).await?;
+        assert!(started(&mut rx).is_empty());
+        pass_after(&scheduler, 1).await?;
+        assert_eq!(started(&mut rx).len(), 1);
+    }
+    Ok(())
+}
+
+#[nativelink_test]
+async fn landing_heads_force_one_at_a_time_even_after_both_waited() -> Result<(), Error> {
+    let path = tempfile::NamedTempFile::new().unwrap().into_temp_path();
+    tokio::fs::write(&path, ENABLED).await.unwrap();
+    let admission = serde_json::from_value(serde_json::json!({
+        "settings_path": &*path,
+        "landing_head_max_wait_s": "60s",
+    }))
+    .unwrap();
+    let scheduler = make_scheduler(&spec(Some(admission)));
+    pass_after(&scheduler, 0).await?;
+    let (mut rx, _) = add_worker(&scheduler, REGISTERED_KB).await?;
+    report(&scheduler, capacity(0)).await?;
+    add_at_priority(&scheduler, 1, 1_000, 100).await?;
+    add_at_priority(&scheduler, 2, 1_000, 100).await?;
+    pass_after(&scheduler, LANDING_HEAD_MAX_WAIT_S).await?;
+    let first = started(&mut rx);
+    assert_eq!(first.len(), 1);
+    pass_after(&scheduler, LANDING_HEAD_MAX_WAIT_S).await?;
+    assert!(started(&mut rx).is_empty());
+    complete(&scheduler, &first[0]).await?;
+    pass_after(&scheduler, 0).await?;
+    assert_eq!(started(&mut rx).len(), 1);
     Ok(())
 }
 

@@ -25,6 +25,15 @@
 /// gate-363. Before changing it, re-measure the spells under the floor.
 pub const DEFAULT_MEMORY_ADMISSION_MAX_WAIT_S: u64 = 300;
 
+/// Proposed opt-in wait for landing heads, in seconds.
+/// Provenance: pending Eric's answer, recommended by the Orchestrator 2026-12-22; landing waited one forced head every 300 s with room at zero.
+pub const LANDING_HEAD_MAX_WAIT_S: u64 = 60;
+
+/// The landing service sends this REAPI priority through `slot_re_priority`.
+/// The I/O investigator chose the boundary on 2026-12-13 to preserve landing CPU share after dispatch.
+/// Revisit it if the service changes the priority it sends.
+pub const LANDING_PRIORITY_THRESHOLD: i32 = 100;
+
 // Retired QUEUE_BOOST_NANOS_PER_PRIORITY to give landing strict priority.
 // Eric, 2026-12-07: "We really should prioritize landing PRs over anything else that's a part of the build system."
 // From 19:23 to 19:25 PST on 2026-12-21, NativeLink recorded mean waits of 631 s for 534 priority-0 starts and 355 s for 26 priority-100 starts.

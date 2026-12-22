@@ -1041,6 +1041,7 @@ impl SimpleScheduler {
                         Some(QueuedAction {
                             unique_qualifier: &loaded.action_info.inner.unique_qualifier,
                             order: &loaded.order,
+                            priority: loaded.action_info.inner.priority,
                             insert_timestamp: loaded.action_info.inner.insert_timestamp,
                             avoid: &loaded.avoid,
                             avoid_nodes: &loaded.avoid_nodes,
@@ -1228,6 +1229,7 @@ impl SimpleScheduler {
                             Some(QueuedAction {
                                 unique_qualifier: &loaded.action_info.inner.unique_qualifier,
                                 order: &loaded.order,
+                                priority: loaded.action_info.inner.priority,
                                 insert_timestamp: loaded.action_info.inner.insert_timestamp,
                                 avoid: &loaded.avoid,
                                 avoid_nodes: &loaded.avoid_nodes,
@@ -1367,11 +1369,13 @@ impl SimpleScheduler {
             .as_ref()
             .filter(|_| settings.is_some())
             .and_then(|admission| {
-                let max_wait = admission.max_wait;
                 parked
                     .queue
                     .iter()
-                    .filter_map(|(_, loaded)| loaded.queued_since.checked_add(max_wait))
+                    .filter_map(|(_, loaded)| {
+                        let max_wait = admission.max_wait_for(loaded.action_info.inner.priority);
+                        loaded.queued_since.checked_add(max_wait)
+                    })
                     .filter(|due| *due > unsatisfiable_pass.now)
                     .min()
             });

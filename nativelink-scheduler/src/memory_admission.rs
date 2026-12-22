@@ -28,7 +28,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::SystemTime;
 
-use nativelink_config::constants::MIN_MEMORY_ADMISSION_MAX_WAIT_S;
+use nativelink_config::constants::{LANDING_PRIORITY_THRESHOLD, MIN_MEMORY_ADMISSION_MAX_WAIT_S};
 use nativelink_config::schedulers::MemoryAdmissionSpec;
 use nativelink_proto::com::github::trace_machina::nativelink::remote_execution::MemoryAdmission as MemoryAdmissionProto;
 use nativelink_util::action_kind::{ActionKind, ProgramName, TargetKey};
@@ -195,7 +195,8 @@ pub struct MemoryAdmission {
     pub property: String,
     /// How long the head of the waiting queue waits before it starts
     /// regardless; never under `MIN_MEMORY_ADMISSION_MAX_WAIT_S`.
-    pub max_wait: Duration,
+    max_wait: Duration,
+    landing_head_max_wait: Duration,
 }
 
 impl MemoryAdmission {
@@ -203,19 +204,32 @@ impl MemoryAdmission {
     /// allowed is raised to it, and the raise is logged.
     #[must_use]
     pub fn from_spec(spec: &MemoryAdmissionSpec) -> Self {
-        let max_wait_s = if spec.max_wait_s < MIN_MEMORY_ADMISSION_MAX_WAIT_S {
-            warn!(
-                configured_max_wait_s = spec.max_wait_s,
-                used_max_wait_s = MIN_MEMORY_ADMISSION_MAX_WAIT_S,
-                "memory_admission.max_wait_s is under the least allowed; using the least allowed"
-            );
-            MIN_MEMORY_ADMISSION_MAX_WAIT_S
-        } else {
-            spec.max_wait_s
-        };
+        fn bound(setting: &str, seconds: u64) -> Duration {
+            if seconds < MIN_MEMORY_ADMISSION_MAX_WAIT_S {
+                warn!(
+                    configured_max_wait_s = seconds,
+                    used_max_wait_s = MIN_MEMORY_ADMISSION_MAX_WAIT_S,
+                    "memory_admission.{setting} is under the least allowed; using the least allowed"
+                );
+            }
+            Duration::from_secs(seconds.max(MIN_MEMORY_ADMISSION_MAX_WAIT_S))
+        }
+        let max_wait = bound("max_wait_s", spec.max_wait_s);
         Self {
             property: spec.property.clone(),
-            max_wait: Duration::from_secs(max_wait_s),
+            max_wait,
+            landing_head_max_wait: spec.landing_head_max_wait_s.map_or(max_wait, |seconds| {
+                bound("landing_head_max_wait_s", seconds)
+            }),
+        }
+    }
+
+    /// Use the same bound for the matcher's wake-up and the forced start.
+    pub(crate) const fn max_wait_for(&self, priority: i32) -> Duration {
+        if priority >= LANDING_PRIORITY_THRESHOLD {
+            self.landing_head_max_wait
+        } else {
+            self.max_wait
         }
     }
 
@@ -401,13 +415,9 @@ impl MemoryRelease {
 
 /// Whether an action queued since `queued_since` has waited the bound.
 #[must_use]
-pub fn waited_the_bound(
-    admission: &MemoryAdmission,
-    queued_since: SystemTime,
-    now: SystemTime,
-) -> bool {
+pub fn waited_the_bound(max_wait: Duration, queued_since: SystemTime, now: SystemTime) -> bool {
     now.duration_since(queued_since)
-        .is_ok_and(|waited| waited >= admission.max_wait)
+        .is_ok_and(|waited| waited >= max_wait)
 }
 
 /// A capacity rise of at least 256 MiB wakes the matcher independently of action reservations.

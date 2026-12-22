@@ -349,6 +349,7 @@ pub struct SimpleSpec {
     /// A rise of at least 256 MiB or one that meets the waiting head’s reservation wakes the matcher.
     /// The oldest waiting action at the highest waiting priority is the head.
     /// After `max_wait_s` of elapsed queue time it can start despite insufficient memory.
+    /// At priority 100 or higher, `landing_head_max_wait_s` overrides that bound when set.
     /// The next such start waits until that action reaches its reservation or ends.
     /// Each such start is logged as the gate being wrong.
     /// Nothing that has started is stopped, slowed or killed.
@@ -773,6 +774,16 @@ pub struct MemoryAdmissionSpec {
         deserialize_with = "convert_duration_with_shellexpand"
     )]
     pub max_wait_s: u64,
+
+    /// Override the wait for a queue head with execution priority 100 or higher.
+    /// Set to 60 seconds for landing. Smaller values are raised to 60.
+    /// Default: unset (use `max_wait_s`, normally 300 seconds)
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "convert_duration_with_shellexpand"
+    )]
+    pub landing_head_max_wait_s: Option<u64>,
 }
 
 const fn default_memory_admission_max_wait_s() -> u64 {
