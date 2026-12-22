@@ -231,6 +231,68 @@ async fn uncacheable_executions_with_the_same_digest_have_distinct_waits() -> Re
 }
 
 #[nativelink_test]
+async fn priority_barrier_blocks_a_fitting_lower_priority_action() -> Result<(), Error> {
+    let (scheduler, _settings) = admission_on().await?;
+    let (mut rx, _) = add_worker(&scheduler, REGISTERED_KB).await?;
+    report(&scheduler, capacity(1_000)).await?;
+    let landing = add_at_priority(&scheduler, 1, 2_000, 100).await?;
+    let ordinary = add_at_priority(&scheduler, 2, 1_000, 0).await?;
+    pass_after(&scheduler, 0).await?;
+    assert!(started(&mut rx).is_empty());
+    assert_eq!(landing.as_state().await?.0.stage, ActionStage::Queued);
+    assert_eq!(ordinary.as_state().await?.0.stage, ActionStage::Queued);
+    Ok(())
+}
+
+#[nativelink_test]
+async fn priority_barrier_resets_on_the_next_pass() -> Result<(), Error> {
+    let (scheduler, _settings) = admission_on().await?;
+    let (mut rx, _) = add_worker(&scheduler, REGISTERED_KB).await?;
+    report(&scheduler, capacity(0)).await?;
+    let landing = add_at_priority(&scheduler, 1, 2_000, 100).await?;
+    let ordinary = add_at_priority(&scheduler, 2, 1_000, 0).await?;
+    pass_after(&scheduler, 0).await?;
+    assert!(started(&mut rx).is_empty());
+    report(&scheduler, capacity(3_000)).await?;
+    pass_after(&scheduler, 0).await?;
+    assert_eq!(started(&mut rx).len(), 2);
+    assert_eq!(landing.as_state().await?.0.stage, ActionStage::Executing);
+    assert_eq!(ordinary.as_state().await?.0.stage, ActionStage::Executing);
+    Ok(())
+}
+
+#[nativelink_test]
+async fn priority_barrier_allows_equal_priority_backfill() -> Result<(), Error> {
+    let (scheduler, _settings) = admission_on().await?;
+    let (mut rx, _) = add_worker(&scheduler, REGISTERED_KB).await?;
+    report(&scheduler, capacity(1_000)).await?;
+    let head = add_at_priority(&scheduler, 1, 2_000, 100).await?;
+    MockClock::advance(Duration::from_secs(1));
+    let fits = add_at_priority(&scheduler, 2, 1_000, 100).await?;
+    pass_after(&scheduler, 0).await?;
+    assert_eq!(started(&mut rx).len(), 1);
+    assert_eq!(head.as_state().await?.0.stage, ActionStage::Queued);
+    assert_eq!(fits.as_state().await?.0.stage, ActionStage::Executing);
+    Ok(())
+}
+
+#[nativelink_test]
+async fn priority_barrier_preserves_the_head_start_at_the_bound() -> Result<(), Error> {
+    let (scheduler, _settings) = admission_on().await?;
+    let (mut rx, _) = add_worker(&scheduler, REGISTERED_KB).await?;
+    report(&scheduler, capacity(1_000)).await?;
+    let head = add_at_priority(&scheduler, 1, 2_000, 100).await?;
+    let ordinary = add_at_priority(&scheduler, 2, 1_000, 0).await?;
+    pass_after(&scheduler, MAX_WAIT_S - 1).await?;
+    assert!(started(&mut rx).is_empty());
+    pass_after(&scheduler, 1).await?;
+    assert_eq!(started(&mut rx).len(), 1);
+    assert_eq!(head.as_state().await?.0.stage, ActionStage::Executing);
+    assert_eq!(ordinary.as_state().await?.0.stage, ActionStage::Queued);
+    Ok(())
+}
+
+#[nativelink_test]
 async fn higher_priority_wins_before_the_bound() -> Result<(), Error> {
     let (scheduler, _settings) = admission_on().await?;
     let (mut rx, _) = add_worker(&scheduler, REGISTERED_KB).await?;
@@ -979,6 +1041,57 @@ async fn admission_dispatches_before_reading_a_fresh_tail() -> Result<(), Error>
 }
 
 #[nativelink_test]
+async fn priority_barrier_allows_lower_priority_when_nothing_waits() -> Result<(), Error> {
+    let (scheduler, _path, listing, rows, done) = gated_admission().await;
+    let (mut rx, _) = add_worker(&scheduler, REGISTERED_KB).await?;
+    report(&scheduler, capacity(3_000)).await?;
+    let landing = add_at_priority(&scheduler, 1, 2_000, 100).await?;
+    let ordinary = add_at_priority(&scheduler, 2, 1_000, 0).await?;
+
+    listing.add_permits(1);
+    rows.add_permits(2);
+    done.notified().await;
+    assert_eq!(started(&mut rx).len(), 2);
+    assert_eq!(landing.as_state().await?.0.stage, ActionStage::Executing);
+    assert_eq!(ordinary.as_state().await?.0.stage, ActionStage::Executing);
+    Ok(())
+}
+
+#[nativelink_test]
+async fn priority_barrier_blocks_lower_priority_when_room_reopens() -> Result<(), Error> {
+    let (scheduler, _path, listing, rows, done) = gated_admission().await;
+    let (mut rx, _) = add_worker(&scheduler, REGISTERED_KB).await?;
+    report(&scheduler, capacity(1_000)).await?;
+    let _busy = add_at_priority(&scheduler, 1, 1_000, 200).await?;
+    let landing = add_at_priority(&scheduler, 2, 2_000, 100).await?;
+    MockClock::advance(Duration::from_secs(1));
+    let peer = add_at_priority(&scheduler, 3, 500, 100).await?;
+    let ordinary = add_at_priority(&scheduler, 4, 500, 0).await?;
+    let _tail = add_at_priority(&scheduler, 5, 2_000, -1).await?;
+
+    // Read through the ordinary action with all memory reserved.
+    listing.add_permits(1);
+    rows.add_permits(4);
+    let Some(update_for_worker::Update::StartAction(start)) = rx.recv().await.unwrap().update
+    else {
+        panic!("expected the busy action");
+    };
+    while rows.available_permits() != 0 {
+        tokio::task::yield_now().await;
+    }
+    complete(&scheduler, &start.operation_id).await?;
+    // The tail triggers replay. Both smaller actions fit, but only the
+    // landing action's equal-priority peer may take the reopened room.
+    rows.add_permits(1);
+    done.notified().await;
+    assert_eq!(landing.as_state().await?.0.stage, ActionStage::Queued);
+    assert_eq!(peer.as_state().await?.0.stage, ActionStage::Executing);
+    assert_eq!(ordinary.as_state().await?.0.stage, ActionStage::Queued);
+    assert_eq!(left_kb(&scheduler).await, 500);
+    Ok(())
+}
+
+#[nativelink_test]
 async fn priority_barrier_blocks_an_older_parked_action_on_replay() -> Result<(), Error> {
     check_reopened_slot(true).await
 }
@@ -988,8 +1101,7 @@ async fn priority_barrier_blocks_a_newly_listed_overdue_action_on_replay() -> Re
     check_reopened_slot(false).await
 }
 
-// The replay expectations also cover the old queue order described below.
-// With strict ordering, the priority action is listed first and wins the reopened slot.
+// Strict priority puts the landing action first even when the older action is overdue.
 async fn check_reopened_slot(previously_listed: bool) -> Result<(), Error> {
     let (scheduler, _path, listing, rows, done) = gated_admission().await;
     let (mut rx, _) = add_worker_with_slots(&scheduler, REGISTERED_KB, 1).await?;
@@ -1017,14 +1129,14 @@ async fn check_reopened_slot(previously_listed: bool) -> Result<(), Error> {
 
     let priority = add_at_priority(&scheduler, 3, 1_000, 100).await?;
     let _last = add_at_priority(&scheduler, 5, 1_000, 0).await?;
-    // Read both contenders while the slot is busy and stop at the tail.
+    // Read the priority action and one lower-priority row while the slot is busy.
     listing.add_permits(1);
     rows.add_permits(2);
     while rows.available_permits() != 0 {
         tokio::task::yield_now().await;
     }
     complete(&scheduler, &start.operation_id).await?;
-    // Skipping the fitting tail action must still replay the parked pair
+    // Skipping the next lower-priority row must still replay the parked head
     // immediately, even while the last row is unavailable.
     rows.add_permits(1);
     let message = tokio::time::timeout(Duration::from_secs(60), rx.recv())
@@ -1037,7 +1149,7 @@ async fn check_reopened_slot(previously_listed: bool) -> Result<(), Error> {
     ));
     rows.add_permits(1);
     done.notified().await;
-    // The older action was listed first, but both parked before the slot reopened.
+    // The priority action gets the reopened slot before the overdue action.
     assert_eq!(overdue.as_state().await?.0.stage, ActionStage::Queued);
     assert_eq!(priority.as_state().await?.0.stage, ActionStage::Executing);
     Ok(())
