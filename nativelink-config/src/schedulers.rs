@@ -747,8 +747,8 @@ pub struct MemoryAdmissionSpec {
     /// The optional reservations_by_program_kb table maps program basenames to KiB.
     /// The optional reservations_by_target_kb table maps Buck2 package:target keys to KiB.
     /// An explicit action reservation wins.
-    /// Only RustCompile and Link check the target before falling back to program and then kind.
-    /// Tests share the target key but need not reserve the compiler's peak memory.
+    /// For every action kind the scheduler checks the target, then the program and finally the kind.
+    /// The target key matches the worker's Action finished record.
     /// Missing, unreadable or invalid settings disable admission.
     /// Changes affect new matches and leave running reservations intact.
     #[serde(deserialize_with = "convert_string_with_shellexpand")]

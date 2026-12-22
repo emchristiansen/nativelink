@@ -37,7 +37,7 @@ use nativelink_scheduler::memory_admission::{
 use nativelink_scheduler::simple_scheduler::SimpleScheduler;
 use nativelink_scheduler::worker::Worker;
 use nativelink_scheduler::worker_scheduler::WorkerScheduler;
-use nativelink_util::action_kind::{ActionKind, ProgramName, classify};
+use nativelink_util::action_kind::{ActionKind, ProgramName, TargetKey, classify};
 use nativelink_util::action_messages::{ActionResult, ActionStage, OperationId, WorkerId};
 use nativelink_util::common::DigestInfo;
 use nativelink_util::instant_wrapper::MockInstantWrapped;
@@ -97,8 +97,16 @@ fn configured(path: &std::path::Path) -> SimpleSpec {
 }
 
 async fn admission_on() -> Result<(Arc<SimpleScheduler>, tempfile::TempPath), Error> {
+    admission_with_tables("").await
+}
+
+async fn admission_with_tables(
+    tables: &str,
+) -> Result<(Arc<SimpleScheduler>, tempfile::TempPath), Error> {
     let path = tempfile::NamedTempFile::new().unwrap().into_temp_path();
-    tokio::fs::write(&path, ENABLED).await.unwrap();
+    tokio::fs::write(&path, format!("{ENABLED}{tables}"))
+        .await
+        .unwrap();
     let scheduler = make_scheduler(&configured(&path));
     pass_after(&scheduler, 0).await?;
     Ok((scheduler, path))
@@ -662,6 +670,8 @@ async fn reservations_prefer_action_then_target_then_program_then_kind() -> Resu
 "pkg:bin" = 7500000
 "#
     );
+    let empty = format!("{table}\n[reservations_by_target_kb]");
+    let miss = both.replace("pkg:bin", "pkg:other");
     for (interpreter, script, settings, explicit, expected) in [
         ("ld.lld", "input.o", both.as_str(), None, 7_500_000),
         (
@@ -669,9 +679,25 @@ async fn reservations_prefer_action_then_target_then_program_then_kind() -> Resu
             "tools/libtest_process_runner_main.py",
             both.as_str(),
             None,
+            7_500_000,
+        ),
+        ("nu", "tools/quint-check.nu", both.as_str(), None, 7_500_000),
+        ("nu", "tools/quint-check.nu", miss.as_str(), None, 4_500_000),
+        (
+            "nu",
+            "tools/quint-check.nu",
+            empty.as_str(),
+            None,
+            4_500_000,
+        ),
+        (
+            "python3",
+            "tools/libtest_process_runner_main.py",
+            miss.as_str(),
+            None,
             580_392,
         ),
-        ("nu", "tools/quint-check.nu", both.as_str(), None, 4_500_000),
+        ("nu", "tools/other.nu", empty.as_str(), None, 146_768),
         (
             "python3",
             "tools/rustc_action.py",
@@ -707,12 +733,7 @@ async fn reservations_prefer_action_then_target_then_program_then_kind() -> Resu
         ("python3", "tools/rustc_action.py", table, None, 1_200_000),
         ("python3", "tools/rustc_action.py", "", None, 926_545),
     ] {
-        let path = tempfile::NamedTempFile::new().unwrap().into_temp_path();
-        tokio::fs::write(&path, format!("{ENABLED}{settings}"))
-            .await
-            .unwrap();
-        let scheduler = make_scheduler(&configured(&path));
-        pass_after(&scheduler, 0).await?;
+        let (scheduler, _settings) = admission_with_tables(settings).await?;
         let (mut rx, _) = add_worker(&scheduler, REGISTERED_KB).await?;
         let arguments = [
             format!("/bin/{interpreter}"),
@@ -745,6 +766,33 @@ async fn reservations_prefer_action_then_target_then_program_then_kind() -> Resu
             "{script}"
         );
     }
+    Ok(())
+}
+
+#[nativelink_test]
+async fn a_test_waiting_for_its_target_reservation_allows_equal_priority_backfill()
+-> Result<(), Error> {
+    let (scheduler, _settings) =
+        admission_with_tables("[reservations_by_target_kb]\n\"pkg:heavy\" = 2000000").await?;
+    let (mut rx, _) = add_worker(&scheduler, REGISTERED_KB).await?;
+    report(&scheduler, capacity(1_000_000)).await?;
+
+    // Both tests would fit individually at the kind default.
+    let mut heavy = make_base_action_info(
+        UNIX_EPOCH + MockClock::time(),
+        DigestInfo::new([1; 32], 512),
+    );
+    let info = Arc::make_mut(&mut heavy);
+    info.action_kind = ActionKind::Test;
+    info.target = Some(TargetKey("pkg:heavy".into()));
+    let head = scheduler.add_action(OperationId::default(), heavy).await?;
+    pass_after(&scheduler, 1).await?;
+    assert!(started(&mut rx).is_empty());
+    add_action_without_reservation(&scheduler, 2, ActionKind::Test).await?;
+    pass_after(&scheduler, 0).await?;
+    assert_eq!(started(&mut rx).len(), 1);
+    assert_eq!(head.as_state().await?.0.stage, ActionStage::Queued);
+    assert_eq!(left_kb(&scheduler).await, 1_000_000 - 580_392);
     Ok(())
 }
 
@@ -849,6 +897,9 @@ async fn missing_unreadable_disabled_and_invalid_settings_leave_admission_off() 
         Some("unknown".into()),
         Some(ENABLED.replace("link = 749362", "")),
         Some(ENABLED.replace("floor_kb = 0", "")),
+        Some(format!(
+            "{ENABLED}[reservations_by_target_kb]\n\"pkg:bin\" = -1"
+        )),
     ] {
         if let Some(contents) = contents {
             tokio::fs::write(&path, contents).await.unwrap();
