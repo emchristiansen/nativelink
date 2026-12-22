@@ -346,12 +346,12 @@ pub struct SimpleSpec {
     /// An action waits in the queue until its reservation fits or the wait bound applies.
     /// When enabled, the scheduler supplies a missing reservation based on the command kind.
     /// Only its own copy changes, leaving the action digest intact.
-    /// A capacity report wakes the matcher only for a rise of at least 256 MiB, or one that reaches the
-    /// oldest waiting action's reservation. Once the action at the head of the waiting
-    /// queue has waited `max_wait_s` it starts regardless, one at a time: the
-    /// next such start waits until that action's reported memory reaches its
-    /// reservation or it has ended. Each such start is logged as the gate
-    /// being wrong. Nothing that has started is stopped, slowed or killed.
+    /// A rise of at least 256 MiB or one that meets the waiting head’s reservation wakes the matcher.
+    /// The oldest waiting action at the highest waiting priority is the head.
+    /// After `max_wait_s` of elapsed queue time it can start despite insufficient memory.
+    /// The next such start waits until that action reaches its reservation or ends.
+    /// Each such start is logged as the gate being wrong.
+    /// Nothing that has started is stopped, slowed or killed.
     ///
     /// Switching it on needs three settings beside it: every worker's
     /// `resource_enforcement.memory` is `none`, so a reservation never
@@ -394,7 +394,7 @@ pub struct SimpleSpec {
     /// the action, it leaves the queue, or `max_hold_s` passes. An action
     /// one completion would make room for is waiting its turn and gets no
     /// hold while turns are given.
-    /// Once the hold is due, a worker may have given enough room to run this action to work behind it in effective queue order.
+    /// By the time the hold is due, lower-ranked jobs on a worker may occupy enough room to run this action.
     /// That counts as passing the action over even if those jobs arrived before the hold was due.
     /// An action no connected worker would fit even idle gets no hold.
     /// Each scheduler replica holds only workers connected to it.

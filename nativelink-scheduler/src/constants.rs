@@ -44,12 +44,10 @@ pub(crate) const DEFAULT_UNACKNOWLEDGED_KILL_TIMEOUT_S: u64 = 60;
 /// Re-measure the kill-to-result time (the `Command timed out` worker log
 /// line against the `Action ended by a kill` scheduler log line) on actions
 /// with large outputs before lowering it.
-pub const ACTION_TIMEOUT_REPORT_GRACE: core::time::Duration =
-    core::time::Duration::from_secs(120);
+pub const ACTION_TIMEOUT_REPORT_GRACE: core::time::Duration = core::time::Duration::from_secs(120);
 
-/// The least rise in a worker's room, in KiB, that wakes the matcher on a
-/// Memory-Admission capacity report; a smaller rise wakes it only when it
-/// brings the room up to the reservation of the oldest waiting action.
+/// The matcher wakes when a worker reports at least this much additional room in KiB.
+/// A smaller rise wakes it only when the first action waiting for memory now fits.
 ///
 /// Provenance: the io-investigator's read of nativelink PR #51 on
 /// 2026-12-12 (item 4): a report arrives every second, and waking a full

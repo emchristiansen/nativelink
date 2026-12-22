@@ -13,9 +13,9 @@
 // limitations under the License.
 
 //! The queue order the matcher sees must be the same on every backend:
-//! earliest effective time first. The memory backend reverses
-//! its `BTreeSet`; the Redis backend sorts the index. This runs one scenario
-//! through both so they cannot disagree again.
+//! highest priority first, then oldest insertion, then largest operation ID.
+//! The memory backend reverses its `BTreeSet` and Redis sorts the index.
+//! Exercise the same scenario on both.
 
 use core::ops::Bound;
 use core::time::Duration;
@@ -73,8 +73,7 @@ fn action(seed: u8, priority: i32, insert_ms: u64) -> Arc<ActionInfo> {
 /// Queue actions out of order and read them back the way the matcher
 /// does. Returns `(priority, insert_ms)` per action in dispatch order.
 async fn queued_order<Db: AwaitedActionDb>(db: &Db) -> Result<Vec<(i32, u64)>, Error> {
-    // Priority 100 gets 300 seconds, priority 5 gets 15 seconds.
-    // One high-priority arrival ties the ordinary action exactly.
+    // Straddle the former 300-second crossover and enqueue peers out of order.
     for (seed, priority, ms) in [
         (1, 0, 100_000),
         (2, 100, 400_001),
@@ -123,19 +122,19 @@ async fn queued_order<Db: AwaitedActionDb>(db: &Db) -> Result<Vec<(i32, u64)>, E
     Ok(order)
 }
 
-/// At both effective-time ties the older enqueue wins.
+/// Even the last priority-100 arrival precedes all three older ordinary actions.
 const EXPECTED: [(i32, u64); 7] = [
     (100, 399_999),
-    (0, 100_000),
-    (0, 100_000),
     (100, 400_000),
-    (5, 115_001),
     (100, 400_001),
+    (5, 115_001),
+    (0, 100_000),
+    (0, 100_000),
     (0, 100_500),
 ];
 
 #[nativelink_test]
-async fn memory_backend_serves_effective_queue_order() -> Result<(), Error> {
+async fn memory_backend_serves_strict_priority_order() -> Result<(), Error> {
     let db = MemoryAwaitedActionDb::new(
         &EvictionPolicy::default(),
         Arc::new(Notify::new()),
@@ -248,7 +247,7 @@ async fn memory_backend_keeps_the_worker_for_a_shared_executing_action() -> Resu
 }
 
 #[nativelink_test]
-async fn redis_backend_serves_effective_queue_order() -> Result<(), Error> {
+async fn redis_backend_serves_strict_priority_order() -> Result<(), Error> {
     let fake_redis_backend: FakeRedisBackend<RedisSubscriptionManager> = FakeRedisBackend::new();
     let fake_redis_port = fake_redis_backend.clone().run().await;
     let spec = RedisSpec {
