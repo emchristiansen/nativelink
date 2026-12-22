@@ -662,26 +662,67 @@ async fn reservations_prefer_action_then_target_then_program_then_kind() -> Resu
     let table = r#"
 [reservations_by_program_kb]
 "quint-check.nu" = 4500000
+"third.nu" = 4200000
 "rustc_action.py" = 1200000
 "#;
-    let both = format!(
+    // Migrate each #71 row to both kinds that previously consulted it.
+    let compile_and_link = format!(
         r#"{table}
 [reservations_by_target_kb]
-"pkg:bin" = 7500000
+RustCompile."pkg:bin" = 7500000
+Link."pkg:bin" = 7500000
+"#
+    );
+    let both = format!(
+        r#"{compile_and_link}
+Test."pkg:bin" = 3100000
+Other."pkg:bin"."quint-check.nu" = 5100000
+Other."pkg:bin"."other.nu" = 2500000
 "#
     );
     let empty = format!("{table}\n[reservations_by_target_kb]");
     let miss = both.replace("pkg:bin", "pkg:other");
     for (interpreter, script, settings, explicit, expected) in [
+        (
+            "ld.lld",
+            "input.o",
+            compile_and_link.as_str(),
+            None,
+            7_500_000,
+        ),
+        (
+            "python3",
+            "tools/rustc_action.py",
+            compile_and_link.as_str(),
+            None,
+            7_500_000,
+        ),
+        (
+            "python3",
+            "tools/libtest_process_runner_main.py",
+            compile_and_link.as_str(),
+            None,
+            580_392,
+        ),
+        (
+            "nu",
+            "tools/quint-check.nu",
+            compile_and_link.as_str(),
+            None,
+            4_500_000,
+        ),
         ("ld.lld", "input.o", both.as_str(), None, 7_500_000),
         (
             "python3",
             "tools/libtest_process_runner_main.py",
             both.as_str(),
             None,
-            7_500_000,
+            3_100_000,
         ),
-        ("nu", "tools/quint-check.nu", both.as_str(), None, 7_500_000),
+        ("nu", "tools/quint-check.nu", both.as_str(), None, 5_100_000),
+        ("nu", "tools/other.nu", both.as_str(), None, 2_500_000),
+        ("nu", "tools/unknown.nu", both.as_str(), None, 146_768),
+        ("nu", "tools/third.nu", both.as_str(), None, 4_200_000),
         ("nu", "tools/quint-check.nu", miss.as_str(), None, 4_500_000),
         (
             "nu",
@@ -715,7 +756,7 @@ async fn reservations_prefer_action_then_target_then_program_then_kind() -> Resu
         (
             "python3",
             "tools/rustc_action.py",
-            "[reservations_by_target_kb]\n\"pkg:other\" = 9000",
+            "[reservations_by_target_kb]\nRustCompile.\"pkg:other\" = 9000",
             None,
             926_545,
         ),
@@ -773,7 +814,7 @@ async fn reservations_prefer_action_then_target_then_program_then_kind() -> Resu
 async fn a_test_waiting_for_its_target_reservation_allows_equal_priority_backfill()
 -> Result<(), Error> {
     let (scheduler, _settings) =
-        admission_with_tables("[reservations_by_target_kb]\n\"pkg:heavy\" = 2000000").await?;
+        admission_with_tables("[reservations_by_target_kb]\nTest.\"pkg:heavy\" = 2000000").await?;
     let (mut rx, _) = add_worker(&scheduler, REGISTERED_KB).await?;
     report(&scheduler, capacity(1_000_000)).await?;
 
@@ -898,7 +939,13 @@ async fn missing_unreadable_disabled_and_invalid_settings_leave_admission_off() 
         Some(ENABLED.replace("link = 749362", "")),
         Some(ENABLED.replace("floor_kb = 0", "")),
         Some(format!(
-            "{ENABLED}[reservations_by_target_kb]\n\"pkg:bin\" = -1"
+            "{ENABLED}[reservations_by_target_kb]\nTest.\"pkg:bin\" = -1"
+        )),
+        Some(format!(
+            "{ENABLED}[reservations_by_target_kb]\nOther.\"pkg:bin\".\"test.nu\" = -1"
+        )),
+        Some(format!(
+            "{ENABLED}[reservations_by_target_kb]\n\"pkg:bin\" = 9000"
         )),
     ] {
         if let Some(contents) = contents {

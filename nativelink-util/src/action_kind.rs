@@ -17,7 +17,7 @@
 use serde::{Deserialize, Serialize};
 
 /// What an action does, as far as its arguments say.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ActionKind {
     /// rustc compiling a crate (metadata or rlib).
     RustCompile,
