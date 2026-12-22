@@ -112,6 +112,9 @@ Equal-priority actions that fit can still start, and waiting for a preferred wor
 Reservation holds use the same order to decide whether running actions took capacity ahead of a waiting action.
 The memory gate uses the same queue order but measures its forced-start wait in actual elapsed time.
 The default 300-second bound applies to the oldest waiting action at the highest waiting priority.
+Set `memory_admission.landing_head_max_wait_s` to `60` to let a head with execution priority 100 or higher start after 60 seconds without enough room.
+When omitted, all priorities use `memory_admission.max_wait_s`.
+The next forced start still waits until the previous action reaches its reservation or ends.
 A new higher-priority head uses its own elapsed wait.
 An older action keeps its elapsed wait when it returns to the head, but sustained higher-priority traffic can keep it from ever becoming head.
 The gate tracks the waiting head and the single outstanding forced start by operation ID.

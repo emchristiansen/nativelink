@@ -686,6 +686,7 @@ fn node_name_of(worker: &Worker) -> Option<&str> {
 pub struct QueuedAction<'a> {
     pub unique_qualifier: &'a ActionUniqueQualifier,
     pub order: &'a SortedAwaitedAction,
+    pub priority: i32,
     pub insert_timestamp: SystemTime,
     /// Workers this action failed or timed out on: any other worker that
     /// can run it is preferred, and these only when none other has taken
@@ -2415,16 +2416,16 @@ impl ApiWorkerSchedulerImpl {
             .as_ref()
             .filter(|_| self.admission_floor_kb.is_some())?;
         let reservation_kb = admission.reservation_kb(platform_properties)?;
+        let max_wait = admission.max_wait_for(action.priority);
         if !self
             .memory_release
             .is_pass_head(&action.order.operation_id, reservation_kb)
-            || !crate::memory_admission::waited_the_bound(admission, action.queued_since, now)
+            || !crate::memory_admission::waited_the_bound(max_wait, action.queued_since, now)
         {
             return None;
         }
         let without_memory = admission.without_reservation(platform_properties);
         let property = admission.property.clone();
-        let max_wait = admission.max_wait;
         let workers = &self.workers;
         if self
             .memory_release
