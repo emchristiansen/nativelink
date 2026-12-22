@@ -250,7 +250,7 @@ async fn higher_priority_wins_before_the_bound() -> Result<(), Error> {
 }
 
 #[nativelink_test]
-async fn older_work_wins_reopened_capacity_under_continuous_arrivals() -> Result<(), Error> {
+async fn continuous_priority_arrivals_keep_winning_reopened_capacity() -> Result<(), Error> {
     let scheduler = make_scheduler(&spec(None));
     let (mut rx, _) = add_worker(&scheduler, 1_000).await?;
     let _first = add_at_priority(&scheduler, 1, 1_000, 100).await?;
@@ -265,18 +265,17 @@ async fn older_work_wins_reopened_capacity_under_continuous_arrivals() -> Result
         pass_after(&scheduler, 0).await?;
         running = started(&mut rx);
         assert_eq!(running.len(), 1);
-        if seed == 7 {
-            assert_eq!(ordinary.as_state().await?.0.stage, ActionStage::Executing);
-            assert_eq!(next.as_state().await?.0.stage, ActionStage::Queued);
-        } else {
-            assert_eq!(next.as_state().await?.0.stage, ActionStage::Executing);
-        }
+        assert_eq!(next.as_state().await?.0.stage, ActionStage::Executing);
+        assert_eq!(ordinary.as_state().await?.0.stage, ActionStage::Queued);
     }
+    complete(&scheduler, &running[0]).await?;
+    pass_after(&scheduler, 0).await?;
+    assert_eq!(ordinary.as_state().await?.0.stage, ActionStage::Executing);
     Ok(())
 }
 
 #[nativelink_test]
-async fn older_work_heads_forced_starts_under_continuous_arrivals() -> Result<(), Error> {
+async fn only_the_highest_priority_head_can_force_a_start() -> Result<(), Error> {
     let (scheduler, _settings) = admission_on().await?;
     let (mut rx, _) = add_worker(&scheduler, REGISTERED_KB).await?;
     report(&scheduler, capacity(1_000)).await?;
@@ -292,12 +291,20 @@ async fn older_work_heads_forced_starts_under_continuous_arrivals() -> Result<()
     }
     MockClock::advance(Duration::from_secs(6));
     let high = add_at_priority(&scheduler, 7, 2_000, 100).await?;
+    // The ordinary action is overdue, but the new head must wait its own bound.
+    pass_after(&scheduler, MAX_WAIT_S - 1).await?;
+    assert!(started(&mut rx).is_empty());
+    pass_after(&scheduler, 1).await?;
+    let forced = started(&mut rx);
+    assert_eq!(forced.len(), 1);
+    assert_eq!(high.as_state().await?.0.stage, ActionStage::Executing);
+    assert_eq!(ordinary.as_state().await?.0.stage, ActionStage::Queued);
+
+    // Becoming head does not reset the ordinary action's elapsed wait.
+    complete(&scheduler, &forced[0]).await?;
     pass_after(&scheduler, 0).await?;
     assert_eq!(started(&mut rx).len(), 1);
     assert_eq!(ordinary.as_state().await?.0.stage, ActionStage::Executing);
-    pass_after(&scheduler, MAX_WAIT_S).await?;
-    assert!(started(&mut rx).is_empty());
-    assert_eq!(high.as_state().await?.0.stage, ActionStage::Queued);
     Ok(())
 }
 
@@ -972,15 +979,17 @@ async fn admission_dispatches_before_reading_a_fresh_tail() -> Result<(), Error>
 }
 
 #[nativelink_test]
-async fn overdue_wins_capacity_reopened_during_placement() -> Result<(), Error> {
+async fn priority_barrier_blocks_an_older_parked_action_on_replay() -> Result<(), Error> {
     check_reopened_slot(true).await
 }
 
 #[nativelink_test]
-async fn newly_listed_overdue_action_wins_reopened_capacity() -> Result<(), Error> {
+async fn priority_barrier_blocks_a_newly_listed_overdue_action_on_replay() -> Result<(), Error> {
     check_reopened_slot(false).await
 }
 
+// The replay expectations also cover the old queue order described below.
+// With strict ordering, the priority action is listed first and wins the reopened slot.
 async fn check_reopened_slot(previously_listed: bool) -> Result<(), Error> {
     let (scheduler, _path, listing, rows, done) = gated_admission().await;
     let (mut rx, _) = add_worker_with_slots(&scheduler, REGISTERED_KB, 1).await?;
@@ -990,7 +999,7 @@ async fn check_reopened_slot(previously_listed: bool) -> Result<(), Error> {
     } else {
         None
     };
-    let _tail = add_at_priority(&scheduler, 4, REGISTERED_KB + 1, -1).await?;
+    let _tail = add_at_priority(&scheduler, 4, 1_000, -1).await?;
     listing.add_permits(1);
     rows.add_permits(1);
     let Some(update_for_worker::Update::StartAction(start)) = rx.recv().await.unwrap().update
@@ -1007,6 +1016,7 @@ async fn check_reopened_slot(previously_listed: bool) -> Result<(), Error> {
     done.notified().await;
 
     let priority = add_at_priority(&scheduler, 3, 1_000, 100).await?;
+    let _last = add_at_priority(&scheduler, 5, 1_000, 0).await?;
     // Read both contenders while the slot is busy and stop at the tail.
     listing.add_permits(1);
     rows.add_permits(2);
@@ -1014,16 +1024,27 @@ async fn check_reopened_slot(previously_listed: bool) -> Result<(), Error> {
         tokio::task::yield_now().await;
     }
     complete(&scheduler, &start.operation_id).await?;
+    // Skipping the fitting tail action must still replay the parked pair
+    // immediately, even while the last row is unavailable.
+    rows.add_permits(1);
+    let message = tokio::time::timeout(Duration::from_secs(60), rx.recv())
+        .await
+        .expect("replay waited for the last row")
+        .expect("worker disconnected");
+    assert!(matches!(
+        message.update,
+        Some(update_for_worker::Update::StartAction(_))
+    ));
     rows.add_permits(1);
     done.notified().await;
-    assert_eq!(started(&mut rx).len(), 1);
-    assert_eq!(overdue.as_state().await?.0.stage, ActionStage::Executing);
-    assert_eq!(priority.as_state().await?.0.stage, ActionStage::Queued);
+    // The older action was listed first, but both parked before the slot reopened.
+    assert_eq!(overdue.as_state().await?.0.stage, ActionStage::Queued);
+    assert_eq!(priority.as_state().await?.0.stage, ActionStage::Executing);
     Ok(())
 }
 
 #[nativelink_test]
-async fn overdue_normal_fit_goes_first_while_a_forced_start_is_outstanding() -> Result<(), Error> {
+async fn priority_wins_normal_fit_while_a_forced_start_is_outstanding() -> Result<(), Error> {
     let (scheduler, _settings) = admission_on().await?;
     let (mut rx, _) = add_worker(&scheduler, REGISTERED_KB).await?;
     report(&scheduler, capacity(0)).await?;
@@ -1039,8 +1060,8 @@ async fn overdue_normal_fit_goes_first_while_a_forced_start_is_outstanding() -> 
     report(&scheduler, capacity(3_000)).await?;
     pass_after(&scheduler, 0).await?;
     assert_eq!(started(&mut rx).len(), 1);
-    assert_eq!(fits.as_state().await?.0.stage, ActionStage::Executing);
+    assert_eq!(fits.as_state().await?.0.stage, ActionStage::Queued);
     assert_eq!(blocked.as_state().await?.0.stage, ActionStage::Queued);
-    assert_eq!(landing.as_state().await?.0.stage, ActionStage::Queued);
+    assert_eq!(landing.as_state().await?.0.stage, ActionStage::Executing);
     Ok(())
 }
