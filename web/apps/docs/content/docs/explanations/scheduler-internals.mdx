@@ -92,21 +92,14 @@ ignoring any existing result, and then overwrites that result.
   survive.
 </Callout>
 
-## Ordering is one 64-bit integer [#ordering-is-one-64-bit-integer]
+## Queue order [#ordering-is-one-64-bit-integer]
 
-`AwaitedActionSortKey` packs the entire queue ordering into a single `u64`:
-the upper 32 bits are the priority (shifted from `i32` into unsigned range so
-byte order matches numeric order), and the lower 32 bits are the insertion
-timestamp in whole seconds XORed with `u32::MAX`.
+`AwaitedActionSortKey` packs priority and insertion time into a `u128`.
+The upper 32 bits encode signed priority with the sign bit flipped, so a larger priority always ranks higher.
+The lower 96 bits encode inverted nanoseconds since the Unix epoch, so an earlier insertion ranks higher within its priority.
+For identical priorities and timestamps, the larger operation ID comes first.
 
-The XOR is what makes an *earlier* timestamp sort *higher*, so the rule falls
-out of the encoding: **priority dominates absolutely, and ties break in
-favour of the action that arrived first**, at one-second resolution; actions
-inserted within the same second are ordered by operation ID, which is
-effectively arbitrary. It has no aging, no starvation
-guard, and no fairness across clients. A client that submits everything at
-priority 1000 will starve a client at priority 0 indefinitely, and nothing in
-the scheduler will intervene.
+A continuous stream of higher-priority work can starve a lower priority indefinitely.
 
 Priority is a contract between the people sharing a cluster, enforced
 socially. If you need it enforced mechanically, that has to happen in front

@@ -13,9 +13,8 @@
 // limitations under the License.
 
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use nativelink_config::constants::QUEUE_BOOST_NANOS_PER_PRIORITY;
 use nativelink_error::{Error, ResultExt, make_input_err};
 use nativelink_metric::{
     MetricFieldData, MetricKind, MetricPublishKnownKindData, MetricsComponent,
@@ -67,7 +66,7 @@ pub struct AwaitedAction {
     #[metric(help = "The operation id of the AwaitedAction")]
     operation_id: OperationId,
 
-    /// Effective queue order fixed when the action first enters the queue.
+    /// Queue order fixed when the action first enters the queue.
     #[metric(help = "The sort key of the AwaitedAction")]
     sort_key: AwaitedActionSortKey,
 
@@ -330,10 +329,8 @@ impl TryFrom<&[u8]> for AwaitedAction {
     }
 }
 
-/// Descending order gives the earliest effective enqueue time first.
-/// Effective time is insertion time minus the linear priority boost.
-/// Equal effective times favor the earlier actual arrival, then
-/// SortedAwaitedAction breaks ties by operation ID.
+/// Descending order gives higher priorities first, then earlier insertions.
+/// SortedAwaitedAction breaks exact ties by descending operation ID.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(into = "String", try_from = "String")]
 #[repr(transparent)]
@@ -366,32 +363,25 @@ impl MetricsComponent for AwaitedActionSortKey {
         _field_metadata: MetricFieldData,
     ) -> Result<MetricPublishKnownKindData, nativelink_metric::Error> {
         Ok(MetricPublishKnownKindData::Counter(
-            // Drop the tie breaker and one bit of the 65-bit score.
-            u64::try_from(self.0 >> 33).expect("queue score fits after shifting"),
+            // Report the most significant half, including every priority bit.
+            u64::try_from(self.0 >> u64::BITS).expect("the high half fits in u64"),
         ))
     }
 }
 
 impl AwaitedActionSortKey {
-    const fn new(priority: i32, insert_nanos: u64) -> Self {
-        // Offset both terms so even a boost crossing the epoch and the
-        // full signed priority range fit without clipping or wrapping.
-        let rank = i32::MIN.unsigned_abs().wrapping_add_signed(priority);
-        let score =
-            (!insert_nanos) as u128 + (rank as u128) * (QUEUE_BOOST_NANOS_PER_PRIORITY as u128);
-        // At equal effective time the lower priority arrived earlier.
-        Self((score << 32) | (!rank as u128))
+    const fn new(priority: i32, inserted: Duration) -> Self {
+        // The high 32 bits preserve signed priority order by flipping the sign bit.
+        let rank = priority.cast_unsigned() ^ i32::MIN.cast_unsigned();
+        // Even Duration::MAX in nanoseconds fits in the remaining 96 bits.
+        // Inverting just those bits makes earlier arrivals sort higher.
+        let reverse_time = (u128::MAX >> i32::BITS) - inserted.as_nanos();
+        Self(((rank as u128) << (u128::BITS - i32::BITS)) | reverse_time)
     }
 
     pub(crate) fn from_action_info(info: &ActionInfo) -> Self {
-        let nanos = u64::try_from(
-            info.insert_timestamp
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos(),
-        )
-        .unwrap_or(u64::MAX);
-        Self::new(info.priority, nanos)
+        let inserted = info.insert_timestamp.duration_since(UNIX_EPOCH).unwrap();
+        Self::new(info.priority, inserted)
     }
 
     pub const fn as_u128(self) -> u128 {
@@ -402,26 +392,23 @@ impl AwaitedActionSortKey {
 // Ensure the size of the sort key is the same as a `u128`.
 assert_eq_size!(AwaitedActionSortKey, u128);
 
-// At the crossover, the earlier arrival wins even at the epoch.
+// Even the largest age gap cannot overcome a single priority step.
 const_assert!(
-    AwaitedActionSortKey::new(0, 0).0 > AwaitedActionSortKey::new(100, 300_000_000_000).0
+    AwaitedActionSortKey::new(0, Duration::ZERO).0
+        < AwaitedActionSortKey::new(100, Duration::MAX).0
 );
 const_assert!(
-    AwaitedActionSortKey::new(0, 0).0 < AwaitedActionSortKey::new(100, 299_999_999_999).0
+    AwaitedActionSortKey::new(-1, Duration::ZERO).0 < AwaitedActionSortKey::new(0, Duration::MAX).0
 );
-// Simultaneous arrivals favor higher priority.
 const_assert!(
-    AwaitedActionSortKey::new(i32::MAX, 0).0 > AwaitedActionSortKey::new(i32::MAX - 1, 0).0
+    AwaitedActionSortKey::new(i32::MIN, Duration::ZERO).0
+        < AwaitedActionSortKey::new(i32::MIN + 1, Duration::MAX).0
 );
-const_assert!(AwaitedActionSortKey::new(i32::MAX - 1, 0).0 > AwaitedActionSortKey::new(1, 0).0);
-const_assert!(AwaitedActionSortKey::new(1, 0).0 > AwaitedActionSortKey::new(0, 0).0);
-const_assert!(AwaitedActionSortKey::new(0, 0).0 > AwaitedActionSortKey::new(-1, 0).0);
-const_assert!(AwaitedActionSortKey::new(-1, 0).0 > AwaitedActionSortKey::new(i32::MIN + 1, 0).0);
 const_assert!(
-    AwaitedActionSortKey::new(i32::MIN + 1, 0).0 > AwaitedActionSortKey::new(i32::MIN, 0).0
+    AwaitedActionSortKey::new(i32::MAX - 1, Duration::ZERO).0
+        < AwaitedActionSortKey::new(i32::MAX, Duration::MAX).0
 );
-
-// Ensure the insert timestamp orders equal priorities, and that one
-// nanosecond is enough to tell two arrivals apart.
-const_assert!(AwaitedActionSortKey::new(0, u64::MIN).0 > AwaitedActionSortKey::new(0, u64::MAX).0);
-const_assert!(AwaitedActionSortKey::new(0, 1_000).0 > AwaitedActionSortKey::new(0, 1_001).0);
+const_assert!(
+    AwaitedActionSortKey::new(0, Duration::ZERO).0
+        > AwaitedActionSortKey::new(0, Duration::from_nanos(1)).0
+);

@@ -965,7 +965,7 @@ struct ApiWorkerSchedulerImpl {
     worker_change_notify: Arc<Notify>,
     /// Bumped with every notification, under the same lock as placement, so
     /// a matching pass can tell that room opened while it was walking the
-    /// queue and offer that room to the oldest waiting action first.
+    /// queue and offer that room to waiting actions in queue order.
     capacity_generation: Arc<AtomicU64>,
     /// Worker registry for tracking worker liveness.
     worker_registry: SharedWorkerRegistry,

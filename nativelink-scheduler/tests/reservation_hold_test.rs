@@ -869,9 +869,18 @@ async fn an_action_passed_over_here_is_held_for_once_its_owner_had_its_turn() ->
     Ok(())
 }
 
-/// Priority 100 buys 300 seconds of queue credit against the waiting priority-zero action.
 #[nativelink_test]
-async fn reservation_hold_follows_effective_queue_order() -> Result<(), Error> {
+async fn reservation_hold_ignores_later_higher_priority_work() -> Result<(), Error> {
+    check_reservation_hold_order(100).await
+}
+
+#[nativelink_test]
+async fn reservation_hold_counts_later_equal_priority_work() -> Result<(), Error> {
+    check_reservation_hold_order(DEFAULT_PRIORITY).await
+}
+
+// A later arrival can pass over a waiting action only if it ranks behind it.
+async fn check_reservation_hold_order(priority: i32) -> Result<(), Error> {
     let scheduler = make_scheduler(Options {
         max_held_workers: 2,
         ..Options::default()
@@ -906,7 +915,7 @@ async fn reservation_hold_follows_effective_queue_order() -> Result<(), Error> {
         "priority 100 at 299 seconds ranks ahead of the waiting action"
     );
 
-    // At 301 seconds the same priority ranks behind the waiting action.
+    // Cross the old boost boundary and replace two urgent actions.
     pass_after(&scheduler, 1).await?;
     for (index, digest) in [(0, 12), (1, 13)] {
         a_newer_medium_action_takes_a_quarter(
@@ -916,13 +925,18 @@ async fn reservation_hold_follows_effective_queue_order() -> Result<(), Error> {
             other_rx,
             &urgent[index],
             digest,
-            100,
+            priority,
         )
         .await?;
     }
     complete(&scheduler, other, &urgent[2]).await?;
     pass_after(&scheduler, 1).await?;
-    assert_eq!(held(&scheduler).await, vec![other.to_string()]);
+    let holds = held(&scheduler).await;
+    if priority == DEFAULT_PRIORITY {
+        assert_eq!(holds, vec![other.to_string()]);
+    } else {
+        assert!(holds.is_empty());
+    }
     Ok(())
 }
 

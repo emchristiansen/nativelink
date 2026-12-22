@@ -389,7 +389,7 @@ pub fn waited_the_bound(
 }
 
 /// A capacity rise of at least 256 MiB wakes the matcher independently of action reservations.
-/// A smaller rise also wakes it if the oldest waiting action now fits and did not fit before.
+/// A smaller rise also wakes it if the waiting head now fits and did not fit before.
 /// Other reports leave the matcher asleep to avoid a pass every second.
 #[must_use]
 pub fn wakes_matcher(before_kb: u64, after_kb: u64, head_reservation_kb: Option<u64>) -> bool {

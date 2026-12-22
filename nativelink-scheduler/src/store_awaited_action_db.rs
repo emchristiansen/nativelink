@@ -862,10 +862,8 @@ impl SchedulerIndexProvider for SearchStateToAwaitedAction {
     const KEY_PREFIX: &'static str = OPERATION_ID_TO_AWAITED_ACTION_KEY_PREFIX;
     const INDEX_NAME: &'static str = "state";
     const MAYBE_SORT_KEY: Option<&'static str> = Some("sort_key");
-    // The matcher walks the queue earliest effective time first,
-    // which is descending over the packed sort key (see
-    // `AwaitedActionSortKey`). The memory backend does the same with
-    // `.rev()` over its `BTreeSet`.
+    // Descending packed keys put higher priorities first, then earlier insertions.
+    // The memory backend reverses its `BTreeSet` for the same order.
     const SORT_DESCENDING: bool = true;
     type Versioned = TrueValue;
     fn index_value(&self) -> Cow<'_, str> {

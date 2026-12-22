@@ -101,9 +101,8 @@ tasks rather than resources, and `0` means unlimited.
 
 ### Memory reservations by program and command kind [#memory-reservations-by-command-kind]
 
-The simple scheduler orders actions by enqueue time minus three seconds per execution priority point.
-Priority 100 has a five-minute head start over priority 0.
-At equal effective times, the earlier actual enqueue wins, then the larger operation ID.
+The simple scheduler considers higher execution priorities first, regardless of how long lower priorities have waited.
+Within a priority it considers earlier enqueue timestamps first, then larger operation IDs for exact ties.
 A client joining an existing operation inherits its original enqueue time and priority.
 This ordering applies with or without memory admission and is independent of the platform property type named `priority`.
 With memory admission enabled, once the matcher parks an action for lack of capacity, only actions at its execution priority or higher can start for the rest of that pass.
@@ -111,12 +110,16 @@ This includes retries of earlier parked actions when capacity opens up.
 Equal-priority actions that fit can still start, and waiting for a preferred worker alone sets no priority barrier.
 Reservation holds use the same order to decide whether running actions took capacity ahead of a waiting action.
 The memory gate uses the same queue order but measures its forced-start wait in actual elapsed time.
+The default 300-second bound applies to the oldest waiting action at the highest waiting priority.
+A new higher-priority head uses its own elapsed wait.
+An older action keeps its elapsed wait when it returns to the head, but sustained higher-priority traffic can keep it from ever becoming head.
 The gate tracks the waiting head and the single outstanding forced start by operation ID.
 Uncacheable executions of the same digest therefore wait independently.
 
-The scheduler stores the effective key when an operation enters the queue.
+The scheduler stores the priority and insertion time in a fixed-width queue key when an operation enters the queue.
 Restarting an in-memory scheduler drops its queue.
-With Redis, records with the previous numeric key fail decoding and the scheduler skips them during listing.
+For a persistent queue, drain outstanding work before switching from the time-boosted order.
+An existing index still contains the old scores, and those scores cannot be compared with the new keys.
 There is no migration or mixed-version ordering.
 
 The simple scheduler leaves memory admission off by default.
