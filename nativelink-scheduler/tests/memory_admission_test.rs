@@ -401,6 +401,78 @@ async fn a_capacity_report_changes_matching() -> Result<(), Error> {
     Ok(())
 }
 
+#[nativelink_test]
+async fn fully_held_reservations_leave_room_above_the_floor() -> Result<(), Error> {
+    const GIB: u64 = 1 << 20; // KiB
+    let path = tempfile::NamedTempFile::new().unwrap().into_temp_path();
+    let settings = format!(
+        "enabled = true
+floor_kb = {}
+[reservations_kb]
+rust_compile = {}
+link = {}
+test = {}
+other = {}",
+        20 * GIB,
+        386 * 1024,
+        615 * 1024,
+        405 * 1024,
+        72 * 1024
+    );
+    tokio::fs::write(&path, settings).await.unwrap();
+    let scheduler = make_scheduler(&configured(&path));
+    pass_after(&scheduler, 0).await?;
+    let (mut rx, _) = add_worker_with_slots(&scheduler, 384 * GIB, 384).await?;
+
+    // Model a worker whose latest sample and peak both equal each reservation.
+    let mut samples = Vec::new();
+    for (kind, mib) in [
+        (ActionKind::RustCompile, 386),
+        (ActionKind::Link, 615),
+        (ActionKind::Test, 405),
+        (ActionKind::Other, 72),
+    ] {
+        for _ in 0..75 {
+            let mut action = make_base_action_info(
+                UNIX_EPOCH + MockClock::time(),
+                DigestInfo::new([0; 32], samples.len() as u64 + 1),
+            );
+            Arc::make_mut(&mut action).action_kind = kind;
+            scheduler.add_action(OperationId::default(), action).await?;
+            pass_after(&scheduler, 0).await?;
+            let mut ids = started(&mut rx);
+            assert_eq!(ids.len(), 1);
+            samples.push((OperationId::from(ids.pop().unwrap()), mib * 1024));
+        }
+    }
+    assert_eq!(scheduler.worker_snapshot().await[0].running_actions, 300);
+    let held_kb: u64 = samples.iter().map(|(_, kb)| kb).sum();
+    scheduler
+        .worker_operation_memory_reported(&worker_id(), samples)
+        .await?;
+    report(
+        &scheduler,
+        ReportedMemory::Capacity {
+            capacity_kb: 46 * GIB + 10 * GIB + held_kb,
+            arc_reclaimable_kb: 10 * GIB,
+        },
+    )
+    .await?;
+
+    // Complete each probe before testing the other against the same 300 actions.
+    for (seed, kb) in [(1, 419_430), (2, 7_444_890)] {
+        let room_kb = left_kb(&scheduler).await;
+        assert_eq!(room_kb, 36 * GIB);
+        add_action(&scheduler, seed, kb).await?;
+        pass_after(&scheduler, 0).await?;
+        let ids = started(&mut rx);
+        assert_eq!(ids.len(), 1);
+        assert_eq!(left_kb(&scheduler).await, room_kb - kb);
+        complete(&scheduler, &ids[0]).await?;
+    }
+    Ok(())
+}
+
 /// The head of the waiting queue starts once it has waited the bound, and
 /// only it: the next start at the bound waits until the first has reached
 /// its reservation.
