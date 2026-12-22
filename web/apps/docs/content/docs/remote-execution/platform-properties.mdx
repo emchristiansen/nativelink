@@ -111,13 +111,15 @@ The barrier applies even when the list of parked actions is full and when the ma
 Equal-priority actions that fit can still start, and waiting for a preferred worker alone sets no priority barrier.
 Reservation holds use the same order to decide whether running actions took capacity ahead of a waiting action.
 The memory gate uses the same queue order but measures its forced-start wait in actual elapsed time.
-The default 300-second bound applies to the oldest waiting action at the highest waiting priority.
-Set `memory_admission.landing_head_max_wait_s` to `60` to let a head with execution priority 100 or higher start after 60 seconds without enough room.
-When omitted, all priorities use `memory_admission.max_wait_s`.
-The next forced start still waits until the previous action reaches its reservation or ends.
+Set `memory_admission.landing_head_max_wait_s` to `60` to let every landing action (execution priority 100 or higher) start after 60 seconds without enough memory.
+All eligible landing actions can start in the same pass if workers can take them, even while earlier forced starts are running.
+Each start still counts against the worker's memory reservations.
+When the setting is omitted, landing actions use `memory_admission.max_wait_s` (default 300 seconds) for their individual waits.
+Below priority 100, only the oldest waiting action at the highest waiting priority can force a start after `memory_admission.max_wait_s`.
+That head waits until earlier forced starts reach their reservations or end.
 A new higher-priority head uses its own elapsed wait.
 An older action keeps its elapsed wait when it returns to the head, but sustained higher-priority traffic can keep it from ever becoming head.
-The gate tracks the waiting head and the single outstanding forced start by operation ID.
+The gate tracks the waiting head and outstanding forced starts by operation ID.
 Uncacheable executions of the same digest therefore wait independently.
 
 The scheduler stores the priority and insertion time in a fixed-width queue key when an operation enters the queue.

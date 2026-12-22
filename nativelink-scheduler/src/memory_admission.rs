@@ -17,11 +17,9 @@
 //! The worker credits only ARC bytes above c_min, rounded down to KiB, or zero if arcstats is unavailable or invalid.
 //! The scheduler's minimum ledger subtracts reservations and never adds the reported ARC credit again.
 //!
-//! The rules, from Blackboard's `docs/design/memory-admission.md`:
-//! an action that does not fit waits in the queue, in the queue's order;
-//! the head of the waiting queue starts once it has waited the bound, and
-//! the next such start waits until that action's reported memory has reached
-//! its reservation or it has ended; a started action is never touched.
+//! Every landing action (priority 100 or higher) can start at its own wait bound.
+//! Below priority 100, only the queue head can start at the bound, and the next
+//! such head waits until earlier forced starts reach their reservations or end.
 
 use core::time::Duration;
 use std::collections::HashMap;
@@ -193,9 +191,9 @@ impl AdmissionSettings {
 pub struct MemoryAdmission {
     /// The `minimum` property carrying reservations and capacities.
     pub property: String,
-    /// How long the head of the waiting queue waits before it starts
-    /// regardless; never under `MIN_MEMORY_ADMISSION_MAX_WAIT_S`.
+    /// Wait bound for the queue head below priority 100 and fallback for landing.
     max_wait: Duration,
+    /// Wait bound for each landing action.
     landing_head_max_wait: Duration,
 }
 
@@ -305,7 +303,7 @@ enum ForcedStage {
     Running,
 }
 
-/// The one action started at the bound that the next such start waits for.
+/// A forced start that a head below priority 100 must wait for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ForcedStart {
     operation_id: OperationId,
@@ -314,19 +312,18 @@ struct ForcedStart {
     stage: ForcedStage,
 }
 
-/// The release of the head of the waiting queue at the bound.
+/// Track the waiting head for wake-ups at all priorities. Only below priority
+/// 100 do forced starts proceed one at a time, restricted to the pass head.
 #[derive(Debug, Default)]
 pub struct MemoryRelease {
-    /// The first action this pass found waiting for room: the head of the
-    /// waiting queue, the only one that may start at the bound.
+    /// The first action this pass found waiting for room.
     pass_head: Option<OperationId>,
     /// The Memory-Reservation of the head the last pass found, kept past
     /// the pass: a capacity report that brings a worker's room up to it
     /// wakes the matcher however small the rise (`wakes_matcher`).
     head_reservation_kb: Option<u64>,
-    /// The last action started at the bound, until it holds its whole
-    /// reservation or has ended.
-    forced: Option<ForcedStart>,
+    /// Landing can force multiple starts while an earlier one is still outstanding.
+    forced: Vec<ForcedStart>,
 }
 
 impl MemoryRelease {
@@ -335,21 +332,15 @@ impl MemoryRelease {
     /// on its worker or its dispatch failed and nothing waits for it.
     pub fn begin_pass<'a>(&mut self, find_worker: impl Fn(&WorkerId) -> Option<&'a Worker>) {
         self.pass_head = None;
-        if let Some(forced) = &mut self.forced
-            && forced.stage == ForcedStage::Dispatching
-        {
-            if find_worker(&forced.worker_id)
-                .and_then(|worker| worker.running_action_infos.get(&forced.operation_id))
-                .is_some()
-            {
-                forced.stage = ForcedStage::Running;
-            } else {
-                self.forced = None;
-            }
+        for forced in &mut self.forced {
+            forced.stage = ForcedStage::Running;
         }
+        // Drop completed and failed dispatches even if only landing work is queued.
+        self.outstanding(find_worker);
     }
 
-    /// Only the first waiting operation in a pass can start at the bound.
+    /// Record the first waiter for capacity wake-ups. Only below priority 100
+    /// must an action be this head to start at the bound, one at a time.
     /// Uncacheable executions can share a qualifier but have distinct operation IDs.
     pub fn is_pass_head(&mut self, operation_id: &OperationId, reservation_kb: u64) -> bool {
         if self.pass_head.is_none() {
@@ -366,26 +357,21 @@ impl MemoryRelease {
         wakes_matcher(before_kb, after_kb, self.head_reservation_kb)
     }
 
-    /// Whether the last action started at the bound still holds back the
-    /// next: it is running and its reported memory is under its reservation,
-    /// or its dispatch is still in flight. Forgets it once it does not.
+    /// Only heads below priority 100 wait for earlier forced starts. Forget
+    /// each start once it reaches its reservation or finishes.
     pub fn outstanding<'a>(
         &mut self,
         find_worker: impl Fn(&WorkerId) -> Option<&'a Worker>,
     ) -> bool {
-        let Some(forced) = &self.forced else {
-            return false;
-        };
-        let held_back = match find_worker(&forced.worker_id)
-            .and_then(|worker| worker.running_action_infos.get(&forced.operation_id))
-        {
-            Some(pending) => pending.reported_peak_memory_kb < forced.reservation_kb,
-            None => forced.stage == ForcedStage::Dispatching,
-        };
-        if !held_back {
-            self.forced = None;
-        }
-        held_back
+        self.forced.retain(|forced| {
+            match find_worker(&forced.worker_id)
+                .and_then(|worker| worker.running_action_infos.get(&forced.operation_id))
+            {
+                Some(pending) => pending.reported_peak_memory_kb < forced.reservation_kb,
+                None => forced.stage == ForcedStage::Dispatching,
+            }
+        });
+        !self.forced.is_empty()
     }
 
     /// Whether `worker`'s report may have freed the next start at the
@@ -393,7 +379,7 @@ impl MemoryRelease {
     /// reservation.
     #[must_use]
     pub fn reached_by(&self, worker: &Worker) -> bool {
-        self.forced.as_ref().is_some_and(|forced| {
+        self.forced.iter().any(|forced| {
             forced.worker_id == worker.id
                 && worker
                     .running_action_infos
@@ -402,9 +388,9 @@ impl MemoryRelease {
         })
     }
 
-    /// Records the action just started at the bound.
+    /// Record every forced start so a later head below priority 100 waits for it.
     pub fn started(&mut self, operation_id: OperationId, worker_id: WorkerId, reservation_kb: u64) {
-        self.forced = Some(ForcedStart {
+        self.forced.push(ForcedStart {
             operation_id,
             worker_id,
             reservation_kb,
