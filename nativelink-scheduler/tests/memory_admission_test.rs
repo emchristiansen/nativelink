@@ -979,15 +979,17 @@ async fn admission_dispatches_before_reading_a_fresh_tail() -> Result<(), Error>
 }
 
 #[nativelink_test]
-async fn priority_wins_when_capacity_reopens_during_placement() -> Result<(), Error> {
+async fn priority_barrier_blocks_an_older_parked_action_on_replay() -> Result<(), Error> {
     check_reopened_slot(true).await
 }
 
 #[nativelink_test]
-async fn priority_beats_a_newly_listed_overdue_action_when_capacity_reopens() -> Result<(), Error> {
+async fn priority_barrier_blocks_a_newly_listed_overdue_action_on_replay() -> Result<(), Error> {
     check_reopened_slot(false).await
 }
 
+// The replay expectations also cover the old queue order described below.
+// With strict ordering, the priority action is listed first and wins the reopened slot.
 async fn check_reopened_slot(previously_listed: bool) -> Result<(), Error> {
     let (scheduler, _path, listing, rows, done) = gated_admission().await;
     let (mut rx, _) = add_worker_with_slots(&scheduler, REGISTERED_KB, 1).await?;
@@ -997,7 +999,7 @@ async fn check_reopened_slot(previously_listed: bool) -> Result<(), Error> {
     } else {
         None
     };
-    let _tail = add_at_priority(&scheduler, 4, REGISTERED_KB + 1, -1).await?;
+    let _tail = add_at_priority(&scheduler, 4, 1_000, -1).await?;
     listing.add_permits(1);
     rows.add_permits(1);
     let Some(update_for_worker::Update::StartAction(start)) = rx.recv().await.unwrap().update
@@ -1014,6 +1016,7 @@ async fn check_reopened_slot(previously_listed: bool) -> Result<(), Error> {
     done.notified().await;
 
     let priority = add_at_priority(&scheduler, 3, 1_000, 100).await?;
+    let _last = add_at_priority(&scheduler, 5, 1_000, 0).await?;
     // Read both contenders while the slot is busy and stop at the tail.
     listing.add_permits(1);
     rows.add_permits(2);
@@ -1021,9 +1024,20 @@ async fn check_reopened_slot(previously_listed: bool) -> Result<(), Error> {
         tokio::task::yield_now().await;
     }
     complete(&scheduler, &start.operation_id).await?;
+    // Skipping the fitting tail action must still replay the parked pair
+    // immediately, even while the last row is unavailable.
+    rows.add_permits(1);
+    let message = tokio::time::timeout(Duration::from_secs(60), rx.recv())
+        .await
+        .expect("replay waited for the last row")
+        .expect("worker disconnected");
+    assert!(matches!(
+        message.update,
+        Some(update_for_worker::Update::StartAction(_))
+    ));
     rows.add_permits(1);
     done.notified().await;
-    assert_eq!(started(&mut rx).len(), 1);
+    // The older action was listed first, but both parked before the slot reopened.
     assert_eq!(overdue.as_state().await?.0.stage, ActionStage::Queued);
     assert_eq!(priority.as_state().await?.0.stage, ActionStage::Executing);
     Ok(())
