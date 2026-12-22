@@ -40,10 +40,7 @@ pub const ACTION_USAGE_LOG_TARGET: &str = "nativelink_worker::action_usage";
 pub const MEMORY_CAPACITY_REPORT_INTERVAL: core::time::Duration =
     core::time::Duration::from_secs(1);
 
-/// The landing service sends this REAPI priority through `slot_re_priority`.
-/// The I/O investigator chose the boundary on 2026-12-13 to preserve landing CPU share after dispatch.
-/// Revisit it if the service changes the priority it sends.
-pub const LANDING_PRIORITY_THRESHOLD: i32 = 100;
+pub use nativelink_config::constants::LANDING_PRIORITY_THRESHOLD;
 
 /// The I/O investigator chose Linux's largest nice on 2026-12-13.
 /// With a nice 10 worker this gives landing actions about seven times the CPU weight under contention.
