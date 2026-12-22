@@ -13,9 +13,8 @@
 // limitations under the License.
 
 //! The Memory-Admission (gate-363): a worker's reported memory capacity
-//! replaces the capacity its ledger subtracts reservations from, and the
-//! head of the waiting queue starts regardless once it has waited the bound,
-//! one at a time. Off, the scheduler behaves as without it.
+//! replaces the capacity its ledger subtracts reservations from. At the wait
+//! bound, all landing actions can start, but other actions start one head at a time.
 
 use core::time::Duration;
 use std::collections::HashMap;
@@ -327,7 +326,7 @@ async fn memory_bound_and_wake_follow_the_head_priority() -> Result<(), Error> {
 }
 
 #[nativelink_test]
-async fn landing_heads_force_one_at_a_time_even_after_both_waited() -> Result<(), Error> {
+async fn every_overdue_landing_action_starts_in_one_pass_without_room() -> Result<(), Error> {
     let path = tempfile::NamedTempFile::new().unwrap().into_temp_path();
     tokio::fs::write(&path, ENABLED).await.unwrap();
     let admission = serde_json::from_value(serde_json::json!({
@@ -339,14 +338,42 @@ async fn landing_heads_force_one_at_a_time_even_after_both_waited() -> Result<()
     pass_after(&scheduler, 0).await?;
     let (mut rx, _) = add_worker(&scheduler, REGISTERED_KB).await?;
     report(&scheduler, capacity(0)).await?;
-    add_at_priority(&scheduler, 1, 1_000, 100).await?;
-    add_at_priority(&scheduler, 2, 1_000, 100).await?;
-    pass_after(&scheduler, LANDING_HEAD_MAX_WAIT_S).await?;
-    let first = started(&mut rx);
-    assert_eq!(first.len(), 1);
-    pass_after(&scheduler, LANDING_HEAD_MAX_WAIT_S).await?;
+    // Leave an ordinary forced start outstanding while landing waits.
+    let _first = add_at_priority(&scheduler, 1, 1_000, 0).await?;
+    let _second = add_at_priority(&scheduler, 2, 1_000, 0).await?;
+    pass_after(&scheduler, MAX_WAIT_S + 1).await?;
+    let ordinary = started(&mut rx);
+    assert_eq!(ordinary.len(), 1);
+
+    for seed in 3..=5 {
+        add_at_priority(&scheduler, seed, 1_000, 100).await?;
+    }
+    pass_after(&scheduler, LANDING_HEAD_MAX_WAIT_S - 1).await?;
     assert!(started(&mut rx).is_empty());
-    complete(&scheduler, &first[0]).await?;
+    let young = add_at_priority(&scheduler, 6, 1_000, 100).await?;
+    pass_after(&scheduler, 2).await?;
+    let mut landing = started(&mut rx);
+    assert_eq!(landing.len(), 3);
+    assert_eq!(young.as_state().await?.0.stage, ActionStage::Queued);
+
+    // All four running reservations count, and the young action still needs room.
+    report(&scheduler, capacity(4_500)).await?;
+    pass_after(&scheduler, 0).await?;
+    assert_eq!(left_kb(&scheduler).await, 500);
+    assert!(started(&mut rx).is_empty());
+    pass_after(&scheduler, LANDING_HEAD_MAX_WAIT_S - 2).await?;
+    landing.extend(started(&mut rx));
+    assert_eq!(landing.len(), 4);
+    assert_eq!(young.as_state().await?.0.stage, ActionStage::Executing);
+
+    // Finishing the landing actions must not lose the earlier ordinary start.
+    report(&scheduler, capacity(0)).await?;
+    for operation in landing {
+        complete(&scheduler, &operation).await?;
+    }
+    pass_after(&scheduler, 1).await?;
+    assert!(started(&mut rx).is_empty());
+    complete(&scheduler, &ordinary[0]).await?;
     pass_after(&scheduler, 0).await?;
     assert_eq!(started(&mut rx).len(), 1);
     Ok(())
@@ -413,7 +440,7 @@ async fn continuous_priority_arrivals_keep_winning_reopened_capacity() -> Result
 }
 
 #[nativelink_test]
-async fn only_the_highest_priority_head_can_force_a_start() -> Result<(), Error> {
+async fn an_overdue_ordinary_action_waits_for_the_higher_priority_head() -> Result<(), Error> {
     let (scheduler, _settings) = admission_on().await?;
     let (mut rx, _) = add_worker(&scheduler, REGISTERED_KB).await?;
     report(&scheduler, capacity(1_000)).await?;
@@ -546,11 +573,11 @@ async fn a_capacity_report_changes_matching() -> Result<(), Error> {
     Ok(())
 }
 
-/// The head of the waiting queue starts once it has waited the bound, and
+/// Below priority 100 the head starts once it has waited the bound, and
 /// only it: the next start at the bound waits until the first has reached
 /// its reservation.
 #[nativelink_test]
-async fn the_head_starts_at_the_bound_one_at_a_time() -> Result<(), Error> {
+async fn priority_zero_heads_start_at_the_bound_one_at_a_time() -> Result<(), Error> {
     let (scheduler, _settings) = admission_on().await?;
     let (mut rx, _) = add_worker(&scheduler, REGISTERED_KB).await?;
     report(&scheduler, capacity(1_000)).await?;

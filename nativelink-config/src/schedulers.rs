@@ -348,9 +348,11 @@ pub struct SimpleSpec {
     /// Only its own copy changes, leaving the action digest intact.
     /// A rise of at least 256 MiB or one that meets the waiting head’s reservation wakes the matcher.
     /// The oldest waiting action at the highest waiting priority is the head.
-    /// After `max_wait_s` of elapsed queue time it can start despite insufficient memory.
-    /// At priority 100 or higher, `landing_head_max_wait_s` overrides that bound when set.
-    /// The next such start waits until that action reaches its reservation or ends.
+    /// Below priority 100, only the head can start without room after `max_wait_s`.
+    /// That head waits until earlier forced starts reach their reservations or end.
+    /// At priority 100 or higher, every landing action can start without room once
+    /// it has waited `landing_head_max_wait_s` (or `max_wait_s` if unset).
+    /// All starts count against running reservations.
     /// Each such start is logged as the gate being wrong.
     /// Nothing that has started is stopped, slowed or killed.
     ///
@@ -765,9 +767,8 @@ pub struct MemoryAdmissionSpec {
     )]
     pub property: String,
 
-    /// Seconds the action at the head of the waiting queue waits for memory
-    /// before it starts regardless, one at a time. Never under 60: a smaller
-    /// value is raised to 60.
+    /// Seconds to wait for memory. Below priority 100, only the queue head
+    /// can start at the bound, one at a time. Values below 60 are raised to 60.
     /// Default: 300
     #[serde(
         default = "default_memory_admission_max_wait_s",
@@ -775,8 +776,11 @@ pub struct MemoryAdmissionSpec {
     )]
     pub max_wait_s: u64,
 
-    /// Override the wait for a queue head with execution priority 100 or higher.
+    /// Override the wait for every landing action (execution priority 100 or higher).
+    /// Each can start on an available worker at its bound regardless of memory
+    /// or earlier forced starts, even in the same matching pass.
     /// Set to 60 seconds for landing. Smaller values are raised to 60.
+    /// Eric, 2026-12-22: "M2 - waiting 300s is implausibly long - 60s is better".
     /// Default: unset (use `max_wait_s`, normally 300 seconds)
     #[serde(
         default,
