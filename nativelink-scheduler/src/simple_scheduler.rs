@@ -847,8 +847,8 @@ impl SimpleScheduler {
                 .await
         }
 
-        /// Actions this pass read that found no room, in the order the
-        /// queue listed them: earliest effective time first. That is
+        /// Parked actions in queue order, highest priority first and
+        /// earliest enqueue time first within a priority. That is
         /// the order room is offered to them in, before the action the
         /// pass is reading, whenever the fleet's capacity changes. Parking
         /// is a push; a replay walks the list once and asks the fleet once
@@ -870,16 +870,22 @@ impl SimpleScheduler {
             affinity_due: Option<SystemTime>,
         }
 
-        /// Past this many parked actions a pass stops parking, so a newer
-        /// action past that point may take room ahead of one of them. The
-        /// head of the queue, which is what a client waits on, is always
-        /// parked.
+        /// Limit the replay queue. Waits beyond this cap still set the
+        /// priority barrier or the affinity wake-up for this pass.
         const PARKED_CAP: usize = 10_000;
 
         impl Parked {
-            // Landing priority barrier (Eric 2026-12-07, Orchestrator r824).
-            // Queue order includes age, so a higher priority can appear later.
-            // Keep the highest capacity wait for the entire pass, even after replay.
+            // Eric (2026-12-07, Orchestrator r824) wrote, "We really should prioritize landing
+            // PRs over anything else that's a part of the build system".
+            // With memory admission on, any capacity wait raises the barrier, whether
+            // for memory, a free slot, a CPU minimum, or a trusted peer census.
+            // Keep the highest waiting priority through the end of the pass, even
+            // if replay starts that action. Affinity waits alone set no barrier.
+            //
+            // A skipped lower-priority action cannot fail as unsatisfiable while
+            // higher-priority work waits. With reservation_hold configured, a worker
+            // held for it may idle for up to max_hold_s. The workstation leaves
+            // reservation_hold unset.
             fn wait_for_capacity(&mut self, loaded: &Loaded) {
                 if let Some(priority) = &mut self.priority_barrier {
                     *priority = (*priority).max(loaded.action_info.inner.priority);
@@ -894,13 +900,12 @@ impl SimpleScheduler {
             fn park(&mut self, loaded: Loaded, preferred_until: Option<SystemTime>) {
                 if let Some(until) = preferred_until {
                     self.affinity_due = Some(self.affinity_due.map_or(until, |due| due.min(until)));
+                } else {
+                    self.wait_for_capacity(&loaded);
                 }
                 if self.queue.len() >= PARKED_CAP {
                     self.cap_dropped += 1;
                     return;
-                }
-                if preferred_until.is_none() {
-                    self.wait_for_capacity(&loaded);
                 }
                 let shape = PropertyShape::from(&loaded.action_info.platform_properties);
                 self.queue.push_back((shape, loaded));
@@ -1202,10 +1207,8 @@ impl SimpleScheduler {
                 oldest_queued.sort_unstable_by_key(|action| action.insert_timestamp);
                 oldest_queued.truncate(5);
             }
-            // Room that opened since the pass last placed anything belongs
-            // to the oldest action still waiting, not to this one, which is
-            // newer than everything parked. The generation is read under the
-            // placement lock, so a change cannot slip between the two.
+            // Offer new room to eligible parked actions in queue order before
+            // this row. The placement lock covers the generation read too.
             if let Some(start) = first_attempt.take() {
                 record_matching_first_attempt(start.elapsed().as_secs_f64());
             }

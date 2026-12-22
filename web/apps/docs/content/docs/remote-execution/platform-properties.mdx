@@ -105,8 +105,9 @@ The simple scheduler considers higher execution priorities first, regardless of 
 Within a priority it considers earlier enqueue timestamps first, then larger operation IDs for exact ties.
 A client joining an existing operation inherits its original enqueue time and priority.
 This ordering applies with or without memory admission and is independent of the platform property type named `priority`.
-With memory admission enabled, once the matcher parks an action for lack of capacity, only actions at its execution priority or higher can start for the rest of that pass.
-This includes retries of earlier parked actions when capacity opens up.
+With memory admission enabled, once an action waits for capacity, only actions at its execution priority or higher can start for the rest of that pass.
+The wait can be for memory, a free worker slot, enough CPUs, or a trusted peer census.
+The barrier applies even when the list of parked actions is full and when the matcher retries parked actions after capacity opens up.
 Equal-priority actions that fit can still start, and waiting for a preferred worker alone sets no priority barrier.
 Reservation holds use the same order to decide whether running actions took capacity ahead of a waiting action.
 The memory gate uses the same queue order but measures its forced-start wait in actual elapsed time.
