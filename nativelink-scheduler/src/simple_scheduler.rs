@@ -861,6 +861,8 @@ impl SimpleScheduler {
             queue: VecDeque<(PropertyShape, Loaded)>,
             /// Actions that were not parked because the list was full.
             cap_dropped: u64,
+            /// None when memory admission is off.
+            priority_barrier: Option<i32>,
             /// The earliest time an action this pass left waiting for a
             /// worker that holds its inputs (worker affinity) stops
             /// waiting. Kept even for an action the cap did not park, so
@@ -875,20 +877,33 @@ impl SimpleScheduler {
         const PARKED_CAP: usize = 10_000;
 
         impl Parked {
-            fn park(&mut self, loaded: Loaded) {
+            // Landing priority barrier (Eric 2026-12-07, Orchestrator r824).
+            // Queue order includes age, so a higher priority can appear later.
+            // Keep the highest capacity wait for the entire pass, even after replay.
+            fn wait_for_capacity(&mut self, loaded: &Loaded) {
+                if let Some(priority) = &mut self.priority_barrier {
+                    *priority = (*priority).max(loaded.action_info.inner.priority);
+                }
+            }
+
+            fn blocks(&self, loaded: &Loaded) -> bool {
+                self.priority_barrier
+                    .is_some_and(|priority| loaded.action_info.inner.priority < priority)
+            }
+
+            fn park(&mut self, loaded: Loaded, preferred_until: Option<SystemTime>) {
+                if let Some(until) = preferred_until {
+                    self.affinity_due = Some(self.affinity_due.map_or(until, |due| due.min(until)));
+                }
                 if self.queue.len() >= PARKED_CAP {
                     self.cap_dropped += 1;
                     return;
                 }
+                if preferred_until.is_none() {
+                    self.wait_for_capacity(&loaded);
+                }
                 let shape = PropertyShape::from(&loaded.action_info.platform_properties);
                 self.queue.push_back((shape, loaded));
-            }
-
-            /// Parks an action waiting, until `until`, for a worker that
-            /// holds its inputs.
-            fn park_awaiting_preferred(&mut self, loaded: Loaded, until: SystemTime) {
-                self.affinity_due = Some(self.affinity_due.map_or(until, |due| due.min(until)));
-                self.park(loaded);
             }
 
             fn is_empty(&self) -> bool {
@@ -1009,7 +1024,7 @@ impl SimpleScheduler {
             let mut blocked: HashSet<PropertyShape> = HashSet::new();
             let mut still_parked = VecDeque::with_capacity(parked.queue.len());
             while let Some((shape, loaded)) = parked.queue.pop_front() {
-                if blocked.contains(&shape) {
+                if parked.blocks(&loaded) || blocked.contains(&shape) {
                     still_parked.push_back((shape, loaded));
                     continue;
                 }
@@ -1039,6 +1054,9 @@ impl SimpleScheduler {
                         parked.affinity_due =
                             Some(parked.affinity_due.map_or(until, |due| due.min(until)));
                     } else {
+                        if matches!(outcome, MatchOutcome::WaitingForCapacity) {
+                            parked.wait_for_capacity(&loaded);
+                        }
                         blocked.insert(shape.clone());
                     }
                     still_parked.push_back((shape, loaded));
@@ -1118,7 +1136,6 @@ impl SimpleScheduler {
         let worker_affinity = workers.worker_affinity_enabled();
         let matching_engine_state_manager = self.matching_engine_state_manager.as_ref();
         let maybe_origin_event_tx = self.maybe_origin_event_tx.as_ref();
-        let mut parked = Parked::default();
         let mut dispatches = Dispatches::default();
         let mut oldest_queued = Vec::new();
         // One snapshot covers this pass, including parked actions and dispatches in flight.
@@ -1127,6 +1144,11 @@ impl SimpleScheduler {
             Some(reader) => reader.for_pass().await,
             None => None,
         };
+        let mut parked = Parked {
+            priority_barrier: settings.as_ref().map(|_| i32::MIN),
+            ..Parked::default()
+        };
+        let mut skipped_for_priority = false;
         let hold_pass = workers
             .begin_pass_holds(settings.as_ref().map(|value| value.floor_kb))
             .await;
@@ -1138,7 +1160,7 @@ impl SimpleScheduler {
         // it, requeues included: the pass already reads every queued action,
         // so the ages cost nothing more from the store.
         let mut queued_ages = AgeBuckets::default();
-        loop {
+        'listing: loop {
             let action_state_result = tokio::select! {
                 biased;
                 completed = dispatches.next(), if !dispatches.pending.is_empty() => {
@@ -1188,30 +1210,38 @@ impl SimpleScheduler {
                 record_matching_first_attempt(start.elapsed().as_secs_f64());
             }
             let (outcome, reservation) = loop {
-                let ((outcome, generation, reservation), completed) = dispatches
-                    .while_waiting(workers.reserve_worker_for_action(
-                        &loaded.action_info.platform_properties,
-                        full_worker_logging,
-                        unsatisfiable_pass.now,
-                        Some(QueuedAction {
-                            unique_qualifier: &loaded.action_info.inner.unique_qualifier,
-                            order: &loaded.order,
-                            insert_timestamp: loaded.action_info.inner.insert_timestamp,
-                            avoid: &loaded.avoid,
-                            avoid_nodes: &loaded.avoid_nodes,
-                            queued_since: loaded.queued_since,
-                            pass: hold_pass,
-                            affinity_key: loaded.affinity_key.as_ref(),
-                        }),
-                    ))
-                    .await;
-                result = result.merge(completed);
-                if generation == capacity_seen || parked.is_empty() {
-                    capacity_seen = generation;
-                    break (outcome, reservation);
+                if parked.blocks(&loaded) {
+                    skipped_for_priority = true;
+                    // A long tail of lower-priority actions must still trigger replay.
+                    if parked.is_empty() || workers.capacity_generation() == capacity_seen {
+                        continue 'listing;
+                    }
+                } else {
+                    let ((outcome, generation, reservation), completed) = dispatches
+                        .while_waiting(workers.reserve_worker_for_action(
+                            &loaded.action_info.platform_properties,
+                            full_worker_logging,
+                            unsatisfiable_pass.now,
+                            Some(QueuedAction {
+                                unique_qualifier: &loaded.action_info.inner.unique_qualifier,
+                                order: &loaded.order,
+                                insert_timestamp: loaded.action_info.inner.insert_timestamp,
+                                avoid: &loaded.avoid,
+                                avoid_nodes: &loaded.avoid_nodes,
+                                queued_since: loaded.queued_since,
+                                pass: hold_pass,
+                                affinity_key: loaded.affinity_key.as_ref(),
+                            }),
+                        ))
+                        .await;
+                    result = result.merge(completed);
+                    if generation == capacity_seen || parked.is_empty() {
+                        capacity_seen = generation;
+                        break (outcome, reservation);
+                    }
+                    drop(reservation);
                 }
-                // Offer newly freed room to older parked actions first.
-                drop(reservation);
+                // Offer newly freed room to eligible parked actions first.
                 capacity_seen = workers.capacity_generation();
                 result = result.merge(
                     place_parked(
@@ -1251,13 +1281,13 @@ impl SimpleScheduler {
                 // A worker could run it once one has room. The match
                 // considered holding a worker for it (`reservation_hold`).
                 MatchOutcome::WaitingForCapacity => {
-                    parked.park(loaded);
+                    parked.park(loaded, None);
                 }
                 // A worker is free but the action waits for one that holds
                 // its inputs (worker affinity); the pass wakes when it may
                 // stop waiting.
                 MatchOutcome::AwaitingPreferredWorker { until } => {
-                    parked.park_awaiting_preferred(loaded, until);
+                    parked.park(loaded, Some(until));
                 }
                 // Nothing to wait for; a worker connecting starts a new pass,
                 // unless the no-worker clock is running.
@@ -1348,7 +1378,9 @@ impl SimpleScheduler {
         // held action directly in the store (at most `max_held_workers` point
         // reads) so actions placed by a peer or cancelled still release their
         // holds promptly while actions merely skipped by the listing keep theirs.
-        let listing_complete = !stream_had_error && listing_completeness.is_complete();
+        // Skipped actions did not visit the worker pool to mark their holds as seen.
+        let listing_complete =
+            !stream_had_error && !skipped_for_priority && listing_completeness.is_complete();
         let mut confirmed_gone = HashSet::new();
         if !listing_complete {
             for (action, maybe_op_id) in workers
