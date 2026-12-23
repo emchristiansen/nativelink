@@ -11916,6 +11916,16 @@ exec \"$@\"
             pid, pgrp,
             "spawned process should be its own process-group leader (pid={pid} pgrp={pgrp})"
         );
+        let expected = format!("digest=\"{action_digest}\" pid={pid}");
+        logs_assert(|lines: &[&str]| {
+            if lines.iter().any(|line| {
+                line.contains("nativelink_worker::action_usage") && line.ends_with(&expected)
+            }) {
+                Ok(())
+            } else {
+                Err(format!("expected action usage ending in {expected}"))
+            }
+        });
         Ok(())
     }
 
