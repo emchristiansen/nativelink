@@ -41,6 +41,7 @@ use futures::future::{
     BoxFuture, Fuse, Future, FutureExt, TryFutureExt, join_all, try_join, try_join_all,
 };
 use futures::stream::{FuturesUnordered, StreamExt, TryStreamExt};
+use jiff::Timestamp;
 use nativelink_config::cas_server::{
     Buck2FileCaptureConfig, DiskEnforcement, EnvironmentSource, MemoryEnforcement,
     ResourceEnforcementConfig, UploadActionResultConfig, UploadCacheResultsStrategy,
@@ -50,7 +51,7 @@ use nativelink_metric::MetricsComponent;
 use nativelink_proto::build::bazel::remote::execution::v2::{
     Action, ActionResult as ProtoActionResult, Command as ProtoCommand,
     Directory as ProtoDirectory, Directory, DirectoryNode, ExecuteResponse, FileNode, Platform,
-    SymlinkNode, Tree as ProtoTree, UpdateActionResultRequest,
+    RequestMetadata, SymlinkNode, Tree as ProtoTree, UpdateActionResultRequest,
 };
 use nativelink_proto::com::github::trace_machina::nativelink::remote_execution::{
     ActionResourceUsage, HistoricalExecuteResponse, Reservation, ResourceOutcome, StartExecute,
@@ -92,7 +93,9 @@ use tonic::Request;
 use tracing::{debug, error, info, trace, warn};
 use uuid::Uuid;
 
-use crate::action_usage::{InputTreeUsage, PrepareUsage, record_finished_action};
+use crate::action_usage::{
+    ActionExecution, ActionRequest, InputTreeUsage, PrepareUsage, record_finished_action,
+};
 use crate::buck2_file_capture::Buck2FileCapture;
 use crate::input_mounts::{InputMounts, Selection};
 use crate::persistent_worker::{
@@ -706,6 +709,8 @@ impl ActionProcesses {
         if *stopped {
             return Err(WorkerShuttingDown.into());
         }
+        // Keep the timestamp with the successful child, including launcher fallback.
+        let spawned_at = Timestamp::now();
         let child = command.spawn()?;
         #[cfg(target_family = "unix")]
         let group = {
@@ -720,6 +725,7 @@ impl ActionProcesses {
             drop(watch);
         }
         let registration = ActionProcess {
+            spawned_at,
             #[cfg(target_family = "unix")]
             processes: self.clone(),
             #[cfg(target_family = "unix")]
@@ -747,6 +753,7 @@ impl ActionProcesses {
 /// Keeps a child group visible to shutdown until execution has ended or been dropped.
 #[derive(Debug)]
 pub(crate) struct ActionProcess {
+    spawned_at: Timestamp,
     #[cfg(target_family = "unix")]
     processes: Arc<ActionProcesses>,
     #[cfg(target_family = "unix")]
@@ -3766,7 +3773,7 @@ async fn upload_captured_output(
 
 #[derive(Debug)]
 struct RunningActionImplExecutionResult {
-    pid: Option<u32>,
+    execution: Option<ActionExecution>,
     stdout: CapturedOutput,
     stderr: CapturedOutput,
     exit_code: i32,
@@ -3797,6 +3804,7 @@ struct RunningActionImplState {
 #[derive(Debug)]
 pub struct RunningActionImpl {
     operation_id: OperationId,
+    request_metadata: Option<RequestMetadata>,
     action_directory: String,
     work_directory: String,
     action_info: ActionInfo,
@@ -3871,6 +3879,7 @@ impl RunningActionImpl {
         Self {
             kill_token,
             operation_id,
+            request_metadata: None,
             action_directory,
             work_directory,
             action_info,
@@ -4449,7 +4458,7 @@ impl RunningActionImpl {
         &self,
         command_proto: ProtoCommand,
         command: &str,
-        pid: Option<u32>,
+        execution: Option<ActionExecution>,
     ) {
         let mut state = self.state.lock();
         state.error = Error::merge_option(
@@ -4461,7 +4470,7 @@ impl RunningActionImpl {
         );
         state.command_proto = Some(command_proto);
         state.execution_result = Some(RunningActionImplExecutionResult {
-            pid,
+            execution,
             stdout: Bytes::new().into(),
             stderr: Bytes::new().into(),
             exit_code: EXIT_CODE_FOR_SIGNAL,
@@ -4665,6 +4674,8 @@ impl RunningActionImpl {
                                         self.running_actions_manager.process_table.clone(),
                                     )
                                 });
+                                // A pooled PID outlives the action. Only count this dispatch.
+                                let start = Timestamp::now();
                                 let dispatch_result = {
                                     let remaining =
                                         self.timeout.saturating_sub(acquire_started.elapsed());
@@ -4676,6 +4687,11 @@ impl RunningActionImpl {
                                         _ = &mut kill_channel_rx => None,
                                     }
                                 };
+                                let execution = Some(ActionExecution {
+                                    pid,
+                                    start,
+                                    end: Timestamp::now(),
+                                });
                                 let sampled_usage = match sampler {
                                     Some(sampler) => finish_action_resource_usage_sampler(sampler)
                                         .await
@@ -4779,7 +4795,7 @@ impl RunningActionImpl {
                                         self.record_persistent_worker_kill(
                                             command_proto,
                                             &command,
-                                            pid,
+                                            execution,
                                         );
                                         return Ok(self);
                                     }
@@ -4838,7 +4854,7 @@ impl RunningActionImpl {
                                     state.command_proto = Some(command_proto);
                                     state.execution_result =
                                         Some(RunningActionImplExecutionResult {
-                                            pid,
+                                            execution,
                                             stdout: Bytes::new().into(),
                                             stderr: Bytes::from(response.output).into(),
                                             exit_code: response.exit_code,
@@ -5328,6 +5344,12 @@ impl RunningActionImpl {
                     }
                 },
                 maybe_exit_status = child_process_guard.wait() => {
+                    // Capture exit before reaping stragglers, draining pipes or sampling.
+                    let execution = Some(ActionExecution {
+                        pid,
+                        start: process_group.spawned_at,
+                        end: Timestamp::now(),
+                    });
                     // Defuse our guard so it does not try to cleanup and make senseless logs.
                     drop(ScopeGuard::<_, _>::into_inner(child_process_guard));
                     drop(over_limit_keepalive.take());
@@ -5489,7 +5511,7 @@ impl RunningActionImpl {
 
                         state.command_proto = Some(command_proto);
                         state.execution_result = Some(RunningActionImplExecutionResult{
-                            pid,
+                            execution,
                             stdout,
                             stderr,
                             exit_code,
@@ -5552,9 +5574,12 @@ impl RunningActionImpl {
         // The action has finished and its usage is final; the record does
         // not wait on the upload, so a failed upload still leaves one.
         record_finished_action(
-            &self.operation_id,
-            self.action_info.digest(),
-            execution_result.pid,
+            ActionRequest {
+                operation_id: &self.operation_id,
+                digest: self.action_info.digest(),
+                metadata: self.request_metadata.as_ref(),
+            },
+            execution_result.execution,
             &command_proto.arguments,
             execution_result.exit_code,
             execution_result.resource_usage.as_ref(),
@@ -7647,7 +7672,7 @@ impl RunningActionsManager for RunningActionsManagerImpl {
         self.metrics
             .create_and_add_action
             .wrap(async move {
-                let capture_metadata = start_execute.request_metadata.clone();
+                let request_metadata = start_execute.request_metadata.take();
                 let capture_worker = worker_id.clone();
                 let capture_digest = start_execute.execute_request.as_ref()
                     .and_then(|request| request.action_digest.as_ref())
@@ -7712,6 +7737,7 @@ impl RunningActionsManager for RunningActionsManagerImpl {
                     self.clone(),
                 );
                 running_action.admission_platform = admission_platform;
+                running_action.request_metadata = request_metadata;
                 let running_action = Arc::new(running_action);
                 {
                     let mut running_actions = self.running_actions.lock();
@@ -7733,13 +7759,13 @@ impl RunningActionsManager for RunningActionsManagerImpl {
                         .store(true, Ordering::Release);
                 }
                 if let Some(config) = &self.execution_configuration.buck2_file_capture
-                    && Buck2FileCapture::eligible(capture_metadata.as_ref()) {
+                    && Buck2FileCapture::eligible(running_action.request_metadata.as_ref()) {
                     // The directory exists already. A cancelled registration must
                     // take the same Drop cleanup path as a prepared action.
                     running_action.did_cleanup.store(false, Ordering::Release);
                     match Buck2FileCapture::start(
                         config,
-                        capture_metadata.as_ref(),
+                        running_action.request_metadata.as_ref(),
                         &capture_worker,
                         &operation_id.to_string(),
                         &capture_digest,

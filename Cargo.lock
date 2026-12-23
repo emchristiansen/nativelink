@@ -3362,6 +3362,7 @@ dependencies = [
  "formatx",
  "futures",
  "hyper",
+ "jiff",
  "libc",
  "nativelink-config",
  "nativelink-error",

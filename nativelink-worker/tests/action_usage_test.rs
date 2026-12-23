@@ -12,7 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use jiff::Timestamp;
 use nativelink_macro::nativelink_test;
+use nativelink_proto::build::bazel::remote::execution::v2::RequestMetadata;
 use nativelink_proto::com::github::trace_machina::nativelink::remote_execution::{
     ActionResourceUsage, ResourceOutcome,
 };
@@ -20,8 +22,8 @@ use nativelink_util::action_kind::TargetKey;
 use nativelink_util::action_messages::OperationId;
 use nativelink_util::common::DigestInfo;
 use nativelink_worker::action_usage::{
-    ActionIdentity, ActionKind, InputTreeUsage, PrepareUsage, RustcArgumentFile, classify,
-    record_finished_action,
+    ActionExecution, ActionIdentity, ActionKind, ActionRequest, InputTreeUsage, PrepareUsage,
+    RustcArgumentFile, classify, record_finished_action,
 };
 
 const PYTHON: &str = "/nix/store/lcfvy379m5j0parmzhs1icf6g0prck1q-python3-3.15.0/bin/python3";
@@ -251,9 +253,20 @@ async fn record_names_every_field() -> Result<(), Box<dyn core::error::Error>> {
         ..Default::default()
     };
     record_finished_action(
-        &operation_id,
-        DigestInfo::new([0xab; 32], 123),
-        Some(4242),
+        ActionRequest {
+            operation_id: &operation_id,
+            digest: DigestInfo::new([0xab; 32], 123),
+            metadata: Some(&RequestMetadata {
+                tool_invocation_id: "buck2-invocation".into(),
+                action_id: "link-action".into(),
+                ..Default::default()
+            }),
+        },
+        Some(ActionExecution {
+            pid: Some(4242),
+            start: Timestamp::new(1_123_456_789, 123_456_789)?,
+            end: Timestamp::new(1_123_456_790, 134_000_000)?,
+        }),
         &argv(&[PYTHON, "x/rustc_action.py", "@x/__foo__/foo-link-diag.args"]),
         137,
         Some(&usage),
@@ -318,6 +331,10 @@ async fn record_names_every_field() -> Result<(), Box<dyn core::error::Error>> {
             "file_permit_wait_ms=34",
             "blocking_queue_wait_ms=35",
             "blocking_run_ms=36",
+            "tool_invocation_id=\"buck2-invocation\"",
+            "action_id=\"link-action\"",
+            "execution_start=\"2005-08-07T23:19:49.123456Z\"",
+            "execution_end=\"2005-08-07T23:19:50.134000Z\"",
             "digest=\"abababababababababababababababababababababababababababababababab-123\"",
             "pid=4242",
         ] {
@@ -335,8 +352,11 @@ async fn record_names_every_field() -> Result<(), Box<dyn core::error::Error>> {
 async fn record_without_an_argument_file_has_no_args_suffix()
 -> Result<(), Box<dyn core::error::Error>> {
     record_finished_action(
-        &OperationId::from("op-record-without-an-argument-file"),
-        DigestInfo::new([0; 32], 0),
+        ActionRequest {
+            operation_id: &OperationId::from("op-record-without-an-argument-file"),
+            digest: DigestInfo::new([0; 32], 0),
+            metadata: Some(&RequestMetadata::default()),
+        },
         None,
         &argv(&["sh", "-c", "true"]),
         0,
@@ -358,6 +378,10 @@ async fn record_without_an_argument_file_has_no_args_suffix()
                     && !record.contains("args_suffix=")
                     && !record.contains("target=")
                     && !record.contains("pid=")
+                    && !record.contains("tool_invocation_id=")
+                    && !record.contains("action_id=")
+                    && !record.contains("execution_start=")
+                    && !record.contains("execution_end=")
                     && record.contains("input_bytes=42") =>
             {
                 Ok(())
