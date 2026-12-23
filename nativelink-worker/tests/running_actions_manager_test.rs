@@ -3603,6 +3603,8 @@ mod tests {
                         && record.contains("exit_code=0")
                         && record.contains("outcome=\"COMPLETED\"")
                         && record.contains("argv0=\"sh\"")
+                        && !record.contains("tool_invocation_id=")
+                        && !record.contains("action_id=")
                         && record.contains("peak_memory_kb=")
                         && record.contains("cpu_time_ms=")
                         && record.contains("wall_time_ms=")
@@ -11799,6 +11801,9 @@ exec \"$@\"
     #[nativelink_test]
     async fn no_namespace_action_is_process_group_leader() -> Result<(), Box<dyn core::error::Error>>
     {
+        use jiff::Timestamp;
+        use nativelink_proto::build::bazel::remote::execution::v2::RequestMetadata;
+
         const WORKER_ID: &str = "foo_worker_id";
 
         fn test_monotonic_clock() -> SystemTime {
@@ -11892,7 +11897,11 @@ exec \"$@\"
             .create_and_add_action(
                 WORKER_ID.to_string(),
                 StartExecute {
-                    request_metadata: None,
+                    request_metadata: Some(RequestMetadata {
+                        tool_invocation_id: "buck2-run".into(),
+                        action_id: "shell-action".into(),
+                        ..Default::default()
+                    }),
                     execute_request: Some(execute_request),
                     operation_id,
                     ..Default::default()
@@ -11900,7 +11909,16 @@ exec \"$@\"
             )
             .await?;
 
-        let action_result = run_action(running_action_impl.clone()).await?;
+        let prepared = running_action_impl.clone().prepare_action().await?;
+        let before = Timestamp::now().as_microsecond();
+        let executed = prepared.execute().await?;
+        let after = Timestamp::now().as_microsecond();
+        let action_result = executed
+            .upload_results()
+            .await?
+            .get_finished_result()
+            .await?;
+        running_action_impl.cleanup().await?;
         assert_eq!(
             action_result.exit_code, 0,
             "action should run to completion via posix_spawn"
@@ -11918,13 +11936,28 @@ exec \"$@\"
         );
         let expected = format!("digest=\"{action_digest}\" pid={pid}");
         logs_assert(|lines: &[&str]| {
-            if lines.iter().any(|line| {
-                line.contains("nativelink_worker::action_usage") && line.ends_with(&expected)
-            }) {
-                Ok(())
-            } else {
-                Err(format!("expected action usage ending in {expected}"))
-            }
+            let record = lines
+                .iter()
+                .find(|line| {
+                    line.contains("nativelink_worker::action_usage") && line.ends_with(&expected)
+                })
+                .ok_or_else(|| format!("expected action usage ending in {expected}"))?;
+            assert!(record.contains("tool_invocation_id=\"buck2-run\""));
+            assert!(record.contains("action_id=\"shell-action\""));
+            let timestamp = |field: &str| {
+                let (_, value) = record
+                    .split_once(field)
+                    .expect("missing execution timestamp");
+                let (value, _) = value.split_once('"').expect("missing closing quote");
+                value
+                    .parse::<Timestamp>()
+                    .expect("invalid timestamp")
+                    .as_microsecond()
+            };
+            let start = timestamp("execution_start=\"");
+            let end = timestamp("execution_end=\"");
+            assert!(before <= start && start <= end && end <= after, "{record}");
+            Ok(())
         });
         Ok(())
     }

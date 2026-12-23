@@ -16,6 +16,8 @@
 //! used. Measurement only: nothing reads the record back, nothing waits on
 //! it, and it changes neither scheduling, enforcement nor caching.
 
+use jiff::Timestamp;
+use nativelink_proto::build::bazel::remote::execution::v2::RequestMetadata;
 use nativelink_proto::com::github::trace_machina::nativelink::remote_execution::{
     ActionResourceUsage, ResourceOutcome,
 };
@@ -55,11 +57,25 @@ pub struct PrepareUsage {
     pub blocking_run_ms: u64,
 }
 
+#[derive(Debug)]
+pub struct ActionRequest<'a> {
+    pub operation_id: &'a OperationId,
+    pub digest: DigestInfo,
+    pub metadata: Option<&'a RequestMetadata>,
+}
+
+/// The child lifetime, or the request interval on a shared persistent worker.
+#[derive(Debug, Clone, Copy)]
+pub struct ActionExecution {
+    pub pid: Option<u32>,
+    pub start: Timestamp,
+    pub end: Timestamp,
+}
+
 /// Logs the one record of a finished action.
 pub fn record_finished_action(
-    operation_id: &OperationId,
-    digest: DigestInfo,
-    pid: Option<u32>,
+    request: ActionRequest<'_>,
+    execution: Option<ActionExecution>,
     arguments: &[String],
     exit_code: i32,
     resource_usage: Option<&ActionResourceUsage>,
@@ -82,7 +98,7 @@ pub fn record_finished_action(
         sampled = resource_usage.map(|usage| usage.sampled),
         exit_code,
         outcome,
-        %operation_id,
+        operation_id = %request.operation_id,
         argv0 = identity.map(|identity| identity.argv0),
         program = identity.map(|identity| identity.program),
         args_suffix = identity
@@ -106,8 +122,16 @@ pub fn record_finished_action(
         file_permit_wait_ms = prepare.file_permit_wait_ms,
         blocking_queue_wait_ms = prepare.blocking_queue_wait_ms,
         blocking_run_ms = prepare.blocking_run_ms,
-        digest = digest.to_string(),
-        pid,
+        tool_invocation_id = request.metadata
+            .map(|m| m.tool_invocation_id.as_str())
+            .filter(|id| !id.is_empty()),
+        action_id = request.metadata
+            .map(|m| m.action_id.as_str())
+            .filter(|id| !id.is_empty()),
+        execution_start = execution.map(|run| format!("{:.6}", run.start)),
+        execution_end = execution.map(|run| format!("{:.6}", run.end)),
+        digest = request.digest.to_string(),
+        pid = execution.and_then(|run| run.pid),
         "Action finished",
     );
 }
