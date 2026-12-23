@@ -767,6 +767,7 @@ pub struct MemoryAdmissionSpec {
     )]
     pub property: String,
 
+    /// Count from first queueing. A backpressure requeue does not restart the wait.
     /// Seconds to wait for memory. Below priority 100, only the queue head
     /// can start at the bound, one at a time. Values below 60 are raised to 60.
     /// Default: 300
@@ -777,6 +778,7 @@ pub struct MemoryAdmissionSpec {
     pub max_wait_s: u64,
 
     /// Override the wait for every landing action (execution priority 100 or higher).
+    /// Count from first queueing. A backpressure requeue does not restart the wait.
     /// Each can start on an available worker at its bound regardless of memory
     /// or earlier forced starts, even in the same matching pass.
     /// Set to 60 seconds for landing. Smaller values are raised to 60.

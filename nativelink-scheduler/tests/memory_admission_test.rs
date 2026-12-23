@@ -24,7 +24,7 @@ use std::time::UNIX_EPOCH;
 use mock_instant::thread_local::MockClock;
 use nativelink_config::constants::LANDING_HEAD_MAX_WAIT_S;
 use nativelink_config::schedulers::{MemoryAdmissionSpec, PropertyType, SimpleSpec};
-use nativelink_error::{Error, ResultExt};
+use nativelink_error::{Code, Error, ResultExt, make_err};
 use nativelink_macro::nativelink_test;
 use nativelink_proto::com::github::trace_machina::nativelink::remote_execution::{
     MemoryAdmission, UpdateForWorker, update_for_worker,
@@ -282,6 +282,55 @@ async fn priority_barrier_allows_equal_priority_backfill() -> Result<(), Error> 
     assert_eq!(started(&mut rx).len(), 1);
     assert_eq!(head.as_state().await?.0.stage, ActionStage::Queued);
     assert_eq!(fits.as_state().await?.0.stage, ActionStage::Executing);
+    Ok(())
+}
+
+#[nativelink_test]
+async fn backpressure_preserves_the_memory_wait_and_wake_deadline() -> Result<(), Error> {
+    let path = tempfile::NamedTempFile::new().unwrap().into_temp_path();
+    tokio::fs::write(&path, ENABLED).await.unwrap();
+    for priority in [100, 0] {
+        let mut config = configured(&path);
+        let admission = config.memory_admission.as_mut().unwrap();
+        if priority == 0 {
+            admission.max_wait_s = 60;
+        }
+        admission.landing_head_max_wait_s = Some(60);
+        let scheduler = make_scheduler(&config);
+        let (mut rx, _) = add_worker(&scheduler, REGISTERED_KB).await?;
+        report(&scheduler, capacity(0)).await?;
+        add_at_priority(&scheduler, 1, 1_000, priority).await?;
+        pass_after(&scheduler, 50).await?;
+        assert!(started(&mut rx).is_empty());
+
+        report(&scheduler, capacity(1_000)).await?;
+        pass_after(&scheduler, 0).await?;
+        let first = started(&mut rx);
+        assert_eq!(first.len(), 1);
+        report(&scheduler, capacity(0)).await?;
+        scheduler
+            .update_action(
+                &worker_id(),
+                &OperationId::from(first[0].as_str()),
+                UpdateOperationType::UpdateWithError(make_err!(
+                    Code::ResourceExhausted,
+                    "precondition script failed"
+                )),
+            )
+            .await?;
+        scheduler
+            .worker_keep_alive_received(&worker_id(), NOW_TIME + 50, None)
+            .await?;
+        pass_after(&scheduler, 0).await?;
+        assert_eq!(
+            scheduler.next_wake_for_test(),
+            Some(Duration::from_secs(10))
+        );
+        pass_after(&scheduler, 9).await?;
+        assert!(started(&mut rx).is_empty());
+        pass_after(&scheduler, 1).await?;
+        assert_eq!(started(&mut rx), first);
+    }
     Ok(())
 }
 
