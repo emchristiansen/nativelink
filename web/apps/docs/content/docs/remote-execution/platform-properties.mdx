@@ -112,6 +112,7 @@ Equal-priority actions that fit can still start, and waiting for a preferred wor
 Reservation holds use the same order to decide whether running actions took capacity ahead of a waiting action.
 The memory gate uses the same queue order but measures its forced-start wait in actual elapsed time.
 Set `memory_admission.landing_head_max_wait_s` to `60` to let every landing action (execution priority 100 or higher) start after 60 seconds without enough memory.
+Both memory wait bounds count from first queueing, so a backpressure requeue preserves the time already waited.
 All eligible landing actions can start in the same pass if workers can take them, even while earlier forced starts are running.
 Each start still counts against the worker's memory reservations.
 When the setting is omitted, landing actions use `memory_admission.max_wait_s` (default 300 seconds) for their individual waits.

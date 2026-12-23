@@ -2420,7 +2420,7 @@ impl ApiWorkerSchedulerImpl {
             .memory_release
             .is_pass_head(&action.order.operation_id, reservation_kb);
         if (!landing && !is_head)
-            || !crate::memory_admission::waited_the_bound(max_wait, action.queued_since, now)
+            || !crate::memory_admission::waited_the_bound(max_wait, action.insert_timestamp, now)
         {
             return None;
         }
@@ -2450,7 +2450,7 @@ impl ApiWorkerSchedulerImpl {
             .and_then(|worker| worker.reported_memory_capacity.as_ref())
             .map_or(0, |report| report.arc_reclaimable_kb);
         let waited_s = now
-            .duration_since(action.queued_since)
+            .duration_since(action.insert_timestamp)
             .map_or(0, |waited| waited.as_secs());
         warn!(
             action = ?action.unique_qualifier,
