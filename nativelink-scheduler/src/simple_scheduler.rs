@@ -1373,8 +1373,9 @@ impl SimpleScheduler {
                     .queue
                     .iter()
                     .filter_map(|(_, loaded)| {
-                        let max_wait = admission.max_wait_for(loaded.action_info.inner.priority);
-                        loaded.queued_since.checked_add(max_wait)
+                        let action = &loaded.action_info.inner;
+                        let max_wait = admission.max_wait_for(action.priority);
+                        action.insert_timestamp.checked_add(max_wait)
                     })
                     .filter(|due| *due > unsatisfiable_pass.now)
                     .min()

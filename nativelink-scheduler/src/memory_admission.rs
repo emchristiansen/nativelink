@@ -399,10 +399,10 @@ impl MemoryRelease {
     }
 }
 
-/// Whether an action queued since `queued_since` has waited the bound.
+/// The bound counts from first queueing. A backpressure requeue does not restart it.
 #[must_use]
-pub fn waited_the_bound(max_wait: Duration, queued_since: SystemTime, now: SystemTime) -> bool {
-    now.duration_since(queued_since)
+pub fn waited_the_bound(max_wait: Duration, insert_timestamp: SystemTime, now: SystemTime) -> bool {
+    now.duration_since(insert_timestamp)
         .is_ok_and(|waited| waited >= max_wait)
 }
 
