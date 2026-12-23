@@ -3766,6 +3766,7 @@ async fn upload_captured_output(
 
 #[derive(Debug)]
 struct RunningActionImplExecutionResult {
+    pid: Option<u32>,
     stdout: CapturedOutput,
     stderr: CapturedOutput,
     exit_code: i32,
@@ -4444,7 +4445,12 @@ impl RunningActionImpl {
 
     /// What the scheduler's kill leaves behind for a pooled action, whether
     /// it came while waiting for a worker process or while one served it.
-    fn record_persistent_worker_kill(&self, command_proto: ProtoCommand, command: &str) {
+    fn record_persistent_worker_kill(
+        &self,
+        command_proto: ProtoCommand,
+        command: &str,
+        pid: Option<u32>,
+    ) {
         let mut state = self.state.lock();
         state.error = Error::merge_option(
             state.error.take(),
@@ -4455,6 +4461,7 @@ impl RunningActionImpl {
         );
         state.command_proto = Some(command_proto);
         state.execution_result = Some(RunningActionImplExecutionResult {
+            pid,
             stdout: Bytes::new().into(),
             stderr: Bytes::new().into(),
             exit_code: EXIT_CODE_FOR_SIGNAL,
@@ -4621,7 +4628,7 @@ impl RunningActionImpl {
                         };
                         let Some(acquired) = acquired else {
                             let command = args.join(OsStr::new(" ")).to_string_lossy().into_owned();
-                            self.record_persistent_worker_kill(command_proto, &command);
+                            self.record_persistent_worker_kill(command_proto, &command, None);
                             return Ok(self);
                         };
                         match acquired {
@@ -4637,7 +4644,8 @@ impl RunningActionImpl {
                                 // CPU is what the process spent from here on;
                                 // peak memory is the whole process, which holds
                                 // what earlier requests left in it.
-                                let sampler = lease.worker().pid().map(|pgid| {
+                                let pid = lease.worker().pid();
+                                let sampler = pid.map(|pgid| {
                                     start_action_resource_usage_sampler(
                                         pgid,
                                         Ceilings {
@@ -4768,7 +4776,11 @@ impl RunningActionImpl {
                                             .join(OsStr::new(" "))
                                             .to_string_lossy()
                                             .into_owned();
-                                        self.record_persistent_worker_kill(command_proto, &command);
+                                        self.record_persistent_worker_kill(
+                                            command_proto,
+                                            &command,
+                                            pid,
+                                        );
                                         return Ok(self);
                                     }
                                 };
@@ -4826,6 +4838,7 @@ impl RunningActionImpl {
                                     state.command_proto = Some(command_proto);
                                     state.execution_result =
                                         Some(RunningActionImplExecutionResult {
+                                            pid,
                                             stdout: Bytes::new().into(),
                                             stderr: Bytes::from(response.output).into(),
                                             exit_code: response.exit_code,
@@ -5060,7 +5073,9 @@ impl RunningActionImpl {
         let oom_limit_kb = memory_reservation
             .map(|(_, limit_kb)| limit_kb)
             .or(self.running_actions_manager.pod_memory_limit_kb);
-        let mut maybe_resource_usage_sampler = child_process.id().map(|pgid| {
+        // Tokio clears the child ID after wait, before we log the finished action.
+        let pid = child_process.id();
+        let mut maybe_resource_usage_sampler = pid.map(|pgid| {
             let memory_limit_kb = memory_reservation.map(|(_, limit_kb)| limit_kb);
             let disk_limit_kb = disk_enforcement.and_then(|(_, limit_kb)| limit_kb);
             let pressure_kill_armed = self
@@ -5474,6 +5489,7 @@ impl RunningActionImpl {
 
                         state.command_proto = Some(command_proto);
                         state.execution_result = Some(RunningActionImplExecutionResult{
+                            pid,
                             stdout,
                             stderr,
                             exit_code,
@@ -5537,6 +5553,8 @@ impl RunningActionImpl {
         // not wait on the upload, so a failed upload still leaves one.
         record_finished_action(
             &self.operation_id,
+            self.action_info.digest(),
+            execution_result.pid,
             &command_proto.arguments,
             execution_result.exit_code,
             execution_result.resource_usage.as_ref(),

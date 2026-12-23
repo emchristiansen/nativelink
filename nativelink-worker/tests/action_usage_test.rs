@@ -18,6 +18,7 @@ use nativelink_proto::com::github::trace_machina::nativelink::remote_execution::
 };
 use nativelink_util::action_kind::TargetKey;
 use nativelink_util::action_messages::OperationId;
+use nativelink_util::common::DigestInfo;
 use nativelink_worker::action_usage::{
     ActionIdentity, ActionKind, InputTreeUsage, PrepareUsage, RustcArgumentFile, classify,
     record_finished_action,
@@ -251,6 +252,8 @@ async fn record_names_every_field() -> Result<(), Box<dyn core::error::Error>> {
     };
     record_finished_action(
         &operation_id,
+        DigestInfo::new([0xab; 32], 123),
+        Some(4242),
         &argv(&[PYTHON, "x/rustc_action.py", "@x/__foo__/foo-link-diag.args"]),
         137,
         Some(&usage),
@@ -315,6 +318,8 @@ async fn record_names_every_field() -> Result<(), Box<dyn core::error::Error>> {
             "file_permit_wait_ms=34",
             "blocking_queue_wait_ms=35",
             "blocking_run_ms=36",
+            "digest=\"abababababababababababababababababababababababababababababababab-123\"",
+            "pid=4242",
         ] {
             let Some((_, rest)) = record.split_once(field) else {
                 return Err(format!("{field} missing or out of order in {}", records[0]));
@@ -331,6 +336,8 @@ async fn record_without_an_argument_file_has_no_args_suffix()
 -> Result<(), Box<dyn core::error::Error>> {
     record_finished_action(
         &OperationId::from("op-record-without-an-argument-file"),
+        DigestInfo::new([0; 32], 0),
+        None,
         &argv(&["sh", "-c", "true"]),
         0,
         None,
@@ -350,6 +357,7 @@ async fn record_without_an_argument_file_has_no_args_suffix()
                 if record.contains("kind=Other")
                     && !record.contains("args_suffix=")
                     && !record.contains("target=")
+                    && !record.contains("pid=")
                     && record.contains("input_bytes=42") =>
             {
                 Ok(())
