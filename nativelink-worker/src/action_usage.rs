@@ -20,6 +20,7 @@ use nativelink_proto::com::github::trace_machina::nativelink::remote_execution::
     ActionResourceUsage, ResourceOutcome,
 };
 use nativelink_util::action_messages::OperationId;
+use nativelink_util::common::DigestInfo;
 use tracing::info;
 
 pub use nativelink_util::action_kind::{ActionIdentity, ActionKind, RustcArgumentFile, classify};
@@ -57,6 +58,8 @@ pub struct PrepareUsage {
 /// Logs the one record of a finished action.
 pub fn record_finished_action(
     operation_id: &OperationId,
+    digest: DigestInfo,
+    pid: Option<u32>,
     arguments: &[String],
     exit_code: i32,
     resource_usage: Option<&ActionResourceUsage>,
@@ -103,6 +106,8 @@ pub fn record_finished_action(
         file_permit_wait_ms = prepare.file_permit_wait_ms,
         blocking_queue_wait_ms = prepare.blocking_queue_wait_ms,
         blocking_run_ms = prepare.blocking_run_ms,
+        digest = digest.to_string(),
+        pid,
         "Action finished",
     );
 }
