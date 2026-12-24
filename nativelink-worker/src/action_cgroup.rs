@@ -21,12 +21,16 @@
 //! `NATIVELINK_CGROUP_DELEGATED=1` (systemd user managers set no delegate
 //! xattr), and exposes the required controllers before mutating the hierarchy.
 //! It then moves all of its own threads into `<service>/scheduler`, enables
-//! `+memory +cpu +pids` on `<service>` and `<service>/actions`, and places every
-//! action in the same leaf, `<service>/actions/shared`.
+//! `+memory +cpu +pids` on `<service>` and `<service>/actions`, and places actions
+//! at or above `LANDING_PRIORITY_THRESHOLD` in `<service>/actions/landing`.
+//! All other actions run in `<service>/actions/shared`.
 //!
-//! No resource limits or protective values (`memory.low/min/high/max`,
-//! `cpu.weight`, `pids.max`) are set anywhere here, and actions are never
-//! frozen or killed via `cgroup.freeze` or `cgroup.kill`.
+//! Eric, 2026-12-07: "We really should prioritize landing PRs over anything
+//! else that's a part of the build system."
+//! Only `landing/cpu.weight` is set to 10000. The shared leaf keeps the kernel
+//! default of 100. These weights divide CPU time under contention and let
+//! either leaf use idle CPU. We set no limits or memory protections and never
+//! freeze or kill actions via `cgroup.freeze` or `cgroup.kill`.
 //!
 //! If the process is not in a delegated cgroup v2 hierarchy (non-Linux,
 //! cgroup v1, non-cgroup2 mount, missing `Delegate=yes`, unavailable
@@ -42,6 +46,8 @@ use std::sync::OnceLock;
 
 use tracing::info;
 
+use crate::constants::LANDING_PRIORITY_THRESHOLD;
+
 #[cfg(target_os = "linux")]
 pub mod launcher;
 
@@ -56,18 +62,24 @@ const CGROUP2_SUPER_MAGIC: u64 = 0x6367_7270;
 /// Leaf cgroup name holding the `NativeLink` server (scheduler + in-process worker).
 pub const SCHEDULER_LEAF_NAME: &str = "scheduler";
 
-/// Parent of the shared actions leaf.
+/// Parent of the shared and landing action leaves.
 pub const ACTIONS_DIR_NAME: &str = "actions";
 
 /// Controllers required in `<service>/cgroup.controllers` and enabled in
 /// `cgroup.subtree_control`.
 const REQUIRED_CONTROLLERS: [&str; 3] = ["memory", "cpu", "pids"];
 
-/// Controllers delegated to the shared actions leaf.
+/// Controllers delegated to both action leaves.
 const SUBTREE_CONTROLLERS: &str = "+memory +cpu +pids\n";
 
 /// Keep the existing actions parent and its delegated controllers intact on upgrade.
 const ACTIONS_LEAF_NAME: &str = "shared";
+const LANDING_LEAF_NAME: &str = "landing";
+
+/// Linux's maximum weight gives landing about 99% of contended action CPU
+/// against shared's default 100, regardless of how many ordinary actions run.
+/// Shared can still use any CPU time that landing cannot use.
+const LANDING_CPU_WEIGHT: u32 = 10_000;
 
 /// Errors encountered while initializing delegated cgroup v2 separation.
 #[derive(Debug)]
@@ -121,6 +133,10 @@ pub enum CgroupSetupError {
         source: std::io::Error,
     },
     EnableActionsSubtreeControl {
+        path: PathBuf,
+        source: std::io::Error,
+    },
+    SetLandingCpuWeight {
         path: PathBuf,
         source: std::io::Error,
     },
@@ -210,6 +226,13 @@ impl fmt::Display for CgroupSetupError {
                     path.display()
                 )
             }
+            Self::SetLandingCpuWeight { path, source } => {
+                write!(
+                    f,
+                    "failed to set landing CPU weight in {}: {source}",
+                    path.display()
+                )
+            }
         }
     }
 }
@@ -226,7 +249,8 @@ impl std::error::Error for CgroupSetupError {
             | Self::MoveSelfToLeaf { source: err, .. }
             | Self::EnableServiceSubtreeControl { source: err, .. }
             | Self::CreateActionsDir { source: err, .. }
-            | Self::EnableActionsSubtreeControl { source: err, .. } => Some(err),
+            | Self::EnableActionsSubtreeControl { source: err, .. }
+            | Self::SetLandingCpuWeight { source: err, .. } => Some(err),
             Self::UnsupportedPlatform
             | Self::NotCgroupV2
             | Self::MissingServiceParent { .. }
@@ -399,10 +423,19 @@ pub struct DelegatedCgroupRoot {
     pub scheduler_dir: PathBuf,
     pub actions_dir: PathBuf,
     pub actions_leaf: PathBuf,
+    pub landing_leaf: PathBuf,
     pub proof: DelegationProof,
 }
 
 impl DelegatedCgroupRoot {
+    fn leaf_for_priority(&self, priority: i32) -> &Path {
+        if priority >= LANDING_PRIORITY_THRESHOLD {
+            &self.landing_leaf
+        } else {
+            &self.actions_leaf
+        }
+    }
+
     /// Sets up `<service>/scheduler` and `<service>/actions` given this process's
     /// current cgroup directory and PID, gating on real cgroup v2 mount and
     /// systemd delegation via [`SystemDelegationProbe`].
@@ -526,6 +559,8 @@ impl DelegatedCgroupRoot {
 
         let actions_dir = service_dir.join(ACTIONS_DIR_NAME);
         let actions_leaf = actions_dir.join(ACTIONS_LEAF_NAME);
+        let landing_leaf = actions_dir.join(LANDING_LEAF_NAME);
+        let mut created_leaves = Vec::new();
         let controllers_to_enable = missing_required_controllers(&original_service_subtree);
         let mut added_service_controllers: Vec<&'static str> = Vec::new();
         let mut created_actions = false;
@@ -555,17 +590,30 @@ impl DelegatedCgroupRoot {
                     source,
                 }
             })?;
-            // Only setup creates the leaf, and no controllers are enabled below it.
-            create_dir_if_missing(&actions_leaf).map_err(|source| {
-                CgroupSetupError::CreateActionsDir {
-                    path: actions_leaf.clone(),
+            for leaf in [&actions_leaf, &landing_leaf] {
+                let created = create_dir_if_missing(leaf).map_err(|source| {
+                    CgroupSetupError::CreateActionsDir {
+                        path: leaf.clone(),
+                        source,
+                    }
+                })?;
+                if created {
+                    created_leaves.push(leaf);
+                }
+            }
+            let weight_path = landing_leaf.join("cpu.weight");
+            std::fs::write(&weight_path, format!("{LANDING_CPU_WEIGHT}\n")).map_err(|source| {
+                CgroupSetupError::SetLandingCpuWeight {
+                    path: weight_path,
                     source,
                 }
-            })?;
-            Ok(())
+            })
         })();
 
         if let Err(error) = post_move_result {
+            for leaf in created_leaves {
+                drop(std::fs::remove_dir(leaf));
+            }
             let still_in_scheduler = unwind_after_move(
                 &service_dir,
                 &scheduler_dir,
@@ -589,6 +637,7 @@ impl DelegatedCgroupRoot {
             scheduler_dir,
             actions_dir,
             actions_leaf,
+            landing_leaf,
             proof,
         })
     }
@@ -668,7 +717,8 @@ pub fn setup_delegated_cgroups() {
                 service_cgroup = %root.service_dir.display(),
                 scheduler_cgroup = %root.scheduler_dir.display(),
                 actions_cgroup = %root.actions_leaf.display(),
-                "Delegated cgroup v2 enabled: scheduler moved to leaf, actions share one leaf"
+                landing_cgroup = %root.landing_leaf.display(),
+                "Delegated cgroup v2 enabled with separate scheduler, shared and landing leaves"
             );
             let service_dir = Some(root.service_dir.clone());
             SetupState {
@@ -722,13 +772,13 @@ pub fn service_cgroup_dir() -> Option<&'static Path> {
         .and_then(|state| state.service_dir.as_deref())
 }
 
-/// The launcher borrows the leaf created at startup for the lifetime of the service.
-pub fn actions_leaf() -> Option<&'static Path> {
+/// The launcher borrows the action's leaf from the layout created at startup.
+pub fn actions_leaf(priority: i32) -> Option<&'static Path> {
     SETUP_STATE
         .get()?
         .delegated
         .as_ref()
-        .map(|root| root.actions_leaf.as_path())
+        .map(|root| root.leaf_for_priority(priority))
 }
 
 #[cfg(test)]
@@ -915,20 +965,71 @@ mod tests {
             std::fs::read_to_string(root.actions_dir.join("cgroup.subtree_control")).unwrap(),
             "+memory +cpu +pids\n"
         );
-        // No limits or protective values are written.
-        for forbidden in [
-            "memory.low",
-            "memory.min",
-            "memory.high",
-            "memory.max",
-            "cpu.weight",
-            "pids.max",
-        ] {
-            assert!(!root.service_dir.join(forbidden).exists());
-            assert!(!root.scheduler_dir.join(forbidden).exists());
-            assert!(!root.actions_dir.join(forbidden).exists());
-            assert!(!root.actions_leaf.join(forbidden).exists());
+        assert_eq!(root.landing_leaf, service.join("actions/landing"));
+        for priority in [0, 50, 99] {
+            assert_eq!(
+                root.leaf_for_priority(priority),
+                service.join("actions/shared")
+            );
         }
+        for priority in [100, 101] {
+            assert_eq!(
+                root.leaf_for_priority(priority),
+                service.join("actions/landing")
+            );
+        }
+        assert_eq!(
+            std::fs::read_to_string(root.landing_leaf.join("cpu.weight")).unwrap(),
+            "10000\n"
+        );
+
+        // The mock hierarchy contains only the files we write. Reject any
+        // limits, memory protections or changes to weights outside landing.
+        for (dir, expected) in [
+            (
+                &root.service_dir,
+                &["cgroup.controllers", "cgroup.subtree_control"][..],
+            ),
+            (&root.scheduler_dir, &["cgroup.procs"][..]),
+            (&root.actions_dir, &["cgroup.subtree_control"][..]),
+            (&root.actions_leaf, &[][..]),
+            (&root.landing_leaf, &["cpu.weight"][..]),
+        ] {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                assert!(
+                    path.is_dir() || expected.iter().any(|name| path == dir.join(name)),
+                    "unexpected cgroup write to {}",
+                    path.display()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn failed_weight_write_unwinds_only_new_leaves() {
+        let tmp = tempdir().unwrap();
+        let service = tmp.path();
+        write_controllers(service, "memory cpu pids\n");
+        let blocked = service.join("actions/landing/cpu.weight");
+        std::fs::create_dir_all(&blocked).unwrap();
+        let probe = MockProbe {
+            cgroup2: true,
+            delegated: true,
+            env_marker: None,
+        };
+        let failure = DelegatedCgroupRoot::setup_in_dir_with(service, 4242, &probe).unwrap_err();
+        assert!(matches!(
+            failure.error,
+            CgroupSetupError::SetLandingCpuWeight { path, .. } if path == blocked
+        ));
+        assert!(blocked.is_dir());
+        assert!(!service.join("actions/shared").exists());
+        assert!(failure.retained_service_dir.is_none());
+        assert_eq!(
+            std::fs::read_to_string(service.join("cgroup.procs")).unwrap(),
+            "4242\n"
+        );
     }
 
     #[test]
