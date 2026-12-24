@@ -66,7 +66,7 @@ pub struct AwaitedAction {
     #[metric(help = "The operation id of the AwaitedAction")]
     operation_id: OperationId,
 
-    /// Queue order fixed when the action first enters the queue.
+    /// Current priority and original enqueue time.
     #[metric(help = "The sort key of the AwaitedAction")]
     sort_key: AwaitedActionSortKey,
 
@@ -221,6 +221,22 @@ impl AwaitedAction {
 
     pub(crate) const fn sort_key(&self) -> AwaitedActionSortKey {
         self.sort_key
+    }
+
+    /// Return the previous priority only if this subscriber promotes queued work.
+    pub(crate) fn raise_queued_priority(&mut self, priority: i32) -> Option<i32> {
+        let old_priority = self.action_info.priority;
+        if priority <= old_priority
+            || self.state.stage != ActionStage::Queued
+            || self.worker_id.is_some()
+        {
+            return None;
+        }
+
+        // Keep the first enqueue time for both queue order and memory admission.
+        Arc::make_mut(&mut self.action_info).priority = priority;
+        self.sort_key = AwaitedActionSortKey::from_action_info(&self.action_info);
+        Some(old_priority)
     }
 
     pub(crate) fn queue_order(&self) -> (AwaitedActionSortKey, &OperationId) {

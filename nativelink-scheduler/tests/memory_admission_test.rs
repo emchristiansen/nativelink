@@ -375,6 +375,32 @@ async fn memory_bound_and_wake_follow_the_head_priority() -> Result<(), Error> {
 }
 
 #[nativelink_test]
+async fn landing_subscriber_uses_the_original_enqueue_time_for_its_bound() -> Result<(), Error> {
+    let path = tempfile::NamedTempFile::new().unwrap().into_temp_path();
+    tokio::fs::write(&path, ENABLED).await.unwrap();
+    let mut config = configured(&path);
+    config
+        .memory_admission
+        .as_mut()
+        .unwrap()
+        .landing_head_max_wait_s = Some(60);
+    let scheduler = make_scheduler(&config);
+    pass_after(&scheduler, 0).await?;
+    let (mut rx, _) = add_worker(&scheduler, REGISTERED_KB).await?;
+    report(&scheduler, capacity(0)).await?;
+    let ordinary = add_at_priority(&scheduler, 1, 1_000, 0).await?;
+    pass_after(&scheduler, 30).await?;
+    let landing = add_at_priority(&scheduler, 1, 1_000, 100).await?;
+    pass_after(&scheduler, 29).await?;
+    assert!(started(&mut rx).is_empty());
+    pass_after(&scheduler, 1).await?;
+    assert_eq!(started(&mut rx).len(), 1);
+    assert_eq!(ordinary.as_state().await?.0.stage, ActionStage::Executing);
+    assert_eq!(landing.as_state().await?.0.stage, ActionStage::Executing);
+    Ok(())
+}
+
+#[nativelink_test]
 async fn every_overdue_landing_action_starts_in_one_pass_without_room() -> Result<(), Error> {
     let path = tempfile::NamedTempFile::new().unwrap().into_temp_path();
     tokio::fs::write(&path, ENABLED).await.unwrap();
