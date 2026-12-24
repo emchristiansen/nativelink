@@ -103,7 +103,8 @@ tasks rather than resources, and `0` means unlimited.
 
 The simple scheduler considers higher execution priorities first, regardless of how long lower priorities have waited.
 Within a priority it considers earlier enqueue timestamps first, then larger operation IDs for exact ties.
-A client joining an existing operation inherits its original enqueue time and priority.
+When a client joins a queued operation with a higher execution priority, the scheduler raises the operation's priority and keeps its original enqueue time.
+Joining clients cannot lower the priority or change it after a worker takes the operation.
 This ordering applies with or without memory admission and is independent of the platform property type named `priority`.
 With memory admission enabled, once an action waits for capacity, only actions at its execution priority or higher can start for the rest of that pass.
 The wait can be for memory, a free worker slot, enough CPUs, or a trusted peer census.
@@ -123,7 +124,7 @@ An older action keeps its elapsed wait when it returns to the head, but sustaine
 The gate tracks the waiting head and outstanding forced starts by operation ID.
 Uncacheable executions of the same digest therefore wait independently.
 
-The scheduler stores the priority and insertion time in a fixed-width queue key when an operation enters the queue.
+The scheduler stores the current priority and original insertion time in a fixed-width queue key.
 Restarting an in-memory scheduler drops its queue.
 For a persistent queue, drain outstanding work before switching from the time-boosted order.
 An existing index still contains the old scores, and those scores cannot be compared with the new keys.

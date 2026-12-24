@@ -145,13 +145,21 @@ async fn memory_backend_serves_strict_priority_order() -> Result<(), Error> {
 }
 
 #[nativelink_test]
-async fn memory_backend_keeps_the_original_key_when_a_higher_priority_client_joins()
--> Result<(), Error> {
+async fn memory_backend_promotes_only_queued_actions() -> Result<(), Error> {
     let db = MemoryAwaitedActionDb::new(
         &EvictionPolicy::default(),
         Arc::new(Notify::new()),
         MockInstantWrapped::default,
     );
+    verify_subscriber_priority(&db).await
+}
+
+#[nativelink_test]
+async fn redis_backend_promotes_only_queued_actions() -> Result<(), Error> {
+    verify_subscriber_priority(&redis_db().await?).await
+}
+
+async fn verify_subscriber_priority(db: &impl AwaitedActionDb) -> Result<(), Error> {
     let timeout = Duration::from_mins(1);
     let older_author = db
         .add_action(
@@ -175,6 +183,13 @@ async fn memory_backend_keeps_the_original_key_when_a_higher_priority_client_joi
             timeout,
         )
         .await?;
+    let joined = landing.borrow().await?;
+    assert_eq!(joined.operation_id(), original.operation_id());
+    assert_eq!(joined.action_info().priority, 100);
+    assert_eq!(
+        joined.action_info().insert_timestamp,
+        original.action_info().insert_timestamp
+    );
     let later_author = db
         .add_action(
             OperationId::from("later-author"),
@@ -183,14 +198,8 @@ async fn memory_backend_keeps_the_original_key_when_a_higher_priority_client_joi
         )
         .await?;
 
-    let joined = landing.borrow().await?;
-    assert_eq!(joined.operation_id(), original.operation_id());
-    assert_eq!(joined.action_info().priority, 0);
-    assert_eq!(
-        joined.action_info().insert_timestamp,
-        original.action_info().insert_timestamp
-    );
-    assert_eq!(later_author.borrow().await?.action_info().priority, 0);
+    assert_eq!(later_author.borrow().await?.action_info().priority, 100);
+    assert_eq!(shared_author.borrow().await?.action_info().priority, 100);
 
     let queued = db
         .get_range_of_actions(
@@ -203,27 +212,19 @@ async fn memory_backend_keeps_the_original_key_when_a_higher_priority_client_joi
     let mut queued = core::pin::pin!(queued);
     let first = queued.next().await.unwrap()?.borrow().await?;
     let second = queued.next().await.unwrap()?.borrow().await?;
-    assert_eq!(second.operation_id(), joined.operation_id());
+    assert_eq!(first.operation_id(), joined.operation_id());
     assert_eq!(
-        first.operation_id(),
+        first.action_info().insert_timestamp,
+        original.action_info().insert_timestamp
+    );
+    assert_eq!(
+        second.operation_id(),
         older_author.borrow().await?.operation_id()
     );
     assert!(queued.next().await.is_none());
-    Ok(())
-}
 
-#[nativelink_test]
-async fn memory_backend_keeps_the_worker_for_a_shared_executing_action() -> Result<(), Error> {
-    let db = MemoryAwaitedActionDb::new(
-        &EvictionPolicy::default(),
-        Arc::new(Notify::new()),
-        MockInstantWrapped::default,
-    );
-    let timeout = Duration::from_mins(1);
-    let author = db
-        .add_action(OperationId::from("author"), action(1, 0, 50_000), timeout)
-        .await?;
-    let mut executing = author.borrow().await?;
+    // Once the older operation is assigned, even a landing client must leave it alone.
+    let mut executing = second;
     let worker_id = WorkerId::from(String::from("worker"));
     let now = SystemTime::UNIX_EPOCH + Duration::from_secs(51);
     let mut state = executing.state().clone();
@@ -234,13 +235,16 @@ async fn memory_backend_keeps_the_worker_for_a_shared_executing_action() -> Resu
 
     let landing = db
         .add_action(
-            OperationId::from("landing"),
+            OperationId::from("landing-executing"),
             action(1, 100, 100_000),
             timeout,
         )
         .await?;
     let shared = landing.borrow().await?;
-    assert_eq!(shared.operation_id(), author.borrow().await?.operation_id());
+    assert_eq!(
+        shared.operation_id(),
+        older_author.borrow().await?.operation_id()
+    );
     assert_eq!(shared.action_info().priority, 0);
     assert!(matches!(shared.state().stage, ActionStage::Executing));
     Ok(())
@@ -248,6 +252,11 @@ async fn memory_backend_keeps_the_worker_for_a_shared_executing_action() -> Resu
 
 #[nativelink_test]
 async fn redis_backend_serves_strict_priority_order() -> Result<(), Error> {
+    assert_eq!(queued_order(&redis_db().await?).await?, EXPECTED);
+    Ok(())
+}
+
+async fn redis_db() -> Result<impl AwaitedActionDb, Error> {
     let fake_redis_backend: FakeRedisBackend<RedisSubscriptionManager> = FakeRedisBackend::new();
     let fake_redis_port = fake_redis_backend.clone().run().await;
     let spec = RedisSpec {
@@ -258,7 +267,7 @@ async fn redis_backend_serves_strict_priority_order() -> Result<(), Error> {
     let store = RedisStore::new_standard(spec).await?;
     fake_redis_backend.set_subscription_manager(store.subscription_manager().await?);
 
-    let db = StoreAwaitedActionDb::new(
+    StoreAwaitedActionDb::new(
         store,
         Arc::new(Notify::new()),
         MockInstantWrapped::default,
@@ -267,9 +276,7 @@ async fn redis_backend_serves_strict_priority_order() -> Result<(), Error> {
         60,
         false,
     )
-    .await?;
-    assert_eq!(queued_order(&db).await?, EXPECTED);
-    Ok(())
+    .await
 }
 
 #[nativelink_test]
