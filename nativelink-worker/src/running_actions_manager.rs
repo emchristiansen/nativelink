@@ -5011,7 +5011,8 @@ impl RunningActionImpl {
             &args,
             &environment,
             #[cfg(target_os = "linux")]
-            crate::action_cgroup::actions_leaf().map(|leaf| (Path::new("/proc/self/exe"), leaf)),
+            crate::action_cgroup::actions_leaf(self.action_info.priority)
+                .map(|leaf| (Path::new("/proc/self/exe"), leaf)),
             spawn,
         )
         .await
