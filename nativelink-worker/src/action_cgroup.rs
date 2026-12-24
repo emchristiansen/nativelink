@@ -24,6 +24,8 @@
 //! `+memory +cpu +pids` on `<service>` and `<service>/actions`, and places actions
 //! at or above `LANDING_PRIORITY_THRESHOLD` in `<service>/actions/landing`.
 //! All other actions run in `<service>/actions/shared`.
+//! If the landing leaf cannot be created or weighted, delegation stays on
+//! and all actions run in `<service>/actions/shared`.
 //!
 //! Eric, 2026-12-07: "We really should prioritize landing PRs over anything
 //! else that's a part of the build system."
@@ -423,17 +425,19 @@ pub struct DelegatedCgroupRoot {
     pub scheduler_dir: PathBuf,
     pub actions_dir: PathBuf,
     pub actions_leaf: PathBuf,
-    pub landing_leaf: PathBuf,
+    /// Present only after the landing CPU weight has been set.
+    landing_leaf: Option<PathBuf>,
     pub proof: DelegationProof,
 }
 
 impl DelegatedCgroupRoot {
     fn leaf_for_priority(&self, priority: i32) -> &Path {
-        if priority >= LANDING_PRIORITY_THRESHOLD {
-            &self.landing_leaf
-        } else {
-            &self.actions_leaf
+        if priority >= LANDING_PRIORITY_THRESHOLD
+            && let Some(landing) = &self.landing_leaf
+        {
+            return landing;
         }
+        &self.actions_leaf
     }
 
     /// Sets up `<service>/scheduler` and `<service>/actions` given this process's
@@ -448,7 +452,7 @@ impl DelegatedCgroupRoot {
     /// or `NATIVELINK_CGROUP_DELEGATED=1`) before touching the hierarchy.
     ///
     /// Checks `cgroup.controllers` before moving `pid` into
-    /// `<service>/scheduler/cgroup.procs`. If any step after the move fails,
+    /// `<service>/scheduler/cgroup.procs`. If a required step after the move fails,
     /// unwinds best-effort and retains `service_dir` in [`CgroupSetupFailure`]
     /// whenever the process remains in `<service>/scheduler`.
     pub fn setup_in_dir_with(
@@ -559,8 +563,6 @@ impl DelegatedCgroupRoot {
 
         let actions_dir = service_dir.join(ACTIONS_DIR_NAME);
         let actions_leaf = actions_dir.join(ACTIONS_LEAF_NAME);
-        let landing_leaf = actions_dir.join(LANDING_LEAF_NAME);
-        let mut created_leaves = Vec::new();
         let controllers_to_enable = missing_required_controllers(&original_service_subtree);
         let mut added_service_controllers: Vec<&'static str> = Vec::new();
         let mut created_actions = false;
@@ -590,30 +592,16 @@ impl DelegatedCgroupRoot {
                     source,
                 }
             })?;
-            for leaf in [&actions_leaf, &landing_leaf] {
-                let created = create_dir_if_missing(leaf).map_err(|source| {
-                    CgroupSetupError::CreateActionsDir {
-                        path: leaf.clone(),
-                        source,
-                    }
-                })?;
-                if created {
-                    created_leaves.push(leaf);
-                }
-            }
-            let weight_path = landing_leaf.join("cpu.weight");
-            std::fs::write(&weight_path, format!("{LANDING_CPU_WEIGHT}\n")).map_err(|source| {
-                CgroupSetupError::SetLandingCpuWeight {
-                    path: weight_path,
+            create_dir_if_missing(&actions_leaf).map_err(|source| {
+                CgroupSetupError::CreateActionsDir {
+                    path: actions_leaf.clone(),
                     source,
                 }
-            })
+            })?;
+            Ok(())
         })();
 
         if let Err(error) = post_move_result {
-            for leaf in created_leaves {
-                drop(std::fs::remove_dir(leaf));
-            }
             let still_in_scheduler = unwind_after_move(
                 &service_dir,
                 &scheduler_dir,
@@ -632,6 +620,33 @@ impl DelegatedCgroupRoot {
             });
         }
 
+        // Shared placement is ready. The optional landing leaf must never
+        // unwind the scheduler move or disable the delegated controllers.
+        let landing_leaf = match setup_landing_leaf(&actions_dir) {
+            Ok(landing) => {
+                info!(
+                    delegation_proof = proof.as_str(),
+                    service_cgroup = %service_dir.display(),
+                    scheduler_cgroup = %scheduler_dir.display(),
+                    actions_cgroup = %actions_leaf.display(),
+                    landing_cgroup = %landing.display(),
+                    "Delegated cgroup v2 enabled with separate scheduler, shared and landing leaves"
+                );
+                Some(landing)
+            }
+            Err(error) => {
+                info!(
+                    %error,
+                    delegation_proof = proof.as_str(),
+                    service_cgroup = %service_dir.display(),
+                    scheduler_cgroup = %scheduler_dir.display(),
+                    actions_cgroup = %actions_leaf.display(),
+                    "Delegated cgroup v2 enabled with all actions in actions/shared"
+                );
+                None
+            }
+        };
+
         Ok(Self {
             service_dir,
             scheduler_dir,
@@ -641,6 +656,23 @@ impl DelegatedCgroupRoot {
             proof,
         })
     }
+}
+
+fn setup_landing_leaf(actions_dir: &Path) -> Result<PathBuf, CgroupSetupError> {
+    let landing = actions_dir.join(LANDING_LEAF_NAME);
+    let created =
+        create_dir_if_missing(&landing).map_err(|source| CgroupSetupError::CreateActionsDir {
+            path: landing.clone(),
+            source,
+        })?;
+    let path = landing.join("cpu.weight");
+    if let Err(source) = std::fs::write(&path, format!("{LANDING_CPU_WEIGHT}\n")) {
+        if created {
+            drop(std::fs::remove_dir(&landing));
+        }
+        return Err(CgroupSetupError::SetLandingCpuWeight { path, source });
+    }
+    Ok(landing)
 }
 
 struct UnwindState {
@@ -712,14 +744,6 @@ static SETUP_STATE: OnceLock<SetupState> = OnceLock::new();
 pub fn setup_delegated_cgroups() {
     let _ = SETUP_STATE.get_or_init(|| match try_setup_delegated_cgroups() {
         Ok(root) => {
-            info!(
-                delegation_proof = root.proof.as_str(),
-                service_cgroup = %root.service_dir.display(),
-                scheduler_cgroup = %root.scheduler_dir.display(),
-                actions_cgroup = %root.actions_leaf.display(),
-                landing_cgroup = %root.landing_leaf.display(),
-                "Delegated cgroup v2 enabled with separate scheduler, shared and landing leaves"
-            );
             let service_dir = Some(root.service_dir.clone());
             SetupState {
                 delegated: Some(root),
@@ -965,7 +989,8 @@ mod tests {
             std::fs::read_to_string(root.actions_dir.join("cgroup.subtree_control")).unwrap(),
             "+memory +cpu +pids\n"
         );
-        assert_eq!(root.landing_leaf, service.join("actions/landing"));
+        let landing = root.landing_leaf.as_ref().unwrap();
+        assert_eq!(landing, &service.join("actions/landing"));
         for priority in [0, 50, 99] {
             assert_eq!(
                 root.leaf_for_priority(priority),
@@ -979,7 +1004,7 @@ mod tests {
             );
         }
         assert_eq!(
-            std::fs::read_to_string(root.landing_leaf.join("cpu.weight")).unwrap(),
+            std::fs::read_to_string(landing.join("cpu.weight")).unwrap(),
             "10000\n"
         );
 
@@ -993,7 +1018,7 @@ mod tests {
             (&root.scheduler_dir, &["cgroup.procs"][..]),
             (&root.actions_dir, &["cgroup.subtree_control"][..]),
             (&root.actions_leaf, &[][..]),
-            (&root.landing_leaf, &["cpu.weight"][..]),
+            (landing, &["cpu.weight"][..]),
         ] {
             for entry in std::fs::read_dir(dir).unwrap() {
                 let path = entry.unwrap().path();
@@ -1006,30 +1031,57 @@ mod tests {
         }
     }
 
-    #[test]
-    fn failed_weight_write_unwinds_only_new_leaves() {
-        let tmp = tempdir().unwrap();
-        let service = tmp.path();
-        write_controllers(service, "memory cpu pids\n");
-        let blocked = service.join("actions/landing/cpu.weight");
-        std::fs::create_dir_all(&blocked).unwrap();
+    fn assert_shared_placement(service: &Path) {
         let probe = MockProbe {
             cgroup2: true,
             delegated: true,
             env_marker: None,
         };
-        let failure = DelegatedCgroupRoot::setup_in_dir_with(service, 4242, &probe).unwrap_err();
-        assert!(matches!(
-            failure.error,
-            CgroupSetupError::SetLandingCpuWeight { path, .. } if path == blocked
-        ));
-        assert!(blocked.is_dir());
-        assert!(!service.join("actions/shared").exists());
-        assert!(failure.retained_service_dir.is_none());
+        let root = DelegatedCgroupRoot::setup_in_dir_with(service, 4242, &probe).unwrap();
+        assert!(service.join("actions/shared").is_dir());
+        assert!(!service.join("actions/shared/cpu.weight").exists());
+        for priority in [0, 50, 99, 100, 101] {
+            assert_eq!(
+                root.leaf_for_priority(priority),
+                service.join("actions/shared")
+            );
+        }
+        assert!(!service.join("cgroup.procs").exists());
         assert_eq!(
-            std::fs::read_to_string(service.join("cgroup.procs")).unwrap(),
+            std::fs::read_to_string(service.join("scheduler/cgroup.procs")).unwrap(),
             "4242\n"
         );
+        for dir in [service, &service.join("actions")] {
+            assert_eq!(
+                std::fs::read_to_string(dir.join("cgroup.subtree_control")).unwrap(),
+                "+memory +cpu +pids\n"
+            );
+        }
+    }
+
+    #[test]
+    fn failed_weight_write_keeps_all_priorities_in_shared() {
+        let tmp = tempdir().unwrap();
+        let service = tmp.path();
+        write_controllers(service, "memory cpu pids\n");
+        let blocked = service.join("actions/landing/cpu.weight");
+        std::fs::create_dir_all(&blocked).unwrap();
+
+        assert_shared_placement(service);
+        assert!(blocked.is_dir());
+    }
+
+    #[test]
+    fn failed_landing_creation_keeps_all_priorities_in_shared() {
+        let tmp = tempdir().unwrap();
+        let service = tmp.path();
+        write_controllers(service, "memory cpu pids\n");
+        std::fs::create_dir(service.join("actions")).unwrap();
+        let blocked = service.join("actions/landing");
+        std::fs::write(&blocked, "").unwrap();
+
+        assert_shared_placement(service);
+        assert!(blocked.is_file());
     }
 
     #[test]
