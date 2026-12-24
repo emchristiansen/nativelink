@@ -792,7 +792,7 @@ impl<I: InstantWrapper, NowFn: Fn() -> I + Clone + Send + Sync> AwaitedActionDbI
     ) -> Result<MemoryAwaitedActionSubscriber<I, NowFn>, Error> {
         // Check to see if the action is already known and subscribe if it is.
         let subscription_result = self
-            .try_subscribe(&client_operation_id, &action_info.unique_qualifier)
+            .try_subscribe(&client_operation_id, &action_info)
             .await
             .err_tip(|| "In AwaitedActionDb::subscribe_or_add_action");
         match subscription_result {
@@ -876,9 +876,9 @@ impl<I: InstantWrapper, NowFn: Fn() -> I + Clone + Send + Sync> AwaitedActionDbI
     async fn try_subscribe(
         &mut self,
         client_operation_id: &OperationId,
-        unique_qualifier: &ActionUniqueQualifier,
+        action_info: &ActionInfo,
     ) -> Result<Option<MemoryAwaitedActionSubscriber<I, NowFn>>, Error> {
-        let unique_key = match unique_qualifier {
+        let unique_key = match &action_info.unique_qualifier {
             ActionUniqueQualifier::Cacheable(unique_key) => unique_key,
             ActionUniqueQualifier::Uncacheable(_unique_key) => return Ok(None),
         };
@@ -908,7 +908,18 @@ impl<I: InstantWrapper, NowFn: Fn() -> I + Clone + Send + Sync> AwaitedActionDbI
             tx.borrow()
         );
 
-        // Subscribers share the original enqueue time and priority, as in the shared store.
+        // Drop the watch borrow before the update replaces the value and reindexes it.
+        let mut action = tx.borrow().clone();
+        if let Some(old_priority) = action.raise_queued_priority(action_info.priority) {
+            self.update_awaited_action(action)?;
+            tracing::info!(
+                %operation_id,
+                old_priority,
+                new_priority = action_info.priority,
+                "Subscriber raised queued action priority"
+            );
+        }
+
         let maybe_connected_clients = self
             .connected_clients_for_operation_id
             .get_mut(&operation_id);

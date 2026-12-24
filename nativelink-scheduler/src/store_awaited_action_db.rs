@@ -1309,7 +1309,7 @@ where
         client_operation_id: &ClientOperationId,
         unique_qualifier: &ActionUniqueQualifier,
         no_event_action_timeout: Duration,
-        // Joining an operation does not change its position in the queue.
+        // add_action applies the priority as part of the versioned keepalive write.
         _priority: i32,
     ) -> Result<Option<AwaitedAction>, Error> {
         // Retry once on miss: closes the RediSearch index-visibility
@@ -1532,6 +1532,12 @@ where
             awaited_action.update_client_keep_alive((self.now_fn)().now());
 
             let version = awaited_action.version();
+            // Version zero creates a fresh operation, including after abandonment.
+            let old_priority = if version == 0 {
+                None
+            } else {
+                awaited_action.raise_queued_priority(action_info.priority)
+            };
             let expiry = if awaited_action.is_complete() {
                 Some(self.retain_completed_for)
             } else {
@@ -1550,6 +1556,15 @@ where
                     action_info.digest()
                 );
                 continue;
+            }
+
+            if let Some(old_priority) = old_priority {
+                tracing::info!(
+                    %operation_id,
+                    old_priority,
+                    new_priority = action_info.priority,
+                    "Subscriber raised queued action priority"
+                );
             }
 
             // Bound the cid_* mapping's lifetime (see CLIENT_ID_MAPPING_TTL).
