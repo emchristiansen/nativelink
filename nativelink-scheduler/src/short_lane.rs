@@ -292,7 +292,7 @@ mod tests {
     }
 
     #[test]
-    fn lean_modules_share_history_without_slow_scripts() {
+    fn lean_history_follows_the_module_across_builds() {
         use nativelink_util::action_messages::{ActionUniqueKey, ActionUniqueQualifier};
         use nativelink_util::common::DigestInfo;
         use nativelink_util::digest_hasher::DigestHasherFunc;
@@ -324,12 +324,29 @@ mod tests {
                 }),
             }
         };
-        let a = command("--setup setup/A.json -o modules/A.olean A.lean");
-        let b = command("--setup=setup/B.json -o modules/B.olean -c modules/B.c B.lean");
+        let a =
+            command("--setup buck-out/a/setup/A.json -o buck-out/a/modules/A.olean crystal/A.lean");
+        let rebuilt = command(
+            "--setup=buck-out/b/setup/A.json -o buck-out/b/modules/A.olean -c buck-out/b/A.c ./crystal/A.lean",
+        );
+        let b = command("--setup setup/A.json -o modules/A.olean crystal/Other/A.lean");
+        let generated = |prefix: &str| {
+            command(&format!(
+                "--setup A.json -o A.olean buck-out/{prefix}/pkg/__src__/A.lean"
+            ))
+        };
+        assert_eq!(
+            Key::from_action(&generated("one/art/root/970ad65c1ba56423")),
+            Key::from_action(&generated("two/art/root/938fcb2f8aa8537a"))
+        );
         let script = command("--run Options.lean lakefile.toml Board -o ignored");
         assert_eq!(a.target, Some(TargetKey(":lean4-root".into())));
-        assert_eq!(a.lean_flags, Some(LeanFlags("--setup -o".into())));
-        assert_eq!(Key::from_action(&a), Key::from_action(&b));
+        assert_eq!(
+            a.lean_flags,
+            Some(LeanFlags("--setup -o crystal/A.lean".into()))
+        );
+        assert_eq!(Key::from_action(&a), Key::from_action(&rebuilt));
+        assert_ne!(Key::from_action(&a), Key::from_action(&b));
         assert_ne!(Key::from_action(&a), Key::from_action(&script));
         let history = History::default();
         let fast = Duration::from_millis(300);
@@ -339,8 +356,11 @@ mod tests {
         result.execution_metadata.execution_completed_timestamp = start + fast;
         history.record(&a, &result);
         result.execution_metadata.execution_completed_timestamp = start + Duration::from_secs(2);
+        assert_eq!(history.predict(&b), None);
+        history.record(&b, &result);
         history.record(&script, &result);
-        assert_eq!(history.predict(&b), Some(fast));
+        assert_eq!(history.predict(&rebuilt), Some(fast));
+        assert_eq!(history.predict(&b), None);
         assert_eq!(history.predict(&script), None);
     }
 

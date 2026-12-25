@@ -81,7 +81,7 @@ impl RustcArgumentFile {
 #[serde(transparent)]
 pub struct ProgramName(pub Box<str>);
 
-/// Lean's mode flags for execution-time prediction only. The same binary
+/// Lean's mode flags and module source for execution-time prediction. The binary
 /// compiles modules, scans dependencies and runs arbitrary user scripts.
 /// Other programs have different option grammars (including response files).
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -120,7 +120,45 @@ impl LeanFlags {
             }
         }
         flags.sort_unstable();
-        Some(Self(flags.join(" ").into()))
+        let mut signature = flags.join(" ");
+        // buck2/lean.bzl puts the action-relative source last. Setup, olean
+        // and optional C paths carry build-specific prefixes, so ignore them.
+        if flags.contains(&"--setup")
+            && flags.contains(&"-o")
+            && !flags.contains(&"--run")
+            && let Some(source) = rest.last()
+            && std::path::Path::new(source)
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("lean"))
+        {
+            signature.push(' ');
+            signature.push_str(module_source(source));
+        }
+        Some(Self(signature.into()))
+    }
+}
+
+// A generated input can itself be a Buck artifact. Drop its isolation
+// directory and configuration just as for target lookup, retaining the package.
+fn module_source(source: &str) -> &str {
+    let path = source.trim_start_matches("./");
+    if path.starts_with("buck-out/")
+        && let Some((_, package)) = path.split_once("/art/root/")
+    {
+        return without_configuration(package);
+    }
+    path
+}
+
+fn without_configuration(package: &str) -> &str {
+    match package.split_once('/') {
+        Some((hash, rest))
+            if hash.len() == crate::constants::BUCK2_CONFIG_HASH_LEN
+                && hash.bytes().all(|byte| byte.is_ascii_hexdigit()) =>
+        {
+            rest
+        }
+        _ => package,
     }
 }
 
@@ -143,15 +181,7 @@ impl TargetKey {
             ) {
                 return None;
             }
-            match package.split_once('/') {
-                Some((hash, rest))
-                    if hash.len() == crate::constants::BUCK2_CONFIG_HASH_LEN
-                        && hash.bytes().all(|byte| byte.is_ascii_hexdigit()) =>
-                {
-                    rest
-                }
-                _ => package,
-            }
+            without_configuration(package)
         } else {
             path.trim_start_matches('/')
         };
