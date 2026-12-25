@@ -79,5 +79,9 @@ pub(crate) const SHORT_LANE_SAMPLES: usize = 8;
 pub(crate) const SHORT_LANE_HISTORY_KEYS: usize = 16_384;
 
 /// io-investigator, 2026-12-24, p50-lean-waits: allow deep package paths
-/// while capping target plus program text at 16 MiB total. Recheck key lengths.
+/// while capping all key text at 16 MiB total. Recheck key lengths.
 pub(crate) const SHORT_LANE_KEY_BYTES: usize = 1024;
+
+/// io-investigator, 2026-12-25: eight UUID/wait pairs keep a typical
+/// warning under a kilobyte. Revisit if omissions hinder deadline analysis.
+pub(crate) const SHORT_LANE_LOG_LIMIT: usize = 8;

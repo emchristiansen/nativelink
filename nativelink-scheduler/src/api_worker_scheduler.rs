@@ -2450,6 +2450,7 @@ impl ApiWorkerSchedulerImpl {
         let arc_reclaimable_kb = worker
             .and_then(|worker| worker.reported_memory_capacity.as_ref())
             .map_or(0, |report| report.arc_reclaimable_kb);
+        let passes_spent = self.history.budgets.spent(&action.order.operation_id);
         let waited_s = now
             .duration_since(action.insert_timestamp)
             .map_or(0, |waited| waited.as_secs());
@@ -2461,6 +2462,8 @@ impl ApiWorkerSchedulerImpl {
             room_kb = ?room_kb,
             arc_reclaimable_kb,
             waited_s,
+            was_passed = passes_spent != 0,
+            passes_spent,
             max_wait_s = max_wait.as_secs(),
             priority = action.priority,
             "Memory-Admission: action waited the bound and starts without room; the gate's picture is wrong"

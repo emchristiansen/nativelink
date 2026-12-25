@@ -1448,6 +1448,12 @@ async fn priority_wins_normal_fit_while_a_forced_start_is_outstanding() -> Resul
 
 #[nativelink_test]
 async fn completed_commands_reorder_only_peers_with_and_without_admission() -> Result<(), Error> {
+    enum Step {
+        High,
+        Short,
+        Long,
+        Low,
+    }
     for enabled in [false, true] {
         let (scheduler, _settings) = if enabled {
             let (s, path) =
@@ -1494,15 +1500,39 @@ async fn completed_commands_reorder_only_peers_with_and_without_admission() -> R
                 UpdateOperationType::UpdateWithActionStage(ActionStage::Completed(result)),
             )
             .await?;
-        for (expected, fast) in [(&high, false), (&short, true), (&long, false), (&low, true)] {
+        for (expected, step) in [
+            (&high, Step::High),
+            (&short, Step::Short),
+            (&long, Step::Long),
+            (&low, Step::Low),
+        ] {
+            let force_long = enabled && matches!(step, Step::Long);
+            // Force the passed action at its deadline and join both warnings.
+            if force_long {
+                MockClock::advance(Duration::from_secs(MAX_WAIT_S - 240));
+            }
             pass_after(&scheduler, 0).await?;
             let starts = started(&mut rx);
             assert_eq!(starts.len(), 1);
             assert_eq!(expected.as_state().await?.0.stage, ActionStage::Executing);
-            if enabled && fast {
+            if enabled && matches!(step, Step::Short | Step::Low) {
                 assert_eq!(left_kb(&scheduler).await, REGISTERED_KB - 2_000_000);
             }
+            if enabled && matches!(step, Step::Short) {
+                report(&scheduler, capacity(0)).await?;
+            }
             complete(&scheduler, &starts[0]).await?;
+            if force_long {
+                assert!(logs_contain("passed_priority=50"));
+                assert!(logs_contain("passed_max_wait_s=Some(300)"));
+                assert!(logs_contain(&format!(
+                    "passed_ids_wait_ms=[({:?}, 240000)]",
+                    starts[0]
+                )));
+                assert!(logs_contain("was_passed=true"));
+                assert!(logs_contain("passes_spent=1"));
+                report(&scheduler, capacity(REGISTERED_KB)).await?;
+            }
         }
         assert!(logs_contain("Short-lane start"));
         assert!(logs_contain("passed=1"));

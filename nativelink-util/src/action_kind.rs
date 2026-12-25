@@ -81,6 +81,49 @@ impl RustcArgumentFile {
 #[serde(transparent)]
 pub struct ProgramName(pub Box<str>);
 
+/// Lean's mode flags for execution-time prediction only. The same binary
+/// compiles modules, scans dependencies and runs arbitrary user scripts.
+/// Other programs have different option grammars (including response files).
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct LeanFlags(pub Box<str>);
+
+impl LeanFlags {
+    #[must_use]
+    pub fn from_command(arguments: &[String]) -> Option<Self> {
+        let (first, rest) = arguments.split_first()?;
+        if basename(first) != "lean" {
+            return None;
+        }
+        // Keep only known mode switches, never operands or script arguments.
+        // Crystal also requests C output for some modules. That is still
+        // the same module compile, so omit the auxiliary output switches.
+        let mut flags = Vec::new();
+        for arg in rest {
+            let name = arg.split_once('=').map_or(arg.as_str(), |(key, _)| key);
+            let flag = match name {
+                "--" => break,
+                "--run" => {
+                    flags.push("--run");
+                    break;
+                }
+                "--setup" | "--deps" | "--deps-json" | "--stdin" | "--server" | "--worker"
+                | "--print-prefix" | "--print-libdir" | "--version" | "--help" | "--json" => name,
+                "-v" => "--version",
+                "-h" => "--help",
+                "--o" => "-o",
+                _ if name.starts_with("-o") => "-o",
+                _ => continue,
+            };
+            if !flags.contains(&flag) {
+                flags.push(flag);
+            }
+        }
+        flags.sort_unstable();
+        Some(Self(flags.join(" ").into()))
+    }
+}
+
 /// Buck2 package and target name, independent of the build configuration.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(transparent)]

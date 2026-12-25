@@ -105,6 +105,7 @@ fn action_info(started: SystemTime) -> ActionInfo {
     ActionInfo {
         action_kind: nativelink_util::action_kind::ActionKind::Other,
         target: None,
+        lean_flags: None,
         program: None,
         command_digest: action_digest,
         input_root_digest: action_digest,

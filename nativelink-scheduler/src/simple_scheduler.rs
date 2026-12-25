@@ -256,8 +256,6 @@ pub struct SimpleScheduler {
     /// reservation.
     memory_release_due: Mutex<Option<SystemTime>>,
 
-    short_lane_budgets: crate::short_lane::Budgets,
-
     /// Typed platform properties by the hash of the raw ones. Typing is a
     /// lookup and a parse per property per queued action per pass, and the
     /// raw properties of a queued action rarely change (an escalation is
@@ -827,6 +825,24 @@ impl SimpleScheduler {
                 }
                 if let Some((promotion, info, operation_id)) = short {
                     let prediction = promotion.prediction;
+                    let now = now_fn();
+                    let listed = promotion
+                        .listed
+                        .iter()
+                        .map(|long| {
+                            (
+                                long.id.to_string(),
+                                now.duration_since(long.inserted)
+                                    .unwrap_or_default()
+                                    .as_millis(),
+                            )
+                        })
+                        .collect::<Vec<_>>();
+                    let max_wait_s = promotion
+                        .listed
+                        .first()
+                        .and_then(|long| long.bound)
+                        .map(|bound| bound.as_secs());
                     let passed = promotion.started();
                     warn!(
                         %operation_id,
@@ -834,6 +850,11 @@ impl SimpleScheduler {
                         kind = ?info.action_kind,
                         target = ?info.target,
                         program = ?info.program,
+                        lean_flags = ?info.lean_flags,
+                        passed_priority = info.priority,
+                        passed_max_wait_s = ?max_wait_s,
+                        passed_ids_wait_ms = ?listed,
+                        omitted = passed - listed.len(),
                         predicted_us = prediction.as_micros(),
                         passed,
                         "Short-lane start"
@@ -1263,14 +1284,18 @@ impl SimpleScheduler {
                     )
                 });
                 let prediction = workers.history.predict(info);
-                let id = loaded.order.operation_id.clone();
+                let waiter = crate::short_lane::Waiter {
+                    id: loaded.order.operation_id.clone(),
+                    inserted: info.insert_timestamp,
+                    bound: admission.map(|a| a.max_wait_for(priority)),
+                };
                 lane.push(
                     loaded,
-                    id,
+                    waiter,
                     priority,
                     memory_due,
                     prediction,
-                    &self.short_lane_budgets,
+                    &workers.history.budgets,
                 );
             };
             // Offer new room to eligible parked actions in queue order before
@@ -1414,7 +1439,7 @@ impl SimpleScheduler {
         result = result.merge(dispatches.drain().await);
         if !cold {
             lane.finish(
-                &self.short_lane_budgets,
+                &workers.history.budgets,
                 !stream_had_error && listing_completeness.is_complete(),
             );
         }
@@ -2130,7 +2155,6 @@ impl SimpleScheduler {
                 task_executing_sweep_spawn,
                 task_fleet_exchange_spawn,
                 worker_match_logging_interval,
-                short_lane_budgets: crate::short_lane::Budgets::default(),
                 typed_properties: Mutex::new(HashMap::new()),
                 unsatisfiable_tracker: Mutex::new(UnsatisfiableTracker::new(
                     unsatisfiable_action_timeout,
