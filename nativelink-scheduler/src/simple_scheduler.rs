@@ -627,6 +627,7 @@ impl SimpleScheduler {
 
         /// A listed action with what matching needs of it.
         struct Loaded {
+            promotion: Option<crate::short_lane::Promotion>,
             order: SortedAwaitedAction,
             action_state_result: Box<dyn ActionStateResult>,
             action_info: ActionInfoWithProps,
@@ -718,6 +719,7 @@ impl SimpleScheduler {
             };
             let affinity_key = worker_affinity.then(|| worker_affinity::key_for(&action_info));
             Ok(Some(Loaded {
+                promotion: None,
                 order: SortedAwaitedAction {
                     sort_key: AwaitedActionSortKey(facts.packed_sort_key),
                     operation_id: facts.operation_id,
@@ -756,6 +758,7 @@ impl SimpleScheduler {
             now_fn: &(dyn Fn() -> SystemTime + Send + Sync),
         ) -> Result<Dispatch, Error> {
             let Loaded {
+                promotion,
                 order,
                 action_info,
                 action_state_result,
@@ -809,6 +812,8 @@ impl SimpleScheduler {
                     .duration_since(UNIX_EPOCH)
                     .unwrap_or_default()
                     .as_secs();
+                let short =
+                    promotion.map(|p| (p, action_info.inner.clone(), order.operation_id.clone()));
                 let sent = workers
                     .worker_notify_reserved_action(worker_id, order, action_info, dispatched_at, reservation)
                     .await
@@ -817,6 +822,18 @@ impl SimpleScheduler {
                     })?;
                 if !sent {
                     return Ok(Dispatch::NotSent);
+                }
+                if let Some((promotion, info, operation_id)) = short {
+                    warn!(
+                        %operation_id,
+                        action = ?info.unique_qualifier,
+                        kind = ?info.action_kind,
+                        target = ?info.target,
+                        program = ?info.program,
+                        predicted_us = promotion.prediction.as_micros(),
+                        passed = promotion.passed,
+                        "Short-lane start"
+                    );
                 }
 
                 // Only once the worker was told; an early return above gives
@@ -848,7 +865,7 @@ impl SimpleScheduler {
         }
 
         /// Parked actions in queue order, highest priority first and
-        /// earliest enqueue time first within a priority. That is
+        /// short-lane order within a priority. That is
         /// the order room is offered to them in, before the action the
         /// pass is reading, whenever the fleet's capacity changes. Parking
         /// is a push; a replay walks the list once and asks the fleet once
@@ -1166,48 +1183,87 @@ impl SimpleScheduler {
         // it, requeues included: the pass already reads every queued action,
         // so the ages cost nothing more from the store.
         let mut queued_ages = AgeBuckets::default();
+        let mut lane = crate::short_lane::Lane::<Loaded>::new();
+        let mut listing_done = false;
+        let cold = workers.history.is_empty();
+        let admission = self
+            .memory_admission
+            .as_ref()
+            .filter(|_| settings.is_some());
         'listing: loop {
-            let action_state_result = tokio::select! {
-                biased;
-                completed = dispatches.next(), if !dispatches.pending.is_empty() => {
-                    result = result.merge(completed);
-                    continue;
+            let loaded = loop {
+                if dispatches.pending.len() < MAX_DISPATCHES {
+                    if let Some((mut loaded, promotion)) = lane.pop() {
+                        loaded.promotion = promotion;
+                        break loaded;
+                    }
+                    if listing_done {
+                        break 'listing;
+                    }
                 }
-                listed = stream.next(), if dispatches.pending.len() < MAX_DISPATCHES => {
-                    let Some(listed) = listed else { break; };
-                    listed
+                let action_state_result = tokio::select! {
+                    biased;
+                    completed = dispatches.next(), if !dispatches.pending.is_empty() => {
+                        result = result.merge(completed);
+                        continue;
+                    }
+                    listed = stream.next(), if dispatches.pending.len() < MAX_DISPATCHES => {
+                        let Some(listed) = listed else {
+                            listing_done = true;
+                            lane.flush();
+                            continue;
+                        };
+                        listed
+                    }
+                };
+                queued_seen += 1;
+                let (loaded, completed) = dispatches
+                    .while_waiting(load_action(
+                        action_state_result,
+                        self.platform_property_manager.as_ref(),
+                        &self.typed_properties,
+                        self.memory_admission.as_ref(),
+                        settings.as_deref(),
+                        worker_affinity,
+                    ))
+                    .await;
+                result = result.merge(completed);
+                let loaded = match loaded {
+                    Ok(Some(loaded)) => loaded,
+                    Ok(None) => continue,
+                    Err(err) => {
+                        stream_had_error = true;
+                        result = result.merge(Err(err));
+                        continue;
+                    }
+                };
+                queued_ages.observe_since(
+                    loaded.action_info.inner.insert_timestamp,
+                    unsatisfiable_pass.now,
+                );
+                if full_worker_logging {
+                    oldest_queued.push(loaded.action_info.inner.clone());
+                    oldest_queued.sort_unstable_by_key(|action| action.insert_timestamp);
+                    oldest_queued.truncate(5);
                 }
+                if cold {
+                    break loaded;
+                }
+                let info = &loaded.action_info.inner;
+                let priority = info.priority;
+                let age = unsatisfiable_pass
+                    .now
+                    .duration_since(info.insert_timestamp)
+                    .unwrap_or_default();
+                let prediction = workers.history.predict(info);
+                lane.push(
+                    loaded,
+                    priority,
+                    age,
+                    admission.map(|a| a.max_wait_for(priority)),
+                    prediction,
+                );
             };
-            queued_seen += 1;
-            let (loaded, completed) = dispatches
-                .while_waiting(load_action(
-                    action_state_result,
-                    self.platform_property_manager.as_ref(),
-                    &self.typed_properties,
-                    self.memory_admission.as_ref(),
-                    settings.as_deref(),
-                    worker_affinity,
-                ))
-                .await;
-            result = result.merge(completed);
-            let loaded = match loaded {
-                Ok(Some(loaded)) => loaded,
-                Ok(None) => continue,
-                Err(err) => {
-                    stream_had_error = true;
-                    result = result.merge(Err(err));
-                    continue;
-                }
-            };
-            queued_ages.observe_since(
-                loaded.action_info.inner.insert_timestamp,
-                unsatisfiable_pass.now,
-            );
-            if full_worker_logging {
-                oldest_queued.push(loaded.action_info.inner.clone());
-                oldest_queued.sort_unstable_by_key(|action| action.insert_timestamp);
-                oldest_queued.truncate(5);
-            }
             // Offer new room to eligible parked actions in queue order before
             // this row. The placement lock covers the generation read too.
             if let Some(start) = first_attempt.take() {

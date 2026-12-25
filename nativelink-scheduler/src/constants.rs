@@ -56,3 +56,23 @@ pub const ACTION_TIMEOUT_REPORT_GRACE: core::time::Duration = core::time::Durati
 /// Keep the original 256 MiB wake threshold independent of reservation tuning.
 /// Before changing it, measure the matcher’s pass cost and the distribution of reported rises.
 pub const MEMORY_ADMISSION_WAKE_RISE_KB: u64 = 256 * 1024;
+
+/// io-investigator, 2026-12-24, p50-lean-waits: admit predictions strictly
+/// below one second to cover ~300 ms Lean compiles. Recheck the runtime tail.
+pub(crate) const SHORT_LANE_THRESHOLD: core::time::Duration = core::time::Duration::from_secs(1);
+
+/// io-investigator, 2026-12-24, p50-lean-waits: protect FIFO after a minute,
+/// well below the 234 s landing median. Recheck long waits and chain latency.
+pub(crate) const SHORT_LANE_MAX_AGE: core::time::Duration = core::time::Duration::from_secs(60);
+
+/// io-investigator, 2026-12-24, p50-lean-waits: retain a slow outlier for
+/// eight builds without permanent demotion. Recheck per-target variability.
+pub(crate) const SHORT_LANE_SAMPLES: usize = 8;
+
+/// io-investigator, 2026-12-24, p50-lean-waits: room for over 300 disjoint
+/// 50-module chains. Measure working set and evictions before resizing.
+pub(crate) const SHORT_LANE_HISTORY_KEYS: usize = 16_384;
+
+/// io-investigator, 2026-12-24, p50-lean-waits: allow deep package paths
+/// while capping target plus program text at 16 MiB total. Recheck key lengths.
+pub(crate) const SHORT_LANE_KEY_BYTES: usize = 1024;
