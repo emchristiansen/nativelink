@@ -109,9 +109,12 @@ A predicted short already at its bound can enter the lane in place, passing no o
 A scan that sends no command spends no passes.
 The scheduler uses the maximum of up to eight recent execution times for the same command kind, Buck2 target and optional program.
 Lean commands also share a prediction only when their mode flags match.
-For example, module compiles with `--setup -o` share history across paths and optional C outputs, separately from `--run` scripts.
+For `--setup -o` compiles the final Lean source path must also match, so different modules have separate histories.
+Generated setup and output prefixes and optional C outputs do not change a module's prediction.
 The short-lane warning lists the oldest eight passed operations and their waits in milliseconds, with their common priority, memory bound and the count omitted.
 A forced memory start reports how many passes the operation has spent.
+An ordinary start of a passed operation reports its ID, priority, wait in seconds, memory bound if enabled and pass count after the scan accounts for all successful dispatches.
+Both warnings use the same bare operation ID as the short-lane warning.
 Without a target or local history, including after a restart, an action stays in the long group.
 When a client joins a queued operation with a higher execution priority, the scheduler raises the operation's priority and keeps its original enqueue time.
 Joining clients cannot lower the priority or change it after a worker takes the operation.

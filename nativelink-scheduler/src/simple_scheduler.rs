@@ -733,11 +733,16 @@ impl SimpleScheduler {
             }))
         }
 
+        struct OrdinaryStart {
+            operation_id: OperationId,
+            priority: i32,
+            waited_s: u64,
+        }
+
         /// What became of a dispatch that did not fail.
-        #[derive(Clone, Copy, PartialEq, Eq)]
         enum Dispatch {
-            /// The worker was told to run the action.
-            Sent,
+            /// The worker was told to run the action. Forced starts log separately.
+            Sent(Option<OrdinaryStart>),
             /// Another scheduler assigned the action first; nothing was sent.
             LostRace,
             /// The matched worker left, reconnected, or had a full channel and
@@ -814,6 +819,13 @@ impl SimpleScheduler {
                     .as_secs();
                 let short =
                     promotion.map(|p| (p, action_info.inner.clone(), order.operation_id.clone()));
+                let ordinary = (!reservation.memory_forced).then(|| {
+                    (
+                        order.operation_id.clone(),
+                        action_info.inner.priority,
+                        action_info.inner.insert_timestamp,
+                    )
+                });
                 let sent = workers
                     .worker_notify_reserved_action(worker_id, order, action_info, dispatched_at, reservation)
                     .await
@@ -823,6 +835,14 @@ impl SimpleScheduler {
                 if !sent {
                     return Ok(Dispatch::NotSent);
                 }
+                let ordinary = ordinary.map(|(operation_id, priority, inserted)| OrdinaryStart {
+                    operation_id,
+                    priority,
+                    waited_s: now_fn()
+                        .duration_since(inserted)
+                        .unwrap_or_default()
+                        .as_secs(),
+                });
                 if let Some((promotion, info, operation_id)) = short {
                     let prediction = promotion.prediction;
                     let now = now_fn();
@@ -874,7 +894,7 @@ impl SimpleScheduler {
                     });
                 }
 
-                Ok(Dispatch::Sent)
+                Ok(Dispatch::Sent(ordinary))
             };
             tokio::pin!(attach_operation_fut);
 
@@ -979,6 +999,7 @@ impl SimpleScheduler {
             pending: FuturesUnordered<BoxFuture<'a, (Result<Dispatch, Error>, bool)>>,
             dispatched: u64,
             placement: Placement,
+            ordinary: Vec<OrdinaryStart>,
         }
         impl<'a> Dispatches<'a> {
             fn push(
@@ -998,7 +1019,8 @@ impl SimpleScheduler {
                     return Ok(());
                 };
                 match result {
-                    Ok(Dispatch::Sent) => {
+                    Ok(Dispatch::Sent(start)) => {
+                        self.ordinary.extend(start);
                         self.dispatched += 1;
                         if parked {
                             self.placement.dispatched += 1;
@@ -1442,6 +1464,27 @@ impl SimpleScheduler {
                 &workers.history.budgets,
                 !stream_had_error && listing_completeness.is_complete(),
             );
+            // A short can finish dispatching after the long it passed. Use
+            // notification time for wait, but include this scan's settled passes.
+            for OrdinaryStart {
+                operation_id,
+                priority,
+                waited_s,
+            } in dispatches.ordinary
+            {
+                let passes_spent = workers.history.budgets.spent(&operation_id);
+                if passes_spent > 0 {
+                    let max_wait_s = admission.map(|a| a.max_wait_for(priority).as_secs());
+                    warn!(
+                        %operation_id,
+                        priority,
+                        waited_s,
+                        ?max_wait_s,
+                        passes_spent,
+                        "Short-lane ordinary start"
+                    );
+                }
+            }
         }
         let placement = &dispatches.placement;
         // An action left waiting because only workers it failed on were
