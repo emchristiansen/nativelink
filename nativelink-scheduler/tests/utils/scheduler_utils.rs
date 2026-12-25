@@ -63,6 +63,7 @@ pub(crate) fn make_base_action_info(
     Arc::new(ActionInfo {
         action_kind: nativelink_util::action_kind::ActionKind::Other,
         target: None,
+        lean_flags: None,
         program: None,
         command_digest: DigestInfo::new([0u8; 32], 0),
         input_root_digest: DigestInfo::new([0u8; 32], 0),

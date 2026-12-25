@@ -43,7 +43,7 @@ use nativelink_scheduler::known_platform_property_provider::KnownPlatformPropert
 use nativelink_store::ac_utils::get_and_decode_digest;
 use nativelink_store::existence_cache_store::ExistenceCacheStore;
 use nativelink_store::store_manager::StoreManager;
-use nativelink_util::action_kind::{ActionKind, ProgramName, classify};
+use nativelink_util::action_kind::{ActionKind, LeanFlags, ProgramName, classify};
 use nativelink_util::action_messages::{
     ActionInfo, ActionStage, ActionState, ActionUniqueKey, ActionUniqueQualifier,
     DEFAULT_EXECUTION_PRIORITY, OperationId, TypeUrl, uncacheable_by_platform,
@@ -321,11 +321,16 @@ impl InstanceInfo {
         }
 
         let classification = |command: &Command| {
-            classify(&command.arguments).map_or((ActionKind::Other, None, None), |id| {
-                (id.kind, Some(ProgramName(id.program.into())), id.target)
+            classify(&command.arguments).map_or((ActionKind::Other, None, None, None), |id| {
+                (
+                    id.kind,
+                    Some(ProgramName(id.program.into())),
+                    id.target,
+                    LeanFlags::from_command(&command.arguments),
+                )
             })
         };
-        let (action_kind, program, target) = if platform_properties.is_empty() {
+        let (action_kind, program, target, lean_flags) = if platform_properties.is_empty() {
             // Goma puts the properties on the Command instead of the Action.
             let command =
                 get_and_decode_digest::<Command>(&self.cas_store, command_digest.into()).await?;
@@ -354,7 +359,7 @@ impl InstanceInfo {
                         %error,
                         "Execute could not read the Command for classification, using the rust_compile memory reservation"
                     );
-                    (ActionKind::Unclassified, None, None)
+                    (ActionKind::Unclassified, None, None, None)
                 }
                 Err(_) => {
                     warn!(
@@ -362,11 +367,11 @@ impl InstanceInfo {
                         %command_digest,
                         "Command classification deadline expired, using the rust_compile memory reservation"
                     );
-                    (ActionKind::Unclassified, None, None)
+                    (ActionKind::Unclassified, None, None, None)
                 }
             }
         } else {
-            (ActionKind::Unclassified, None, None)
+            (ActionKind::Unclassified, None, None, None)
         };
 
         let action_key = ActionUniqueKey {
@@ -394,6 +399,7 @@ impl InstanceInfo {
         Ok(ActionInfo {
             action_kind,
             program,
+            lean_flags,
             target,
             command_digest,
             input_root_digest,

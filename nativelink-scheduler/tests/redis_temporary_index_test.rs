@@ -238,6 +238,7 @@ fn action(seed: u8, priority: i32, insert_ms: u64) -> Arc<ActionInfo> {
     Arc::new(ActionInfo {
         action_kind: nativelink_util::action_kind::ActionKind::Other,
         target: None,
+        lean_flags: None,
         program: None,
         command_digest: DigestInfo::new([seed; 32], 1),
         input_root_digest: DigestInfo::new([seed; 32], 2),

@@ -81,6 +81,87 @@ impl RustcArgumentFile {
 #[serde(transparent)]
 pub struct ProgramName(pub Box<str>);
 
+/// Lean's mode flags and module source for execution-time prediction. The binary
+/// compiles modules, scans dependencies and runs arbitrary user scripts.
+/// Other programs have different option grammars (including response files).
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct LeanFlags(pub Box<str>);
+
+impl LeanFlags {
+    #[must_use]
+    pub fn from_command(arguments: &[String]) -> Option<Self> {
+        let (first, rest) = arguments.split_first()?;
+        if basename(first) != "lean" {
+            return None;
+        }
+        // Keep only known mode switches, never operands or script arguments.
+        // Crystal also requests C output for some modules. That is still
+        // the same module compile, so omit the auxiliary output switches.
+        let mut flags = Vec::new();
+        for arg in rest {
+            let name = arg.split_once('=').map_or(arg.as_str(), |(key, _)| key);
+            let flag = match name {
+                "--" => break,
+                "--run" => {
+                    flags.push("--run");
+                    break;
+                }
+                "--setup" | "--deps" | "--deps-json" | "--stdin" | "--server" | "--worker"
+                | "--print-prefix" | "--print-libdir" | "--version" | "--help" | "--json" => name,
+                "-v" => "--version",
+                "-h" => "--help",
+                "--o" => "-o",
+                _ if name.starts_with("-o") => "-o",
+                _ => continue,
+            };
+            if !flags.contains(&flag) {
+                flags.push(flag);
+            }
+        }
+        flags.sort_unstable();
+        let mut signature = flags.join(" ");
+        // buck2/lean.bzl puts the action-relative source last. Setup, olean
+        // and optional C paths carry build-specific prefixes, so ignore them.
+        if flags.contains(&"--setup")
+            && flags.contains(&"-o")
+            && !flags.contains(&"--run")
+            && let Some(source) = rest.last()
+            && std::path::Path::new(source)
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("lean"))
+        {
+            signature.push(' ');
+            signature.push_str(module_source(source));
+        }
+        Some(Self(signature.into()))
+    }
+}
+
+// A generated input can itself be a Buck artifact. Drop its isolation
+// directory and configuration just as for target lookup, retaining the package.
+fn module_source(source: &str) -> &str {
+    let path = source.trim_start_matches("./");
+    if path.starts_with("buck-out/")
+        && let Some((_, package)) = path.split_once("/art/root/")
+    {
+        return without_configuration(package);
+    }
+    path
+}
+
+fn without_configuration(package: &str) -> &str {
+    match package.split_once('/') {
+        Some((hash, rest))
+            if hash.len() == crate::constants::BUCK2_CONFIG_HASH_LEN
+                && hash.bytes().all(|byte| byte.is_ascii_hexdigit()) =>
+        {
+            rest
+        }
+        _ => package,
+    }
+}
+
 /// Buck2 package and target name, independent of the build configuration.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
@@ -100,15 +181,7 @@ impl TargetKey {
             ) {
                 return None;
             }
-            match package.split_once('/') {
-                Some((hash, rest))
-                    if hash.len() == crate::constants::BUCK2_CONFIG_HASH_LEN
-                        && hash.bytes().all(|byte| byte.is_ascii_hexdigit()) =>
-                {
-                    rest
-                }
-                _ => package,
-            }
+            without_configuration(package)
         } else {
             path.trim_start_matches('/')
         };

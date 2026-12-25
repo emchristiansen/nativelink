@@ -2358,7 +2358,7 @@ impl ApiWorkerSchedulerImpl {
         now: SystemTime,
         asking: Option<QueuedAction<'_>>,
         affinity_plan: Option<&AffinityPlan>,
-    ) -> MatchOutcome {
+    ) -> (MatchOutcome, bool) {
         if let Some(action) = asking {
             self.note_held_action_seen(action.unique_qualifier, Some(&action.order.operation_id));
         }
@@ -2391,11 +2391,11 @@ impl ApiWorkerSchedulerImpl {
                     full_worker_logging,
                 )
             {
-                return MatchOutcome::Matched(worker_id);
+                return (MatchOutcome::Matched(worker_id), true);
             }
             self.consider_hold(asking, platform_properties, now, full_worker_logging);
         }
-        outcome
+        (outcome, false)
     }
 
     /// At the wait bound, waive only memory for worker selection. Every landing
@@ -2450,17 +2450,20 @@ impl ApiWorkerSchedulerImpl {
         let arc_reclaimable_kb = worker
             .and_then(|worker| worker.reported_memory_capacity.as_ref())
             .map_or(0, |report| report.arc_reclaimable_kb);
+        let passes_spent = self.history.budgets.spent(&action.order.operation_id);
         let waited_s = now
             .duration_since(action.insert_timestamp)
             .map_or(0, |waited| waited.as_secs());
         warn!(
             action = ?action.unique_qualifier,
-            operation_id = ?action.order.operation_id,
+            operation_id = %action.order.operation_id,
             %worker_id,
             reservation_kb,
             room_kb = ?room_kb,
             arc_reclaimable_kb,
             waited_s,
+            was_passed = passes_spent != 0,
+            passes_spent,
             max_wait_s = max_wait.as_secs(),
             priority = action.priority,
             "Memory-Admission: action waited the bound and starts without room; the gate's picture is wrong"
@@ -4204,7 +4207,7 @@ impl ApiWorkerScheduler {
         let affinity_plan = self.affinity_plan(asking.as_ref(), now);
         let mut inner = self.inner.lock().await;
         let worker_count = inner.workers.len() as u64;
-        let result = inner.inner_find_worker_for_action(
+        let (result, memory_forced) = inner.inner_find_worker_for_action(
             platform_properties,
             full_worker_logging,
             now,
@@ -4234,11 +4237,13 @@ impl ApiWorkerScheduler {
             .fetch_add(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
         let reservation = if reserve && let MatchOutcome::Matched(worker_id) = &result {
             inner.workers.peek(worker_id).map(|worker| {
-                worker.reserve_dispatch(
+                let mut reservation = worker.reserve_dispatch(
                     platform_properties,
                     inner.capacity_generation.clone(),
                     inner.worker_change_notify.clone(),
-                )
+                );
+                reservation.memory_forced = memory_forced;
+                reservation
             })
         } else {
             None

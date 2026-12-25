@@ -1448,12 +1448,28 @@ async fn priority_wins_normal_fit_while_a_forced_start_is_outstanding() -> Resul
 
 #[nativelink_test]
 async fn completed_commands_reorder_only_peers_with_and_without_admission() -> Result<(), Error> {
-    for enabled in [false, true] {
+    enum Step {
+        High,
+        Short,
+        Long,
+        Low,
+    }
+    for (enabled, landing) in [(false, false), (true, false), (true, true)] {
         let (scheduler, _settings) = if enabled {
-            let (s, path) =
-                admission_with_tables("[reservations_by_target_kb]\nOther.\"pkg:fast\" = 2000000")
-                    .await?;
-            (s, Some(path))
+            let path = tempfile::NamedTempFile::new().unwrap().into_temp_path();
+            let tables = "[reservations_by_target_kb]\nOther.\"pkg:fast\" = 2000000";
+            tokio::fs::write(&path, format!("{ENABLED}{tables}"))
+                .await
+                .unwrap();
+            let mut config = configured(&path);
+            config
+                .memory_admission
+                .as_mut()
+                .unwrap()
+                .landing_head_max_wait_s = Some(LANDING_HEAD_MAX_WAIT_S);
+            let scheduler = make_scheduler(&config);
+            pass_after(&scheduler, 0).await?;
+            (scheduler, Some(path))
         } else {
             (make_scheduler(&spec(None)), None)
         };
@@ -1473,11 +1489,16 @@ async fn completed_commands_reorder_only_peers_with_and_without_admission() -> R
         pass_after(&scheduler, 0).await?;
         let training = started(&mut rx).pop().unwrap();
         // Keep the worker busy until all three priorities are queued.
-        let long = submit(2, 50, "pkg:cold").await?;
-        // Four minutes is still below the five-minute memory deadline.
-        MockClock::advance(Duration::from_secs(240));
-        let short = submit(3, 50, "pkg:fast").await?;
-        let high = submit(4, 100, "pkg:cold").await?;
+        let priority = if landing { 100 } else { 50 };
+        let long = submit(2, priority, "pkg:cold").await?;
+        let age = if landing {
+            LANDING_HEAD_MAX_WAIT_S - 1
+        } else {
+            240
+        };
+        MockClock::advance(Duration::from_secs(age));
+        let short = submit(3, priority, "pkg:fast").await?;
+        let high = submit(4, 101, "pkg:cold").await?;
         let low = submit(5, 0, "pkg:fast").await?;
         let mut result = ActionResult {
             exit_code: 0,
@@ -1494,15 +1515,75 @@ async fn completed_commands_reorder_only_peers_with_and_without_admission() -> R
                 UpdateOperationType::UpdateWithActionStage(ActionStage::Completed(result)),
             )
             .await?;
-        for (expected, fast) in [(&high, false), (&short, true), (&long, false), (&low, true)] {
+        for (expected, step) in [
+            (&high, Step::High),
+            (&short, Step::Short),
+            (&long, Step::Long),
+            (&low, Step::Low),
+        ] {
+            let force_long = enabled && !landing && matches!(step, Step::Long);
+            // Force the passed action at its deadline and join both warnings.
+            if force_long {
+                MockClock::advance(Duration::from_secs(MAX_WAIT_S - 240));
+            }
             pass_after(&scheduler, 0).await?;
             let starts = started(&mut rx);
             assert_eq!(starts.len(), 1);
             assert_eq!(expected.as_state().await?.0.stage, ActionStage::Executing);
-            if enabled && fast {
+            if enabled && matches!(step, Step::Short | Step::Low) {
                 assert_eq!(left_kb(&scheduler).await, REGISTERED_KB - 2_000_000);
             }
+            if enabled && matches!(step, Step::Short) {
+                if landing {
+                    // The slot stays occupied past the long's bound, then memory fits.
+                    pass_after(&scheduler, 2).await?;
+                    assert!(started(&mut rx).is_empty());
+                } else {
+                    report(&scheduler, capacity(0)).await?;
+                }
+            }
             complete(&scheduler, &starts[0]).await?;
+            if matches!(step, Step::Long) {
+                logs_assert(|lines| {
+                    let id = format!("operation_id={}", starts[0]);
+                    let joined = lines
+                        .iter()
+                        .filter(|line| line.contains(&id) && line.contains("passes_spent="))
+                        .collect::<Vec<_>>();
+                    assert_eq!(joined.len(), 1);
+                    let line = joined[0];
+                    assert!(line.contains("passes_spent=1"));
+                    assert!(line.contains(&format!("priority={priority}")));
+                    if force_long {
+                        assert!(line.contains("action waited the bound"));
+                        assert!(line.contains("max_wait_s=300"));
+                    } else {
+                        assert!(line.contains("Short-lane ordinary start"));
+                        assert!(line.contains(if landing {
+                            "max_wait_s=Some(60)"
+                        } else {
+                            "max_wait_s=None"
+                        }));
+                        assert!(line.contains(if landing {
+                            "waited_s=61"
+                        } else {
+                            "waited_s=240"
+                        }));
+                    }
+                    Ok(())
+                });
+            }
+            if force_long {
+                assert!(logs_contain("passed_priority=50"));
+                assert!(logs_contain("passed_max_wait_s=Some(300)"));
+                assert!(logs_contain(&format!(
+                    "passed_ids_wait_ms=[({:?}, 240000)]",
+                    starts[0]
+                )));
+                assert!(logs_contain("was_passed=true"));
+                assert!(logs_contain("passes_spent=1"));
+                report(&scheduler, capacity(REGISTERED_KB)).await?;
+            }
         }
         assert!(logs_contain("Short-lane start"));
         assert!(logs_contain("passed=1"));

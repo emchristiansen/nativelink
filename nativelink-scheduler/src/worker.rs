@@ -54,6 +54,7 @@ pub(crate) struct DispatchReservation {
     capacity_generation: Arc<AtomicU64>,
     notify: Arc<Notify>,
     committed: bool,
+    pub(crate) memory_forced: bool,
 }
 
 impl DispatchReservation {
@@ -687,6 +688,7 @@ impl Worker {
             capacity_generation,
             notify,
             committed: false,
+            memory_forced: false,
         }
     }
 

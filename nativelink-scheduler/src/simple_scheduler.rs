@@ -256,8 +256,6 @@ pub struct SimpleScheduler {
     /// reservation.
     memory_release_due: Mutex<Option<SystemTime>>,
 
-    short_lane_budgets: crate::short_lane::Budgets,
-
     /// Typed platform properties by the hash of the raw ones. Typing is a
     /// lookup and a parse per property per queued action per pass, and the
     /// raw properties of a queued action rarely change (an escalation is
@@ -735,11 +733,16 @@ impl SimpleScheduler {
             }))
         }
 
+        struct OrdinaryStart {
+            operation_id: OperationId,
+            priority: i32,
+            waited_s: u64,
+        }
+
         /// What became of a dispatch that did not fail.
-        #[derive(Clone, Copy, PartialEq, Eq)]
         enum Dispatch {
-            /// The worker was told to run the action.
-            Sent,
+            /// The worker was told to run the action. Forced starts log separately.
+            Sent(Option<OrdinaryStart>),
             /// Another scheduler assigned the action first; nothing was sent.
             LostRace,
             /// The matched worker left, reconnected, or had a full channel and
@@ -816,6 +819,13 @@ impl SimpleScheduler {
                     .as_secs();
                 let short =
                     promotion.map(|p| (p, action_info.inner.clone(), order.operation_id.clone()));
+                let ordinary = (!reservation.memory_forced).then(|| {
+                    (
+                        order.operation_id.clone(),
+                        action_info.inner.priority,
+                        action_info.inner.insert_timestamp,
+                    )
+                });
                 let sent = workers
                     .worker_notify_reserved_action(worker_id, order, action_info, dispatched_at, reservation)
                     .await
@@ -825,8 +835,34 @@ impl SimpleScheduler {
                 if !sent {
                     return Ok(Dispatch::NotSent);
                 }
+                let ordinary = ordinary.map(|(operation_id, priority, inserted)| OrdinaryStart {
+                    operation_id,
+                    priority,
+                    waited_s: now_fn()
+                        .duration_since(inserted)
+                        .unwrap_or_default()
+                        .as_secs(),
+                });
                 if let Some((promotion, info, operation_id)) = short {
                     let prediction = promotion.prediction;
+                    let now = now_fn();
+                    let listed = promotion
+                        .listed
+                        .iter()
+                        .map(|long| {
+                            (
+                                long.id.to_string(),
+                                now.duration_since(long.inserted)
+                                    .unwrap_or_default()
+                                    .as_millis(),
+                            )
+                        })
+                        .collect::<Vec<_>>();
+                    let max_wait_s = promotion
+                        .listed
+                        .first()
+                        .and_then(|long| long.bound)
+                        .map(|bound| bound.as_secs());
                     let passed = promotion.started();
                     warn!(
                         %operation_id,
@@ -834,6 +870,11 @@ impl SimpleScheduler {
                         kind = ?info.action_kind,
                         target = ?info.target,
                         program = ?info.program,
+                        lean_flags = ?info.lean_flags,
+                        passed_priority = info.priority,
+                        passed_max_wait_s = ?max_wait_s,
+                        passed_ids_wait_ms = ?listed,
+                        omitted = passed - listed.len(),
                         predicted_us = prediction.as_micros(),
                         passed,
                         "Short-lane start"
@@ -853,7 +894,7 @@ impl SimpleScheduler {
                     });
                 }
 
-                Ok(Dispatch::Sent)
+                Ok(Dispatch::Sent(ordinary))
             };
             tokio::pin!(attach_operation_fut);
 
@@ -958,6 +999,7 @@ impl SimpleScheduler {
             pending: FuturesUnordered<BoxFuture<'a, (Result<Dispatch, Error>, bool)>>,
             dispatched: u64,
             placement: Placement,
+            ordinary: Vec<OrdinaryStart>,
         }
         impl<'a> Dispatches<'a> {
             fn push(
@@ -977,7 +1019,8 @@ impl SimpleScheduler {
                     return Ok(());
                 };
                 match result {
-                    Ok(Dispatch::Sent) => {
+                    Ok(Dispatch::Sent(start)) => {
+                        self.ordinary.extend(start);
                         self.dispatched += 1;
                         if parked {
                             self.placement.dispatched += 1;
@@ -1263,14 +1306,18 @@ impl SimpleScheduler {
                     )
                 });
                 let prediction = workers.history.predict(info);
-                let id = loaded.order.operation_id.clone();
+                let waiter = crate::short_lane::Waiter {
+                    id: loaded.order.operation_id.clone(),
+                    inserted: info.insert_timestamp,
+                    bound: admission.map(|a| a.max_wait_for(priority)),
+                };
                 lane.push(
                     loaded,
-                    id,
+                    waiter,
                     priority,
                     memory_due,
                     prediction,
-                    &self.short_lane_budgets,
+                    &workers.history.budgets,
                 );
             };
             // Offer new room to eligible parked actions in queue order before
@@ -1414,9 +1461,30 @@ impl SimpleScheduler {
         result = result.merge(dispatches.drain().await);
         if !cold {
             lane.finish(
-                &self.short_lane_budgets,
+                &workers.history.budgets,
                 !stream_had_error && listing_completeness.is_complete(),
             );
+            // A short can finish dispatching after the long it passed. Use
+            // notification time for wait, but include this scan's settled passes.
+            for OrdinaryStart {
+                operation_id,
+                priority,
+                waited_s,
+            } in dispatches.ordinary
+            {
+                let passes_spent = workers.history.budgets.spent(&operation_id);
+                if passes_spent > 0 {
+                    let max_wait_s = admission.map(|a| a.max_wait_for(priority).as_secs());
+                    warn!(
+                        %operation_id,
+                        priority,
+                        waited_s,
+                        ?max_wait_s,
+                        passes_spent,
+                        "Short-lane ordinary start"
+                    );
+                }
+            }
         }
         let placement = &dispatches.placement;
         // An action left waiting because only workers it failed on were
@@ -2130,7 +2198,6 @@ impl SimpleScheduler {
                 task_executing_sweep_spawn,
                 task_fleet_exchange_spawn,
                 worker_match_logging_interval,
-                short_lane_budgets: crate::short_lane::Budgets::default(),
                 typed_properties: Mutex::new(HashMap::new()),
                 unsatisfiable_tracker: Mutex::new(UnsatisfiableTracker::new(
                     unsatisfiable_action_timeout,
