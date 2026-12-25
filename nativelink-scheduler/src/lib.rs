@@ -28,6 +28,7 @@ pub mod mock_scheduler;
 pub mod platform_property_manager;
 pub mod property_modifier_scheduler;
 pub mod resource_sketch;
+mod short_lane;
 pub mod simple_scheduler;
 pub mod simple_scheduler_state_manager;
 pub mod store_awaited_action_db;
