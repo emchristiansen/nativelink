@@ -12,27 +12,30 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Stable partition of the young suffix of each execution priority.
-//!
-//! Fairness theorem: in every pass begun at least `SHORT_LANE_MAX_AGE` after
-//! insertion, no later short action moves ahead of this action. The aged
-//! prefix streams unchanged, and only younger longs enter the deferred FIFO.
-//! Thus even an endless supply of shorts loses its advantage after that age.
-//! This bounds extra precedence, not elapsed time to a free, eligible worker.
-//! Existing capacity backfill and concurrent dispatch completion still apply.
+//! Fairness theorem for a continuous wait on this scheduler: with identical
+//! eligibility and slot opportunities a long starts no later than FIFO plus
+//! `SHORT_LANE_PASS_BUDGET` later same-priority short starts. Each predicts
+//! under one second, hence <802 predicted worker-seconds in total.
+//! Every crossing reserves one credit before another short can cross.
+//! A successful send spends it permanently, including on parked replay.
+//! At zero credits the long stays ahead of all later shorts. Memory deadlines
+//! can protect it sooner. Backfill, concurrent sends and prediction errors
+//! preclude a wall-clock guarantee.
 
 use core::num::NonZeroUsize;
+use core::ops::Range;
 use core::time::Duration;
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::sync::Arc;
 use std::time::UNIX_EPOCH;
 
 use lru::LruCache;
 use nativelink_util::action_kind::{ActionKind, ProgramName, TargetKey};
-use nativelink_util::action_messages::{ActionInfo, ActionResult};
+use nativelink_util::action_messages::{ActionInfo, ActionResult, OperationId};
 use parking_lot::Mutex;
 
 use crate::constants::{
-    SHORT_LANE_HISTORY_KEYS, SHORT_LANE_KEY_BYTES, SHORT_LANE_MAX_AGE, SHORT_LANE_SAMPLES,
+    SHORT_LANE_HISTORY_KEYS, SHORT_LANE_KEY_BYTES, SHORT_LANE_PASS_BUDGET, SHORT_LANE_SAMPLES,
     SHORT_LANE_THRESHOLD,
 };
 
@@ -110,62 +113,125 @@ impl History {
 
 pub(crate) struct Promotion {
     pub(crate) prediction: Duration,
-    pub(crate) passed: usize,
+    passed: Range<usize>,
+    starts: Arc<Mutex<Vec<Range<usize>>>>,
 }
+
+impl Promotion {
+    /// Commit a pass only once the worker was actually notified, including
+    /// on parked replay. A fruitless scan spends nothing.
+    pub(crate) fn started(self) -> usize {
+        let count = self.passed.len();
+        if count != 0 {
+            self.starts.lock().push(self.passed);
+        }
+        count
+    }
+}
+
+/// One entry per passed operation still waiting, across matching passes.
+#[derive(Default)]
+pub(crate) struct Budgets(Mutex<HashMap<OperationId, usize>>);
 
 /// Input is already sorted by descending priority, then FIFO including ties.
 /// Drain ready rows before listing more, so a short can dispatch immediately.
 pub(crate) struct Lane<T> {
     priority: Option<i32>,
-    deferred: VecDeque<(T, Option<Promotion>)>,
+    deferred: VecDeque<T>,
     ready: VecDeque<(T, Option<Promotion>)>,
+    seen: HashSet<OperationId>,
+    longs: Vec<OperationId>,
+    shorts: usize,
+    // Short ordinal -> end of the FIFO prefix due before the next short.
+    deadlines: BTreeMap<usize, usize>,
+    starts: Arc<Mutex<Vec<Range<usize>>>>,
 }
 
 impl<T> Lane<T> {
-    pub(crate) const fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             priority: None,
             deferred: VecDeque::new(),
             ready: VecDeque::new(),
+            seen: HashSet::new(),
+            longs: Vec::new(),
+            shorts: 0,
+            deadlines: BTreeMap::new(),
+            starts: Arc::default(),
         }
     }
 
     pub(crate) fn push(
         &mut self,
         item: T,
+        id: OperationId,
         priority: i32,
-        age: Duration,
-        memory_bound: Option<Duration>,
+        memory_due: bool,
         prediction: Option<Duration>,
+        budgets: &Budgets,
     ) {
         if self.priority.replace(priority) != Some(priority) {
             self.flush();
         }
-        if age >= SHORT_LANE_MAX_AGE.min(memory_bound.unwrap_or(Duration::MAX)) {
+        let spent = budgets.0.lock().get(&id).copied().unwrap_or_default();
+        if spent != 0 {
+            self.seen.insert(id.clone());
+        }
+        if memory_due || spent >= SHORT_LANE_PASS_BUDGET {
+            self.flush();
             self.ready.push_back((item, None));
         } else if let Some(prediction) = prediction {
+            let end = self.longs.len();
+            let passed = end - self.deferred.len()..end;
             self.ready.push_back((
                 item,
                 Some(Promotion {
                     prediction,
-                    passed: self.deferred.len(),
+                    passed,
+                    starts: Arc::clone(&self.starts),
                 }),
             ));
+            // Reserve one pass even for pending dispatches. Once a long
+            // runs out, release it and any earlier longs to preserve FIFO.
+            self.shorts += 1;
+            if let Some(until) = self.deadlines.remove(&self.shorts) {
+                let first = end - self.deferred.len();
+                self.ready.extend(
+                    self.deferred
+                        .drain(..until.saturating_sub(first))
+                        .map(|row| (row, None)),
+                );
+            }
         } else {
-            self.deferred.push_back((item, None));
+            self.longs.push(id);
+            self.deferred.push_back(item);
+            self.deadlines.insert(
+                self.shorts + SHORT_LANE_PASS_BUDGET - spent,
+                self.longs.len(),
+            );
         }
     }
 
     pub(crate) fn flush(&mut self) {
-        if self.ready.is_empty() {
-            core::mem::swap(&mut self.ready, &mut self.deferred);
-        } else {
-            self.ready.append(&mut self.deferred);
-        }
+        self.ready
+            .extend(self.deferred.drain(..).map(|row| (row, None)));
+        self.deadlines.clear();
     }
 
     pub(crate) fn pop(&mut self) -> Option<(T, Option<Promotion>)> {
         self.ready.pop_front()
+    }
+
+    pub(crate) fn finish(self, budgets: &Budgets, complete: bool) {
+        let mut spent = budgets.0.lock();
+        if complete {
+            spent.retain(|id, _| self.seen.contains(id));
+        }
+        for passed in self.starts.lock().drain(..) {
+            for id in &self.longs[passed] {
+                *spent.entry(id.clone()).or_default() += 1;
+            }
+        }
     }
 }
 
@@ -189,38 +255,88 @@ mod tests {
     }
 
     #[test]
-    fn an_endless_short_stream_cannot_keep_the_slot_after_the_age_bound() {
-        // One free slot per second. A fresh short competes on every pass.
-        for age in 0_u64.. {
+    fn endless_shorts_spend_only_successful_starts_then_longs_start_in_order() {
+        let budgets = Budgets::default();
+        let mut waiting = VecDeque::from(["first", "second"]);
+        // One slot per pass, with another short always ready. Even repeated
+        // failed dispatches on the first pass must leave all credits intact.
+        for slot in 0.. {
             let mut lane = Lane::new();
-            lane.push("long", 50, Duration::from_secs(age), None, None);
+            for &long in &waiting {
+                lane.push(long, OperationId::from(long), 50, false, None, &budgets);
+            }
             lane.push(
                 "short",
+                OperationId::default(),
                 50,
-                Duration::ZERO,
-                None,
+                false,
                 Some(Duration::from_millis(300)),
+                &budgets,
             );
             lane.flush();
-            let (first, promotion) = lane.pop().unwrap();
-            if first == "long" {
-                assert_eq!(Duration::from_secs(age), SHORT_LANE_MAX_AGE);
-                return;
+            let (row, promotion) = lane.pop().unwrap();
+            if slot <= SHORT_LANE_PASS_BUDGET {
+                assert_eq!(row, "short");
+                if slot > 0 {
+                    assert_eq!(promotion.unwrap().started(), 2);
+                }
+            } else {
+                assert_eq!(Some(row), waiting.pop_front());
             }
-            assert!(Duration::from_secs(age) < SHORT_LANE_MAX_AGE);
-            assert_eq!(promotion.unwrap().passed, 1);
+            lane.finish(&budgets, true);
+            if waiting.is_empty() {
+                break;
+            }
         }
     }
 
     #[test]
-    fn stable_inside_each_priority_and_never_pass_a_memory_deadline() {
+    fn one_scan_reserves_the_last_pass_and_replay_charges_only_crossed_longs() {
+        let budgets = Budgets::default();
+        budgets
+            .0
+            .lock()
+            .insert(OperationId::from("a"), SHORT_LANE_PASS_BUDGET - 1);
         let mut lane = Lane::new();
-        let bound = Duration::from_secs(3);
+        for id in ["a", "x", "b", "y"] {
+            let short = matches!(id, "x" | "y").then_some(Duration::from_millis(300));
+            lane.push(id, OperationId::from(id), 50, false, short, &budgets);
+        }
+        lane.flush();
+        let (x, pending) = lane.pop().unwrap();
+        assert_eq!(x, "x");
+        assert_eq!(lane.pop().unwrap().0, "a");
+        let (y, sent) = lane.pop().unwrap();
+        assert_eq!(y, "y");
+        assert_eq!(sent.unwrap().started(), 1);
+        assert_eq!(pending.unwrap().started(), 1);
+        assert_eq!(lane.pop().unwrap().0, "b");
+        lane.finish(&budgets, true);
+        Lane::<()>::new().finish(&budgets, false);
+        assert_eq!(
+            budgets.0.lock()[&OperationId::from("a")],
+            SHORT_LANE_PASS_BUDGET
+        );
+        assert_eq!(budgets.0.lock()[&OperationId::from("b")], 1);
+        Lane::<()>::new().finish(&budgets, true);
+        assert!(budgets.0.lock().is_empty());
+    }
+
+    #[test]
+    fn stable_inside_each_priority_and_never_pass_a_memory_deadline() {
+        let budgets = Budgets::default();
+        let mut lane = Lane::new();
         for priority in [100, 50, 0] {
             for id in 0..5 {
-                let age = if id == 0 { bound } else { Duration::ZERO };
                 let prediction = (id == 2 || id == 4).then_some(Duration::from_millis(300));
-                lane.push((priority, id), priority, age, Some(bound), prediction);
+                lane.push(
+                    (priority, id),
+                    OperationId::default(),
+                    priority,
+                    id == 0,
+                    prediction,
+                    &budgets,
+                );
             }
         }
         lane.flush();
@@ -229,7 +345,7 @@ mod tests {
                 let (row, promotion) = lane.pop().unwrap();
                 assert_eq!(row, (priority, id));
                 assert_eq!(
-                    promotion.map(|p| p.passed),
+                    promotion.map(Promotion::started),
                     match id {
                         2 => Some(1),
                         4 => Some(2),

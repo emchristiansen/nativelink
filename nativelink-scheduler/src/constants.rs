@@ -61,9 +61,14 @@ pub const MEMORY_ADMISSION_WAKE_RISE_KB: u64 = 256 * 1024;
 /// below one second to cover ~300 ms Lean compiles. Recheck the runtime tail.
 pub(crate) const SHORT_LANE_THRESHOLD: core::time::Duration = core::time::Duration::from_secs(1);
 
-/// io-investigator, 2026-12-24, p50-lean-waits: protect FIFO after a minute,
-/// well below the 234 s landing median. Recheck long waits and chain latency.
-pub(crate) const SHORT_LANE_MAX_AGE: core::time::Duration = core::time::Duration::from_secs(60);
+/// io-investigator, 2026-12-24: nativelink-build-server, 17:15:45–21:45 PST.
+/// Across 67 four-minute windows (p50-lean-waits), median subsecond
+/// completions were 26/3/512 at priorities 100/50/0 by known invocation.
+/// Completions proxy arrivals. Replaying eight-sample predictions and
+/// assigning all unknowns to the busiest class gives median 801. Leave
+/// one pass at that point (<802 predicted worker-seconds per long).
+/// Recheck arrival rates, long waits and prediction errors before tuning.
+pub(crate) const SHORT_LANE_PASS_BUDGET: usize = 802;
 
 /// io-investigator, 2026-12-24, p50-lean-waits: retain a slow outlier for
 /// eight builds without permanent demotion. Recheck per-target variability.

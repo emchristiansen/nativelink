@@ -103,7 +103,9 @@ tasks rather than resources, and `0` means unlimited.
 
 The simple scheduler considers higher execution priorities first, regardless of how long lower priorities have waited.
 Within a priority it considers earlier enqueue timestamps first, then larger operation IDs for exact ties.
-Among actions younger than 60 seconds and below their memory wait bound, predicted subsecond commands go first, preserving that order within each group.
+A predicted subsecond command can pass earlier long commands at that priority until each has yielded to 802 short starts during its wait on this scheduler.
+The scheduler preserves FIFO order within each group and stops passing a command at its memory wait bound.
+A scan that sends no command spends no passes.
 The scheduler uses the maximum of up to eight recent execution times for the same command kind, Buck2 target and optional program.
 Without a target or local history, including after a restart, an action stays in the long group.
 When a client joins a queued operation with a higher execution priority, the scheduler raises the operation's priority and keeps its original enqueue time.

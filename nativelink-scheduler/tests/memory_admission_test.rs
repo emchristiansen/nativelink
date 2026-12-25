@@ -1474,7 +1474,8 @@ async fn completed_commands_reorder_only_peers_with_and_without_admission() -> R
         let training = started(&mut rx).pop().unwrap();
         // Keep the worker busy until all three priorities are queued.
         let long = submit(2, 50, "pkg:cold").await?;
-        MockClock::advance(Duration::from_millis(1));
+        // Four minutes is still below the five-minute memory deadline.
+        MockClock::advance(Duration::from_secs(240));
         let short = submit(3, 50, "pkg:fast").await?;
         let high = submit(4, 100, "pkg:cold").await?;
         let low = submit(5, 0, "pkg:fast").await?;
@@ -1503,6 +1504,8 @@ async fn completed_commands_reorder_only_peers_with_and_without_admission() -> R
             }
             complete(&scheduler, &starts[0]).await?;
         }
+        assert!(logs_contain("Short-lane start"));
+        assert!(logs_contain("passed=1"));
         if enabled {
             // Even a predicted short needs its reservation. The barrier still
             // stops a smaller lower-priority action until the bound.
