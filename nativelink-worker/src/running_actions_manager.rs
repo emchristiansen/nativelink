@@ -762,8 +762,35 @@ pub(crate) struct ActionProcess {
     group: Arc<ActionProcessGroup>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ActionEnd {
+    Exited,
+    Interrupted,
+}
+
+// Membership starts with processes in the seed groups, including any job
+// control groups the sampler observed before the leader exited.
+// If all those groups have gone, there is no process to start the walk from.
+#[cfg(target_os = "linux")]
+fn needs_straggler_scan(end: ActionEnd, seeds: &[u32]) -> bool {
+    end == ActionEnd::Interrupted
+        || seeds.iter().any(|&pgid| {
+            let Ok(group) = i32::try_from(pgid) else {
+                return true;
+            };
+            // Signal zero only probes the group.
+            // Only ESRCH proves absence, so retain the walk on permission errors too.
+            // SAFETY: killpg takes integer arguments and does not access Rust memory.
+            group <= 1
+                || unsafe { libc::killpg(group, 0) } == 0
+                || std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+        })
+}
+
 impl ActionProcess {
-    fn finish(&mut self) -> bool {
+    fn finish(&mut self, end: ActionEnd) -> bool {
+        #[cfg(not(target_os = "linux"))]
+        let _ = end;
         #[cfg(target_family = "unix")]
         if let Some(pgid) = self.pgid.take() {
             let group = {
@@ -780,6 +807,10 @@ impl ActionProcess {
             if let Some(group) = group {
                 let mut seeds = Vec::new();
                 group.add_seeds(pgid, &mut seeds);
+                #[cfg(target_os = "linux")]
+                if !needs_straggler_scan(end, &seeds) {
+                    return false;
+                }
                 return signal_action_groups(&seeds, [pgid], libc::SIGKILL);
             }
         }
@@ -789,7 +820,7 @@ impl ActionProcess {
 
 impl Drop for ActionProcess {
     fn drop(&mut self) {
-        self.finish();
+        self.finish(ActionEnd::Interrupted);
     }
 }
 
@@ -5368,7 +5399,12 @@ impl RunningActionImpl {
                     // daemonized) holding the pipes open, and without this
                     // the action would sit here until its timeout. The
                     // sandboxes Bazel runs locally end them the same way.
-                    let had_stragglers = process_group.finish();
+                    let end = if killed_action || exit_status.code().is_none() {
+                        ActionEnd::Interrupted
+                    } else {
+                        ActionEnd::Exited
+                    };
+                    let had_stragglers = process_group.finish(end);
                     // An action that exited on its own with nothing left in
                     // its group closes its pipes itself, and its output is
                     // the result, so that read runs to the end: a reader
@@ -8175,6 +8211,33 @@ mod tests {
             assert_eq!(manager.memory_held_kb("other"), 0);
             running.cleanup().await?;
         }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn only_absent_groups_after_normal_exit_avoid_the_straggler_scan() -> std::io::Result<()> {
+        use std::os::unix::process::CommandExt;
+
+        fn reaped_group() -> std::io::Result<u32> {
+            let mut child = std::process::Command::new("true")
+                .process_group(0)
+                .spawn()?;
+            let group = child.id();
+            assert!(child.wait()?.success());
+            Ok(group)
+        }
+
+        let gone = reaped_group()?;
+        let other = reaped_group()?;
+        assert!(!needs_straggler_scan(ActionEnd::Exited, &[gone, other]));
+        assert!(needs_straggler_scan(ActionEnd::Interrupted, &[gone, other]));
+        assert!(needs_straggler_scan(
+            ActionEnd::Exited,
+            &[gone, worker_pgid()]
+        ));
+        assert!(needs_straggler_scan(ActionEnd::Exited, &[gone, u32::MAX]));
+        assert!(needs_straggler_scan(ActionEnd::Exited, &[0]));
         Ok(())
     }
 
