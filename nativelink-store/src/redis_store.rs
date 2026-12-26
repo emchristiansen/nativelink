@@ -3931,7 +3931,12 @@ mod sentinel_reresolve_tests {
     use tokio::sync::{Notify, watch};
 
     use super::psubscribe_reconnect_race_tests::parse_command;
-    use super::{RERESOLVE_RETRY_AFTER, RedisManager, RedisStore};
+    use super::{
+        ConnectionManager, RERESOLVE_RETRY_AFTER, RedisManager, RedisStore, StandardRedisManager,
+    };
+
+    const FIXTURE_TIMEOUT: Duration = Duration::from_secs(60);
+    type SentinelStore = RedisStore<ConnectionManager, StandardRedisManager<ConnectionManager>>;
 
     /// A fake node: the sentinel names the node on `master_port`; a data node
     /// answers GET with its own name.
@@ -4032,6 +4037,7 @@ mod sentinel_reresolve_tests {
             let store = RedisStore::new_standard(RedisSpec {
                 addresses: vec![format!("redis+sentinel://127.0.0.1:{sentinel_port}/")],
                 mode: RedisMode::Sentinel,
+                connection_timeout_ms: FIXTURE_TIMEOUT.as_millis() as u64,
                 ..Default::default()
             })
             .await
@@ -4045,7 +4051,7 @@ mod sentinel_reresolve_tests {
             master_port.store(new_port, Ordering::Release);
             let before = old.accepted.load(Ordering::Acquire);
             old.drop_all.send_modify(|generation| *generation += 1);
-            tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::time::timeout(FIXTURE_TIMEOUT, async {
                 while old.accepted.load(Ordering::Acquire) <= before {
                     old.accepted_notify.notified().await;
                 }
@@ -4079,20 +4085,30 @@ mod sentinel_reresolve_tests {
             let (sentinel, sentinel_port) = start("sentinel", master_port.clone()).await;
             master_port.store(old_port, Ordering::Release);
 
-            let store = RedisStore::new_standard(RedisSpec {
+            let mut spec = RedisSpec {
                 addresses: vec![format!("redis+sentinel://127.0.0.1:{sentinel_port}/")],
                 mode: RedisMode::Sentinel,
-                connection_timeout_ms: 300,
+                connection_timeout_ms: FIXTURE_TIMEOUT.as_millis() as u64,
                 ..Default::default()
-            })
-            .await
-            .unwrap();
+            };
+            let mut store = SentinelStore::new_standard(spec.clone()).await.unwrap();
+
+            // The 300 ms exception models a silent sentinel within the one-second
+            // sharing assertion and must not apply to fixture setup or recovery.
+            SentinelStore::set_spec_defaults(&mut spec).unwrap();
+            spec.connection_timeout_ms = 300;
+            let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+            let manager = &mut Arc::get_mut(&mut store).unwrap().connection_manager;
+            let connect = std::mem::replace(
+                &mut manager.connect_func,
+                Box::new(move |lost| Box::pin(RedisStore::connect(spec.clone(), tx.clone(), lost))),
+            );
 
             sentinel.silent.store(true, Ordering::Release);
             master_port.store(new_port, Ordering::Release);
             let before = old.accepted.load(Ordering::Acquire);
             old.drop_all.send_modify(|generation| *generation += 1);
-            tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::time::timeout(FIXTURE_TIMEOUT, async {
                 while old.accepted.load(Ordering::Acquire) <= before {
                     old.accepted_notify.notified().await;
                 }
@@ -4103,7 +4119,7 @@ mod sentinel_reresolve_tests {
             let attempts = sentinel.accepted.load(Ordering::Acquire);
             let started = Instant::now();
             let waits = futures::future::join_all((0..10).map(|_| async {
-                let result = store.connection_manager.get_connection().await;
+                let result = manager.get_connection().await;
                 (result.is_err(), started.elapsed())
             }))
             .await;
@@ -4117,7 +4133,7 @@ mod sentinel_reresolve_tests {
                     "a caller waited {waited:?} behind other callers' attempts"
                 );
             }
-            assert!(store.connection_manager.get_connection().await.is_err());
+            assert!(manager.get_connection().await.is_err());
             assert_eq!(
                 sentinel.accepted.load(Ordering::Acquire) - attempts,
                 1,
@@ -4125,6 +4141,7 @@ mod sentinel_reresolve_tests {
             );
 
             sentinel.silent.store(false, Ordering::Release);
+            manager.connect_func = connect;
             tokio::time::sleep(RERESOLVE_RETRY_AFTER).await;
             let (mut connection, _) = store.connection_manager.get_connection().await.unwrap();
             assert_eq!(connection.get::<_, String>("key").await.unwrap(), "new");
