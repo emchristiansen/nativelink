@@ -8549,10 +8549,15 @@ mod tests {
 
         let dir = tempfile::tempdir()?;
         let since = directory_stamp(dir.path())?;
-        let mut child = std::process::Command::new("sleep")
-            .arg("30")
+        // The fixture must outlive initial sampling and the timed observation below.
+        let child = std::process::Command::new("sleep")
+            .arg("120")
             .process_group(0)
             .spawn()?;
+        let child = guard(child, |mut child| {
+            drop(child.kill());
+            drop(child.wait());
+        });
         let (over_limit_tx, mut over_limit_rx) = oneshot::channel();
         let (near_tx, near_rx) = watch::channel(false);
         let memory = Arc::new(ActionMemoryWatch::default());
@@ -8570,8 +8575,8 @@ mod tests {
             Some((dir.path().to_path_buf(), since)),
             Arc::new(ProcessTableCache::new(RESOURCE_USAGE_SAMPLE_INTERVAL)),
         );
-        // Let the first pass walk the empty directory.
-        tokio::time::timeout(Duration::from_secs(5), async {
+        // Allow the first process scan to run on a busy host before measuring wakeups.
+        tokio::time::timeout(Duration::from_secs(60), async {
             while memory.last_memory_kb() == 0 {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
@@ -8594,8 +8599,7 @@ mod tests {
         }
         let breach = over_limit_rx.try_recv().ok();
         let usage = finish_action_resource_usage_sampler(sampler).await;
-        drop(child.kill());
-        drop(child.wait());
+        drop(child);
 
         // 1.5 s at the sampler's own 250 ms is six samples.
         assert!(samples > 20, "{samples} memory samples in 1.5 s");

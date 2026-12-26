@@ -42,17 +42,12 @@ type Scan = Shared<BoxFuture<'static, (Instant, ProcessTable)>>;
 /// A [`live_process_table`] snapshot shared by every action sampler on this
 /// worker.
 ///
-/// Each running action samples every `RESOURCE_USAGE_SAMPLE_INTERVAL`, and
-/// finding its members means reading every process on the host. Scanning
-/// once per action makes the cost (running actions) x (host processes) per
-/// interval, which on a busy shared host saturates dozens of cores. Samplers
-/// instead reuse a snapshot younger than `max_age`, one interval, so the
-/// host is scanned at most once per interval however many actions run.
-/// Member CPU time is still read fresh on every sample, and member memory
-/// as [`ExactMemoryGate`](crate::running_actions_manager::ExactMemoryGate)
-/// decides; only
-/// membership can lag, by at most one interval, as it already could between
-/// two samples.
+/// Each running action samples every `RESOURCE_USAGE_SAMPLE_INTERVAL`.
+/// All samplers share one scan and reuse its result for strictly less than
+/// `max_age` (one sampling interval) after the blocking scan finishes.
+/// Entries read early in a long scan can be older than that when a sampler joins.
+/// Each sample reads member CPU time afresh and reads member memory as
+/// [`ExactMemoryGate`](crate::running_actions_manager::ExactMemoryGate) decides.
 /// Kills keep their own live scan
 /// ([`action_membership_live`](crate::running_actions_manager::action_membership_live)).
 #[derive(Debug)]
@@ -127,6 +122,25 @@ mod tests {
             &table
         ));
         assert!(Arc::ptr_eq(&first.await, &table));
+    }
+
+    #[nativelink_test]
+    async fn a_later_sampler_finishes_an_abandoned_scan_and_checks_its_age() {
+        let max_age = Duration::from_secs(60);
+        for age in [Duration::ZERO, max_age] {
+            let cache = ProcessTableCache::new(max_age);
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            *cache.snapshot.lock() = Some(async move { rx.await.unwrap() }.boxed().shared());
+            // Poll once and drop each waiter while the scan is still pending.
+            assert!(cache.current().now_or_never().is_none());
+            assert!(cache.current().now_or_never().is_none());
+            let table = ProcessTable::from(Vec::new());
+            tx.send((Instant::now() - age, table.clone())).unwrap();
+
+            let result = cache.current().await;
+            assert_eq!(Arc::ptr_eq(&result, &table), age < max_age);
+            assert!(Arc::ptr_eq(&result, &cache.current().await));
+        }
     }
 }
 
