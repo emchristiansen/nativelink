@@ -26,7 +26,9 @@
 use core::time::Duration;
 use std::sync::Arc;
 
+use futures::future::{BoxFuture, FutureExt, Shared};
 use nativelink_util::spawn_blocking;
+use parking_lot::Mutex;
 use tokio::time::Instant;
 
 use crate::running_actions_manager::ProcEntry;
@@ -35,51 +37,110 @@ use crate::running_actions_manager::ProcEntry;
 /// returns it.
 pub type ProcessTable = Arc<[(ProcEntry, Option<u64>)]>;
 
+type Scan = Shared<BoxFuture<'static, (Instant, ProcessTable)>>;
+
 /// A [`live_process_table`] snapshot shared by every action sampler on this
 /// worker.
 ///
-/// Each running action samples every `RESOURCE_USAGE_SAMPLE_INTERVAL`, and
-/// finding its members means reading every process on the host. Scanning
-/// once per action makes the cost (running actions) x (host processes) per
-/// interval, which on a busy shared host saturates dozens of cores. Samplers
-/// instead reuse a snapshot younger than `max_age`, one interval, so the
-/// host is scanned at most once per interval however many actions run.
-/// Member CPU time is still read fresh on every sample, and member memory
-/// as [`ExactMemoryGate`](crate::running_actions_manager::ExactMemoryGate)
-/// decides; only
-/// membership can lag, by at most one interval, as it already could between
-/// two samples.
+/// Each running action samples every `RESOURCE_USAGE_SAMPLE_INTERVAL`.
+/// All samplers share one scan and reuse its result for strictly less than
+/// `max_age` (one sampling interval) after the blocking scan finishes.
+/// Entries read early in a long scan can be older than that when a sampler joins.
+/// Each sample reads member CPU time afresh and reads member memory as
+/// [`ExactMemoryGate`](crate::running_actions_manager::ExactMemoryGate) decides.
 /// Kills keep their own live scan
 /// ([`action_membership_live`](crate::running_actions_manager::action_membership_live)).
 #[derive(Debug)]
 pub struct ProcessTableCache {
     max_age: Duration,
-    snapshot: tokio::sync::Mutex<Option<(Instant, ProcessTable)>>,
+    snapshot: Mutex<Option<Scan>>,
 }
 
 impl ProcessTableCache {
     pub const fn new(max_age: Duration) -> Self {
         Self {
             max_age,
-            snapshot: tokio::sync::Mutex::const_new(None),
+            snapshot: Mutex::new(None),
         }
     }
 
-    /// Returns a snapshot younger than `max_age`. Callers that arrive while
-    /// a scan is running wait for it rather than starting their own.
+    /// Any sampler can finish polling the scan and wake all the others.
+    /// A delayed sampler must never hold up the next one in a lock queue.
     pub async fn current(&self) -> ProcessTable {
-        let mut snapshot = self.snapshot.lock().await;
-        if let Some((taken_at, table)) = snapshot.as_ref()
-            && taken_at.elapsed() < self.max_age
-        {
-            return table.clone();
+        loop {
+            let scan = {
+                let mut snapshot = self.snapshot.lock();
+                if let Some((taken_at, table)) = snapshot.as_ref().and_then(Shared::peek) {
+                    if taken_at.elapsed() < self.max_age {
+                        return table.clone();
+                    }
+                    *snapshot = None;
+                }
+                snapshot
+                    .get_or_insert_with(|| scan_processes().boxed().shared())
+                    .clone()
+            };
+            let (taken_at, table) = scan.await;
+            // A sampler may have slept through the entire lifetime of this result.
+            if self.max_age.is_zero() || taken_at.elapsed() < self.max_age {
+                return table;
+            }
         }
-        // The scan is thousands of blocking reads; keep it off the async workers.
-        let table: ProcessTable = spawn_blocking!("process_table_scan", live_process_table)
-            .await
-            .map_or_else(|_| Arc::from(Vec::new()), Arc::from);
-        *snapshot = Some((Instant::now(), table.clone()));
-        table
+    }
+}
+
+async fn scan_processes() -> (Instant, ProcessTable) {
+    spawn_blocking!("process_table_scan", || {
+        let table = ProcessTable::from(live_process_table());
+        (Instant::now(), table)
+    })
+    .await
+    .unwrap_or_else(|_| (Instant::now(), Arc::from(Vec::new())))
+}
+
+#[cfg(test)]
+mod tests {
+    use nativelink_macro::nativelink_test;
+
+    use super::*;
+
+    #[nativelink_test]
+    async fn a_parked_sampler_does_not_delay_another_sampler() {
+        let cache = ProcessTableCache::new(Duration::MAX);
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        *cache.snapshot.lock() = Some(async move { rx.await.unwrap() }.boxed().shared());
+        let mut first = std::pin::pin!(cache.current());
+        let mut second = std::pin::pin!(cache.current());
+        assert!(futures::poll!(&mut first).is_pending());
+        assert!(futures::poll!(&mut second).is_pending());
+        let table = ProcessTable::from(Vec::new());
+        tx.send((Instant::now(), table.clone())).unwrap();
+        // Leave the first waiter parked until the second and a new arrival finish.
+        assert!(Arc::ptr_eq(&second.now_or_never().unwrap(), &table));
+        assert!(Arc::ptr_eq(
+            &cache.current().now_or_never().unwrap(),
+            &table
+        ));
+        assert!(Arc::ptr_eq(&first.await, &table));
+    }
+
+    #[nativelink_test]
+    async fn a_later_sampler_finishes_an_abandoned_scan_and_checks_its_age() {
+        let max_age = Duration::from_secs(60);
+        for age in [Duration::ZERO, max_age] {
+            let cache = ProcessTableCache::new(max_age);
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            *cache.snapshot.lock() = Some(async move { rx.await.unwrap() }.boxed().shared());
+            // Poll once and drop each waiter while the scan is still pending.
+            assert!(cache.current().now_or_never().is_none());
+            assert!(cache.current().now_or_never().is_none());
+            let table = ProcessTable::from(Vec::new());
+            tx.send((Instant::now() - age, table.clone())).unwrap();
+
+            let result = cache.current().await;
+            assert_eq!(Arc::ptr_eq(&result, &table), age < max_age);
+            assert!(Arc::ptr_eq(&result, &cache.current().await));
+        }
     }
 }
 
