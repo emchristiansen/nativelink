@@ -60,6 +60,63 @@ type DirectorySlot = Mutex<Option<(DigestInfo, Arc<Directory>)>>;
 const DIRECTORY_SLOTS: usize = 16384;
 const MAX_CACHED_DIRECTORY_BYTES: u64 = 4096;
 
+struct DirectoryCheck {
+    path: OsString,
+    size: u64,
+    reply: tokio::sync::oneshot::Sender<bool>,
+}
+
+// Only the scheduled blocking task owns the batch, so dropping that task
+// also closes the replies and sends the readers through normal CAS recovery.
+struct DirectoryBatch(Mutex<Option<Vec<DirectoryCheck>>>);
+
+#[derive(Debug, Default)]
+struct DirectoryChecks {
+    pending: Mutex<Weak<DirectoryBatch>>,
+}
+
+impl DirectoryChecks {
+    // Submit the first check immediately.
+    // Checks arriving before its blocking thread starts can use the same dispatch.
+    fn enqueue(&self, check: DirectoryCheck) -> Option<Arc<DirectoryBatch>> {
+        let mut pending = self.pending.lock();
+        if let Some(batch) = pending.upgrade()
+            && let Some(checks) = batch.0.lock().as_mut()
+        {
+            checks.push(check);
+            return None;
+        }
+        let batch = Arc::new(DirectoryBatch(Mutex::new(Some(vec![check]))));
+        *pending = Arc::downgrade(&batch);
+        Some(batch)
+    }
+
+    fn run(batch: Arc<DirectoryBatch>) {
+        let checks = batch.0.lock().take().expect("one dispatch per batch");
+        for check in checks {
+            if !check.reply.is_closed() {
+                let valid = std::fs::metadata(check.path)
+                    .is_ok_and(|meta| meta.is_file() && meta.len() == check.size);
+                let _ = check.reply.send(valid);
+            }
+        }
+    }
+
+    async fn validate(&self, path: OsString, size: u64) -> Result<bool, Error> {
+        let permit = fs::get_permit().await?;
+        let (reply, result) = tokio::sync::oneshot::channel();
+        if let Some(batch) = self.enqueue(DirectoryCheck { path, size, reply }) {
+            nativelink_util::background_spawn_blocking!("check_input_directories", move || {
+                let _permit = permit;
+                Self::run(batch);
+            });
+        } else {
+            drop(permit);
+        }
+        Ok(result.await.unwrap_or(false))
+    }
+}
+
 // TODO(palfrey) We should consider copying the data in the background to allow the
 // client to hang up while the data is buffered. An alternative is to possibly make a
 // "BufferedStore" that could be placed on the "slow" store that would hang up early
@@ -101,6 +158,7 @@ pub struct FastSlowStore {
     /// see [`Self::touch_slow_store`].
     slow_touches: Mutex<SlowTouchWindows>,
     directories: OnceLock<Box<[DirectorySlot]>>,
+    directory_checks: DirectoryChecks,
     /// When a cache tier's error was last logged, in ms since `start`.
     last_cache_warning_ms: AtomicU64,
     /// Until when the cache tier is skipped after an error, in ms since
@@ -423,6 +481,7 @@ impl FastSlowStore {
                 .then(|| Duration::from_secs(spec.leader_inactivity_timeout_s as u64)),
             slow_touches: Mutex::new(SlowTouchWindows::new()),
             directories: OnceLock::new(),
+            directory_checks: DirectoryChecks::default(),
             last_cache_warning_ms: AtomicU64::new(0),
             cache_skipped_until_ms: AtomicU64::new(0),
             cache_slow_streak: AtomicU64::new(0),
@@ -458,7 +517,7 @@ impl FastSlowStore {
                 // Fall through to the normal read on failure so ENOENT retires only the stale generation.
                 && let Some(store) = self.fast_store.downcast_ref::<FilesystemStore>(Some(digest.into()))
                 && let Ok(entry) = store.get_file_entry_for_digest(&digest).await
-                && matches!(entry.get_file_path_locked(fs::metadata).await, Ok(meta) if meta.is_file() && meta.len() == digest.size_bytes())
+                && matches!(entry.get_file_path_locked(|path| self.directory_checks.validate(path, digest.size_bytes())).await, Ok(true))
             {
                 self.touch_slow_store([digest.into()]);
                 return Ok(dir);
@@ -2191,6 +2250,51 @@ mod tests {
     use crate::memory_store::MemoryStore;
 
     const VALID_HASH: &str = "0123456789abcdef000000000000000000010000000000000123456789abcdef";
+
+    #[tokio::test]
+    async fn directory_checks_share_dispatch_but_validate_each_locked_path() -> Result<(), Error> {
+        let temp = tempfile::tempdir()?;
+        let file = temp.path().join("file");
+        std::fs::write(&file, b"data")?;
+        let checks = DirectoryChecks::default();
+        let submit = |path: &std::path::Path, size| {
+            let (reply, answer) = oneshot::channel();
+            let batch = checks.enqueue(DirectoryCheck {
+                path: path.as_os_str().to_owned(),
+                size,
+                reply,
+            });
+            (batch, answer)
+        };
+        let (first, cancelled) = submit(&file, 4);
+        drop(cancelled);
+        let mut answers = Vec::new();
+        for (path, size, expected) in [
+            (file.as_path(), 4, true),
+            (file.as_path(), 3, false),
+            (temp.path(), std::fs::metadata(temp.path())?.len(), false),
+            (temp.path().join("missing").as_path(), 4, false),
+        ] {
+            let (batch, answer) = submit(path, size);
+            assert!(batch.is_none());
+            answers.push((answer, expected));
+        }
+        let batch = first.unwrap();
+        DirectoryChecks::run(Arc::clone(&batch));
+        for (answer, expected) in answers {
+            assert_eq!(answer.await.unwrap(), expected);
+        }
+        // A check arriving after the drain needs its own dispatch even
+        // while the old batch still has an owner.
+        let (next, closed) = submit(&file, 4);
+        assert!(next.is_some());
+        drop(next);
+        assert!(closed.await.is_err());
+        assert!(checks.validate(file.clone().into(), 4).await?);
+        std::fs::remove_file(&file)?;
+        assert!(!checks.validate(file.into(), 4).await?);
+        Ok(())
+    }
 
     fn make_spec() -> FastSlowSpec {
         FastSlowSpec {
