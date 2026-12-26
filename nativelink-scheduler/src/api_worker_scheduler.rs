@@ -918,7 +918,6 @@ struct TurnWatch {
 /// A collection of workers that are available to run tasks.
 #[derive(MetricsComponent)]
 struct ApiWorkerSchedulerImpl {
-    history: Arc<crate::short_lane::History>,
     /// A `LruCache` of workers available based on `allocation_strategy`.
     #[metric(group = "workers")]
     workers: Workers,
@@ -3087,9 +3086,6 @@ impl ApiWorkerSchedulerImpl {
             None
         } else {
             lost_result.map(|(action_info, stage)| {
-                if let ActionStage::Completed(result) = &stage {
-                    self.history.record(&action_info.inner, result);
-                }
                 self.lost_results.insert_in_flight(
                     operation_id.clone(),
                     worker_id.clone(),
@@ -3625,7 +3621,6 @@ impl ApiWorkerSchedulerImpl {
 
 #[derive(Debug, MetricsComponent)]
 pub struct ApiWorkerScheduler {
-    pub(crate) history: Arc<crate::short_lane::History>,
     #[metric]
     inner: Mutex<ApiWorkerSchedulerImpl>,
     /// See `ApiWorkerSchedulerImpl::capacity_generation`; read here without
@@ -3802,14 +3797,11 @@ impl ApiWorkerScheduler {
         );
         let local_fleet_change_notify = Arc::new(Notify::new());
         let capacity_generation = Arc::new(AtomicU64::new(0));
-        let history = Arc::new(crate::short_lane::History::default());
         let memory_property = memory_escalation
             .as_ref()
             .map(|policy| policy.property.clone());
         Arc::new(Self {
-            history: history.clone(),
             inner: Mutex::new(ApiWorkerSchedulerImpl {
-                history,
                 workers: Workers(LruCache::unbounded()),
                 worker_state_manager,
                 allocation_strategy,
