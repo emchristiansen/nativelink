@@ -234,13 +234,11 @@ limit in half a second can still reach the cgroup limit first; the
 reservations admitted onto a worker must also sum to less than its limit
 with the headroom included. Without it the kill comes from the pod's cgroup limit,
 and on cgroup v2 that kill takes the worker and every action on it, not just
-the one that grew. The sample is the group's proportional set size (on
-macOS the physical footprint, on Windows the private commit charge), so a
-parent's pages shared with its forked children count once. On Linux that
-figure walks the action's page tables, so a sample reads it only when the
-group's resident set size, a counter it never exceeds, has reached 90% of
-the limit, moved 10% since the last reading, or that reading is 2 seconds
-old; between those it reuses the last reading. Actions run
+the one that grew. On Linux the worker sums the resident counts from
+`/proc/<pid>/statm` on every sample. Each process counts shared pages in
+full, so a parent and its forked children can report more memory than the
+cgroup charges. On macOS the worker uses the physical footprint adjusted
+for pages it misses. On Windows it uses the private commit charge. Actions run
 through a persistent worker are not covered: that process outlives the action
 and serves others, so only the pod's limit bounds it. With enforcement on, the
 worker reads an action's properties from the scheduler's dispatch rather than

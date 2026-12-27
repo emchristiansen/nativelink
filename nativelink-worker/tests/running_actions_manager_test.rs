@@ -115,7 +115,7 @@ mod tests {
         Callbacks, ExecutionConfiguration, KillReason, PersistentWorkersSettings,
         ResourceEnforcement, RunningAction, RunningActionImpl, RunningActionsManager,
         RunningActionsManagerArgs, RunningActionsManagerImpl, classify_outcome,
-        download_to_directory, log_excerpt, parse_kb_field, with_input_fetch_stats, with_phases,
+        download_to_directory, log_excerpt, with_input_fetch_stats, with_phases,
     };
     #[cfg(target_family = "unix")]
     use nativelink_worker::running_actions_manager::{disk_capacity_kb, free_disk_kb};
@@ -5423,18 +5423,6 @@ exit 0
         assert_eq!(memory.property_name, "memory_kb");
         assert_eq!(memory.headroom_percent, 20);
         assert!(memory_only.disk_property_name.is_none());
-        Ok(())
-    }
-
-    /// The sampler reads `Pss` out of `smaps_rollup`, not a field that
-    /// happens to share the prefix, and `VmRSS` out of `status`.
-    #[nativelink_test]
-    async fn parse_kb_field_reads_the_named_field() -> Result<(), Box<dyn core::error::Error>> {
-        let rollup = "00400000-7fff Rollup\nRss:                1234 kB\nPss_Anon:            100 kB\nPss:                 567 kB\n";
-        assert_eq!(parse_kb_field(rollup, "Pss:"), Some(567));
-        assert_eq!(parse_kb_field(rollup, "Rss:"), Some(1234));
-        assert_eq!(parse_kb_field("VmRSS:\t  42 kB\n", "VmRSS:"), Some(42));
-        assert_eq!(parse_kb_field("VmRSS:\t  42 kB\n", "Pss:"), None);
         Ok(())
     }
 
@@ -14131,10 +14119,8 @@ done
         assert!(window.observe(55.0, at(92)));
     }
 
-    /// A sample reuses the last exact memory figure, never above its RSS,
-    /// only while the RSS stays under 90% of the ceiling, within 10% of
-    /// where it was, and for under two seconds; a sample before any exact
-    /// figure must read one.
+    /// The macOS gate refreshes on drift, age and proximity to the limit.
+    #[cfg(target_os = "macos")]
     #[test]
     fn exact_memory_is_reread_near_the_ceiling_on_drift_and_with_age() {
         use nativelink_worker::running_actions_manager::ExactMemoryGate;
@@ -14159,7 +14145,7 @@ done
         assert_eq!(
             gate.reuse(8_100, at(250)),
             Some(8_100),
-            "never above the RSS"
+            "clamped to the counter"
         );
 
         let mut unlimited = ExactMemoryGate::new(None);
@@ -14171,6 +14157,7 @@ done
     /// by the pages the footprint does not charge: a reused figure keeps
     /// them, never falls below the footprint, and near the ceiling is read
     /// again though the footprint is far from it.
+    #[cfg(target_os = "macos")]
     #[test]
     fn exact_memory_above_its_counter_is_kept_and_judged() {
         use nativelink_worker::running_actions_manager::ExactMemoryGate;

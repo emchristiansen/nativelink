@@ -46,8 +46,8 @@ type Scan = Shared<BoxFuture<'static, (Instant, ProcessTable)>>;
 /// All samplers share one scan and reuse its result for strictly less than
 /// `max_age` (one sampling interval) after the blocking scan finishes.
 /// Entries read early in a long scan can be older than that when a sampler joins.
-/// Each sample reads member CPU time afresh and reads member memory as
-/// [`ExactMemoryGate`](crate::running_actions_manager::ExactMemoryGate) decides.
+/// Each sample reads member CPU time afresh. Linux also reads each
+/// member's resident count from statm on every sample.
 /// Kills keep their own live scan
 /// ([`action_membership_live`](crate::running_actions_manager::action_membership_live)).
 #[derive(Debug)]
@@ -151,38 +151,21 @@ pub fn live_process_table() -> Vec<(ProcEntry, Option<u64>)> {
     platform::live_process_table()
 }
 
-/// The memory `pid` holds, in KiB, as close as the platform gets to the
-/// process's share of its resident pages: `Pss` on Linux, the physical
-/// footprint on macOS raised by the pages it misses, the private commit
-/// charge on Windows. `None` when the process cannot be read.
+/// The memory `pid` holds in KiB, or `None` if unreadable. Linux uses the
+/// resident count from `statm`, counting shared pages in full per process.
+/// macOS uses the physical footprint raised by the pages it misses, and
+/// Windows uses the private commit charge.
 pub fn read_process_memory_kb(pid: u32) -> Option<u64> {
     platform::read_process_memory_kb(pid)
 }
 
-/// Whether [`read_process_memory_kb`] costs more than reading a counter.
-/// On Linux `smaps_rollup` walks the page tables of every mapping, about
-/// 3 ms per resident GiB. On macOS the region walk visits every page of each
-/// region that holds any, so it grows with their virtual size, about 0.4 ms
-/// per GiB when sparse, plus about half a microsecond per region: 7 to 25 ms
-/// for a Chromium or Electron renderer, 70 ms for a process built with the
-/// address sanitizer. Regions with nothing in them cost almost nothing.
-/// Windows reads a figure the kernel keeps. Where it walks, the sampler
-/// reads [`read_process_memory_bound_kb`] first to skip the exact figure.
-pub const EXACT_MEMORY_READ_WALKS_PAGES: bool = cfg!(any(target_os = "linux", target_os = "macos"));
-
-/// A figure for `pid`, in KiB, read from a counter, that bounds
-/// [`read_process_memory_kb`]. On Linux `RSS` from `statm`, which counts
-/// every resident page in full where `Pss` counts a shared one in part, so
-/// the exact figure never exceeds it; on macOS the physical footprint, which
-/// the exact figure never falls below; elsewhere the exact figure, itself a
-/// counter read. `None` when the process cannot be read.
+/// The physical footprint on macOS bounds the region walk from below.
+/// Other platforms already read a counter, so both figures are the same.
 pub fn read_process_memory_bound_kb(pid: u32) -> Option<u64> {
-    #[cfg(target_os = "linux")]
-    return platform::read_process_resident_kb(pid);
     #[cfg(target_os = "macos")]
     return platform::read_process_footprint_kb(pid);
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    return platform::read_process_memory_kb(pid);
+    #[cfg(not(target_os = "macos"))]
+    return read_process_memory_kb(pid);
 }
 
 /// The CPU ticks `pid` has used so far, read now rather than from a
@@ -223,7 +206,7 @@ mod platform {
     use std::path::Path;
 
     use crate::running_actions_manager::{
-        ProcEntry, parse_cpu_ticks_from_stat, parse_kb_field, parse_links_from_stat,
+        ProcEntry, parse_cpu_ticks_from_stat, parse_links_from_stat,
     };
 
     pub(super) fn live_process_table() -> Vec<(ProcEntry, Option<u64>)> {
@@ -248,34 +231,41 @@ mod platform {
             .collect()
     }
 
-    /// `Pss` from `smaps_rollup` divides a page shared by N processes N
-    /// ways, so summed over the group it counts a forked parent's pages,
-    /// shared libraries and mapped inputs once. `VmRSS` counts them once per
-    /// process, and a test runner that forks eight children would sample at
-    /// several times what the cgroup charges. Falls back to `VmRSS` where
-    /// `smaps_rollup` cannot be read (kernels before 4.14).
     pub(super) fn read_process_memory_kb(pid: u32) -> Option<u64> {
-        if let Ok(rollup) = std::fs::read_to_string(format!("/proc/{pid}/smaps_rollup"))
-            && let Some(pss_kb) = parse_kb_field(&rollup, "Pss:")
-        {
-            return Some(pss_kb);
-        }
-        let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
-        parse_kb_field(&status, "VmRSS:")
+        read_process_resident_kb(pid, |path| std::fs::read_to_string(path).ok())
     }
 
     /// The resident pages `statm` reports, in KiB. Kernels 6.2 to 6.15
     /// read these counters without folding in each CPU's pending updates,
     /// so there the figure can trail by up to a batch of pages per CPU,
     /// tens of MiB on a large host.
-    pub(super) fn read_process_resident_kb(pid: u32) -> Option<u64> {
-        let statm = std::fs::read_to_string(format!("/proc/{pid}/statm")).ok()?;
+    fn read_process_resident_kb(
+        pid: u32,
+        read: impl FnOnce(&str) -> Option<String>,
+    ) -> Option<u64> {
+        let statm = read(&format!("/proc/{pid}/statm"))?;
         let pages: u64 = statm.split_whitespace().nth(1)?.parse().ok()?;
         // SAFETY: `sysconf` takes an int and returns a long, with no memory
         // safety considerations.
         let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
         let page_kb = u64::try_from(page_size).ok().filter(|&size| size > 0)? / 1024;
         Some(pages.saturating_mul(page_kb))
+    }
+
+    #[test]
+    fn memory_reads_only_statm_even_when_unavailable() {
+        // The single-use reader rejects any other file, including smaps_rollup.
+        let read = |contents: Option<&str>| {
+            read_process_resident_kb(42, |path| {
+                assert_eq!(path, "/proc/42/statm");
+                contents.map(str::to_owned)
+            })
+        };
+        // SAFETY: sysconf takes no pointers.
+        let page_kb = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as u64 / 1024;
+        assert_eq!(read(Some("999 37 12 4 0 8 0\n")), Some(37 * page_kb));
+        assert_eq!(read(Some("999 invalid")), None);
+        assert_eq!(read(None), None);
     }
 
     pub(super) fn read_process_cpu_ticks(pid: u32) -> Option<u64> {

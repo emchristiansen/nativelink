@@ -103,9 +103,8 @@ use crate::persistent_worker::{
     WorkRequest, WorkerKey, is_flagfile_arg,
 };
 use crate::process_table::{
-    EXACT_MEMORY_READ_WALKS_PAGES, ProcessTableCache, live_process_table, process_exists,
-    read_process_cpu_ticks, read_process_memory_bound_kb, read_process_memory_kb, ticks_to_millis,
-    worker_pgid,
+    ProcessTableCache, live_process_table, process_exists, read_process_cpu_ticks,
+    read_process_memory_kb, ticks_to_millis, worker_pgid,
 };
 
 /// For simplicity we use a fixed exit code for cases when our program is terminated
@@ -140,6 +139,7 @@ const UPLOAD_CONCURRENCY: usize = 64;
 /// What the sampler observed over an action's lifetime.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 struct SampledResourceUsage {
+    /// On Linux, peak summed RSS in KiB. Shared pages count in full per process.
     peak_memory_kb: u64,
     cpu_time_ms: u64,
     /// The last reading before the group was gone, which is what a kernel
@@ -513,7 +513,7 @@ const DISK_SAMPLE_INTERVAL: Duration = Duration::from_secs(10);
 
 /// `oom_limit_kb` is what a SIGKILL nobody here sent is judged against (see
 /// [`classify_outcome`]): the enforced ceiling, or the pod's limit without
-/// one. It is not enforced; the sampler keeps its figure exact near it.
+/// one. It is not enforced; macOS skips footprint reuse near it.
 fn start_action_resource_usage_sampler(
     pgid: u32,
     ceilings: Ceilings,
@@ -883,7 +883,7 @@ async fn sample_action_resource_usage(
     pgid: u32,
     mut stop_rx: watch::Receiver<bool>,
     mut ceilings: Ceilings,
-    oom_limit_kb: Option<u64>,
+    _oom_limit_kb: Option<u64>,
     disk_directory: Option<(PathBuf, SystemTime)>,
     process_table: Arc<ProcessTableCache>,
 ) -> SampledResourceUsage {
@@ -904,30 +904,28 @@ async fn sample_action_resource_usage(
     // served before, which is not this action's.
     let mut baseline_ticks: Option<u64> = None;
 
-    let mut memory_gate = ExactMemoryGate::new(oom_limit_kb);
+    #[cfg(target_os = "macos")]
+    let mut memory_gate = ExactMemoryGate::new(_oom_limit_kb);
 
     let watch = ceilings.watch.clone();
-    let sample = async |peak_memory_kb: &mut u64,
-                        cpu_ticks_by_pid: &mut HashMap<u32, u64>,
-                        memory_gate: &mut ExactMemoryGate,
-                        exact: bool| {
+    let mut sample = async |cpu_ticks_by_pid: &mut HashMap<u32, u64>, _final_sample: bool| {
         let table = process_table.current().await;
-        let observed =
-            sample_process_group(pgid, &table, &watch, cpu_ticks_by_pid, memory_gate, exact);
+        let observed = sample_process_group(
+            pgid,
+            &table,
+            &watch,
+            cpu_ticks_by_pid,
+            #[cfg(target_os = "macos")]
+            (&mut memory_gate, _final_sample),
+        );
         if let Some(memory_kb) = observed {
-            *peak_memory_kb = (*peak_memory_kb).max(memory_kb);
+            peak_memory_kb = peak_memory_kb.max(memory_kb);
         }
         observed
     };
 
     loop {
-        let observed = sample(
-            &mut peak_memory_kb,
-            &mut cpu_ticks_by_pid,
-            &mut memory_gate,
-            false,
-        )
-        .await;
+        let observed = sample(&mut cpu_ticks_by_pid, false).await;
         if baseline_ticks.is_none() {
             baseline_ticks = Some(cpu_ticks_by_pid.values().sum());
         }
@@ -1030,17 +1028,9 @@ async fn sample_action_resource_usage(
             () = pod_near_limit => {}
         }
     }
-    // The final figure settles the peak and how the action ended, so every
-    // way out takes it exact. A pooled process is still there to read; a
-    // finished group has nothing left and changes nothing.
-    if let Some(memory_kb) = sample(
-        &mut peak_memory_kb,
-        &mut cpu_ticks_by_pid,
-        &mut memory_gate,
-        true,
-    )
-    .await
-    {
+    // A pooled process may still be there to read. Force a fresh sample
+    // on macOS too so the final reading can settle the peak.
+    if let Some(memory_kb) = sample(&mut cpu_ticks_by_pid, true).await {
         last_memory_kb = memory_kb;
     }
     // What the action left on disk at the end is the figure that matters
@@ -1156,7 +1146,7 @@ pub fn action_membership_live(seed_groups: &[u32]) -> ActionMembers {
 }
 
 /// Sums the resident memory of every process that belongs to the action
-/// (see [`action_membership`] and [`members_memory_kb`]) and records their
+/// (see [`action_membership`]) and records their
 /// CPU ticks, and the groups they are in in `watch`. Returns `None` when no
 /// member process can be read (the action has no processes left).
 fn sample_process_group(
@@ -1164,8 +1154,7 @@ fn sample_process_group(
     table: &[(ProcEntry, Option<u64>)],
     watch: &ActionMemoryWatch,
     cpu_ticks_by_pid: &mut HashMap<u32, u64>,
-    memory_gate: &mut ExactMemoryGate,
-    exact: bool,
+    #[cfg(target_os = "macos")] (memory_gate, exact): (&mut ExactMemoryGate, bool),
 ) -> Option<u64> {
     let entries: Vec<ProcEntry> = table.iter().map(|(entry, _)| *entry).collect();
     let mut seeds = watch.process_groups.lock().clone();
@@ -1191,43 +1180,46 @@ fn sample_process_group(
             *slot = (*slot).max(ticks);
         }
     }
-    members_memory_kb(&member_pids, memory_gate, exact)
+    // Linux stat and statm each return one short line of kernel counters.
+    // Neither walks the target's mappings. The full /proc scan runs on
+    // the blocking pool in ProcessTableCache.
+    let sum = |read: fn(u32) -> Option<u64>| {
+        member_pids
+            .iter()
+            .filter_map(|&pid| read(pid))
+            .reduce(|total_kb, kb| total_kb + kb)
+    };
+    #[cfg(not(target_os = "macos"))]
+    return sum(read_process_memory_kb);
+    #[cfg(target_os = "macos")]
+    {
+        let bound_kb = sum(crate::process_table::read_process_memory_bound_kb)?;
+        let now = Instant::now();
+        if !exact && let Some(memory_kb) = memory_gate.reuse(bound_kb, now) {
+            return Some(memory_kb);
+        }
+        let exact_kb = sum(read_process_memory_kb)?;
+        memory_gate.record(bound_kb, exact_kb, now);
+        Some(exact_kb)
+    }
 }
 
-/// How long the sampler may reuse an exact memory figure; see
-/// [`ExactMemoryGate`].
+#[cfg(target_os = "macos")]
 const EXACT_MEMORY_MAX_AGE: Duration = Duration::from_secs(2);
-
-/// How far, in percent, the members' RSS (their footprint on macOS) may
-/// move from where it was when the exact memory figure was read before the
-/// sampler reads it again; see
-/// [`ExactMemoryGate`].
+#[cfg(target_os = "macos")]
 const EXACT_MEMORY_MAX_DRIFT_PERCENT: u64 = 10;
 
-/// Decides which samples read the exact memory figure. On Linux that is
-/// `Pss` from `smaps_rollup`, a walk of the page tables that costs several
-/// milliseconds per resident GiB, four times a second for every running
-/// action; on macOS a walk of the memory regions. The members' RSS is a
-/// counter read that `Pss` never exceeds, and their footprint one the macOS
-/// figure never falls below, so a sample reuses the last exact figure, held
-/// on the side of the counter it was read on, only while:
-/// - the figure and the counter are under 90% of the limit a kill is
-///   judged against, so no ceiling kill and no near-limit OOM
-///   classification (see [`classify_outcome`]) can follow from the figure;
-/// - the counter is within [`EXACT_MEMORY_MAX_DRIFT_PERCENT`] of where it
-///   was at the last exact read, so an action is read again as it grows,
-///   one that ends before the next refresh still reports its peak, and a
-///   block that leaves the footprint as it moves is found at once;
-/// - that read is under [`EXACT_MEMORY_MAX_AGE`] old. `Pss` can rise while
-///   the RSS stays flat, when another process sharing the pages exits, so
-///   this age alone bounds how far the peak and the figure the pressure
-///   monitor compares can trail.
+/// On macOS, reuse the last region walk for up to two seconds while the
+/// physical footprint stays within 10% and both figures remain below 90%
+/// of the limit used to classify a kill.
+#[cfg(target_os = "macos")]
 #[derive(Debug, Clone, Copy)]
 pub struct ExactMemoryGate {
     oom_limit_kb: Option<u64>,
     last: Option<ExactMemoryReading>,
 }
 
+#[cfg(target_os = "macos")]
 #[derive(Debug, Clone, Copy)]
 struct ExactMemoryReading {
     read_at: Instant,
@@ -1235,6 +1227,7 @@ struct ExactMemoryReading {
     exact_kb: u64,
 }
 
+#[cfg(target_os = "macos")]
 impl ExactMemoryGate {
     /// `oom_limit_kb` is what a SIGKILL nobody here sent is judged against.
     pub const fn new(oom_limit_kb: Option<u64>) -> Self {
@@ -1244,12 +1237,10 @@ impl ExactMemoryGate {
         }
     }
 
-    /// The figure for a sample whose members' RSS is `bound_kb`, when the
+    /// The figure for a sample whose members' footprint is `bound_kb`, when the
     /// last exact one serves; `None` when the sample must read it.
     pub fn reuse(&self, bound_kb: u64, now: Instant) -> Option<u64> {
         let last = self.last?;
-        // Above the counter on macOS, under it on Linux unless the RSS
-        // lagged, which then only errs high.
         let memory_kb = if last.exact_kb > last.bound_kb {
             last.exact_kb.max(bound_kb)
         } else {
@@ -1271,37 +1262,6 @@ impl ExactMemoryGate {
             exact_kb,
         });
     }
-}
-
-/// The members' memory summed, `None` when none of them can be read. Where
-/// the exact figure walks pages (see [`EXACT_MEMORY_READ_WALKS_PAGES`]) it
-/// is read only when `exact` asks for it or `memory_gate` cannot reuse the
-/// last one.
-fn members_memory_kb(pids: &[u32], memory_gate: &mut ExactMemoryGate, exact: bool) -> Option<u64> {
-    let sum = |read: fn(u32) -> Option<u64>| {
-        pids.iter()
-            .filter_map(|&pid| read(pid))
-            .reduce(|total_kb, kb| total_kb + kb)
-    };
-    if !EXACT_MEMORY_READ_WALKS_PAGES {
-        return sum(read_process_memory_kb);
-    }
-    let bound_kb = sum(read_process_memory_bound_kb)?;
-    let now = Instant::now();
-    if !exact && let Some(memory_kb) = memory_gate.reuse(bound_kb, now) {
-        return Some(memory_kb);
-    }
-    let exact_kb = sum(read_process_memory_kb)?;
-    memory_gate.record(bound_kb, exact_kb, now);
-    Some(exact_kb)
-}
-
-/// The value of a `Field:    1234 kB` line in `/proc` text, in KiB.
-pub fn parse_kb_field(text: &str, field: &str) -> Option<u64> {
-    text.lines().find_map(|line| {
-        let rest = line.strip_prefix(field)?;
-        rest.split_whitespace().next()?.parse().ok()
-    })
 }
 
 /// Parses the process group id (`pgrp`, field 5) from the contents of a
@@ -8086,10 +8046,14 @@ mod tests {
                 &live_process_table(),
                 &watch,
                 &mut HashMap::new(),
-                &mut ExactMemoryGate::new(None),
-                true,
             );
-            assert!(memory.is_some_and(|kb| kb > 0));
+            // The shell is the only member and is waiting for our reply.
+            let statm = std::fs::read_to_string(format!("/proc/{}/statm", child.id().unwrap()))?;
+            let resident_pages = statm.split_whitespace().nth(1).unwrap().parse::<u64>()?;
+            // SAFETY: sysconf takes no pointers.
+            let page_kb = u64::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) })? / 1024;
+            assert!(resident_pages > 0);
+            assert_eq!(memory, Some(resident_pages * page_kb));
             worker.write_all(b"ok\n").await?;
             assert_eq!(processes.groups.lock().len(), 1);
             assert!(child.wait().await?.success());

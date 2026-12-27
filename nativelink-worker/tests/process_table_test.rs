@@ -337,14 +337,10 @@ fn volatile_purgeable_memory_does_not_count() {
     );
 }
 
-/// The cheap figure the sampler reads first bounds the exact one, for this
-/// process or for a child that shares no pages with it: from above on Linux,
-/// from below on macOS, where the exact figure adds pages the footprint does
-/// not charge.
+/// The macOS footprint bounds the region walk from below. Elsewhere the
+/// two reads use the same counter, which can change between samples.
 #[test]
 fn the_memory_bound_covers_the_exact_figure() {
-    // Linux counts RSS per CPU and, before 6.16, reads it without the
-    // updates each CPU has pending, so it can trail `Pss` by that much.
     // On macOS the two reads are moments apart while this process allocates.
     const COUNTER_LAG_KB: u64 = 16 * 1024;
     let mut child = spawn_idle_child();
