@@ -154,6 +154,12 @@ The worker's `work_directory` must be on the **same filesystem** as that
 store's `content_path`, for the same reason. See
 [Schedulers and workers](/configuration/scheduler-and-workers).
 
+When both tiers use filesystem stores, workers reading the same input directory concurrently can share one fetch and decode.
+This also works for directories too large to keep in the decoded cache.
+Later reads still check whether cached data is present and can recover missing files from the slow tier.
+
+<SourceLink file="nativelink-store/src/fast_slow_store.rs" symbol="FastSlowStore" />
+
 ## Steps [#steps]
 
 <Steps>
