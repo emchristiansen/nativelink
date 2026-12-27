@@ -69,10 +69,11 @@ impl<'a> Launch<'a> {
     }
 
     // The launcher cannot exec until it receives the single release byte.
+    // False means it continued outside the requested leaf.
     pub(crate) async fn release(
         &mut self,
         environment: &BTreeMap<String, String>,
-    ) -> io::Result<()> {
+    ) -> io::Result<bool> {
         let payload = serde_json::to_vec(environment)?;
         self.status.write_all(&payload).await?;
         let errno = self.status.read_i32().await?;
@@ -81,7 +82,7 @@ impl<'a> Launch<'a> {
             let error = io::Error::from_raw_os_error(errno);
             warn!(%error, path = %self.leaf.display(), "Could not enter action cgroup, continuing");
         }
-        Ok(())
+        Ok(errno == 0)
     }
 
     // After release, neither a protocol error nor an actual exec error permits a retry.
@@ -112,8 +113,15 @@ pub fn enter(mut args: impl Iterator<Item = OsString>) -> io::Result<()> {
     )?;
     let result = std::fs::OpenOptions::new()
         .write(true)
-        .open(procs)
+        .open(&procs)
         .and_then(|mut file| file.write_all(b"0\n"));
+    if result.is_ok()
+        && Path::new(&procs).parent().and_then(Path::file_name)
+            == Some(OsStr::new(super::ACTIONS_LEAF_NAME))
+    {
+        // Only the launcher changes its own score. The action inherits it on exec.
+        raise_shared_oom_score(Path::new("/proc/self/oom_score_adj"));
+    }
     let errno = result
         .err()
         .map_or(0, |e| e.raw_os_error().unwrap_or(libc::EIO));
@@ -133,4 +141,25 @@ pub fn enter(mut args: impl Iterator<Item = OsString>) -> io::Result<()> {
         .exec();
     status.write_all(&error.raw_os_error().unwrap_or(libc::EIO).to_be_bytes())?;
     Err(error)
+}
+
+// Best effort, like entering the leaf. Leave an unreadable or higher score alone.
+fn raise_shared_oom_score(path: &Path) {
+    if let Ok(text) = std::fs::read_to_string(path)
+        && let Ok(score) = text.trim().parse::<i32>()
+        && score < 300
+    {
+        drop(std::fs::write(path, "300\n"));
+    }
+}
+
+#[test]
+fn shared_oom_score_only_increases() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("oom_score_adj");
+    for (before, after) in [("-100", "300"), ("300", "300"), ("500", "500"), ("?", "?")] {
+        std::fs::write(&file, before).unwrap();
+        raise_shared_oom_score(&file);
+        assert_eq!(std::fs::read_to_string(&file).unwrap().trim(), after);
+    }
 }

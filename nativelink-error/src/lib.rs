@@ -67,6 +67,8 @@ macro_rules! error_if {
 pub enum ErrorContext {
     #[default]
     None,
+    /// The kernel killed the action in its delegated memory cgroup.
+    ActionOomKilled,
     /// The error refers to a specific CAS blob that could not be
     /// located. `hash` and `size` together form the digest the client
     /// should re-upload; see [`missing_blob_subject`] for the subject.
@@ -214,19 +216,46 @@ impl Error {
 
 impl core::error::Error for Error {}
 
+const ERROR_INFO: &str = "type.googleapis.com/google.rpc.ErrorInfo";
+const OOM_REASON: &str = "ACTION_OOM_KILLED";
+const ERROR_DOMAIN: &str = "nativelink.com";
+
 impl From<Error> for nativelink_proto::google::rpc::Status {
     fn from(val: Error) -> Self {
         Self {
             code: val.code as i32,
             message: val.message_string(),
-            details: vec![],
+            details: if val.context == ErrorContext::ActionOomKilled {
+                let info = nativelink_proto::google::rpc::ErrorInfo {
+                    reason: OOM_REASON.into(),
+                    domain: ERROR_DOMAIN.into(),
+                    ..Default::default()
+                };
+                vec![prost_types::Any {
+                    type_url: ERROR_INFO.into(),
+                    value: prost::Message::encode_to_vec(&info),
+                }]
+            } else {
+                vec![]
+            },
         }
     }
 }
 
 impl From<nativelink_proto::google::rpc::Status> for Error {
     fn from(val: nativelink_proto::google::rpc::Status) -> Self {
-        let context = missing_digest_from_details(&val.details);
+        let context = if val.code == Code::ResourceExhausted as i32
+            && val.details.iter().any(|detail| {
+                detail.type_url == ERROR_INFO
+                    && <nativelink_proto::google::rpc::ErrorInfo as prost::Message>::decode(
+                        detail.value.as_slice(),
+                    )
+                    .is_ok_and(|info| info.domain == ERROR_DOMAIN && info.reason == OOM_REASON)
+            }) {
+            ErrorContext::ActionOomKilled
+        } else {
+            missing_digest_from_details(&val.details)
+        };
         Self {
             code: val.code.into(),
             messages: vec![val.message],

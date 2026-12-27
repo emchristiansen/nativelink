@@ -907,13 +907,18 @@ impl<'a, T: WorkerApiClientTrait + 'static, U: RunningActionsManager> LocalWorke
                                                 drop(execution_slot);
                                                 result
                                             })
-                                            .and_then(|result| async move {
+                                            .then(|result| async move {
+                                                if let Err(error) = &result
+                                                    && error.context != ErrorContext::ActionOomKilled
+                                                {
+                                                    return result;
+                                                }
                                                 // Reusable workers release their slot during upload.
                                                 // A single-use worker must never advertise another slot.
                                                 if !single_use {
                                                     drop(grpc_client.execution_complete(complete).await);
                                                 }
-                                                Ok(result)
+                                                result
                                             })
                                             .and_then(|action| {
                                                 action
@@ -940,6 +945,11 @@ impl<'a, T: WorkerApiClientTrait + 'static, U: RunningActionsManager> LocalWorke
                                                     .instrument(info_span!("worker.cleanup"))
                                                     .await
                                                 {
+                                                    if let Err(error) = &result
+                                                        && error.context == ErrorContext::ActionOomKilled
+                                                    {
+                                                        return Err(error.clone().merge(e));
+                                                    }
                                                     return Result::<FinishedActionResult, Error>::Err(e).merge(result);
                                                 }
                                                 result
@@ -988,6 +998,20 @@ impl<'a, T: WorkerApiClientTrait + 'static, U: RunningActionsManager> LocalWorke
                                             .await
                                             .err_tip(|| "Error while calling execution_response")?;
                                         },
+                                        // A completed status bypasses cache saves and scheduler
+                                        // backpressure retries (InternalError would requeue it).
+                                        Err(e) if e.context == ErrorContext::ActionOomKilled => {
+                                            let stage = ActionStage::Completed(ActionResult {
+                                                error: Some(e),
+                                                ..Default::default()
+                                            });
+                                            grpc_client.execution_response(ExecuteResult {
+                                                instance_name,
+                                                operation_id,
+                                                result: Some(execute_result::Result::ExecuteResponse(stage.into())),
+                                                resource_usage: None,
+                                            }).await.err_tip(|| "Reporting interrupted action")?;
+                                        },
                                         Err(e) => {
                                             // The manager tags a NotFound on anything the client
                                             // referenced by digest; no store's wording involved.
@@ -1017,7 +1041,7 @@ impl<'a, T: WorkerApiClientTrait + 'static, U: RunningActionsManager> LocalWorke
                                                                 .map(str::to_string),
                                                         }
                                                     }
-                                                    other @ ErrorContext::None => other,
+                                                    other => other,
                                                 };
                                                 let action_result = ActionResult {
                                                     error: Some(

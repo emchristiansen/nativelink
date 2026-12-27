@@ -725,6 +725,8 @@ impl ActionProcesses {
             drop(watch);
         }
         let registration = ActionProcess {
+            #[cfg(target_os = "linux")]
+            oom: None,
             spawned_at,
             #[cfg(target_family = "unix")]
             processes: self.clone(),
@@ -753,6 +755,8 @@ impl ActionProcesses {
 /// Keeps a child group visible to shutdown until execution has ended or been dropped.
 #[derive(Debug)]
 pub(crate) struct ActionProcess {
+    #[cfg(target_os = "linux")]
+    oom: Option<OomSnapshot>,
     spawned_at: Timestamp,
     #[cfg(target_family = "unix")]
     processes: Arc<ActionProcesses>,
@@ -824,6 +828,42 @@ impl Drop for ActionProcess {
     }
 }
 
+/// The leaf is shared. Its counter alone cannot identify a victim.
+#[cfg(target_os = "linux")]
+#[derive(Debug)]
+struct OomSnapshot {
+    events: PathBuf,
+    before: u64,
+}
+
+#[cfg(target_os = "linux")]
+impl OomSnapshot {
+    fn count(events: &Path) -> Option<u64> {
+        std::fs::read_to_string(events)
+            .ok()?
+            .lines()
+            .find_map(|line| {
+                let mut fields = line.split_whitespace();
+                if fields.next()? != "oom_kill" {
+                    return None;
+                }
+                let count = fields.next()?.parse().ok()?;
+                fields.next().is_none().then_some(count)
+            })
+    }
+
+    fn capture(leaf: &Path) -> Option<Self> {
+        let events = leaf.join("memory.events");
+        let before = Self::count(&events)?;
+        Some(Self { events, before })
+    }
+
+    fn interrupted(&self, status: &std::process::ExitStatus) -> bool {
+        status.signal() == Some(libc::SIGKILL)
+            && Self::count(&self.events).is_some_and(|after| after > self.before)
+    }
+}
+
 type StartedAction = (process::Child, ActionProcess, crate::reaper::OwnedChild);
 
 /// A launcher failure is recoverable only until we release it to exec.
@@ -840,14 +880,19 @@ async fn spawn_action(
 
         let attempt = async {
             let (command, mut launch) = Launch::prepare(executable, leaf, program, args)?;
+            let oom = OomSnapshot::capture(leaf);
             let mut started = spawn(command)?;
-            if let Err(error) = launch.release(environment).await {
-                // Reap the unreleased launcher before registering the direct child.
-                drop(launch);
-                if let Err(cleanup) = started.0.kill().await {
-                    warn!(%cleanup, "Could not reap the unreleased action launcher");
+            match launch.release(environment).await {
+                Ok(true) => started.1.oom = oom,
+                Ok(false) => {}
+                Err(error) => {
+                    // Reap the unreleased launcher before registering the direct child.
+                    drop(launch);
+                    if let Err(cleanup) = started.0.kill().await {
+                        warn!(%cleanup, "Could not reap the unreleased action launcher");
+                    }
+                    return Err(Error::from(error));
                 }
-                return Err(Error::from(error));
             }
             Ok((started, launch))
         };
@@ -5386,6 +5431,9 @@ impl RunningActionImpl {
                     drop(ScopeGuard::<_, _>::into_inner(child_process_guard));
                     drop(over_limit_keepalive.take());
                     let exit_status = maybe_exit_status.err_tip(|| "Failed to collect exit code of process")?;
+                    #[cfg(target_os = "linux")]
+                    let oom_killed = kill_reason.is_none()
+                        && process_group.oom.as_ref().is_some_and(|oom| oom.interrupted(&exit_status));
                     // TODO(palfrey) We should implement stderr/stdout streaming to client here.
                     // If we get killed before the stream is started, then these will lock up.
                     let killed_action = kill_reason.is_some();
@@ -5432,6 +5480,16 @@ impl RunningActionImpl {
                     } else {
                         drain.await
                     };
+                    #[cfg(target_os = "linux")]
+                    if oom_killed {
+                        if let Some(sampler) = maybe_resource_usage_sampler.take() {
+                            let _ = finish_action_resource_usage_sampler(sampler).await;
+                        }
+                        return Err(make_err!(
+                            Code::ResourceExhausted,
+                            "Action interrupted by the kernel OOM killer in its memory cgroup"
+                        ).with_context(ErrorContext::ActionOomKilled));
+                    }
                     let (stdout, stderr) = (
                         maybe_all_stdout.err_tip(|| "Internal error reading from stdout of worker task")??,
                         maybe_all_stderr.err_tip(|| "Internal error reading from stderr of worker task")??,
@@ -8016,6 +8074,35 @@ mod tests {
     use pretty_assertions::assert_eq;
 
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn oom_requires_sigkill_and_a_rise_in_the_same_leaf() {
+        use std::os::unix::process::ExitStatusExt;
+
+        let leaf = tempfile::tempdir().unwrap();
+        let events = leaf.path().join("memory.events");
+        let killed = std::process::ExitStatus::from_raw(libc::SIGKILL);
+        assert!(OomSnapshot::capture(leaf.path()).is_none());
+        std::fs::write(&events, "oom_kill 3\n").unwrap();
+        let snapshot = OomSnapshot::capture(leaf.path()).unwrap();
+        for text in [
+            "oom_kill 3",
+            "oom_kill 2",
+            "oom 4\noom_group_kill 4",
+            "oom_kill ?",
+        ] {
+            std::fs::write(&events, text).unwrap();
+            assert!(!snapshot.interrupted(&killed));
+        }
+        std::fs::write(&events, "oom 9\noom_kill 5\noom_group_kill 0\n").unwrap();
+        assert!(snapshot.interrupted(&killed));
+        for raw in [libc::SIGTERM, 0, 137 << 8] {
+            assert!(!snapshot.interrupted(&std::process::ExitStatus::from_raw(raw)));
+        }
+        std::fs::remove_file(events).unwrap();
+        assert!(!snapshot.interrupted(&killed));
+    }
 
     #[test]
     fn only_nonzero_action_measurements_count_as_samples() {

@@ -955,6 +955,16 @@ pub fn to_execute_response(action_result: ActionResult) -> ExecuteResponse {
         logs
     }
 
+    // An interrupted action has no command result, even on the worker hop.
+    if let Some(error) = &action_result.error
+        && error.context == ErrorContext::ActionOomKilled
+    {
+        return ExecuteResponse {
+            status: Some(error.clone().into()),
+            ..Default::default()
+        };
+    }
+
     // If the action failed because a CAS blob is missing — most often a
     // `Directory` proto in the input tree (the Execute pre-check only
     // validates the top-level Action, command_digest, and
@@ -981,7 +991,7 @@ pub fn to_execute_response(action_result: ActionResult) -> ExecuteResponse {
                     let subject = missing_blob_subject(digest_function.as_deref(), hash, *size);
                     missing_blob_failed_precondition_status(&err, subject)
                 }
-                ErrorContext::None => err.into(),
+                ErrorContext::None | ErrorContext::ActionOomKilled => err.into(),
             })
             .unwrap_or_default(),
     );
@@ -1134,6 +1144,18 @@ impl TryFrom<ExecuteResponse> for ActionStage {
     type Error = Error;
 
     fn try_from(execute_response: ExecuteResponse) -> Result<Self, Error> {
+        if execute_response.result.is_none()
+            && !execute_response.cached_result
+            && let Some(status) = execute_response.status.as_ref()
+        {
+            let error = Error::from(status.clone());
+            if error.context == ErrorContext::ActionOomKilled {
+                return Ok(Self::Completed(ActionResult {
+                    error: Some(error),
+                    ..Default::default()
+                }));
+            }
+        }
         let proto_action_result = execute_response
             .result
             .err_tip(|| "Expected result to be set on ExecuteResponse msg")?;
@@ -1367,5 +1389,29 @@ impl ActionState {
             done: result.is_some(),
             result,
         }
+    }
+}
+
+#[test]
+fn oom_interruption_survives_worker_and_scheduler_without_a_command_result() {
+    let error = Error::new(Code::ResourceExhausted, "interrupted".into());
+    let untyped = ExecuteResponse {
+        status: Some(error.clone().into()),
+        ..Default::default()
+    };
+    assert!(ActionStage::try_from(untyped).is_err());
+    let error = error.with_context(ErrorContext::ActionOomKilled);
+    let mut stage = ActionStage::Completed(ActionResult {
+        error: Some(error.clone()),
+        ..Default::default()
+    });
+    for _ in 0..2 {
+        let response = ExecuteResponse::from(stage);
+        assert!(!response.cached_result);
+        assert!(response.result.is_none());
+        let status = response.status.as_ref().unwrap();
+        assert_eq!(status.code, Code::ResourceExhausted as i32);
+        assert_eq!(Error::from(status.clone()), error);
+        stage = ActionStage::try_from(response).unwrap();
     }
 }

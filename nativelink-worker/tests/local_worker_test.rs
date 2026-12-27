@@ -3283,3 +3283,40 @@ async fn worker_start_action_records_lifecycle_spans() -> Result<(), Error> {
 
     Ok(())
 }
+
+#[nativelink_test]
+async fn oom_interruption_skips_upload_and_reports_a_completed_status() -> Result<(), Error> {
+    let worker = connect_memory_worker(LocalWorkerConfig::default()).await?;
+    let mut dispatch = start_reserving("oom", 0);
+    let Some(Update::StartAction(start)) = &mut dispatch.update else {
+        panic!("expected dispatch");
+    };
+    start.execute_request.as_mut().unwrap().skip_cache_lookup = false;
+    send_update(&worker, &dispatch).await?;
+    worker.client.expect_execute_accepted(Ok(())).await;
+    let action = Arc::new(MockRunningAction::new());
+    worker
+        .actions_manager
+        .expect_create_and_add_action(Ok(action.clone()))
+        .await;
+    action.expect_prepare_action(Ok(())).await?;
+    let interruption = make_err!(Code::ResourceExhausted, "interrupted")
+        .with_context(ErrorContext::ActionOomKilled);
+    action.expect_execute(Err(interruption.clone())).await?;
+    // Cleanup must be next, without an output upload.
+    action.cleanup(Ok(())).await?;
+    let response = tokio::time::timeout(
+        Duration::from_secs(10),
+        worker.client.expect_execution_response(Ok(())),
+    )
+    .await
+    .map_err(|_| make_err!(Code::DeadlineExceeded, "waiting for OOM response"))?;
+    assert!(!worker.actions_manager.has_pending_call());
+    assert_eq!(response.operation_id, "oom");
+    let Some(execute_result::Result::ExecuteResponse(result)) = response.result else {
+        panic!("an internal worker error would requeue the action");
+    };
+    assert!(result.result.is_none());
+    assert_eq!(Error::from(result.status.unwrap()), interruption);
+    Ok(())
+}
