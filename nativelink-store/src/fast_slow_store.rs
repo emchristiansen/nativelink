@@ -33,7 +33,7 @@ use nativelink_util::buf_channel::{
     DropCloserReadHalf, DropCloserWriteHalf, make_buf_channel_pair,
 };
 use nativelink_util::common::DigestInfo;
-use nativelink_util::digest_hasher::digest_hasher_func_from_context;
+use nativelink_util::digest_hasher::{DigestHasherFunc, digest_hasher_func_from_context};
 use nativelink_util::health_utils::{HealthStatusIndicator, default_health_status_indicator};
 use nativelink_util::metrics::{record_store_tier_io, record_store_tier_read};
 use nativelink_util::store_trait::{
@@ -56,7 +56,39 @@ type MaybeSize = Option<u64>;
 
 // Direct mapping bounds the number of decoded messages without a shared LRU lock.
 // A collision replaces a slot, never the full digest comparison.
-type DirectorySlot = Mutex<Option<(DigestInfo, Arc<Directory>)>>;
+#[derive(Debug, Default)]
+struct DirectorySlot {
+    decoded: Option<(DigestInfo, Arc<Directory>)>,
+    reading: Weak<DirectoryRead>,
+}
+
+#[derive(Debug)]
+struct DirectoryRead {
+    digest: DigestInfo,
+    function: DigestHasherFunc,
+    result: OnceCell<Result<Arc<Directory>, Error>>,
+}
+
+impl DirectorySlot {
+    // Join only an unfinished read.
+    // A slow waiter can keep a completed result alive after the CAS file is gone.
+    fn read(&mut self, digest: DigestInfo, function: DigestHasherFunc) -> Arc<DirectoryRead> {
+        if let Some(read) = self.reading.upgrade()
+            && read.digest == digest
+            && read.function == function
+            && !read.result.initialized()
+        {
+            return read;
+        }
+        let read = Arc::new(DirectoryRead {
+            digest,
+            function,
+            result: OnceCell::new(),
+        });
+        self.reading = Arc::downgrade(&read);
+        read
+    }
+}
 const DIRECTORY_SLOTS: usize = 16384;
 const MAX_CACHED_DIRECTORY_BYTES: u64 = 4096;
 
@@ -157,7 +189,7 @@ pub struct FastSlowStore {
     /// Keys whose slow-tier entry a fast-tier hit marked as used recently;
     /// see [`Self::touch_slow_store`].
     slow_touches: Mutex<SlowTouchWindows>,
-    directories: OnceLock<Box<[DirectorySlot]>>,
+    directories: OnceLock<Box<[Mutex<DirectorySlot>]>>,
     directory_checks: DirectoryChecks,
     /// When a cache tier's error was last logged, in ms since `start`.
     last_cache_warning_ms: AtomicU64,
@@ -494,28 +526,28 @@ impl FastSlowStore {
     /// A fast-tier presence check refreshes the LRU and disk atime on every hit.
     /// Expiry, eviction or a failed check sends the reader through normal CAS recovery.
     pub async fn input_directory(&self, digest: DigestInfo) -> Result<Arc<Directory>, Error> {
-        let slot = (digest.size_bytes() <= MAX_CACHED_DIRECTORY_BYTES
-            && self
-                .fast_store
-                .downcast_ref::<FilesystemStore>(Some(digest.into()))
-                .is_some())
-        .then(|| {
-            let slots = self
-                .directories
-                .get_or_init(|| (0..DIRECTORY_SLOTS).map(|_| Mutex::new(None)).collect());
-            let hash = digest.packed_hash();
-            &slots[usize::from(u16::from_le_bytes([hash[0], hash[1]])) % DIRECTORY_SLOTS]
-        });
-        if let Some(slot) = slot {
+        let Some(store) = self
+            .fast_store
+            .downcast_ref::<FilesystemStore>(Some(digest.into()))
+        else {
+            return self.decode_directory(digest, None).await;
+        };
+        let slots = self
+            .directories
+            .get_or_init(|| (0..DIRECTORY_SLOTS).map(|_| Mutex::default()).collect());
+        let hash = digest.packed_hash();
+        let slot = &slots[usize::from(u16::from_le_bytes([hash[0], hash[1]])) % DIRECTORY_SLOTS];
+        let retain = (digest.size_bytes() <= MAX_CACHED_DIRECTORY_BYTES).then_some(slot);
+        if let Some(slot) = retain {
             let cached = slot
                 .lock()
+                .decoded
                 .as_ref()
                 .and_then(|(key, dir)| (*key == digest).then(|| Arc::clone(dir)));
             if let Some(dir) = cached
                 && matches!(self.fast_store.has(digest).await, Ok(Some(size)) if size == digest.size_bytes())
                 // The index can outlive the file.
                 // Fall through to the normal read on failure so ENOENT retires only the stale generation.
-                && let Some(store) = self.fast_store.downcast_ref::<FilesystemStore>(Some(digest.into()))
                 && let Ok(entry) = store.get_file_entry_for_digest(&digest).await
                 && matches!(entry.get_file_path_locked(|path| self.directory_checks.validate(path, digest.size_bytes())).await, Ok(true))
             {
@@ -523,6 +555,30 @@ impl FastSlowStore {
                 return Ok(dir);
             }
         }
+        // A filesystem fill already shares the slow download, but each follower
+        // would then reopen and decode the same directory from the fast tier.
+        // Leave nonlocal reads in their original request context.
+        if self
+            .slow_store
+            .downcast_ref::<FilesystemStore>(Some(digest.into()))
+            .is_none()
+        {
+            return self.decode_directory(digest, retain).await;
+        }
+        let read = slot.lock().read(digest, digest_hasher_func_from_context());
+        // Cancellation hands initialization to a waiting reader.
+        // The slot itself owns no result or task once the readers leave.
+        read.result
+            .get_or_init(|| self.decode_directory(digest, retain))
+            .await
+            .clone()
+    }
+
+    async fn decode_directory(
+        &self,
+        digest: DigestInfo,
+        slot: Option<&Mutex<DirectorySlot>>,
+    ) -> Result<Arc<Directory>, Error> {
         let (dir, size) =
             crate::ac_utils::get_size_and_decode_digest::<Directory>(self, digest).await?;
         let dir = Arc::new(dir);
@@ -530,7 +586,7 @@ impl FastSlowStore {
             && size == digest.size_bytes()
             && dir.files.len() + dir.directories.len() + dir.symlinks.len() <= 64
         {
-            *slot.lock() = Some((digest, Arc::clone(&dir)));
+            slot.lock().decoded = Some((digest, Arc::clone(&dir)));
         }
         Ok(dir)
     }
@@ -2250,6 +2306,66 @@ mod tests {
     use crate::memory_store::MemoryStore;
 
     const VALID_HASH: &str = "0123456789abcdef000000000000000000010000000000000123456789abcdef";
+
+    #[tokio::test]
+    async fn concurrent_directory_misses_share_one_decode_and_never_reuse_its_result() {
+        let mut slot = DirectorySlot::default();
+        let digest = DigestInfo::new([3; 32], MAX_CACHED_DIRECTORY_BYTES + 1);
+        let function = DigestHasherFunc::Sha256;
+        let first = slot.read(digest, function);
+        let second = slot.read(digest, function);
+        let (release, wait) = oneshot::channel();
+        let mut load = Box::pin(first.result.get_or_init(|| async {
+            wait.await.unwrap();
+            Ok(Arc::new(Directory::default()))
+        }));
+        assert!(futures::poll!(&mut load).is_pending());
+        let mut follower = Box::pin(second.result.get_or_init(|| async {
+            panic!("duplicate directory read");
+        }));
+        assert!(futures::poll!(&mut follower).is_pending());
+        release.send(()).unwrap();
+        assert!(Arc::ptr_eq(
+            load.await.as_ref().unwrap(),
+            follower.await.as_ref().unwrap()
+        ));
+
+        // Keep both old readers alive while a later caller observes a missing blob.
+        let next = slot.read(digest, function);
+        let missing = next
+            .result
+            .get_or_init(|| async { Err(make_err!(Code::NotFound, "evicted")) })
+            .await;
+        assert_eq!(missing.as_ref().unwrap_err().code, Code::NotFound);
+        assert!(!slot.read(digest, function).result.initialized());
+    }
+
+    #[tokio::test]
+    async fn cancelled_directory_reader_releases_its_waiters_and_collisions_are_independent() {
+        let mut slot = DirectorySlot::default();
+        let digest = DigestInfo::new([1; 32], 42);
+        let function = DigestHasherFunc::Sha256;
+        let first = slot.read(digest, function);
+        let mut load = Box::pin(first.result.get_or_init(futures::future::pending));
+        assert!(futures::poll!(&mut load).is_pending());
+        let second = slot.read(digest, function);
+        assert!(Arc::ptr_eq(&first, &second));
+        let mut follower = Box::pin(
+            second
+                .result
+                .get_or_init(|| async { Ok(Arc::new(Directory::default())) }),
+        );
+        assert!(futures::poll!(&mut follower).is_pending());
+        let other = slot.read(digest, DigestHasherFunc::Blake3);
+        assert!(!Arc::ptr_eq(&first, &other));
+        let collision = slot.read(DigestInfo::new([1; 32], 43), DigestHasherFunc::Blake3);
+        assert!(!Arc::ptr_eq(&other, &collision));
+        drop(load);
+        assert!(follower.await.is_ok());
+        assert!(!collision.result.initialized());
+        drop(collision);
+        assert!(slot.reading.upgrade().is_none());
+    }
 
     #[tokio::test]
     async fn directory_checks_share_dispatch_but_validate_each_locked_path() -> Result<(), Error> {

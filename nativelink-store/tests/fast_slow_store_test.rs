@@ -3808,6 +3808,65 @@ async fn wedged_touch_does_not_hold_up_the_read() -> Result<(), Error> {
 }
 
 #[nativelink_test]
+async fn overlapping_filesystem_directory_reads_decode_once() -> Result<(), Error> {
+    use nativelink_proto::build::bazel::remote::execution::v2::{Directory, SymlinkNode};
+
+    let root = tempfile::tempdir()?;
+    let tier_spec = |name: &str| FilesystemSpec {
+        content_path: root.path().join(name).join("content").display().to_string(),
+        temp_path: root.path().join(name).join("tmp").display().to_string(),
+        ..Default::default()
+    };
+    let fast_spec = tier_spec("fast");
+    let slow_spec = tier_spec("slow");
+    let fast = FilesystemStore::<FileEntryImpl>::new(&fast_spec).await?;
+    let slow = FilesystemStore::<FileEntryImpl>::new(&slow_spec).await?;
+    let store = FastSlowStore::new(
+        &FastSlowSpec {
+            fast: StoreSpec::Filesystem(fast_spec),
+            slow: StoreSpec::Filesystem(slow_spec),
+            fast_direction: StoreDirection::default(),
+            slow_direction: StoreDirection::default(),
+            bypass_dedup_threshold_bytes: 0,
+            has_slow_write_wait_timeout_s: 0,
+            leader_inactivity_timeout_s: 0,
+        },
+        Store::new(fast),
+        Store::new(slow.clone()),
+    );
+    // This directory has too many entries to retain in the decoded cache.
+    let directory = Directory {
+        symlinks: (0..65)
+            .map(|i| SymlinkNode {
+                name: format!("link-{i:02}"),
+                target: "target".into(),
+                ..Default::default()
+            })
+            .collect(),
+        ..Default::default()
+    };
+    let bytes = directory.encode_to_vec();
+    let digest = compute_buf_digest(&bytes, &mut DigestHasherFunc::Sha256.hasher());
+    Store::new(slow.clone())
+        .update_oneshot(digest, bytes.into())
+        .await?;
+    let entry = slow.get_file_entry_for_digest(&digest).await?;
+    let held = entry.get_encoded_file_path().write().await;
+    let mut first = Box::pin(store.input_directory(digest));
+    let mut second = Box::pin(store.input_directory(digest));
+    assert!(futures::poll!(&mut first).is_pending());
+    assert!(futures::poll!(&mut second).is_pending());
+    drop(held);
+    let (a, b) = futures::try_join!(first, second)?;
+    assert_eq!(*a, directory);
+    assert!(Arc::ptr_eq(&a, &b));
+    let later = store.input_directory(digest).await?;
+    assert_eq!(*later, directory);
+    assert!(!Arc::ptr_eq(&a, &later));
+    Ok(())
+}
+
+#[nativelink_test]
 async fn local_whole_file_upload_publishes_complete_bytes_in_both_tiers() -> Result<(), Error> {
     use nativelink_util::digest_hasher::{DigestHasher, DigestHasherFunc};
     use tokio::io::AsyncWriteExt;
