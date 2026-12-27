@@ -71,3 +71,10 @@ pub const CGROUP_DELEGATED_ENV_VAR: &str = "NATIVELINK_CGROUP_DELEGATED";
 
 /// Exact value of [`CGROUP_DELEGATED_ENV_VAR`] that enables delegated cgroup setup.
 pub const CGROUP_DELEGATED_ENV_VALUE: &str = "1";
+
+/// Process groups sampled concurrently across all actions. Chosen for the
+/// I/O investigation on 2026-12-27. NativeLink leaves Tokio's
+/// `Builder::max_blocking_threads` at 512. Eight serial group walks can
+/// overlap without using more than 1/64 of that pool, leaving the rest
+/// available for filesystem work even when many actions need fresh PSS.
+pub const MAX_CONCURRENT_PROCESS_SAMPLES: usize = 8;

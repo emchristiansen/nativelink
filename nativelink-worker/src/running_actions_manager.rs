@@ -97,15 +97,16 @@ use crate::action_usage::{
     ActionExecution, ActionRequest, InputTreeUsage, PrepareUsage, record_finished_action,
 };
 use crate::buck2_file_capture::Buck2FileCapture;
+use crate::constants::MAX_CONCURRENT_PROCESS_SAMPLES;
 use crate::input_mounts::{InputMounts, Selection};
 use crate::persistent_worker::{
     EXEC_ROOTS_DIR, Input as PersistentWorkerInput, PersistentWorkerPool, PoolConfig, WireFormat,
     WorkRequest, WorkerKey, is_flagfile_arg,
 };
 use crate::process_table::{
-    EXACT_MEMORY_READ_WALKS_PAGES, ProcessTableCache, live_process_table, process_exists,
-    read_process_cpu_ticks, read_process_memory_bound_kb, read_process_memory_kb, ticks_to_millis,
-    worker_pgid,
+    EXACT_MEMORY_READ_WALKS_PAGES, ProcessTable, ProcessTableCache, live_process_table,
+    process_exists, read_process_cpu_ticks, read_process_memory_bound_kb, read_process_memory_kb,
+    ticks_to_millis, worker_pgid,
 };
 
 /// For simplicity we use a fixed exit code for cases when our program is terminated
@@ -898,49 +899,44 @@ async fn sample_action_resource_usage(
     // appearing, so summing the live group at the end would lose everything
     // short-lived. Keep the last figure seen for each pid and total them at
     // the end instead.
-    let mut cpu_ticks_by_pid = HashMap::new();
+    //
     // What the group had already spent when sampling began. A one-shot
     // process starts at nothing; a pooled process carries every request it
     // served before, which is not this action's.
     let mut baseline_ticks: Option<u64> = None;
 
     let mut memory_gate = ExactMemoryGate::new(oom_limit_kb);
-
     let watch = ceilings.watch.clone();
-    let sample = async |peak_memory_kb: &mut u64,
-                        cpu_ticks_by_pid: &mut HashMap<u32, u64>,
-                        memory_gate: &mut ExactMemoryGate,
-                        exact: bool| {
-        let table = process_table.current().await;
-        let observed =
-            sample_process_group(pgid, &table, &watch, cpu_ticks_by_pid, memory_gate, exact);
-        if let Some(memory_kb) = observed {
-            *peak_memory_kb = (*peak_memory_kb).max(memory_kb);
-        }
-        observed
+    let sample = |ticks, gate, exact| {
+        sample_group_resources(pgid, &process_table, &watch, ticks, gate, exact)
     };
 
-    loop {
-        let observed = sample(
-            &mut peak_memory_kb,
-            &mut cpu_ticks_by_pid,
-            &mut memory_gate,
-            false,
-        )
-        .await;
-        if baseline_ticks.is_none() {
-            baseline_ticks = Some(cpu_ticks_by_pid.values().sum());
-        }
+    // Keep the same future (including its place in the semaphore queue)
+    // across ticks. Only a completed read can advance the CPU baseline,
+    // establish group exit or count as another sample over the ceiling.
+    let mut pending = Box::pin(sample(HashMap::new(), memory_gate, false));
+    let cpu_ticks_by_pid = loop {
+        let (observed, completed) = sample_tick(pending.as_mut(), &memory_gate).await;
+        let completed_ticks = if let Some(result) = completed {
+            memory_gate = result.gate;
+            if baseline_ticks.is_none() {
+                baseline_ticks = Some(result.ticks.values().sum());
+            }
+            if result.finished {
+                break result.ticks;
+            }
+            Some(result.ticks)
+        } else {
+            None
+        };
         if let Some(memory_kb) = observed {
+            peak_memory_kb = peak_memory_kb.max(memory_kb);
             last_memory_kb = memory_kb;
             ceilings.watch.observe(memory_kb);
         }
-        if observed.is_none() && !process_exists(pgid) {
-            // The group leader has been reaped and no member process remains,
-            // so the action is finished.
-            break;
-        }
-        if let (Some(observed_kb), Some(limit_kb)) = (observed, ceilings.memory_limit_kb) {
+        if completed_ticks.is_some()
+            && let (Some(observed_kb), Some(limit_kb)) = (observed, ceilings.memory_limit_kb)
+        {
             if observed_kb > limit_kb {
                 samples_over_limit += 1;
             } else {
@@ -1007,8 +1003,11 @@ async fn sample_action_resource_usage(
             disk_sample = start_disk_sample(disk_directory.as_ref());
         }
 
+        let Some(ticks) = completed_ticks else {
+            continue;
+        };
         if *stop_rx.borrow() {
-            break;
+            break ticks;
         }
 
         let pod_near_limit = async {
@@ -1023,24 +1022,21 @@ async fn sample_action_resource_usage(
         tokio::select! {
             changed = stop_rx.changed() => {
                 if changed.is_ok() && *stop_rx.borrow() {
-                    break;
+                    break ticks;
                 }
             }
             () = tokio::time::sleep(RESOURCE_USAGE_SAMPLE_INTERVAL) => {}
             () = pod_near_limit => {}
         }
-    }
+        pending.as_mut().set(sample(ticks, memory_gate, false));
+    };
     // The final figure settles the peak and how the action ended, so every
     // way out takes it exact. A pooled process is still there to read; a
     // finished group has nothing left and changes nothing.
-    if let Some(memory_kb) = sample(
-        &mut peak_memory_kb,
-        &mut cpu_ticks_by_pid,
-        &mut memory_gate,
-        true,
-    )
-    .await
-    {
+    let final_sample = sample(cpu_ticks_by_pid, memory_gate, true).await;
+    let cpu_ticks_by_pid = final_sample.ticks;
+    if let Some(memory_kb) = final_sample.memory_kb {
+        peak_memory_kb = peak_memory_kb.max(memory_kb);
         last_memory_kb = memory_kb;
     }
     // What the action left on disk at the end is the figure that matters
@@ -1153,6 +1149,66 @@ pub fn action_membership_live(seed_groups: &[u32]) -> ActionMembers {
         .map(|(entry, _)| entry)
         .collect();
     action_membership(seed_groups, worker_pgid(), &table)
+}
+
+static PROCESS_SAMPLE_SLOTS: Semaphore = Semaphore::const_new(MAX_CONCURRENT_PROCESS_SAMPLES);
+
+struct GroupSample {
+    ticks: HashMap<u32, u64>,
+    gate: ExactMemoryGate,
+    memory_kb: Option<u64>,
+    finished: bool,
+}
+
+/// Borrow the pending read so a timeout neither cancels nor restarts it.
+/// A missed tick publishes the last exact measurement without refreshing
+/// its timestamp or substituting the RSS bound.
+async fn sample_tick(
+    pending: Pin<&mut impl Future<Output = GroupSample>>,
+    gate: &ExactMemoryGate,
+) -> (Option<u64>, Option<GroupSample>) {
+    match tokio::time::timeout(RESOURCE_USAGE_SAMPLE_INTERVAL, pending).await {
+        Ok(sample) => (sample.memory_kb, Some(sample)),
+        Err(_) => (gate.last.map(|reading| reading.exact_kb), None),
+    }
+}
+
+async fn sample_group_resources(
+    pgid: u32,
+    process_table: &ProcessTableCache,
+    watch: &Arc<ActionMemoryWatch>,
+    mut ticks: HashMap<u32, u64>,
+    mut gate: ExactMemoryGate,
+    exact: bool,
+) -> GroupSample {
+    let watch = watch.clone();
+    blocking_process_sample(&PROCESS_SAMPLE_SLOTS, process_table, move |table| {
+        let memory_kb = sample_process_group(pgid, &table, &watch, &mut ticks, &mut gate, exact);
+        GroupSample {
+            ticks,
+            gate,
+            memory_kb,
+            finished: !exact && memory_kb.is_none() && !process_exists(pgid),
+        }
+    })
+    .await
+}
+
+async fn blocking_process_sample<T: Send + 'static>(
+    slots: &'static Semaphore,
+    process_table: &ProcessTableCache,
+    read: impl FnOnce(ProcessTable) -> T + Send + 'static,
+) -> T {
+    // Wait before taking the snapshot so queued reads see current membership.
+    let permit = slots.acquire().await.expect("static semaphore");
+    let table = process_table.current().await;
+    spawn_blocking!("action_process_sample", move || {
+        // A cancelled waiter cannot release the slot while the walk runs.
+        let _permit = permit;
+        read(table)
+    })
+    .await
+    .expect("process sample task failed")
 }
 
 /// Sums the resident memory of every process that belongs to the action
@@ -8016,6 +8072,126 @@ mod tests {
     use pretty_assertions::assert_eq;
 
     use super::*;
+
+    #[nativelink_test]
+    async fn delayed_sample_reuses_exact_memory_until_the_same_read_completes() {
+        let mut gate = ExactMemoryGate::new(None);
+        gate.record(900, 400, Instant::now());
+        let (release, wait) = oneshot::channel();
+        let mut pending = Box::pin(async {
+            wait.await.unwrap();
+            GroupSample {
+                ticks: HashMap::new(),
+                gate,
+                memory_kb: Some(600),
+                finished: false,
+            }
+        });
+        let (memory, completed) = sample_tick(pending.as_mut(), &gate).await;
+        assert_eq!(memory, Some(400));
+        assert!(completed.is_none());
+        release.send(()).unwrap();
+        let (memory, completed) = sample_tick(pending.as_mut(), &gate).await;
+        assert_eq!(memory, Some(600));
+        assert!(completed.is_some());
+    }
+
+    #[nativelink_test]
+    async fn process_samples_wait_outside_the_blocking_pool() {
+        static SLOTS: Semaphore = Semaphore::const_new(MAX_CONCURRENT_PROCESS_SAMPLES);
+        let table = ProcessTableCache::new(RESOURCE_USAGE_SAMPLE_INTERVAL);
+        let async_thread = std::thread::current().id();
+        let (started, mut starts) = tokio::sync::mpsc::unbounded_channel();
+        let (release, wait) = std::sync::mpsc::channel::<()>();
+        let wait = Arc::new(Mutex::new(wait));
+        let reads = (0..=MAX_CONCURRENT_PROCESS_SAMPLES).map(|_| {
+            let started = started.clone();
+            let wait = wait.clone();
+            blocking_process_sample(&SLOTS, &table, move |_| {
+                started.send(std::thread::current().id()).unwrap();
+                let _ = wait.lock().recv_timeout(Duration::from_secs(5));
+            })
+        });
+        let all = join_all(reads);
+        let check = async {
+            for _ in 0..MAX_CONCURRENT_PROCESS_SAMPLES {
+                assert_ne!(starts.recv().await.unwrap(), async_thread);
+            }
+            assert_eq!(SLOTS.available_permits(), 0);
+            assert!(starts.try_recv().is_err());
+            drop(release);
+            assert_ne!(starts.recv().await.unwrap(), async_thread);
+        };
+        tokio::join!(all, check);
+        assert_eq!(SLOTS.available_permits(), MAX_CONCURRENT_PROCESS_SAMPLES);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[nativelink_test]
+    async fn exact_group_sample_sums_pss_for_one_then_two_children()
+    -> Result<(), Box<dyn core::error::Error>> {
+        // Both shells map the same executable and libraries. Keep them parked
+        // on independent pipes so the second joins the first one's group.
+        let mut children = Vec::new();
+        let mut pgid = 0;
+        let watch = Arc::new(ActionMemoryWatch::default());
+        let table = ProcessTableCache::new(Duration::ZERO);
+        for count in 1..=2 {
+            let mut child = process::Command::new("/bin/bash")
+                .args(["-c", "printf x; read -r ack"])
+                .process_group(i32::try_from(pgid)?)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .kill_on_drop(true)
+                .spawn()?;
+            assert_eq!(child.stdout.as_mut().unwrap().read_u8().await?, b'x');
+            if pgid == 0 {
+                pgid = child.id().unwrap();
+            }
+            children.push(child);
+            let totals = || {
+                let mut pss = 0;
+                let mut rss = 0;
+                for child in &children {
+                    let pid = child.id().unwrap();
+                    let text =
+                        std::fs::read_to_string(format!("/proc/{pid}/smaps_rollup")).unwrap();
+                    pss += parse_kb_field(&text, "Pss:").unwrap();
+                    rss += parse_kb_field(&text, "Rss:").unwrap();
+                }
+                (pss, rss)
+            };
+            // Other processes can map or unmap shared pages between reads.
+            // Compare only when the independent readings agree on both sides.
+            let mut matched = false;
+            for _ in 0..10 {
+                let before = totals();
+                let result = sample_group_resources(
+                    pgid,
+                    &table,
+                    &watch,
+                    HashMap::new(),
+                    ExactMemoryGate::new(None),
+                    true,
+                )
+                .await;
+                if before == totals() {
+                    let (pss, rss) = before;
+                    assert_eq!(result.ticks.len(), count);
+                    assert!(pss > 0 && pss < rss);
+                    assert_eq!(result.memory_kb, Some(pss));
+                    matched = true;
+                    break;
+                }
+            }
+            assert!(matched, "could not obtain a stable PSS reference");
+        }
+        for mut child in children {
+            child.stdin.take().unwrap().write_all(b"ok\n").await?;
+            assert!(child.wait().await?.success());
+        }
+        Ok(())
+    }
 
     #[test]
     fn only_nonzero_action_measurements_count_as_samples() {
