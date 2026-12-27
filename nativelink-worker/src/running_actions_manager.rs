@@ -879,6 +879,24 @@ async fn finish_action_resource_usage_sampler(
     sampler.handle.await.ok()
 }
 
+// Keep the read and its result in sequence for identical values and publication
+// timing. Unlike spawn_blocking, block_in_place needs no queued job or await.
+// Worker tests also use current-thread runtimes, and Drop can run outside Tokio.
+fn read_process_data<T>(read: impl FnOnce() -> T) -> T {
+    if matches!(
+        tokio::runtime::Handle::try_current().map(|handle| handle.runtime_flavor()),
+        Ok(tokio::runtime::RuntimeFlavor::MultiThread)
+    ) {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "process reads must complete inline before publication or signalling"
+        )]
+        tokio::task::block_in_place(read)
+    } else {
+        read()
+    }
+}
+
 async fn sample_action_resource_usage(
     pgid: u32,
     mut stop_rx: watch::Receiver<bool>,
@@ -912,8 +930,9 @@ async fn sample_action_resource_usage(
                         memory_gate: &mut ExactMemoryGate,
                         exact: bool| {
         let table = process_table.current().await;
-        let observed =
-            sample_process_group(pgid, &table, &watch, cpu_ticks_by_pid, memory_gate, exact);
+        let observed = read_process_data(|| {
+            sample_process_group(pgid, &table, &watch, cpu_ticks_by_pid, memory_gate, exact)
+        });
         if let Some(memory_kb) = observed {
             *peak_memory_kb = (*peak_memory_kb).max(memory_kb);
         }
@@ -935,7 +954,7 @@ async fn sample_action_resource_usage(
             last_memory_kb = memory_kb;
             ceilings.watch.observe(memory_kb);
         }
-        if observed.is_none() && !process_exists(pgid) {
+        if observed.is_none() && !read_process_data(|| process_exists(pgid)) {
             // The group leader has been reaped and no member process remains,
             // so the action is finished.
             break;
@@ -1148,7 +1167,7 @@ pub fn action_membership(
 /// The action's members on the live system; see [`action_membership`].
 /// The kills resolve the groups to signal through this.
 pub fn action_membership_live(seed_groups: &[u32]) -> ActionMembers {
-    let table: Vec<ProcEntry> = live_process_table()
+    let table: Vec<ProcEntry> = read_process_data(live_process_table)
         .into_iter()
         .map(|(entry, _)| entry)
         .collect();
@@ -1278,6 +1297,9 @@ impl ExactMemoryGate {
 /// is read only when `exact` asks for it or `memory_gate` cannot reuse the
 /// last one.
 fn members_memory_kb(pids: &[u32], memory_gate: &mut ExactMemoryGate, exact: bool) -> Option<u64> {
+    #[cfg(all(test, target_os = "linux"))]
+    tests::probe_memory_read(exact);
+
     let sum = |read: fn(u32) -> Option<u64>| {
         pids.iter()
             .filter_map(|&pid| read(pid))
@@ -8537,6 +8559,127 @@ mod tests {
             retries.retried();
         }
         assert_eq!(*recorded.borrow(), vec!["retried", "abandoned"]);
+    }
+
+    #[cfg(target_os = "linux")]
+    tokio::task_local! {
+        static READS: std::cell::RefCell<Vec<bool>>;
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn probe_memory_read(exact: bool) {
+        let _ = READS.try_with(|reads| {
+            // Re-entering Tokio panics if the reader is still in async context.
+            #[expect(clippy::disallowed_methods, reason = "probe only polls a ready future")]
+            tokio::runtime::Handle::current().block_on(core::future::ready(()));
+            reads.borrow_mut().push(exact);
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn sample_then_stop(pgid: u32, memory: Arc<ActionMemoryWatch>) -> SampledResourceUsage {
+        let (stop, rx) = watch::channel(false);
+        stop.send(true).unwrap();
+        sample_action_resource_usage(
+            pgid,
+            rx,
+            Ceilings {
+                memory_limit_kb: None,
+                disk_limit_kb: None,
+                over_limit_tx: None,
+                watch: memory,
+                pod_near_limit: None,
+            },
+            None,
+            None,
+            Arc::new(ProcessTableCache::new(RESOURCE_USAGE_SAMPLE_INTERVAL)),
+        )
+        .await
+    }
+
+    #[cfg(target_os = "linux")]
+    fn idle_member(
+        pgid: i32,
+    ) -> std::io::Result<impl std::ops::Deref<Target = std::process::Child>> {
+        use std::io::Read;
+        use std::os::unix::process::CommandExt;
+
+        let child = std::process::Command::new("/bin/bash")
+            .args(["-c", "printf x; read -r ack"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .process_group(pgid)
+            .spawn()?;
+        let mut child = guard(child, |mut child| {
+            drop(child.kill());
+            drop(child.wait());
+        });
+        child.stdout.take().unwrap().read_exact(&mut [0])?;
+        Ok(child)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[nativelink_test(flavor = "multi_thread", worker_threads = 1)]
+    async fn periodic_and_final_memory_reads_block_in_place() {
+        let child = idle_member(0).unwrap();
+        READS
+            .scope(Default::default(), async {
+                let usage = sample_then_stop(child.id(), Arc::default()).await;
+                assert!(usage.last_memory_kb > 0);
+                READS.with(|reads| assert_eq!(*reads.borrow(), vec![false, true]));
+            })
+            .await;
+    }
+
+    #[cfg(target_os = "linux")]
+    #[nativelink_test(flavor = "multi_thread", worker_threads = 1)]
+    async fn published_memory_matches_inline_group_samples() -> std::io::Result<()> {
+        let mut children = Vec::new();
+        let mut pgid = 0;
+        for count in 1..=3 {
+            let child = idle_member(pgid)?;
+            if pgid == 0 {
+                pgid = i32::try_from(child.id()).unwrap();
+            }
+            children.push(child);
+            if count == 2 {
+                continue;
+            }
+
+            let pgid = pgid as u32;
+            let table = live_process_table();
+            let inline = || {
+                let mut ticks = HashMap::new();
+                let kb = sample_process_group(
+                    pgid,
+                    &table,
+                    &ActionMemoryWatch::default(),
+                    &mut ticks,
+                    &mut ExactMemoryGate::new(None),
+                    true,
+                )
+                .unwrap();
+                assert_eq!(ticks.len(), count);
+                assert!(kb > 0);
+                kb
+            };
+            // Shared library Pss can move as unrelated processes start or exit.
+            for attempt in 1..=20 {
+                let expected = inline();
+                let memory = Arc::new(ActionMemoryWatch::default());
+                let usage = sample_then_stop(pgid, memory.clone()).await;
+                if inline() != expected {
+                    assert!(attempt < 20, "no stable reference sample");
+                    continue;
+                }
+                assert_eq!(memory.peak_memory_kb(), expected);
+                assert_eq!(memory.last_memory_kb(), 0);
+                assert_eq!(usage.last_memory_kb, expected);
+                assert_eq!(usage.peak_memory_kb, expected);
+                break;
+            }
+        }
+        Ok(())
     }
 
     /// Near the pod's limit the guard wakes the sampler every 10 ms; memory
