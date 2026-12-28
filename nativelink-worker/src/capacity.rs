@@ -642,11 +642,12 @@ impl ArcStats {
     }
 }
 
-/// capacity_kb is MemAvailable plus the part of reservations already held, without the ZFS cache; arc_reclaimable_kb
-/// (the ARC above c_min) is reported for the logs only. Eric approved the room as MemAvailable less the Memory-Floor less
-/// the running actions' unused reservations (MG 0, 2026-12-12 16:02, Blackboard #8921), with the ARC among the things
-/// "Left alone on purpose". The ARC credit (fork #72, the Orchestrator's ruling n2064 of 2026-12-15 under Eric's word of
-/// 2026-12-13 11:09) admitted a burst into room that was not there (05:33:59 on 2026-12-28) and is removed (n3387, n3388).
+/// capacity_kb is MemAvailable plus the ZFS ARC above c_min (arc_reclaimable_kb) plus the part of reservations already held.
+/// The ARC credit is the Orchestrator's ruling n2064 of 2026-12-15 under Eric's word of 2026-12-13 11:09 ("up to correctness or
+/// crashing the machine, you can do whatever you want"); it was removed on 2026-12-28 (n3387, n3388) after a burst with the memory
+/// floor off took available memory to 2.31 GiB at 05:33:59, and restored the same day (n3425) because the memory floor, on since
+/// 09:13:05, caps the actions group the credit admits into (current + MemAvailable - 8 GiB): its 11 cuts to 13:2x ended nothing.
+/// It comes out again at once if the floor starts ending actions or outside growth takes available memory to its line.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AdmissionCapacity {
     pub capacity_kb: u64,
@@ -676,7 +677,7 @@ pub fn admission_capacity_kb_with(
                 LOG_ONCE.call_once(|| {
                     debug!(
                         path = ZFS_ARCSTATS_PATH,
-                        "Memory-Admission: missing or invalid ZFS counters, no ARC figure to report"
+                        "Memory-Admission: missing or invalid ZFS counters, no ARC credit"
                     );
                 });
                 0
@@ -684,7 +685,10 @@ pub fn admission_capacity_kb_with(
             |stats| stats.reclaimable_kb(),
         );
     Some(AdmissionCapacity {
-        capacity_kb: admission_capacity_kb(available_kb, read_held()),
+        capacity_kb: admission_capacity_kb(
+            available_kb.saturating_add(arc_reclaimable_kb),
+            read_held(),
+        ),
         arc_reclaimable_kb,
     })
 }

@@ -13,8 +13,9 @@
 // limitations under the License.
 
 //! Memory-Admission (gate-363) starts an action when its reservation fits in the worker's room.
-//! Room is MemAvailable plus held reservations, less the floor and all running reservations (Eric's MG 0 rule).
-//! The ZFS ARC above c_min is reported beside it for the logs and never counted as room (n3387, n3388).
+//! Room is MemAvailable plus the ZFS ARC above c_min plus held reservations, less the floor and all running reservations.
+//! The ARC credit is n2064 (2026-12-15), removed and restored on 2026-12-28 (n3387, n3425) once the memory floor caps the actions group.
+//! The scheduler's minimum ledger subtracts reservations and never adds the reported ARC credit again.
 //!
 //! An action that does not fit waits in the queue, in the queue's order.
 //! Only the action at the head of the waiting queue may start without fitting, at any priority.
@@ -291,7 +292,7 @@ impl MemoryAdmission {
 /// What a worker reported of its memory for the Memory-Admission.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReportedMemory {
-    /// The reported capacity (without the ZFS cache) and, for the logs, the ARC above c_min from this same sample.
+    /// The reported capacity includes the ARC credit from this same sample.
     Capacity {
         capacity_kb: u64,
         arc_reclaimable_kb: u64,
