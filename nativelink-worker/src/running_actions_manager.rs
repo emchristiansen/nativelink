@@ -896,22 +896,35 @@ fn needs_straggler_scan(end: ActionEnd, seeds: &[u32]) -> bool {
 }
 
 impl ActionProcess {
+    #[cfg(target_family = "unix")]
+    fn unregister(&self, pgid: u32) -> Option<Arc<ActionProcessGroup>> {
+        let mut groups = self.processes.groups.lock();
+        match groups.entry(pgid) {
+            std::collections::hash_map::Entry::Occupied(entry)
+                if Arc::ptr_eq(entry.get(), &self.group) =>
+            {
+                Some(entry.remove())
+            }
+            _ => None,
+        }
+    }
+
+    /// A retired persistent worker has already exited and the pool has
+    /// signalled its group. Forget it before reaping, without a
+    /// host-wide search for descendants on the slot handoff path.
+    #[cfg(target_family = "unix")]
+    pub(crate) fn retire_persistent_worker(&mut self) {
+        if let Some(pgid) = self.pgid.take() {
+            drop(self.unregister(pgid));
+        }
+    }
+
     fn finish(&mut self, end: ActionEnd) -> bool {
         #[cfg(not(target_os = "linux"))]
         let _ = end;
         #[cfg(target_family = "unix")]
         if let Some(pgid) = self.pgid.take() {
-            let group = {
-                let mut groups = self.processes.groups.lock();
-                match groups.entry(pgid) {
-                    std::collections::hash_map::Entry::Occupied(entry)
-                        if Arc::ptr_eq(entry.get(), &self.group) =>
-                    {
-                        Some(entry.remove())
-                    }
-                    _ => None,
-                }
-            };
+            let group = self.unregister(pgid);
             if let Some(group) = group {
                 let mut seeds = Vec::new();
                 group.add_seeds(pgid, &mut seeds);

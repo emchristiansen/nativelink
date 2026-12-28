@@ -509,6 +509,14 @@ impl LiveWorker {
         drop(self.stdin.take());
         if self.wait_for_exit(grace).await.is_some() {
             debug!(pid = ?self.pid, "Persistent worker exited cleanly");
+            #[cfg(target_family = "unix")]
+            if let (Some(pgid), Some(mut process)) = (self.pid, self.process.take()) {
+                // The leader is still unreaped. Kill any helpers left in its
+                // group, then retire the registration. Interrupted workers
+                // still get the full descendant scan in kill_group.
+                crate::running_actions_manager::signal_process_group(pgid, libc::SIGKILL);
+                process.retire_persistent_worker();
+            }
         } else {
             warn!(
                 ?grace,
