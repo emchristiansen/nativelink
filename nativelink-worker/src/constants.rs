@@ -120,16 +120,16 @@ pub const SLOW_INPUT_WALK_TRACE_THRESHOLD: core::time::Duration =
 /// lines still differs from the walk's typical call.
 pub const SLOW_INPUT_WALK_TRACE_DIRECTORIES: usize = 5;
 
-/// The io-investigator, 2026-12-28 05:35: at 18 completions/s, a minute
-/// needed about 1,080 groups against a cap of 384. Churn left 315 dying
-/// memory cgroups and 135 launchers waiting in cgroup_kn_lock_live.
-/// Five seconds holds about 90 groups. Leave room for those plus a burst
-/// of up to 384 running actions per leaf and higher turnover.
-pub const MAX_IDLE_ACTION_GROUPS_PER_LEAF: usize = 2_048;
+/// The io-investigator, 2026-12-28 05:4x. The busiest minute in the journal
+/// since midnight was 05:35 with 1,387 "Action finished" lines (about 23/s).
+/// At 23/s × 60 s, 1,380 groups await reuse. A 1.5× margin gives 2,070,
+/// plus up to 384 running actions per leaf. Re-measure peak turnover before
+/// lowering this cap.
+pub const MAX_IDLE_ACTION_GROUPS_PER_LEAF: usize = 3_000;
 
-/// The io-investigator, 2026-12-28 05:35. A victim may exit before either
-/// counter advances. The same oom_kill_process call selects the victim
-/// and scans its group, so a scan still pending after five seconds implies
-/// an OOM killer stalled for seconds. This minimum idle age narrows the
-/// race but cannot prove that no scan remains. It sets no operation timeout.
-pub const REUSE_QUARANTINE: core::time::Duration = core::time::Duration::from_secs(5);
+/// The io-investigator, 2026-12-28. A victim may exit before either counter
+/// advances. The same oom_kill_process call selects the victim and scans
+/// its group, so a scan still pending after a minute implies a minute-long
+/// OOM killer stall and wider host trouble. Waiting narrows the race but
+/// cannot prove that no scan remains.
+pub const REUSE_QUARANTINE: core::time::Duration = core::time::Duration::from_secs(60);
