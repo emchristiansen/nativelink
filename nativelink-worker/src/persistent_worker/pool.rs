@@ -1807,7 +1807,9 @@ mod tests {
         let pool = PersistentWorkerPool::new(PoolConfig {
             max_processes: SLOTS,
             max_workers_per_key: SLOTS,
-            acquire_timeout: Duration::from_millis(500),
+            // Wait for the pool's return notification even on a loaded host.
+            // Only a stuck acquisition should trip this guard.
+            acquire_timeout: Duration::from_secs(60),
             shutdown_grace: Duration::from_millis(100),
             ..PoolConfig::default()
         });

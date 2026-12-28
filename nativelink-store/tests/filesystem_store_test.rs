@@ -3910,13 +3910,32 @@ async fn streamed_updates_preserve_bytes_across_write_boundaries() -> Result<(),
 /// cap, thus failing with `EFBIG`, which tokio defers exactly like `ENOSPC`. The
 /// [`SIGXFSZ`](`libc::SIGXFSZ`) signal must be ignored or the kernel will kill the process
 /// instead of failing the write.
-///
-/// SAFETY: [`SIG_IGN`](`libc::SIG_IGN`) is process-wide but no other test relies on
-/// [`SIGXFSZ`](`libc::SIGXFSZ`).
+/// Run this case alone in a child because both the signal handler and limit
+/// affect every thread in the process.
 #[cfg(unix)]
 #[nativelink_test]
 async fn deferred_write_error_does_not_emplace_truncated_file() -> Result<(), Error> {
     use rlimit::Resource;
+
+    const CHILD: &str = "NATIVELINK_FSIZE_TEST_CHILD";
+    const DONE: &str = "deferred write assertions passed";
+    if std::env::var_os(CHILD).is_none() {
+        let output = tokio::process::Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "deferred_write_error_does_not_emplace_truncated_file",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .await?;
+        // An exact filter matching zero tests also exits successfully.
+        assert!(
+            output.status.success() && String::from_utf8_lossy(&output.stdout).contains(DONE),
+            "{output:?}"
+        );
+        return Ok(());
+    }
 
     const FILE_SIZE_LIMIT: u64 = 1024 * 1024;
 
@@ -3938,6 +3957,7 @@ async fn deferred_write_error_does_not_emplace_truncated_file() -> Result<(), Er
     tx.send(Bytes::from(vec![0; size])).await?;
     tx.send_eof()?;
 
+    // SAFETY: Only this test runs in the child, and SIG_IGN installs no callback.
     unsafe { libc::signal(libc::SIGXFSZ, libc::SIG_IGN) };
     let (old_soft, hard) = Resource::FSIZE.get()?;
     Resource::FSIZE.set(FILE_SIZE_LIMIT, hard)?;
@@ -3959,6 +3979,7 @@ async fn deferred_write_error_does_not_emplace_truncated_file() -> Result<(), Er
 
     // No file may reach the content path.
     check_storage_dir_empty(&content_path).await?;
+    println!("{DONE}");
     Ok(())
 }
 
