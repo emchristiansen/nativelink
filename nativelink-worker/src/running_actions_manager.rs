@@ -5140,6 +5140,36 @@ impl RunningActionImpl {
             }
             Ok((child_process, process_group, owned_child))
         };
+        // The disk reservation, held to only with `disk: soft`; disk is
+        // measured whenever the enforcement names a disk property.
+        let disk_enforcement = self
+            .running_actions_manager
+            .execution_configuration
+            .resource_enforcement
+            .as_ref()
+            .and_then(|enforcement| {
+                let property = enforcement.disk_property_name.as_deref()?;
+                let reserved_kb = self
+                    .action_info
+                    .platform_properties
+                    .get(property)
+                    .and_then(|value| value.parse::<u64>().ok())
+                    .unwrap_or(0);
+                let limit_kb = (enforcement.disk_soft && reserved_kb > 0).then(|| {
+                    reserved_kb.saturating_mul(100 + enforcement.disk_headroom_percent) / 100
+                });
+                Some((reserved_kb, limit_kb))
+            });
+        // A child can finish writing its outputs before spawn_action returns.
+        // Take the cutoff after input preparation but before the child can run.
+        let disk_directory = disk_enforcement.map(|_| {
+            let directory = PathBuf::from(&self.action_directory);
+            let since = directory_stamp(&directory).unwrap_or_else(|err| {
+                warn!(?err, "Timing the disk walk by the wall clock instead");
+                SystemTime::now()
+            });
+            (directory, since)
+        });
         let (mut child_process, mut process_group, _owned_child) = spawn_action(
             &program,
             &args,
@@ -5195,26 +5225,6 @@ impl RunningActionImpl {
             memory_reservation.map_or(0, |(reserved_kb, _)| reserved_kb),
             Ordering::Relaxed,
         );
-        // The disk reservation, held to only with `disk: soft`; disk is
-        // measured whenever the enforcement names a disk property.
-        let disk_enforcement = self
-            .running_actions_manager
-            .execution_configuration
-            .resource_enforcement
-            .as_ref()
-            .and_then(|enforcement| {
-                let property = enforcement.disk_property_name.as_deref()?;
-                let reserved_kb = self
-                    .action_info
-                    .platform_properties
-                    .get(property)
-                    .and_then(|value| value.parse::<u64>().ok())
-                    .unwrap_or(0);
-                let limit_kb = (enforcement.disk_soft && reserved_kb > 0).then(|| {
-                    reserved_kb.saturating_mul(100 + enforcement.disk_headroom_percent) / 100
-                });
-                Some((reserved_kb, limit_kb))
-            });
         let (over_limit_tx, over_limit_rx) = oneshot::channel::<OverLimit>();
         // Holds the sender when no ceiling is enforced, so the receiver
         // below stays pending instead of resolving closed.
@@ -5239,14 +5249,6 @@ impl RunningActionImpl {
                 (memory_limit_kb.is_some() || disk_limit_kb.is_some() || pressure_kill_armed)
                     .then(|| over_limit_keepalive.take())
                     .flatten();
-            let disk_directory = disk_enforcement.map(|_| {
-                let directory = PathBuf::from(&self.action_directory);
-                let since = directory_stamp(&directory).unwrap_or_else(|err| {
-                    warn!(?err, "Timing the disk walk by the wall clock instead");
-                    SystemTime::now()
-                });
-                (directory, since)
-            });
             start_action_resource_usage_sampler(
                 pgid,
                 Ceilings {

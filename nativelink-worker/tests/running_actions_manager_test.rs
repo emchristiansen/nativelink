@@ -8372,6 +8372,13 @@ exit 0
         std::fs::create_dir(dir.path().join("sub")).unwrap();
         let deep = dir.path().join("sub/deep.bin");
         std::fs::write(&deep, &data[..32 * 1024]).unwrap();
+        // Exercise the inclusive cutoff and a later write explicitly. Flush
+        // delayed allocations before comparing two snapshots of st_blocks.
+        for (path, modified) in [(&own, since), (&deep, since + Duration::from_secs(1))] {
+            let file = std::fs::File::open(path).unwrap();
+            file.set_modified(modified).unwrap();
+            file.sync_all().unwrap();
+        }
         std::os::unix::fs::symlink(&own, dir.path().join("own-symlink")).unwrap();
         let kb =
             nativelink_worker::running_actions_manager::directory_private_kb(dir.path(), since);
