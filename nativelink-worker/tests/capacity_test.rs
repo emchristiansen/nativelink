@@ -669,7 +669,8 @@ size                            4    169651208193
     assert_eq!(
         report(sample),
         AdmissionCapacity {
-            capacity_kb: 350_000 + (62 << 20),
+            // The ARC above c_min is reported, not counted as room (n3387).
+            capacity_kb: 350_000,
             arc_reclaimable_kb: 62 << 20
         }
     );

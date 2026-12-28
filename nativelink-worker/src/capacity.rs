@@ -635,7 +635,11 @@ impl ArcStats {
     }
 }
 
-/// The ARC credit is already included in capacity_kb.
+/// capacity_kb is MemAvailable plus the part of reservations already held, without the ZFS cache; arc_reclaimable_kb
+/// (the ARC above c_min) is reported for the logs only. Eric approved the room as MemAvailable less the Memory-Floor less
+/// the running actions' unused reservations (MG 0, 2026-12-12 16:02, Blackboard #8921), with the ARC among the things
+/// "Left alone on purpose". The ARC credit (fork #72, the Orchestrator's ruling n2064 of 2026-12-15 under Eric's word of
+/// 2026-12-13 11:09) admitted a burst into room that was not there (05:33:59 on 2026-12-28) and is removed (n3387, n3388).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AdmissionCapacity {
     pub capacity_kb: u64,
@@ -665,7 +669,7 @@ pub fn admission_capacity_kb_with(
                 LOG_ONCE.call_once(|| {
                     debug!(
                         path = ZFS_ARCSTATS_PATH,
-                        "Memory-Admission: missing or invalid ZFS counters, no ARC credit"
+                        "Memory-Admission: missing or invalid ZFS counters, no ARC figure to report"
                     );
                 });
                 0
@@ -673,10 +677,7 @@ pub fn admission_capacity_kb_with(
             |stats| stats.reclaimable_kb(),
         );
     Some(AdmissionCapacity {
-        capacity_kb: admission_capacity_kb(
-            available_kb.saturating_add(arc_reclaimable_kb),
-            read_held(),
-        ),
+        capacity_kb: admission_capacity_kb(available_kb, read_held()),
         arc_reclaimable_kb,
     })
 }

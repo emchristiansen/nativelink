@@ -292,7 +292,7 @@ impl MemoryAdmission {
 /// What a worker reported of its memory for the Memory-Admission.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReportedMemory {
-    /// The reported capacity includes the ARC credit from this same sample.
+    /// The reported capacity (without the ZFS cache) and, for the logs, the ARC above c_min from this same sample.
     Capacity {
         capacity_kb: u64,
         arc_reclaimable_kb: u64,

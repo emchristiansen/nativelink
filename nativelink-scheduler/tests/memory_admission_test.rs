@@ -695,7 +695,7 @@ async fn a_capacity_report_changes_matching() -> Result<(), Error> {
     add_action(&scheduler, 1, 2_000).await?;
     assert_eq!(started(&mut rx).len(), 0, "2 MB does not fit 1 MB of room");
 
-    // The reported 5,000 KiB already includes the ARC credit.
+    // The reported 5,000 KiB is the room; the ARC figure beside it is for the logs only (n3387).
     report(
         &scheduler,
         ReportedMemory::Capacity {
