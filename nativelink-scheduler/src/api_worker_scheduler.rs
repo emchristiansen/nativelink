@@ -38,8 +38,8 @@ use nativelink_proto::com::github::trace_machina::nativelink::events::{
     Event, OriginEvent, ResponseEvent, event, response_event,
 };
 use nativelink_proto::com::github::trace_machina::nativelink::remote_execution::{
-    ExecuteResult, execute_result,
-    ActionAttemptEnded, ActionResourceUsage, AttemptEndReason, ResourceOutcome, WorkerLoad,
+    ActionAttemptEnded, ActionResourceUsage, AttemptEndReason, ExecuteResult, ResourceOutcome,
+    WorkerLoad, execute_result,
 };
 use nativelink_util::action_messages::{
     ActionStage, ActionUniqueQualifier, MISSING_INPUT_ERROR_TIP, OperationId,
@@ -3740,9 +3740,12 @@ impl ApiWorkerSchedulerImpl {
                     .is_some_and(is_this_attempt)
             });
             let orphaned = !connected
-                && self.grant_orphans.get(&worker_id).is_some_and(|(_, running)| {
-                    running.get(&operation_id).is_some_and(is_this_attempt)
-                });
+                && self
+                    .grant_orphans
+                    .get(&worker_id)
+                    .is_some_and(|(_, running)| {
+                        running.get(&operation_id).is_some_and(is_this_attempt)
+                    });
             if !connected && !orphaned {
                 continue;
             }
@@ -3751,7 +3754,11 @@ impl ApiWorkerSchedulerImpl {
                     Ok(bytes) => update_from_final_result(&bytes),
                     Err(err) => {
                         // Left in place: the next reread tries again.
-                        warn!(?err, grant = grant.key.grant, "Could not read a final's result");
+                        warn!(
+                            ?err,
+                            grant = grant.key.grant,
+                            "Could not read a final's result"
+                        );
                         sync.results_unreadable.push(grant.key.clone());
                         continue;
                     }
@@ -3806,7 +3813,11 @@ impl ApiWorkerSchedulerImpl {
                 completion_result: Ok(()),
             };
             let written = prepared
-                .write(self.worker_state_manager.as_ref(), &worker_id, &operation_id)
+                .write(
+                    self.worker_state_manager.as_ref(),
+                    &worker_id,
+                    &operation_id,
+                )
                 .await;
             match self.finish_action_update(&worker_id, &operation_id, prepared, written) {
                 Ok(()) => sync.results_applied.push(grant.key.clone()),
