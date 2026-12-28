@@ -833,15 +833,16 @@ async fn spawn_action(
     program: &Path,
     args: &[&OsStr],
     environment: &BTreeMap<String, String>,
-    #[cfg(target_os = "linux")] launcher: Option<(&Path, &Path)>,
+    #[cfg(target_os = "linux")] launcher: Option<(&Path, &crate::action_cgroup::ActionGroup)>,
     spawn: impl Fn(process::Command) -> Result<StartedAction, Error>,
 ) -> Result<StartedAction, Error> {
     #[cfg(target_os = "linux")]
-    if let Some((executable, leaf)) = launcher {
+    if let Some((executable, group)) = launcher {
         use crate::action_cgroup::launcher::Launch;
 
         let attempt = async {
-            let (command, mut launch) = Launch::prepare(executable, leaf, program, args)?;
+            let (command, mut launch) =
+                Launch::prepare(executable, group.dir(), group.rank(), program, args)?;
             let mut started = spawn(command)?;
             if let Err(error) = launch.release(environment).await {
                 // Reap the unreleased launcher before registering the direct child.
@@ -5137,13 +5138,17 @@ impl RunningActionImpl {
             }
             Ok((child_process, process_group, owned_child))
         };
+        // Declared first so it is dropped last: its cgroup is removed only after the action's processes are collected.
+        #[cfg(target_os = "linux")]
+        let action_group = crate::action_cgroup::action_group(self.action_info.priority);
         let (mut child_process, mut process_group, _owned_child) = spawn_action(
             &program,
             &args,
             &environment,
             #[cfg(target_os = "linux")]
-            crate::action_cgroup::actions_leaf(self.action_info.priority)
-                .map(|leaf| (Path::new("/proc/self/exe"), leaf)),
+            action_group
+                .as_ref()
+                .map(|group| (Path::new("/proc/self/exe"), group)),
             spawn,
         )
         .await
@@ -8148,6 +8153,10 @@ mod tests {
         )?;
         let processes = Arc::new(ActionProcesses::default());
         let missing = root.path().join("missing");
+        let group = crate::action_cgroup::ActionGroup::Leaf {
+            leaf: root.path().to_path_buf(),
+            rank: crate::action_cgroup::OomRank::Landing,
+        };
         for launcher in [Path::new("/bin/sh"), missing.as_path()] {
             // Keep the action alive while the real procfs sampler reads its process group.
             let (worker, action) = UnixStream::pair()?;
@@ -8165,7 +8174,7 @@ mod tests {
                 Path::new("/bin/sh"),
                 &args,
                 &environment,
-                Some((launcher, root.path())),
+                Some((launcher, &group)),
                 |mut command| {
                     command
                         .current_dir(root.path())
@@ -8682,7 +8691,7 @@ mod tests {
         use std::io::Read;
         use std::os::unix::process::CommandExt;
 
-        let child = std::process::Command::new("/bin/bash")
+        let child = std::process::Command::new("/bin/sh")
             .args(["-c", "printf x; read -r ack"])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

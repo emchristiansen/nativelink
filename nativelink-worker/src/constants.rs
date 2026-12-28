@@ -48,6 +48,15 @@ pub use nativelink_config::constants::LANDING_PRIORITY_THRESHOLD;
 /// Recheck execution_stage_duration_seconds by execution_priority on :9464 before changing it.
 pub const BELOW_LANDING_NICE: i32 = 19;
 
+/// The out-of-memory score adjustment of every action below the landing threshold, Linux's highest.
+/// Eric approved J 23 on 2026-12-24 07:36:47: at the memory limit the kernel ends ordinary build actions first, the largest
+/// first, and landing last; the Orchestrator restated that order in n3355 on 2026-12-28 after the several-limits floor
+/// cut landing slots at 23:46:52 on 2026-12-27. The io-investigator chose 1000 on 2026-12-28: landing actions keep the
+/// adjustment they inherit (200 from the user manager), and 1000 adds the whole of memory to an ordinary process's
+/// score, so any ordinary process outranks every landing one and the largest ordinary process goes first.
+/// An unprivileged process may raise its own adjustment but not lower it, so landing cannot be ranked below 200 here.
+pub const ORDINARY_OOM_SCORE_ADJ: i32 = 1000;
+
 // Non-landing actions keep Linux's normal scheduling class at BELOW_LANDING_NICE (io-investigator, 2026-12-18).
 // From 2026-12-14 to 2026-12-18 compiles and other non-test actions ran in SCHED_IDLE, chosen on 2026-12-14 at 20:10 PST
 // under Eric's 2026-12-13 11:09 landing-rate ruling (n1938) to give landing actions more than the 60% of CPU nice 19 left them at load 947.

@@ -31,6 +31,18 @@ pub const SUBCOMMAND: &str = "__enter-cgroup";
 
 const EXECUTE: u8 = 1;
 
+/// The launcher argument that leaves the inherited out-of-memory score alone.
+pub const INHERIT_OOM_SCORE: &str = "inherit";
+
+pub use super::OomRank;
+
+fn rank_argument(rank: OomRank) -> OsString {
+    match rank {
+        OomRank::Landing => INHERIT_OOM_SCORE.into(),
+        OomRank::Ordinary => crate::constants::ORDINARY_OOM_SCORE_ADJ.to_string().into(),
+    }
+}
+
 /// The worker passes the launcher a private socket in place of the action's null stdin.
 /// This keeps the spawn free of descriptor hooks and diagnostics out of the action's output.
 #[derive(Debug)]
@@ -43,6 +55,7 @@ impl<'a> Launch<'a> {
     pub fn prepare(
         executable: &Path,
         leaf: &'a Path,
+        rank: OomRank,
         program: &Path,
         args: &[&OsStr],
     ) -> io::Result<(tokio::process::Command, Self)> {
@@ -55,6 +68,7 @@ impl<'a> Launch<'a> {
             .env_clear()
             .arg(SUBCOMMAND)
             .arg(leaf.join("cgroup.procs"))
+            .arg(rank_argument(rank))
             .arg(program)
             .args(args)
             .stdin(OwnedFd::from(child));
@@ -79,7 +93,7 @@ impl<'a> Launch<'a> {
         self.status.write_u8(EXECUTE).await?;
         if errno != 0 {
             let error = io::Error::from_raw_os_error(errno);
-            warn!(%error, path = %self.leaf.display(), "Could not enter action cgroup, continuing");
+            warn!(%error, path = %self.leaf.display(), "Could not enter action cgroup or set its out-of-memory score, continuing");
         }
         Ok(())
     }
@@ -100,7 +114,9 @@ impl<'a> Launch<'a> {
 /// Called by the server binary before runtime initialization.
 /// The canonical executable and the requested argv[0] can differ.
 pub fn enter(mut args: impl Iterator<Item = OsString>) -> io::Result<()> {
-    let (Some(procs), Some(program), Some(argv0)) = (args.next(), args.next(), args.next()) else {
+    let (Some(procs), Some(oom_score), Some(program), Some(argv0)) =
+        (args.next(), args.next(), args.next(), args.next())
+    else {
         return Err(io::ErrorKind::InvalidInput.into());
     };
     // The duplicate is close-on-exec and survives replacing fd 0 with /dev/null.
@@ -113,7 +129,17 @@ pub fn enter(mut args: impl Iterator<Item = OsString>) -> io::Result<()> {
     let result = std::fs::OpenOptions::new()
         .write(true)
         .open(procs)
-        .and_then(|mut file| file.write_all(b"0\n"));
+        .and_then(|mut file| file.write_all(b"0\n"))
+        // The score is set after the move and before exec, so every process of the action inherits it.
+        .and_then(|()| {
+            if oom_score == INHERIT_OOM_SCORE {
+                return Ok(());
+            }
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open("/proc/self/oom_score_adj")
+                .and_then(|mut file| file.write_all(oom_score.as_encoded_bytes()))
+        });
     let errno = result
         .err()
         .map_or(0, |e| e.raw_os_error().unwrap_or(libc::EIO));

@@ -45,8 +45,9 @@ use std::ffi::OsStr;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 
-use tracing::info;
+use tracing::{info, warn};
 
 use crate::constants::LANDING_PRIORITY_THRESHOLD;
 
@@ -427,6 +428,10 @@ pub struct DelegatedCgroupRoot {
     pub actions_leaf: PathBuf,
     /// Present only after the landing CPU weight has been set.
     landing_leaf: Option<PathBuf>,
+    /// Whether each action of the shared leaf gets its own cgroup.
+    shared_placement: ActionPlacement,
+    /// Whether each action of the landing leaf gets its own cgroup.
+    landing_placement: ActionPlacement,
     pub proof: DelegationProof,
 }
 
@@ -651,6 +656,10 @@ impl DelegatedCgroupRoot {
             service_dir,
             scheduler_dir,
             actions_dir,
+            shared_placement: enable_per_action(&actions_leaf),
+            landing_placement: landing_leaf
+                .as_deref()
+                .map_or(ActionPlacement::Leaf, enable_per_action),
             actions_leaf,
             landing_leaf,
             proof,
@@ -673,6 +682,117 @@ fn setup_landing_leaf(actions_dir: &Path) -> Result<PathBuf, CgroupSetupError> {
         return Err(CgroupSetupError::SetLandingCpuWeight { path, source });
     }
     Ok(landing)
+}
+
+/// Where an action ranks when the kernel chooses a process to end at a memory limit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OomRank {
+    /// A landing action keeps the adjustment it inherits, so it is chosen last.
+    Landing,
+    /// Every other action raises its adjustment to `ORDINARY_OOM_SCORE_ADJ`, so it is chosen first.
+    Ordinary,
+}
+
+/// Whether the actions of one leaf share it or each get a cgroup of their own beneath it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ActionPlacement {
+    /// Every action runs in the leaf itself, so an out-of-memory kill ends one process.
+    Leaf,
+    /// Each action runs in its own `<leaf>/<name>` with `memory.oom.group` set,
+    /// so an out-of-memory kill ends the whole action (J 23, n3355).
+    PerAction,
+}
+
+/// Lets each action of `leaf` have its own memory cgroup, after removing empty groups an earlier server left.
+/// A leaf that still holds processes cannot delegate the memory controller, so it stays shared.
+fn enable_per_action(leaf: &Path) -> ActionPlacement {
+    if let Ok(children) = std::fs::read_dir(leaf) {
+        for child in children.flatten() {
+            if child.file_type().is_ok_and(|kind| kind.is_dir()) {
+                drop(std::fs::remove_dir(child.path()));
+            }
+        }
+    }
+    let path = leaf.join("cgroup.subtree_control");
+    match std::fs::write(&path, "+memory\n") {
+        Ok(()) => ActionPlacement::PerAction,
+        Err(error) => {
+            warn!(%error, path = %path.display(), "Actions share their leaf; an out-of-memory kill ends one process");
+            ActionPlacement::Leaf
+        }
+    }
+}
+
+/// Names per-action cgroups uniquely within one server process.
+static NEXT_ACTION_GROUP: AtomicU64 = AtomicU64::new(0);
+
+/// The cgroup one action runs in, with the rank the kernel uses to choose it at a memory limit.
+#[derive(Debug)]
+pub enum ActionGroup {
+    /// The action shares its leaf with others.
+    Leaf { leaf: PathBuf, rank: OomRank },
+    /// The action has its own cgroup, removed when this value is dropped after the action ends.
+    Own { dir: PathBuf, rank: OomRank },
+}
+
+impl ActionGroup {
+    /// The directory whose `cgroup.procs` the launcher joins.
+    pub fn dir(&self) -> &Path {
+        match self {
+            Self::Leaf { leaf, .. } => leaf,
+            Self::Own { dir, .. } => dir,
+        }
+    }
+
+    pub const fn rank(&self) -> OomRank {
+        match self {
+            Self::Leaf { rank, .. } | Self::Own { rank, .. } => *rank,
+        }
+    }
+}
+
+impl Drop for ActionGroup {
+    fn drop(&mut self) {
+        let Self::Own { dir, .. } = self else {
+            return;
+        };
+        if std::fs::remove_dir(&*dir).is_ok() {
+            return;
+        }
+        // The action has ended; anything it left behind goes with its group, and the next server start removes the empty group.
+        drop(std::fs::write(dir.join("cgroup.kill"), "1\n"));
+        drop(std::fs::remove_dir(&*dir));
+    }
+}
+
+impl DelegatedCgroupRoot {
+    fn group_for_priority(&self, priority: i32) -> ActionGroup {
+        let leaf = self.leaf_for_priority(priority).to_path_buf();
+        let (placement, rank) = if self.landing_leaf.as_ref() == Some(&leaf) {
+            (self.landing_placement, OomRank::Landing)
+        } else {
+            (self.shared_placement, OomRank::Ordinary)
+        };
+        if placement == ActionPlacement::Leaf {
+            return ActionGroup::Leaf { leaf, rank };
+        }
+        let name = format!(
+            "{}-{}",
+            std::process::id(),
+            NEXT_ACTION_GROUP.fetch_add(1, Ordering::Relaxed)
+        );
+        let dir = leaf.join(name);
+        let made = std::fs::create_dir(&dir)
+            .and_then(|()| std::fs::write(dir.join("memory.oom.group"), "1\n"));
+        match made {
+            Ok(()) => ActionGroup::Own { dir, rank },
+            Err(error) => {
+                warn!(%error, path = %dir.display(), "Could not make the action's own cgroup");
+                drop(std::fs::remove_dir(&dir));
+                ActionGroup::Leaf { leaf, rank }
+            }
+        }
+    }
 }
 
 struct UnwindState {
@@ -796,13 +916,13 @@ pub fn service_cgroup_dir() -> Option<&'static Path> {
         .and_then(|state| state.service_dir.as_deref())
 }
 
-/// The launcher borrows the action's leaf from the layout created at startup.
-pub fn actions_leaf(priority: i32) -> Option<&'static Path> {
+/// The cgroup the launcher puts an action in, from the layout created at startup.
+pub fn action_group(priority: i32) -> Option<ActionGroup> {
     SETUP_STATE
         .get()?
         .delegated
         .as_ref()
-        .map(|root| root.leaf_for_priority(priority))
+        .map(|root| root.group_for_priority(priority))
 }
 
 #[cfg(test)]
@@ -919,7 +1039,10 @@ mod tests {
         assert_eq!(root.actions_dir, service.join("actions"));
         assert_eq!(root.actions_leaf, service.join("actions/shared"));
         assert!(root.actions_leaf.is_dir());
-        assert!(!root.actions_leaf.join("cgroup.subtree_control").exists());
+        assert_eq!(
+            std::fs::read_to_string(root.actions_leaf.join("cgroup.subtree_control")).unwrap(),
+            "+memory\n"
+        );
         assert_eq!(root.proof, DelegationProof::EnvMarker);
         assert_eq!(
             std::fs::read_to_string(root.scheduler_dir.join("cgroup.procs")).unwrap(),
@@ -974,7 +1097,10 @@ mod tests {
         assert_eq!(root.actions_dir, service.join("actions"));
         assert_eq!(root.actions_leaf, service.join("actions/shared"));
         assert!(root.actions_leaf.is_dir());
-        assert!(!root.actions_leaf.join("cgroup.subtree_control").exists());
+        assert_eq!(
+            std::fs::read_to_string(root.actions_leaf.join("cgroup.subtree_control")).unwrap(),
+            "+memory\n"
+        );
         assert_eq!(root.proof, DelegationProof::Xattr);
 
         assert_eq!(
@@ -1017,8 +1143,8 @@ mod tests {
             ),
             (&root.scheduler_dir, &["cgroup.procs"][..]),
             (&root.actions_dir, &["cgroup.subtree_control"][..]),
-            (&root.actions_leaf, &[][..]),
-            (landing, &["cpu.weight"][..]),
+            (&root.actions_leaf, &["cgroup.subtree_control"][..]),
+            (landing, &["cpu.weight", "cgroup.subtree_control"][..]),
         ] {
             for entry in std::fs::read_dir(dir).unwrap() {
                 let path = entry.unwrap().path();
@@ -1029,6 +1155,56 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn each_action_gets_its_own_out_of_memory_group_ranked_by_landing() {
+        let tmp = tempdir().unwrap();
+        let service = tmp.path();
+        write_controllers(service, "memory cpu pids\n");
+        // A group an earlier server left is removed at setup.
+        std::fs::create_dir_all(service.join("actions/shared/1-0")).unwrap();
+        let probe = MockProbe {
+            cgroup2: true,
+            delegated: true,
+            env_marker: None,
+        };
+        let root = DelegatedCgroupRoot::setup_in_dir_with(service, 4242, &probe).unwrap();
+        assert!(!service.join("actions/shared/1-0").exists());
+        for (priority, leaf, rank) in [
+            (50, "actions/shared", OomRank::Ordinary),
+            (100, "actions/landing", OomRank::Landing),
+        ] {
+            let group = root.group_for_priority(priority);
+            assert_eq!(group.rank(), rank);
+            let ActionGroup::Own { dir, .. } = &group else {
+                panic!("expected an own group, got {group:?}");
+            };
+            assert_eq!(dir.parent().unwrap(), service.join(leaf));
+            assert_eq!(
+                std::fs::read_to_string(dir.join("memory.oom.group")).unwrap(),
+                "1\n"
+            );
+        }
+    }
+
+    #[test]
+    fn a_leaf_that_cannot_delegate_memory_keeps_its_actions() {
+        let tmp = tempdir().unwrap();
+        let service = tmp.path();
+        write_controllers(service, "memory cpu pids\n");
+        // A non-empty directory survives the sweep and refuses the write.
+        std::fs::create_dir_all(service.join("actions/shared/cgroup.subtree_control/x")).unwrap();
+        let probe = MockProbe {
+            cgroup2: true,
+            delegated: true,
+            env_marker: None,
+        };
+        let root = DelegatedCgroupRoot::setup_in_dir_with(service, 4242, &probe).unwrap();
+        let group = root.group_for_priority(50);
+        assert_eq!(group.dir(), service.join("actions/shared"));
+        assert_eq!(group.rank(), OomRank::Ordinary);
+        assert!(matches!(group, ActionGroup::Leaf { .. }));
     }
 
     fn assert_shared_placement(service: &Path) {
@@ -1103,7 +1279,10 @@ mod tests {
         assert_eq!(root.actions_dir, service.join("actions"));
         assert_eq!(root.actions_leaf, service.join("actions/shared"));
         assert!(root.actions_leaf.is_dir());
-        assert!(!root.actions_leaf.join("cgroup.subtree_control").exists());
+        assert_eq!(
+            std::fs::read_to_string(root.actions_leaf.join("cgroup.subtree_control")).unwrap(),
+            "+memory\n"
+        );
         assert!(!leaf.join("cgroup.procs").exists());
     }
 
