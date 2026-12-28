@@ -5871,10 +5871,15 @@ exit 0
         // Alone on a disk with less free than an empty one would have: a
         // full disk, which must still send the action to a worker with room.
         let capacity_kb = disk_capacity_kb(&root_action_directory).expect("statvfs on unix");
+        // Shared ZFS pool usage can change even the reported capacity between
+        // statvfs calls. Stay inside the range that fits only on an empty disk.
+        let free_kb = free_disk_kb(&root_action_directory).expect("statvfs on unix");
+        let reservation_kb = free_kb.midpoint(capacity_kb);
+        assert!(free_kb < reservation_kb && reservation_kb <= capacity_kb);
         let full_disk = running_actions_manager
             .create_and_add_action(
                 WORKER_ID.to_string(),
-                dispatch_with_properties(action_digest, &[("disk_kb", capacity_kb.to_string())]),
+                dispatch_with_properties(action_digest, &[("disk_kb", reservation_kb.to_string())]),
             )
             .await?;
         let err = run_action(full_disk)
@@ -6720,6 +6725,7 @@ exit 0
         hang_on: DigestInfo,
         hang_reads: AtomicBool,
         hang_updates: AtomicBool,
+        update_started: tokio::sync::Notify,
     }
 
     #[cfg(target_family = "unix")]
@@ -6730,6 +6736,7 @@ exit 0
                 hang_on,
                 hang_reads: AtomicBool::new(true),
                 hang_updates: AtomicBool::new(false),
+                update_started: tokio::sync::Notify::new(),
             })
         }
     }
@@ -6768,6 +6775,7 @@ exit 0
             size_info: UploadSizeInfo,
         ) -> Result<u64, Error> {
             if self.hang_updates.load(Ordering::Acquire) {
+                self.update_started.notify_one();
                 future::pending::<()>().await;
             }
             self.inner
@@ -7999,27 +8007,20 @@ exit 0
             )
             .await?;
         let action_directory = action.get_work_directory().clone();
+        let executed = action.clone().prepare_action().await?.execute().await?;
+        let upload = executed.upload_results();
+        tokio::pin!(upload);
+        // A kill during execution intentionally leaves a result to upload.
+        // Wait until the slow store has actually blocked a result write.
+        tokio::select! {
+            result = &mut upload => panic!("upload ended before the kill: {result:?}"),
+            () = store.update_started.notified() => {}
+        }
         let started = std::time::Instant::now();
-        let killer = {
-            let manager = running_actions_manager.clone();
-            let operation_id = operation_id.clone();
-            async move {
-                tokio::time::sleep(Duration::from_millis(500)).await;
-                manager.kill_operation(&operation_id).await
-            }
-        };
-        let (kill_res, upload_res) = tokio::join!(killer, async {
-            action
-                .clone()
-                .prepare_action()
-                .await?
-                .execute()
-                .await?
-                .upload_results()
-                .await
-        });
-        kill_res?;
-        let err = upload_res.expect_err("a killed upload must not complete");
+        running_actions_manager.kill_operation(&operation_id).await?;
+        let err = tokio::time::timeout(Duration::from_secs(30), upload)
+            .await?
+            .expect_err("a killed upload must not complete");
         assert_eq!(err.code, Code::Aborted, "{err:?}");
         assert!(
             started.elapsed() < Duration::from_secs(30),
@@ -8240,7 +8241,8 @@ exit 0
                 "-c".to_string(),
                 // Thirty MiB of its own under the action directory, then a
                 // long sleep: a disk sample sees it past the reservation.
-                "dd if=/dev/zero of=fill.bin bs=1M count=30 status=none; sleep 60".to_string(),
+                // Zero-filled blocks may take almost no space on compressed filesystems.
+                "head -c 31457280 /dev/urandom > fill.bin && sleep 60".to_string(),
             ],
             working_directory: ".".to_string(),
             environment_variables: vec![EnvironmentVariable {
@@ -8342,18 +8344,27 @@ exit 0
     #[cfg(target_family = "unix")]
     #[test]
     fn directory_private_kb_counts_only_files_newer_than_the_start() {
+        use std::io::Read;
+        use std::os::unix::fs::MetadataExt;
+
+        // Allocate real blocks even on filesystems that elide zero-filled blocks.
+        let mut data = vec![0u8; 64 * 1024];
+        std::fs::File::open("/dev/urandom")
+            .unwrap()
+            .read_exact(&mut data)
+            .unwrap();
         let dir = tempfile::tempdir().unwrap();
         let before = SystemTime::now() - Duration::from_secs(90);
         // An input with one link, as after the store evicted its blob, and
         // one with two: both older than the action, both left out.
         let input = dir.path().join("input.bin");
-        std::fs::write(&input, vec![0u8; 64 * 1024]).unwrap();
+        std::fs::write(&input, &data).unwrap();
         std::fs::File::open(&input)
             .unwrap()
             .set_modified(before)
             .unwrap();
         let linked = dir.path().join("linked.bin");
-        std::fs::write(&linked, vec![0u8; 64 * 1024]).unwrap();
+        std::fs::write(&linked, &data).unwrap();
         std::fs::File::open(&linked)
             .unwrap()
             .set_modified(before)
@@ -8362,20 +8373,24 @@ exit 0
         let since =
             nativelink_worker::running_actions_manager::directory_stamp(dir.path()).unwrap();
         let own = dir.path().join("own.bin");
-        std::fs::write(&own, vec![0u8; 64 * 1024]).unwrap();
+        std::fs::write(&own, &data).unwrap();
         std::fs::create_dir(dir.path().join("sub")).unwrap();
-        std::fs::write(
-            dir.path().join("sub").join("deep.bin"),
-            vec![0u8; 32 * 1024],
-        )
-        .unwrap();
+        let deep = dir.path().join("sub/deep.bin");
+        std::fs::write(&deep, &data[..32 * 1024]).unwrap();
+        // Exercise the inclusive cutoff and a later write explicitly. Flush
+        // delayed allocations before comparing two snapshots of st_blocks.
+        for (path, modified) in [(&own, since), (&deep, since + Duration::from_secs(1))] {
+            let file = std::fs::File::open(path).unwrap();
+            file.set_modified(modified).unwrap();
+            file.sync_all().unwrap();
+        }
         std::os::unix::fs::symlink(&own, dir.path().join("own-symlink")).unwrap();
         let kb =
             nativelink_worker::running_actions_manager::directory_private_kb(dir.path(), since);
-        assert!(
-            (90..=100).contains(&kb),
-            "own 64 KiB plus deep 32 KiB, not the inputs: {kb} KiB"
-        );
+        let own_blocks = own.metadata().unwrap().blocks();
+        let deep_blocks = deep.metadata().unwrap().blocks();
+        assert!(own_blocks > 0 && deep_blocks > 0);
+        assert_eq!(kb, (own_blocks + deep_blocks) / 2);
     }
 
     /// A timed-out action gets SIGTERM first and keeps what it printed;
@@ -9663,7 +9678,7 @@ exit 0
     {
         #[cfg(target_family = "unix")]
         const TEST_WRAPPER_SCRIPT_CONTENT: &str = "\
-#!/bin/bash
+#!/bin/sh
 echo '{\"failure\":\"timeout\"}' > \"$SIDE_CHANNEL_FILE\"
 exit 1
 ";
@@ -9821,7 +9836,7 @@ exit 1
     async fn entrypoint_reports_gpu_memory_via_side_channel()
     -> Result<(), Box<dyn core::error::Error>> {
         const TEST_WRAPPER_SCRIPT_CONTENT: &str = "\
-#!/bin/bash
+#!/bin/sh
 echo '{\"peak_gpu_memory_kb\": 5242880}' > \"$SIDE_CHANNEL_FILE\"
 exec \"$@\"
 ";
@@ -12221,8 +12236,6 @@ exec \"$@\"
         // Resolve tools in the test environment: Nix has no /bin/coreutils,
         // and the collector deliberately receives an empty environment.
         let shell = which::which("sh")?;
-        let cat = which::which("cat")?;
-        let copy = which::which("cp")?;
         let sleep = which::which("sleep")?;
 
         for outcome in ["success", "failure", "cancel", "timeout", "bazel"] {
@@ -12245,15 +12258,15 @@ set -eu
 IFS= read -r config
 printf '%s\n' "$config" >"$0.d/config"
 printf 'ready\n'
-"{cat}" >/dev/null
+while IFS= read -r _; do :; done
 IFS= read -r source <"$0.d/source"
-"{copy}" "$source" "$0.d/archive"
+# The fixture writes a single line without a trailing newline.
+IFS= read -r bytes <"$source" || [ -n "$bytes" ]
+printf '%s' "$bytes" >"$0.d/archive"
 : >"$0.d/finalizing"
 while [ ! -f "$0.d/release" ]; do "{sleep}" 0.01; done
 "#,
                         shell = shell.display(),
-                        cat = cat.display(),
-                        copy = copy.display(),
                         sleep = sleep.display(),
                     )
                     .as_bytes(),
