@@ -8146,10 +8146,10 @@ mod tests {
         )?;
         let processes = Arc::new(ActionProcesses::default());
         let missing = root.path().join("missing");
-        let group = crate::action_cgroup::ActionGroup::Leaf {
-            leaf: root.path().to_path_buf(),
-            rank: crate::action_cgroup::OomRank::Landing,
-        };
+        let group = crate::action_cgroup::ActionGroup::make(
+            root.path().join("group"),
+            crate::action_cgroup::OomRank::Landing,
+        )?;
         for launcher in [Path::new("/bin/sh"), missing.as_path()] {
             let watch = Arc::new(ActionMemoryWatch::default());
             let args = ["sh", "-c", r#"printf '%s\n' "$EXPLICIT" >> runs"#].map(OsStr::new);

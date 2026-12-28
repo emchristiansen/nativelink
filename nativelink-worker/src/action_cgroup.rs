@@ -688,9 +688,11 @@ fn setup_landing_leaf(actions_dir: &Path) -> Result<PathBuf, CgroupSetupError> {
 /// The rank follows the action's priority alone, whichever leaf it runs in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OomRank {
-    /// A landing action lowers its adjustment to `LANDING_OOM_SCORE_ADJ`, so it is chosen last.
+    /// A landing action lowers its adjustment to `LANDING_OOM_SCORE_ADJ`, so it ranks below every ordinary one
+    /// except where one of its processes is larger than an ordinary process by more than nine tenths of the limit.
     Landing,
-    /// Every other action raises its adjustment to `ORDINARY_OOM_SCORE_ADJ`, so it is chosen first.
+    /// Every other action raises its adjustment to `ORDINARY_OOM_SCORE_ADJ`; the kernel chooses by single process,
+    /// so the action holding the largest ordinary process goes first, not necessarily the largest action.
     Ordinary,
 }
 
@@ -707,7 +709,7 @@ impl OomRank {
 /// Whether the actions of one leaf share it or each get a cgroup of their own beneath it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ActionPlacement {
-    /// Every action runs in the leaf itself, so an out-of-memory kill ends one process.
+    /// Setup could not let the leaf delegate memory; each action retries that, and fails while it cannot.
     Leaf,
     /// Each action runs in its own `<leaf>/<name>` with `memory.oom.group` set,
     /// so an out-of-memory kill ends the whole action (J 23, n3355).
@@ -741,7 +743,7 @@ fn enable_per_action(leaf: &Path) -> ActionPlacement {
     match result {
         Ok(()) => ActionPlacement::PerAction,
         Err(error) => {
-            warn!(%error, path = %path.display(), "Actions share their leaf; an out-of-memory kill ends one process");
+            warn!(%error, path = %path.display(), "This leaf cannot delegate memory yet; its actions fail until it can");
             ActionPlacement::Leaf
         }
     }
@@ -754,35 +756,35 @@ static NEXT_ACTION_GROUP: AtomicU64 = AtomicU64::new(0);
 static UNREMOVED_GROUPS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 
 /// The cgroup one action runs in, with the rank the kernel uses to choose it at a memory limit.
+/// The group is removed when this value is dropped after the action ends.
 #[derive(Debug)]
-pub enum ActionGroup {
-    /// The action shares its leaf with others.
-    Leaf { leaf: PathBuf, rank: OomRank },
-    /// The action has its own cgroup, removed when this value is dropped after the action ends.
-    Own { dir: PathBuf, rank: OomRank },
+pub struct ActionGroup {
+    dir: PathBuf,
+    rank: OomRank,
 }
 
 impl ActionGroup {
+    /// Makes `dir` as an action's own group; dropping the value removes it.
+    pub fn make(dir: PathBuf, rank: OomRank) -> std::io::Result<Self> {
+        std::fs::create_dir(&dir)?;
+        let group = Self { dir, rank };
+        std::fs::write(group.dir.join("memory.oom.group"), "1\n")?;
+        Ok(group)
+    }
+
     /// The directory whose `cgroup.procs` the launcher joins.
     pub fn dir(&self) -> &Path {
-        match self {
-            Self::Leaf { leaf, .. } => leaf,
-            Self::Own { dir, .. } => dir,
-        }
+        &self.dir
     }
 
     pub const fn rank(&self) -> OomRank {
-        match self {
-            Self::Leaf { rank, .. } | Self::Own { rank, .. } => *rank,
-        }
+        self.rank
     }
 }
 
 impl Drop for ActionGroup {
     fn drop(&mut self) {
-        let Self::Own { dir, .. } = self else {
-            return;
-        };
+        let dir = &mut self.dir;
         if std::fs::remove_dir(&*dir).is_ok() {
             return;
         }
@@ -805,18 +807,19 @@ fn retry_unremoved_groups() {
 }
 
 impl DelegatedCgroupRoot {
-    /// A failure to make the action's own group fails the action: a leaf that delegates memory cannot hold processes,
-    /// so the action would otherwise run outside the limited actions group.
+    /// A failure to make the action's own group fails the action, which the scheduler retries: in a leaf that delegates
+    /// memory the action could not join the leaf itself, and an action outside its own group would escape the actions
+    /// group's limit or its whole-action kill (J 23, n3355).
     fn group_for_priority(&self, priority: i32) -> std::io::Result<ActionGroup> {
-        let leaf = self.leaf_for_priority(priority).to_path_buf();
-        let rank = OomRank::of_priority(priority);
-        let placement = if self.landing_leaf.as_ref() == Some(&leaf) {
+        let leaf = self.leaf_for_priority(priority);
+        let placement = if self.landing_leaf.as_deref() == Some(leaf) {
             self.landing_placement
         } else {
             self.shared_placement
         };
         if placement == ActionPlacement::Leaf {
-            return Ok(ActionGroup::Leaf { leaf, rank });
+            // Setup could not delegate memory here yet; every action tries again, and fails until the leaf can.
+            std::fs::write(leaf.join("cgroup.subtree_control"), "+memory\n")?;
         }
         retry_unremoved_groups();
         let name = format!(
@@ -824,11 +827,7 @@ impl DelegatedCgroupRoot {
             std::process::id(),
             NEXT_ACTION_GROUP.fetch_add(1, Ordering::Relaxed)
         );
-        let dir = leaf.join(name);
-        std::fs::create_dir(&dir)?;
-        let group = ActionGroup::Own { dir, rank };
-        std::fs::write(group.dir().join("memory.oom.group"), "1\n")?;
-        Ok(group)
+        ActionGroup::make(leaf.join(name), OomRank::of_priority(priority))
     }
 }
 
@@ -1214,9 +1213,7 @@ mod tests {
         ] {
             let group = root.group_for_priority(priority).unwrap();
             assert_eq!(group.rank(), rank);
-            let ActionGroup::Own { dir, .. } = &group else {
-                panic!("expected an own group, got {group:?}");
-            };
+            let dir = group.dir();
             assert_eq!(dir.parent().unwrap(), service.join(leaf));
             assert_eq!(
                 std::fs::read_to_string(dir.join("memory.oom.group")).unwrap(),
@@ -1226,7 +1223,7 @@ mod tests {
     }
 
     #[test]
-    fn a_leaf_that_cannot_delegate_memory_keeps_its_actions() {
+    fn a_leaf_that_cannot_delegate_memory_fails_its_actions() {
         let tmp = tempdir().unwrap();
         let service = tmp.path();
         write_controllers(service, "memory cpu pids\n");
@@ -1238,10 +1235,10 @@ mod tests {
             env_marker: None,
         };
         let root = DelegatedCgroupRoot::setup_in_dir_with(service, 4242, &probe).unwrap();
-        let group = root.group_for_priority(50).unwrap();
-        assert_eq!(group.dir(), service.join("actions/shared"));
-        assert_eq!(group.rank(), OomRank::Ordinary);
-        assert!(matches!(group, ActionGroup::Leaf { .. }));
+        assert!(root.group_for_priority(50).is_err());
+        assert!(std::fs::read_dir(service.join("actions/shared"))
+            .unwrap()
+            .all(|entry| entry.unwrap().file_name() == "cgroup.subtree_control"));
     }
 
     fn assert_shared_placement(service: &Path) {
