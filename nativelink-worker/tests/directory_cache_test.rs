@@ -87,6 +87,16 @@ async fn make_cas_store(slow_store: Arc<MemoryStore>) -> Arc<FastSlowStore> {
     )
 }
 
+// The backing filesystem store can warn independently about slow scans.
+fn no_directory_cache_warnings(lines: &[&str]) -> Result<(), String> {
+    for line in lines {
+        if line.contains("WARN") && line.contains("nativelink_worker::directory_cache:") {
+            return Err((*line).to_owned());
+        }
+    }
+    Ok(())
+}
+
 #[nativelink_test]
 async fn create_directory_cache() -> Result<(), Error> {
     let config = DirectoryCacheConfig {
@@ -96,7 +106,7 @@ async fn create_directory_cache() -> Result<(), Error> {
     let store = MemoryStore::new(&MemorySpec::default());
     DirectoryCache::new(config, make_cas_store(store).await).await?;
     assert!(!logs_contain("ERROR"));
-    assert!(!logs_contain("WARN"));
+    logs_assert(no_directory_cache_warnings);
     Ok(())
 }
 
@@ -123,7 +133,7 @@ async fn add_missing_file_to_cache() -> Result<(), Error> {
         "unexpected error: {err:?}",
     );
     assert!(!logs_contain("ERROR"));
-    assert!(!logs_contain("WARN"));
+    logs_assert(no_directory_cache_warnings);
     Ok(())
 }
 
@@ -196,7 +206,7 @@ async fn add_file_to_cache() -> Result<(), Error> {
     };
     single_insert(config).await?;
     assert!(!logs_contain("ERROR"));
-    assert!(!logs_contain("WARN"));
+    logs_assert(no_directory_cache_warnings);
     Ok(())
 }
 
@@ -224,7 +234,7 @@ async fn evicts_because_max_entries() -> Result<(), Error> {
     };
     double_insert(config).await?;
     assert!(!logs_contain("ERROR"));
-    assert!(!logs_contain("WARN"));
+    logs_assert(no_directory_cache_warnings);
     assert!(logs_contain(
         "Evicting cached directory digest=DigestInfo(\"0101010101010101010101010101010101010101010101010101010101010101-5\") size=0"
     ));
@@ -287,7 +297,7 @@ async fn evict_with_directory_entry() -> Result<(), Error> {
     );
     double_insert_with_data(config, store, encoded_directory.clone(), encoded_directory).await?;
     assert!(!logs_contain("ERROR"));
-    assert!(!logs_contain("WARN"));
+    logs_assert(no_directory_cache_warnings);
     // The cache entry's size is the sum of its FileNode digest sizes (the
     // single `demo file` node declares size 5); the empty `demo_subdir`
     // contributes 0. This is digest-derived accounting (OPT #2), not a
