@@ -120,8 +120,6 @@ pub const SLOW_INPUT_WALK_TRACE_THRESHOLD: core::time::Duration =
 /// lines still differs from the walk's typical call.
 pub const SLOW_INPUT_WALK_TRACE_DIRECTORIES: usize = 5;
 
-/// Spare empty groups per leaf, in addition to one group per running action.
-/// The io-investigator, 2026-12-28, requested reuse to stop per-action
-/// mkdir/rmdir churn on the cgroup mutex. Four spares absorb small bursts
-/// of completions without retaining the full concurrency peak.
-pub const MAX_IDLE_ACTION_GROUPS_PER_LEAF: usize = 4;
+/// The io-investigator, 2026-12-28: this worker runs up to 384 actions.
+/// Retain a full burst per leaf to avoid mkdir/rmdir after warm-up.
+pub const MAX_IDLE_ACTION_GROUPS_PER_LEAF: usize = 384;
