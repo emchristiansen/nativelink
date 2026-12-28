@@ -12224,8 +12224,6 @@ exec \"$@\"
         // Resolve tools in the test environment: Nix has no /bin/coreutils,
         // and the collector deliberately receives an empty environment.
         let shell = which::which("sh")?;
-        let cat = which::which("cat")?;
-        let copy = which::which("cp")?;
         let sleep = which::which("sleep")?;
 
         for outcome in ["success", "failure", "cancel", "timeout", "bazel"] {
@@ -12248,15 +12246,15 @@ set -eu
 IFS= read -r config
 printf '%s\n' "$config" >"$0.d/config"
 printf 'ready\n'
-"{cat}" >/dev/null
+while IFS= read -r _; do :; done
 IFS= read -r source <"$0.d/source"
-"{copy}" "$source" "$0.d/archive"
+# The fixture writes a single line without a trailing newline.
+IFS= read -r bytes <"$source" || [ -n "$bytes" ]
+printf '%s' "$bytes" >"$0.d/archive"
 : >"$0.d/finalizing"
 while [ ! -f "$0.d/release" ]; do "{sleep}" 0.01; done
 "#,
                         shell = shell.display(),
-                        cat = cat.display(),
-                        copy = copy.display(),
                         sleep = sleep.display(),
                     )
                     .as_bytes(),
