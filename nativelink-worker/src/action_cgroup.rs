@@ -728,7 +728,9 @@ fn enable_per_action(leaf: &Path) -> ActionPlacement {
     if let Ok(children) = std::fs::read_dir(leaf) {
         for child in children.flatten() {
             if child.file_type().is_ok_and(|kind| kind.is_dir()) {
-                drop(std::fs::remove_dir(child.path()));
+                if std::fs::remove_dir(child.path()).is_ok() {
+                    record_churn(leaf, |counts| counts.removed += 1);
+                }
             }
         }
     }
@@ -768,6 +770,48 @@ static IDLE_GROUPS: Mutex<BTreeMap<PathBuf, VecDeque<IdleGroup>>> = Mutex::new(B
 type RemovalQueue = BTreeSet<(Instant, u32, PathBuf)>;
 static PENDING: Mutex<BTreeMap<PathBuf, RemovalQueue>> = Mutex::new(BTreeMap::new());
 
+#[derive(Default)]
+struct Churn {
+    made: u64,
+    reused: u64,
+    removed: u64,
+}
+
+static CHURN: Mutex<BTreeMap<PathBuf, Churn>> = Mutex::new(BTreeMap::new());
+
+fn record_churn(leaf: &Path, update: impl FnOnce(&mut Churn)) {
+    let mut churn = CHURN.lock();
+    if let Some(counts) = churn.get_mut(leaf) {
+        update(counts);
+    } else {
+        update(churn.entry(leaf.to_owned()).or_default());
+    }
+}
+
+fn take_churn(leaf: &Path) -> Churn {
+    CHURN.lock().remove(leaf).unwrap_or_default()
+}
+
+/// Report each delegated leaf even during quiet minutes.
+pub async fn log_group_churn() {
+    let Some(root) = SETUP_STATE.get().and_then(|state| state.delegated.as_ref()) else {
+        return;
+    };
+    loop {
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        for leaf in std::iter::once(&root.actions_leaf).chain(&root.landing_leaf) {
+            let counts = take_churn(leaf);
+            info!(
+                leaf = %leaf.display(),
+                made = counts.made,
+                reused = counts.reused,
+                removed = counts.removed,
+                "Action cgroup churn since last report"
+            );
+        }
+    }
+}
+
 fn oom_counts(dir: &Path) -> Option<(u64, u64)> {
     let events = std::fs::read_to_string(dir.join("memory.events")).ok()?;
     let count = |prefix: &str| {
@@ -804,6 +848,9 @@ pub struct ActionGroup {
 impl ActionGroup {
     pub fn make(dir: PathBuf, rank: OomRank) -> std::io::Result<Self> {
         std::fs::create_dir(&dir)?;
+        if let Some(leaf) = dir.parent() {
+            record_churn(leaf, |counts| counts.made += 1);
+        }
         let initial_oom = oom_counts(&dir);
         let group = Self::checkout(dir, rank, initial_oom);
         std::fs::write(group.dir.join("memory.oom.group"), "1\n")?;
@@ -888,10 +935,16 @@ fn recycle(dir: PathBuf, oom: (u64, u64)) {
 // Leave persistent failures for the startup sweep.
 fn remove_or_retry(dir: PathBuf, attempt: u32, now: Instant) {
     const MAX_ATTEMPTS: u32 = 8;
-    if std::fs::remove_dir(&dir).is_err_and(|e| e.kind() != ErrorKind::NotFound)
-        && attempt + 1 < MAX_ATTEMPTS
-    {
-        schedule_removal(dir, attempt + 1, now);
+    match std::fs::remove_dir(&dir) {
+        Ok(()) => {
+            if let Some(leaf) = dir.parent() {
+                record_churn(leaf, |counts| counts.removed += 1);
+            }
+        }
+        Err(e) if e.kind() != ErrorKind::NotFound && attempt + 1 < MAX_ATTEMPTS => {
+            schedule_removal(dir, attempt + 1, now);
+        }
+        Err(_) => {}
     }
 }
 
@@ -943,6 +996,7 @@ impl DelegatedCgroupRoot {
             // Only the worker assigns these groups. Recheck emptiness before
             // sampling both counters for the next action.
             if populated(&idle.dir) == Some(false) && oom_counts(&idle.dir) == Some(idle.oom) {
+                record_churn(leaf, |counts| counts.reused += 1);
                 return Ok(ActionGroup::checkout(idle.dir, rank, Some(idle.oom)));
             }
             retire(idle.dir);
@@ -1542,10 +1596,18 @@ mod tests {
         }
         retry_unremoved_groups(&root.actions_leaf, Instant::now() + Duration::from_secs(1));
         assert!(!excess.exists());
+        let counts = take_churn(&root.actions_leaf);
+        assert_eq!(counts.made, dirs.len() as u64);
+        assert_eq!(counts.reused, 0);
+        assert_eq!(counts.removed, 1);
         // Check out another full burst without returning any groups.
         let burst: Vec<_> = (0..MAX_IDLE_ACTION_GROUPS_PER_LEAF)
             .map(|_| root.group_for_priority_at(0, after_quarantine()).unwrap())
             .collect();
+        let counts = take_churn(&root.actions_leaf);
+        assert_eq!(counts.made, 0);
+        assert_eq!(counts.reused, burst.len() as u64);
+        assert_eq!(counts.removed, 0);
         for group in burst {
             assert!(dirs.iter().any(|dir| dir == group.dir()));
             finish_group(group, "populated 0\n");
