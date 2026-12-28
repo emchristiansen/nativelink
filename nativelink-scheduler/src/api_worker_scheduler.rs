@@ -38,13 +38,14 @@ use nativelink_proto::com::github::trace_machina::nativelink::events::{
     Event, OriginEvent, ResponseEvent, event, response_event,
 };
 use nativelink_proto::com::github::trace_machina::nativelink::remote_execution::{
+    ExecuteResult, execute_result,
     ActionAttemptEnded, ActionResourceUsage, AttemptEndReason, ResourceOutcome, WorkerLoad,
 };
 use nativelink_util::action_messages::{
     ActionStage, ActionUniqueQualifier, MISSING_INPUT_ERROR_TIP, OperationId,
     STORE_UNREACHABLE_ERROR_TIP, WorkerId,
 };
-use nativelink_util::capacity_channel::{DispatchKey, DoorView, GrantState};
+use nativelink_util::capacity_channel::{DispatchKey, DoorView, GrantState, WorkerFacts};
 use nativelink_util::metrics::{
     AgeBuckets, WorkerDisconnectReason, record_dispatch_requeue, record_execution_cpu_time,
     record_execution_peak_memory, record_held_workers, record_hold_waiting_turn,
@@ -58,6 +59,7 @@ use nativelink_util::operation_state_manager::{
 use nativelink_util::origin_event::{get_node_id, publish_origin_event};
 use nativelink_util::platform_properties::{PlatformProperties, PlatformPropertyValue};
 use nativelink_util::shutdown_guard::ShutdownGuard;
+use prost::Message as _;
 use tokio::sync::{Notify, Semaphore, mpsc};
 use tonic::async_trait;
 use tracing::{debug, error, info, trace, warn};
@@ -3013,6 +3015,21 @@ impl ApiWorkerSchedulerImpl {
             ));
         }
 
+        // PROTOTYPE (O 20): on the grant path the worker's message names only
+        // an operation, so it cannot say which attempt its result is of.
+        // It is a prompt to reread and nothing else: the result is taken
+        // from the durable final, which names the whole attempt
+        // (`sync_capacity_projection`).
+        if worker.grant_accounting.is_some()
+            && match &update {
+                UpdateOperationType::UpdateWithActionStage(stage) => stage.is_finished(),
+                UpdateOperationType::UpdateWithError(_) => true,
+                _ => false,
+            }
+        {
+            return Ok(None);
+        }
+
         // How the attempt ended, for the outcome tripwire: a failure the
         // worker is answerable for (its command or input fetch timed out,
         // or it errored), a success (a result, whatever the exit code), or
@@ -3576,7 +3593,11 @@ impl ApiWorkerSchedulerImpl {
     /// function of the view, so reading the same view again, a repeated
     /// notice, and a rebuild after this scheduler restarts are one
     /// operation, and no grant is counted twice or returned twice.
-    async fn sync_capacity_projection(&mut self, view: &DoorView) -> ProjectionSync {
+    async fn sync_capacity_projection(
+        &mut self,
+        view: &DoorView,
+        finals: &WorkerFacts,
+    ) -> ProjectionSync {
         let mut sync = ProjectionSync {
             view_version: view.version,
             ..ProjectionSync::default()
@@ -3692,6 +3713,106 @@ impl ApiWorkerSchedulerImpl {
             }
             if !waiting.is_empty() {
                 self.grant_orphans.insert(worker_id, (generation, waiting));
+            }
+        }
+
+        // Results. A settled grant's result is the one its final named, and
+        // it is applied to the entry that is that very attempt: the same
+        // worker generation, binding, grant and attempt. An entry that only
+        // shares the operation is another attempt and is left alone. The
+        // entry is taken before the write, so a result is applied at most
+        // once however often the view is read.
+        for grant in &view.grants {
+            let GrantState::Settled { category } = &grant.state else {
+                continue;
+            };
+            let Some(generation) = view.generation(grant.key.worker_generation) else {
+                continue;
+            };
+            let worker_id = WorkerId(generation.pool_instance.clone());
+            let operation_id = OperationId::from(grant.key.request.operation.as_str());
+            let is_this_attempt =
+                |pending: &PendingActionInfoData| pending.dispatch_key.as_ref() == Some(&grant.key);
+            let connected = self.workers.peek(&worker_id).is_some_and(|worker| {
+                worker
+                    .running_action_infos
+                    .get(&operation_id)
+                    .is_some_and(is_this_attempt)
+            });
+            let orphaned = !connected
+                && self.grant_orphans.get(&worker_id).is_some_and(|(_, running)| {
+                    running.get(&operation_id).is_some_and(is_this_attempt)
+                });
+            if !connected && !orphaned {
+                continue;
+            }
+            let update = match &grant.result {
+                Some(result) => match finals.read_result(result) {
+                    Ok(bytes) => update_from_final_result(&bytes),
+                    Err(err) => {
+                        // Left in place: the next reread tries again.
+                        warn!(?err, grant = grant.key.grant, "Could not read a final's result");
+                        sync.results_unreadable.push(grant.key.clone());
+                        continue;
+                    }
+                },
+                None => UpdateOperationType::UpdateWithError(make_err!(
+                    Code::Aborted,
+                    "The attempt ended without a result: {category:?}"
+                )),
+            };
+            let pending = if connected {
+                self.workers
+                    .peek_mut(&worker_id)
+                    .and_then(|worker| worker.running_action_infos.remove(&operation_id))
+            } else {
+                let pending = self
+                    .grant_orphans
+                    .get_mut(&worker_id)
+                    .and_then(|(_, running)| running.remove(&operation_id));
+                if self
+                    .grant_orphans
+                    .get(&worker_id)
+                    .is_some_and(|(_, running)| running.is_empty())
+                {
+                    self.grant_orphans.remove(&worker_id);
+                }
+                pending
+            };
+            let Some(pending) = pending else {
+                continue;
+            };
+            let attempt_ended = if pending.kill_requested_at.is_some() {
+                None
+            } else {
+                attempt_end_reason(&update).zip(Some(pending.action_info.clone()))
+            };
+            let held_result = match &update {
+                UpdateOperationType::UpdateWithActionStage(stage @ ActionStage::Completed(_)) => {
+                    Some(self.lost_results.insert_in_flight(
+                        operation_id.clone(),
+                        worker_id.clone(),
+                        pending.action_info.clone(),
+                        stage.clone(),
+                    ))
+                }
+                _ => None,
+            };
+            let mut prepared = PreparedActionUpdate {
+                update: Some(update),
+                worker_node: None,
+                attempt_ended,
+                held_result,
+                completion_result: Ok(()),
+            };
+            let written = prepared
+                .write(self.worker_state_manager.as_ref(), &worker_id, &operation_id)
+                .await;
+            match self.finish_action_update(&worker_id, &operation_id, prepared, written) {
+                Ok(()) => sync.results_applied.push(grant.key.clone()),
+                // Refused by the store: held for the executing sweep, as a
+                // refused message result is, and still in the final.
+                Err(_) => sync.results_refused.push(grant.key.clone()),
             }
         }
         self.capacity_changed();
@@ -3833,6 +3954,37 @@ pub struct ProjectionSync {
     /// Operations requeued because the door's record shows their pool
     /// verified dead.
     pub lost: Vec<OperationId>,
+    /// Attempts whose result was taken from their durable final and
+    /// written, by full dispatch identity.
+    pub results_applied: Vec<DispatchKey>,
+    /// Attempts whose result the store refused; it is held for the
+    /// executing sweep.
+    pub results_refused: Vec<DispatchKey>,
+    /// Attempts whose result could not be read yet.
+    pub results_unreadable: Vec<DispatchKey>,
+}
+
+/// PROTOTYPE (O 20): the update a final's result stands for. The bytes
+/// are the `ExecuteResult` the worker's message carries, as the worker
+/// committed them with its final.
+fn update_from_final_result(bytes: &[u8]) -> UpdateOperationType {
+    let update = ExecuteResult::decode(bytes)
+        .map_err(|err| make_err!(Code::Internal, "A final's result does not decode: {err}"))
+        .and_then(|result| {
+            result
+                .result
+                .err_tip(|| "A final's ExecuteResult holds no result")
+        })
+        .and_then(|result| match result {
+            execute_result::Result::ExecuteResponse(response) => response
+                .try_into()
+                .map(UpdateOperationType::UpdateWithActionStage)
+                .err_tip(|| "Failed to convert a final's ExecuteResponse into an ActionStage"),
+            execute_result::Result::InternalError(status) => {
+                Ok(UpdateOperationType::UpdateWithError(status.into()))
+            }
+        });
+    update.unwrap_or_else(UpdateOperationType::UpdateWithError)
 }
 
 /// PROTOTYPE (O 20): see `ApiWorkerScheduler::capacity_for_test`.
@@ -4087,9 +4239,13 @@ impl ApiWorkerScheduler {
     /// PROTOTYPE (nix-config #1945, O 20), not for deployment: rereads the
     /// door's committed view into the capacity projection of every
     /// grant-charged worker. A notice only prompts this call.
-    pub async fn sync_capacity_projection(&self, view: &DoorView) -> ProjectionSync {
+    pub async fn sync_capacity_projection(
+        &self,
+        view: &DoorView,
+        finals: &WorkerFacts,
+    ) -> ProjectionSync {
         let mut inner = self.inner.lock().await;
-        inner.sync_capacity_projection(view).await
+        inner.sync_capacity_projection(view, finals).await
     }
 
     /// PROTOTYPE (O 20): what this scheduler holds for a worker's capacity.

@@ -222,6 +222,10 @@ pub struct GrantView {
     pub key: DispatchKey,
     pub claim: Claim,
     pub state: GrantState,
+    /// Where the result of a settled grant is: the one its final named.
+    /// It belongs to this grant's attempt and to no other.
+    #[serde(default)]
+    pub result: Option<ResultRef>,
 }
 
 /// R 2 as the door publishes it.
@@ -436,6 +440,12 @@ impl WorkerFacts {
         publish_new(&self.dir, &name, &to_json(&worker_final)?)
     }
 
+    /// Whether `key`'s grant already has its final.
+    #[must_use]
+    pub fn has_final(&self, key: &DispatchKey) -> bool {
+        self.dir.join(Self::final_name(key)).exists()
+    }
+
     /// Every final in the directory, by generation and grant.
     pub fn read_finals(&self) -> io::Result<Vec<WorkerFinal>> {
         read_all(&self.dir, "final-")
@@ -519,6 +529,7 @@ mod tests {
             key: key(number),
             claim: Claim::default(),
             state,
+            result: None,
         };
         let view = DoorView {
             version: 1,

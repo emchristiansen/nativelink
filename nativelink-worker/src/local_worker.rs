@@ -1031,23 +1031,23 @@ impl<'a, T: WorkerApiClientTrait + 'static, U: RunningActionsManager> LocalWorke
                                             let action_stage = ActionStage::Completed(action_result);
                                             let execute_response: ExecuteResponse = action_stage.into();
                                             // PROTOTYPE (O 20): uploaded and cached; retire the
-                                            // place, then publish the final with its result.
+                                            // place, then publish the final with the very result
+                                            // the message carries, bound to the attempt's identity.
                                             // The message below is a notification.
+                                            let execute_result = ExecuteResult{
+                                                instance_name,
+                                                operation_id,
+                                                result: Some(execute_result::Result::ExecuteResponse(execute_response)),
+                                                resource_usage,
+                                            };
                                             if let Some(attempt_final) = &publish_final {
                                                 attempt_final.finish(
                                                     FinalCategory::Completed,
                                                     None,
-                                                    Some(&execute_response.encode_to_vec()),
+                                                    Some(&execute_result.encode_to_vec()),
                                                 );
                                             }
-                                            grpc_client.execution_response(
-                                                ExecuteResult{
-                                                    instance_name,
-                                                    operation_id,
-                                                    result: Some(execute_result::Result::ExecuteResponse(execute_response)),
-                                                    resource_usage,
-                                                }
-                                            )
+                                            grpc_client.execution_response(execute_result)
                                             .instrument(info_span!("worker.report_result"))
                                             .await
                                             .err_tip(|| "Error while calling execution_response")?;
@@ -1060,7 +1060,7 @@ impl<'a, T: WorkerApiClientTrait + 'static, U: RunningActionsManager> LocalWorke
                                                 && e.messages.iter().any(|m| m == MISSING_INPUT_ERROR_TIP);
                                             // PROTOTYPE (O 20): the final carries the outcome
                                             // and any pause together, before the message.
-                                            if let Some(attempt_final) = &publish_final {
+                                            let final_outcome = publish_final.as_ref().map(|attempt_final| {
                                                 let (category, pause) = if attempt_final.was_kill_requested() {
                                                     (FinalCategory::Killed, None)
                                                 } else if is_cas_blob_missing {
@@ -1070,8 +1070,8 @@ impl<'a, T: WorkerApiClientTrait + 'static, U: RunningActionsManager> LocalWorke
                                                 } else {
                                                     (FinalCategory::InternalError, None)
                                                 };
-                                                attempt_final.finish(category, pause, None);
-                                            }
+                                                (attempt_final, category, pause)
+                                            });
                                             if is_cas_blob_missing {
                                                 warn!(
                                                     ?e,
@@ -1109,22 +1109,30 @@ impl<'a, T: WorkerApiClientTrait + 'static, U: RunningActionsManager> LocalWorke
                                                     ..ActionResult::default()
                                                 };
                                                 let action_stage = ActionStage::Completed(action_result);
-                                                grpc_client.execution_response(ExecuteResult{
+                                                let execute_result = ExecuteResult{
                                                     instance_name,
                                                     operation_id,
                                                     result: Some(execute_result::Result::ExecuteResponse(action_stage.into())),
                                                     resource_usage: None,
-                                                })
+                                                };
+                                                if let Some((attempt_final, category, pause)) = final_outcome {
+                                                    attempt_final.finish(category, pause, Some(&execute_result.encode_to_vec()));
+                                                }
+                                                grpc_client.execution_response(execute_result)
                                                 .instrument(info_span!("worker.report_result"))
                                                 .await
                                                 .err_tip(|| "Error calling execution_response with missing inputs")?;
                                             } else {
-                                                grpc_client.execution_response(ExecuteResult{
+                                                let execute_result = ExecuteResult{
                                                     instance_name,
                                                     operation_id,
                                                     result: Some(execute_result::Result::InternalError(e.into())),
                                                     resource_usage: None,
-                                                })
+                                                };
+                                                if let Some((attempt_final, category, pause)) = final_outcome {
+                                                    attempt_final.finish(category, pause, Some(&execute_result.encode_to_vec()));
+                                                }
+                                                grpc_client.execution_response(execute_result)
                                                 .instrument(info_span!("worker.report_result"))
                                                 .await
                                                 .err_tip(|| "Error calling execution_response with error")?;

@@ -164,7 +164,11 @@ impl CapacityPool {
             }
         };
         let generation = view.current_generation(self.pool_instance())?.generation;
+        // An attempt that already published its final is over here, though
+        // the door may not have read it yet: its grant is not this
+        // dispatch's.
         view.open_grants(generation)
+            .filter(|grant| !self.facts.has_final(&grant.key))
             .find(|grant| grant.key.request.operation == operation_id)
             .map(|grant| grant.key.clone())
     }

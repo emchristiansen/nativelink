@@ -502,6 +502,7 @@ impl StubDoor {
                     key: grant.key.clone(),
                     claim: grant.claim.clone(),
                     state: grant.state.clone(),
+                    result: grant.result.clone(),
                 })
                 .collect(),
         }
@@ -632,6 +633,17 @@ impl StubDoor {
         };
         if known.granted {
             return Err("the attempt already has its grant");
+        }
+        // A later attempt of an operation follows the recorded outcome of
+        // the earlier one: two attempts never hold open grants together.
+        if self.state.grants.values().any(|grant| {
+            grant.state.is_open()
+                && grant.key.request != *request
+                && grant.key.request.origin == request.origin
+                && grant.key.request.epoch == request.epoch
+                && grant.key.request.operation == request.operation
+        }) {
+            return Err("an earlier attempt of the operation is not closed");
         }
         if !self
             .state

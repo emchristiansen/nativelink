@@ -126,6 +126,10 @@ pub enum WorkerIdChosenBy {
 pub struct PendingActionInfoData {
     /// The original enqueue key, paired with the operation ID in the worker map.
     pub(crate) sort_key: AwaitedActionSortKey,
+    /// PROTOTYPE (O 20): the full identity of the attempt this entry is,
+    /// on the grant path. A result is applied to the entry whose identity
+    /// its final names, never to an entry that only shares the operation.
+    pub(crate) dispatch_key: Option<DispatchKey>,
     #[metric]
     pub action_info: ActionInfoWithProps,
     /// The last worker timestamp observed when the scheduler sent the kill.
@@ -712,7 +716,8 @@ impl Worker {
         // committed grant, and the send charges nothing: the charge is
         // the grant, applied by `apply_grant`.
         let charged_by_grant = self.grant_accounting.is_some();
-        if charged_by_grant && self.projected_grant_for(&operation_id).is_none() {
+        let dispatch_key = self.projected_grant_for(&operation_id).cloned();
+        if charged_by_grant && dispatch_key.is_none() {
             return Err(make_err!(
                 Code::FailedPrecondition,
                 "Operation {operation_id} has no committed grant on worker {}",
@@ -752,6 +757,7 @@ impl Worker {
                     operation_id,
                     PendingActionInfoData {
                         sort_key,
+                        dispatch_key,
                         action_info,
                         kill_requested_at: None,
                         missed_reports: 0,

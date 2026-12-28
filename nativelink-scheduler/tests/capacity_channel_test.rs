@@ -38,7 +38,9 @@ use nativelink_config::schedulers::WorkerAllocationStrategy;
 use nativelink_error::{Code, Error};
 use nativelink_macro::nativelink_test;
 use nativelink_metric::MetricsComponent;
-use nativelink_proto::com::github::trace_machina::nativelink::remote_execution::UpdateForWorker;
+use nativelink_proto::com::github::trace_machina::nativelink::remote_execution::{
+    ExecuteResult, UpdateForWorker, execute_result,
+};
 use nativelink_scheduler::api_worker_scheduler::{
     ApiWorkerScheduler, CapacityForTest, ProjectionSync,
 };
@@ -64,6 +66,7 @@ use nativelink_util::origin_event::OriginMetadata;
 use nativelink_util::platform_properties::{PlatformProperties, PlatformPropertyValue};
 use parking_lot::Mutex;
 use pretty_assertions::assert_eq;
+use prost::Message;
 use tokio::sync::{Notify, mpsc};
 use utils::scheduler_utils::make_base_action_info;
 use utils::stub_door::{
@@ -82,17 +85,19 @@ const NOW: u64 = 10_000;
 /// results as a store at its ceiling does.
 #[derive(Default, MetricsComponent)]
 struct RecordingStateManager {
-    updates: Mutex<Vec<(String, &'static str)>>,
+    /// Every write, by operation: `result:<exit code>` for a result, so
+    /// that a test can tell whose result was written.
+    updates: Mutex<Vec<(String, String)>>,
     refusing: AtomicBool,
 }
 
 impl RecordingStateManager {
-    fn updates_for(&self, operation: &str) -> Vec<&'static str> {
+    fn updates_for(&self, operation: &str) -> Vec<String> {
         self.updates
             .lock()
             .iter()
             .filter(|(updated, _)| updated == operation)
-            .map(|(_, kind)| *kind)
+            .map(|(_, kind)| kind.clone())
             .collect()
     }
 }
@@ -106,14 +111,17 @@ impl WorkerStateManager for RecordingStateManager {
         update: UpdateOperationType,
     ) -> Result<(), Error> {
         let kind = match &update {
-            UpdateOperationType::UpdateWithActionStage(stage) if stage.is_finished() => "result",
-            UpdateOperationType::UpdateWithDisconnect(_) => "disconnect",
-            UpdateOperationType::UpdateWithDecline(_) => "decline",
-            UpdateOperationType::UpdateWithError(_) => "error",
-            _ => "other",
+            UpdateOperationType::UpdateWithActionStage(ActionStage::Completed(result)) => {
+                format!("result:{}", result.exit_code)
+            }
+            UpdateOperationType::UpdateWithDisconnect(_) => "disconnect".to_string(),
+            UpdateOperationType::UpdateWithDecline(_) => "decline".to_string(),
+            UpdateOperationType::UpdateWithError(err) => format!("error:{:?}", err.code),
+            _ => "other".to_string(),
         };
+        let is_result = kind.starts_with("result:");
         self.updates.lock().push((operation_id.to_string(), kind));
-        if kind == "result" && self.refusing.load(Ordering::Acquire) {
+        if is_result && self.refusing.load(Ordering::Acquire) {
             return Err(nativelink_error::make_err!(
                 Code::ResourceExhausted,
                 "the store refuses the result"
@@ -164,6 +172,35 @@ fn properties(minimums: &BTreeMap<String, u64>) -> PlatformProperties {
             .map(|(name, value)| (name.clone(), PlatformPropertyValue::Minimum(*value)))
             .collect(),
     )
+}
+
+/// The `ExecuteResult` a worker commits with its final: what its message
+/// carries.
+fn result_bytes(operation: &str, category: FinalCategory, exit_code: i32) -> Vec<u8> {
+    let result = match category {
+        FinalCategory::Completed | FinalCategory::FailedPrecondition => {
+            execute_result::Result::ExecuteResponse(
+                ActionStage::Completed(ActionResult {
+                    exit_code,
+                    ..ActionResult::default()
+                })
+                .into(),
+            )
+        }
+        FinalCategory::Backpressure => execute_result::Result::InternalError(
+            nativelink_error::make_err!(Code::ResourceExhausted, "disk guard").into(),
+        ),
+        _ => execute_result::Result::InternalError(
+            nativelink_error::make_err!(Code::Internal, "the attempt failed").into(),
+        ),
+    };
+    ExecuteResult {
+        instance_name: "main".to_string(),
+        operation_id: operation.to_string(),
+        result: Some(result),
+        resource_usage: None,
+    }
+    .encode_to_vec()
 }
 
 fn new_scheduler(state: Arc<RecordingStateManager>) -> Arc<ApiWorkerScheduler> {
@@ -326,7 +363,9 @@ impl Rig {
         let view = read_view(&self.directory.path().join("door"))
             .unwrap()
             .expect("the door has published a view");
-        self.scheduler.sync_capacity_projection(&view).await
+        self.scheduler
+            .sync_capacity_projection(&view, &self.facts)
+            .await
     }
 
     /// Announces `operation` and binds a new live waiter to it on `pool`.
@@ -393,13 +432,25 @@ impl Rig {
 
     /// The worker's message to the scheduler for a finished attempt.
     async fn message(&self, pool: &Pool, operation: &str) -> Result<(), Error> {
+        self.message_with_exit(pool, operation, 0).await
+    }
+
+    /// The same, with the exit code the message's result carries. The
+    /// message names the operation and nothing else of the attempt.
+    async fn message_with_exit(
+        &self,
+        pool: &Pool,
+        operation: &str,
+        exit_code: i32,
+    ) -> Result<(), Error> {
         self.scheduler
             .update_action(
                 &pool.worker_id(),
                 &OperationId::from(operation),
-                UpdateOperationType::UpdateWithActionStage(ActionStage::Completed(
-                    ActionResult::default(),
-                )),
+                UpdateOperationType::UpdateWithActionStage(ActionStage::Completed(ActionResult {
+                    exit_code,
+                    ..ActionResult::default()
+                })),
             )
             .await
     }
@@ -424,10 +475,24 @@ impl Rig {
         }
     }
 
-    /// The worker publishes its durable final for `grant`.
+    /// The worker publishes its durable final for `grant`, with the result
+    /// its message would carry: exit code 0 for a completed attempt, the
+    /// error otherwise.
     fn publish_final(&self, grant: u64, category: FinalCategory, pause: Option<Pause>) -> bool {
+        self.publish_final_with_exit(grant, category, pause, 0)
+    }
+
+    fn publish_final_with_exit(
+        &self,
+        grant: u64,
+        category: FinalCategory,
+        pause: Option<Pause>,
+        exit_code: i32,
+    ) -> bool {
+        let worker_final = self.final_of(grant, category, pause);
+        let result = result_bytes(&worker_final.key.request.operation, category, exit_code);
         self.facts
-            .publish_final(self.final_of(grant, category, pause), Some(b"result"))
+            .publish_final(worker_final, Some(&result))
             .unwrap()
     }
 
@@ -1297,7 +1362,7 @@ async fn duplicate_final_releases_once() -> Result<(), Error> {
     assert_eq!(rig.door.recorded_releases(grant), 1);
     assert_eq!(rig.door.open_grants(1), vec![other]);
     assert_eq!(rig.door.free_slots(1), Some(1));
-    assert_eq!(rig.state.updates_for("a"), vec!["result"]);
+    assert_eq!(rig.state.updates_for("a"), vec!["result:0"]);
     rig.assert_one_charge(&pool).await;
     Ok(())
 }
@@ -1539,10 +1604,16 @@ async fn sent_message_without_final_releases_nothing() -> Result<(), Error> {
     );
     rig.door.read_finals();
     rig.sync().await;
-    assert_eq!(rig.state.updates_for("a"), vec!["result"]);
+    assert!(
+        rig.state.updates_for("a").is_empty(),
+        "the message wrote no result either: it cannot say whose it is"
+    );
     let capacity = rig.capacity(&pool).await;
     assert_eq!(capacity.inflight_actions, 2, "the message returned no slot");
-    assert_eq!(capacity.running_operations, vec!["b".to_string()]);
+    assert_eq!(
+        capacity.running_operations,
+        vec!["a".to_string(), "b".to_string()]
+    );
     assert!(!capacity.can_accept_work);
     assert!(!rig.scheduler_has_room().await);
     assert_eq!(rig.door.grant_state(grant), GrantState::Entered);
@@ -1550,7 +1621,10 @@ async fn sent_message_without_final_releases_nothing() -> Result<(), Error> {
 
     assert!(rig.publish_final(grant, FinalCategory::Completed, None));
     rig.door.read_finals();
-    assert_eq!(rig.sync().await.settled, vec![grant]);
+    let sync = rig.sync().await;
+    assert_eq!(sync.settled, vec![grant]);
+    assert_eq!(sync.results_applied, vec![rig.door.key(grant)]);
+    assert_eq!(rig.state.updates_for("a"), vec!["result:0"]);
     assert_eq!(rig.capacity(&pool).await.inflight_actions, 1);
     assert!(rig.scheduler_has_room().await);
     rig.assert_one_charge(&pool).await;
@@ -1698,9 +1772,9 @@ async fn duplicate_final_does_not_reset_pause() -> Result<(), Error> {
     Ok(())
 }
 
-/// Brief (D 384): the scheduler's state write is refused after the final.
-/// The slot is returned once, and the result stays recoverable, from the
-/// final and from the scheduler's held results.
+/// Brief (D 384): the scheduler's state write is refused when the final's
+/// result is written. The slot is returned once, and the result stays
+/// recoverable, from the final and from the scheduler's held results.
 #[nativelink_test]
 async fn result_retained_through_failed_store_write() -> Result<(), Error> {
     let mut rig = Rig::new();
@@ -1709,11 +1783,14 @@ async fn result_retained_through_failed_store_write() -> Result<(), Error> {
     let grant = rig.grant("a", &pool);
     rig.sync().await;
     rig.dispatch(&pool, "a").await?;
-    assert!(rig.publish_final(grant, FinalCategory::Completed, None));
+    assert!(rig.publish_final_with_exit(grant, FinalCategory::Completed, None, 9));
+    rig.door.read_finals();
 
     rig.state.refusing.store(true, Ordering::Release);
-    let refused = rig.message(&pool, "a").await;
-    assert!(refused.is_err(), "the store refuses the result");
+    let sync = rig.sync().await;
+    assert_eq!(sync.settled, vec![grant]);
+    assert_eq!(sync.results_refused, vec![rig.door.key(grant)]);
+    assert!(sync.results_applied.is_empty());
     assert!(matches!(
         rig.scheduler
             .running_on_worker(&pool.worker_id(), &OperationId::from("a"))
@@ -1721,28 +1798,346 @@ async fn result_retained_through_failed_store_write() -> Result<(), Error> {
         Some(OnWorker::ResultHeld(_))
     ));
 
-    rig.door.read_finals();
-    assert_eq!(rig.sync().await.settled, vec![grant]);
-    // The refused write, a second message and a second reread return
-    // nothing more.
+    // A message, a second reread and a returning door give back nothing
+    // more and write nothing more.
     drop(rig.message(&pool, "a").await);
     rig.door.read_finals();
-    assert!(rig.sync().await.settled.is_empty());
+    rig.reopen_door();
+    rig.door.read_finals();
+    let again = rig.sync().await;
+    assert!(again.settled.is_empty() && again.results_refused.is_empty());
     assert_eq!(rig.door.recorded_releases(grant), 1);
     assert_eq!(rig.door.free_slots(1), Some(2));
+    assert_eq!(
+        rig.state.updates_for("a"),
+        vec!["result:9"],
+        "one write, refused"
+    );
     rig.assert_one_charge(&pool).await;
 
     let result = rig
         .door
         .result(grant)
         .expect("the final carries its result");
-    assert_eq!(rig.facts.read_result(&result).unwrap(), b"result");
+    assert_eq!(
+        rig.facts.read_result(&result).unwrap(),
+        result_bytes("a", FinalCategory::Completed, 9)
+    );
     assert!(matches!(
         rig.scheduler
             .running_on_worker(&pool.worker_id(), &OperationId::from("a"))
             .await,
         Some(OnWorker::ResultHeld(_))
     ));
+    Ok(())
+}
+
+// Result identity (asked by landing-speed-astra after the first read).
+
+/// Runs attempt A of one operation to a retryable end and begins attempt B
+/// of the same operation on the same worker. Returns the two grants.
+async fn attempt_b_begun_after_a(rig: &mut Rig, pool: &Pool) -> Result<(u64, u64), Error> {
+    let a = rig.grant("op", pool);
+    rig.sync().await;
+    rig.dispatch(pool, "op").await?;
+    // While A's grant is open, B cannot be bound: a later attempt follows
+    // the recorded outcome of the earlier one.
+    let b_request = request("op", 2);
+    rig.door.announce(&b_request);
+    let waiter = rig.host.spawn_process();
+    assert_eq!(
+        rig.door.bind(&b_request, &waiter, 1),
+        Err("an earlier attempt of the operation is not closed")
+    );
+    assert!(rig.publish_final(a, FinalCategory::InternalError, None));
+    rig.door.read_finals();
+    let sync = rig.sync().await;
+    assert_eq!(sync.results_applied, vec![rig.door.key(a)]);
+    assert_eq!(rig.state.updates_for("op"), vec!["error:Internal"]);
+
+    let binding = rig.door.bind(&b_request, &waiter, 1).expect("B is bound");
+    let GrantOutcome::Granted(b) = rig.door.grant(&b_request, binding, &Claim::default(), None)
+    else {
+        panic!("B is granted");
+    };
+    rig.sync().await;
+    rig.dispatch(pool, "op").await?;
+    Ok((a, b))
+}
+
+/// (1) A late result for attempt A arrives after attempt B of the same
+/// operation has begun. The message names only the operation. A's result is
+/// never taken as B's, and B's capacity is untouched; B's own result, from
+/// B's final, is the one written for B.
+#[nativelink_test]
+async fn late_result_for_attempt_a_after_b_began_is_never_taken_as_bs() -> Result<(), Error> {
+    let mut rig = Rig::new();
+    let pool = rig.register("worker", bounded(1, 1), &[]);
+    rig.connect(&pool, 1).await?;
+    let (a, b) = attempt_b_begun_after_a(&mut rig, &pool).await?;
+    let b_key = rig.door.key(b);
+    assert_eq!(b_key.request.attempt, 2);
+    assert_ne!(rig.door.key(a), b_key);
+    let before = rig.door.view();
+
+    // A's late result: its message, twice, with an exit code that is A's.
+    rig.message_with_exit(&pool, "op", 77).await?;
+    rig.message_with_exit(&pool, "op", 77).await?;
+    // And A's final is read again, with a copy of it on the host that names
+    // B's grant.
+    let mut crossed = rig.final_of(a, FinalCategory::Completed, None);
+    crossed.key.grant = b;
+    rig.inject_final("crossed", &crossed);
+    rig.door.read_finals();
+    let sync = rig.sync().await;
+
+    // Result identity: nothing of A's was written for B.
+    assert!(sync.results_applied.is_empty());
+    assert_eq!(
+        rig.state.updates_for("op"),
+        vec!["error:Internal"],
+        "only A's own outcome, written once, for A"
+    );
+    // Capacity: B is charged exactly as before.
+    assert_eq!(rig.door.view().grants, before.grants);
+    assert_eq!(rig.door.grant_state(b), GrantState::Entered);
+    let capacity = rig.capacity(&pool).await;
+    assert_eq!(capacity.projection, vec![b_key.clone()]);
+    assert_eq!(capacity.running_operations, vec!["op".to_string()]);
+    assert_eq!(rig.door.recorded_releases(b), 0);
+    rig.assert_one_charge(&pool).await;
+
+    // B ends: its own final carries its own result, and that is B's.
+    assert!(rig.publish_final_with_exit(b, FinalCategory::Completed, None, 3));
+    rig.door.read_finals();
+    let sync = rig.sync().await;
+    assert_eq!(sync.settled, vec![b]);
+    assert_eq!(sync.results_applied, vec![b_key]);
+    assert_eq!(
+        rig.state.updates_for("op"),
+        vec!["error:Internal", "result:3"],
+        "A's outcome for A, B's result for B, and never exit code 77"
+    );
+    assert_eq!(rig.door.recorded_releases(a), 1);
+    assert_eq!(rig.door.recorded_releases(b), 1);
+    Ok(())
+}
+
+/// The same history on the path every release has had, where a result is
+/// matched on the operation alone (api_worker_scheduler.rs 2972 to 2991 at
+/// 65e6b969): A's late message is written as the running attempt's result
+/// and returns its slot. This is the correctness blocker for the production
+/// path that the scenario above removes on the grant path.
+#[nativelink_test]
+async fn today_a_late_result_for_attempt_a_is_taken_as_bs() -> Result<(), Error> {
+    let state = Arc::new(RecordingStateManager::default());
+    let scheduler = new_scheduler(state.clone());
+    let worker_id = WorkerId("worker".to_string());
+    let (tx, _rx) = mpsc::channel(64);
+    scheduler
+        .add_worker(Worker::new(
+            worker_id.clone(),
+            PlatformProperties::default(),
+            tx,
+            NOW,
+            2,
+        ))
+        .await?;
+    let dispatch = || {
+        scheduler.worker_notify_run_action(
+            worker_id.clone(),
+            OperationId::from("op"),
+            ActionInfoWithProps {
+                inner: make_base_action_info(SystemTime::UNIX_EPOCH, DigestInfo::new([1u8; 32], 1)),
+                platform_properties: PlatformProperties::default(),
+                origin_metadata: OriginMetadata::default(),
+                scheduler_start_execute_event_id: None,
+            },
+            NOW,
+        )
+    };
+    let operation_id = OperationId::from("op");
+    let message = |exit_code: i32| {
+        scheduler.update_action(
+            &worker_id,
+            &operation_id,
+            UpdateOperationType::UpdateWithActionStage(ActionStage::Completed(ActionResult {
+                exit_code,
+                ..ActionResult::default()
+            })),
+        )
+    };
+    // Attempt A is dispatched and ends in an error; attempt B is dispatched.
+    dispatch().await?;
+    scheduler
+        .update_action(
+            &worker_id,
+            &OperationId::from("op"),
+            UpdateOperationType::UpdateWithError(nativelink_error::make_err!(
+                Code::Internal,
+                "the attempt failed"
+            )),
+        )
+        .await?;
+    dispatch().await?;
+    // A's late result arrives while B runs.
+    message(77).await?;
+    assert_eq!(
+        state.updates_for("op"),
+        vec!["error:Internal", "result:77"],
+        "today A's result is written as the running attempt's"
+    );
+    let capacity = scheduler.capacity_for_test(&worker_id).await.unwrap();
+    assert_eq!(
+        capacity.inflight_actions, 0,
+        "and B's slot is returned by it"
+    );
+    Ok(())
+}
+
+/// (2) A lost final notification: the worker's message never arrives. The
+/// scheduler recovers the result from the durable final, bound to the full
+/// identity (worker generation, binding, grant, attempt), exactly once.
+#[nativelink_test]
+async fn lost_final_notification_recovers_the_result_from_the_final_once() -> Result<(), Error> {
+    let mut rig = Rig::new();
+    let pool = rig.register("worker", bounded(1, 1), &[]);
+    rig.connect(&pool, 1).await?;
+    let grant = rig.grant("op", &pool);
+    let other = rig.grant("other", &pool);
+    rig.sync().await;
+    rig.dispatch(&pool, "op").await?;
+    rig.dispatch(&pool, "other").await?;
+    let key = rig.door.key(grant);
+    assert_eq!(
+        (
+            key.worker_generation,
+            key.binding_generation,
+            key.grant,
+            key.request.attempt
+        ),
+        (1, 1, grant, 1)
+    );
+
+    // The final is on the host; no message is ever delivered.
+    assert!(rig.publish_final_with_exit(grant, FinalCategory::Completed, None, 5));
+    assert!(rig.state.updates_for("op").is_empty());
+    rig.door.read_finals();
+    let sync = rig.sync().await;
+
+    // Result identity: the result written is the final's, for that attempt.
+    assert_eq!(sync.results_applied, vec![key.clone()]);
+    assert_eq!(rig.state.updates_for("op"), vec!["result:5"]);
+    assert!(rig.state.updates_for("other").is_empty());
+    let stored = rig.door.result(grant).expect("the final names its result");
+    assert_eq!(
+        rig.facts.read_result(&stored).unwrap(),
+        result_bytes("op", FinalCategory::Completed, 5)
+    );
+    // Capacity: one credit, and the other attempt is untouched.
+    assert_eq!(sync.settled, vec![grant]);
+    assert_eq!(rig.door.open_grants(1), vec![other]);
+    let capacity = rig.capacity(&pool).await;
+    assert_eq!(capacity.running_operations, vec!["other".to_string()]);
+    assert_eq!(capacity.projection, vec![rig.door.key(other)]);
+    rig.assert_one_charge(&pool).await;
+
+    // Exactly once: rereads, a returning door, and the message arriving
+    // after all write nothing more and credit nothing more.
+    for _ in 0..3 {
+        rig.door.read_finals();
+        let again = rig.sync().await;
+        assert!(again.results_applied.is_empty() && again.settled.is_empty());
+    }
+    rig.reopen_door();
+    rig.door.read_finals();
+    assert!(rig.sync().await.results_applied.is_empty());
+    let late_message = rig.message_with_exit(&pool, "op", 5).await;
+    assert!(
+        late_message.is_err(),
+        "nothing runs under that operation now"
+    );
+    assert_eq!(rig.state.updates_for("op"), vec!["result:5"]);
+    assert_eq!(rig.door.recorded_releases(grant), 1);
+    assert_eq!(rig.door.free_slots(1), Some(1));
+    Ok(())
+}
+
+/// (3) A replay after a reconnect. The result was applied; the worker then
+/// reconnects and everything is replayed: the registration, the final, the
+/// message, the view, and the same again to a scheduler that has restarted.
+/// Results already settled are not applied again, and the identity of what
+/// was applied is the grant's.
+#[nativelink_test]
+async fn replay_after_reconnect_reapplies_no_settled_result() -> Result<(), Error> {
+    let mut rig = Rig::new();
+    let pool = rig.register("worker", bounded(1, 1), &[]);
+    rig.connect(&pool, 1).await?;
+    let done = rig.grant("done", &pool);
+    let running = rig.grant("running", &pool);
+    rig.sync().await;
+    rig.dispatch(&pool, "done").await?;
+    rig.dispatch(&pool, "running").await?;
+    assert!(rig.publish_final_with_exit(done, FinalCategory::Completed, None, 4));
+    rig.door.read_finals();
+    rig.message_with_exit(&pool, "done", 4).await?;
+    let first = rig.sync().await;
+    assert_eq!(first.results_applied, vec![rig.door.key(done)]);
+    assert_eq!(rig.state.updates_for("done"), vec!["result:4"]);
+    let settled_view = rig.door.view();
+
+    // The connection ends and the same pool connects again; all is replayed.
+    rig.scheduler
+        .worker_disconnected(&pool.worker_id(), 1)
+        .await?;
+    rig.connect(&pool, 2).await?;
+    assert_eq!(
+        rig.door.read_registrations(),
+        vec![(
+            pool.registration.pool_instance.clone(),
+            RegistrationOutcome::Known(1)
+        )]
+    );
+    assert!(!rig.publish_final_with_exit(done, FinalCategory::Completed, None, 4));
+    rig.door.read_finals();
+    let replayed_message = rig.message_with_exit(&pool, "done", 4).await;
+    assert!(replayed_message.is_err(), "the replayed message is refused");
+    let replay = rig.sync().await;
+
+    // Result identity: nothing is written again, for either operation.
+    assert!(replay.results_applied.is_empty());
+    assert_eq!(rig.state.updates_for("done"), vec!["result:4"]);
+    assert!(rig.state.updates_for("running").is_empty());
+    // Capacity: the settled grant stays settled and the open one stays the
+    // one charge, under the same identity as before the reconnect.
+    assert_eq!(rig.door.view().grants, settled_view.grants);
+    assert_eq!(rig.door.recorded_releases(done), 1);
+    let capacity = rig.capacity(&pool).await;
+    assert_eq!(capacity.projection, vec![rig.door.key(running)]);
+    assert_eq!(capacity.running_operations, vec!["running".to_string()]);
+    rig.assert_one_charge(&pool).await;
+
+    // The scheduler restarts with nothing in memory and the same is
+    // replayed to it: the settled result is not applied again.
+    rig.restart_scheduler();
+    rig.connect(&pool, 3).await?;
+    rig.door.read_finals();
+    drop(rig.message_with_exit(&pool, "done", 4).await);
+    let after_restart = rig.sync().await;
+    assert!(after_restart.results_applied.is_empty());
+    assert_eq!(rig.state.updates_for("done"), vec!["result:4"]);
+    assert_eq!(
+        rig.capacity(&pool).await.projection,
+        vec![rig.door.key(running)]
+    );
+
+    // The attempt that was running through all of it ends once, as itself.
+    assert!(rig.publish_final_with_exit(running, FinalCategory::Completed, None, 6));
+    rig.door.read_finals();
+    let last = rig.sync().await;
+    assert_eq!(last.settled, vec![running]);
+    assert_eq!(rig.door.recorded_releases(running), 1);
+    assert_eq!(rig.door.free_slots(1), Some(2));
     Ok(())
 }
 
@@ -1913,7 +2308,7 @@ async fn same_process_reconnect_with_a_running_claim_credits_once() -> Result<()
     assert_eq!(rig.door.recorded_releases(grant), 1);
     assert_eq!(rig.door.recorded_charges(&request("a", 1)), 1);
     assert_eq!(rig.door.free_slots(1), Some(2));
-    assert_eq!(rig.state.updates_for("a"), vec!["result"]);
+    assert_eq!(rig.state.updates_for("a"), vec!["result:0"]);
     rig.assert_one_charge(&pool).await;
     Ok(())
 }

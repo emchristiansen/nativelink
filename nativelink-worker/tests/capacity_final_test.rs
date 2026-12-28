@@ -38,10 +38,11 @@ use hyper::body::Frame;
 use nativelink_config::cas_server::{EndpointConfig, LocalWorkerConfig};
 use nativelink_error::{Code, Error, ErrorContext, make_err, make_input_err};
 use nativelink_macro::nativelink_test;
-use nativelink_proto::build::bazel::remote::execution::v2::{ExecuteResponse, Platform};
+use nativelink_proto::build::bazel::remote::execution::v2::Platform;
 use nativelink_proto::com::github::trace_machina::nativelink::remote_execution::update_for_worker::Update;
 use nativelink_proto::com::github::trace_machina::nativelink::remote_execution::{
-    ConnectionResult, KillOperationRequest, StartExecute, UpdateForWorker, execute_declined,
+    ConnectionResult, ExecuteResult, KillOperationRequest, StartExecute, UpdateForWorker,
+    execute_declined, execute_result,
 };
 use nativelink_util::action_messages::{
     ActionInfo, ActionResult, ActionStage, ActionUniqueKey, ActionUniqueQualifier,
@@ -185,6 +186,7 @@ impl Rig {
                 key: key(grant, operation),
                 claim: Claim::default(),
                 state: GrantState::Entered,
+                result: None,
             });
         }
         let registration = self.pool.registration();
@@ -298,19 +300,25 @@ async fn occupancy_retired_before_final_visible() -> Result<(), Error> {
     assert_eq!(worker_final.pause, None);
     assert_eq!(worker_final.pool_instance, rig.pool.pool_instance());
 
-    // The result is committed with the final and is the one the message
-    // then carries.
+    // The result is committed with the final, under the attempt's full
+    // identity, and is the very `ExecuteResult` the message then carries.
     let stored = rig
         .facts
         .read_result(worker_final.result.as_ref().expect("a result reference"))
         .unwrap();
-    let expected: ExecuteResponse = ActionStage::Completed(result_with_exit_code(5)).into();
+    let stored = ExecuteResult::decode(stored.as_slice()).unwrap();
     assert_eq!(
-        ExecuteResponse::decode(stored.as_slice()).unwrap(),
-        expected
+        stored.result,
+        Some(execute_result::Result::ExecuteResponse(
+            ActionStage::Completed(result_with_exit_code(5)).into()
+        ))
     );
     let notification = rig.context.client.expect_execution_response(Ok(())).await;
     assert_eq!(notification.operation_id, "a");
+    assert_eq!(
+        notification, stored,
+        "the final holds what the message says"
+    );
     Ok(())
 }
 
@@ -465,7 +473,22 @@ async fn staging_failure_publishes_final_without_execution() -> Result<(), Error
             !worker_final.execution_began,
             "{operation} never started its command"
         );
-        assert_eq!(worker_final.result, None);
+        // The outcome the message carries is in the final too, so it can
+        // be recovered if the message is lost.
+        let stored = rig
+            .facts
+            .read_result(worker_final.result.as_ref().expect("a result reference"))
+            .unwrap();
+        let stored = ExecuteResult::decode(stored.as_slice()).unwrap();
+        assert_eq!(stored.operation_id, operation);
+        assert_eq!(
+            matches!(
+                stored.result,
+                Some(execute_result::Result::InternalError(_))
+            ),
+            operation != "missing",
+            "a missing input is a result with FailedPrecondition; the others are errors"
+        );
     }
     assert!(
         rig.context
