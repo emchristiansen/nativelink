@@ -6720,6 +6720,7 @@ exit 0
         hang_on: DigestInfo,
         hang_reads: AtomicBool,
         hang_updates: AtomicBool,
+        update_started: tokio::sync::Notify,
     }
 
     #[cfg(target_family = "unix")]
@@ -6730,6 +6731,7 @@ exit 0
                 hang_on,
                 hang_reads: AtomicBool::new(true),
                 hang_updates: AtomicBool::new(false),
+                update_started: tokio::sync::Notify::new(),
             })
         }
     }
@@ -6768,6 +6770,7 @@ exit 0
             size_info: UploadSizeInfo,
         ) -> Result<u64, Error> {
             if self.hang_updates.load(Ordering::Acquire) {
+                self.update_started.notify_one();
                 future::pending::<()>().await;
             }
             self.inner
@@ -7999,27 +8002,20 @@ exit 0
             )
             .await?;
         let action_directory = action.get_work_directory().clone();
+        let executed = action.clone().prepare_action().await?.execute().await?;
+        let upload = executed.upload_results();
+        tokio::pin!(upload);
+        // A kill during execution intentionally leaves a result to upload.
+        // Wait until the slow store has actually blocked a result write.
+        tokio::select! {
+            result = &mut upload => panic!("upload ended before the kill: {result:?}"),
+            () = store.update_started.notified() => {}
+        }
         let started = std::time::Instant::now();
-        let killer = {
-            let manager = running_actions_manager.clone();
-            let operation_id = operation_id.clone();
-            async move {
-                tokio::time::sleep(Duration::from_millis(500)).await;
-                manager.kill_operation(&operation_id).await
-            }
-        };
-        let (kill_res, upload_res) = tokio::join!(killer, async {
-            action
-                .clone()
-                .prepare_action()
-                .await?
-                .execute()
-                .await?
-                .upload_results()
-                .await
-        });
-        kill_res?;
-        let err = upload_res.expect_err("a killed upload must not complete");
+        running_actions_manager.kill_operation(&operation_id).await?;
+        let err = tokio::time::timeout(Duration::from_secs(30), upload)
+            .await?
+            .expect_err("a killed upload must not complete");
         assert_eq!(err.code, Code::Aborted, "{err:?}");
         assert!(
             started.elapsed() < Duration::from_secs(30),
@@ -9663,7 +9659,7 @@ exit 0
     {
         #[cfg(target_family = "unix")]
         const TEST_WRAPPER_SCRIPT_CONTENT: &str = "\
-#!/bin/bash
+#!/bin/sh
 echo '{\"failure\":\"timeout\"}' > \"$SIDE_CHANNEL_FILE\"
 exit 1
 ";
@@ -9821,7 +9817,7 @@ exit 1
     async fn entrypoint_reports_gpu_memory_via_side_channel()
     -> Result<(), Box<dyn core::error::Error>> {
         const TEST_WRAPPER_SCRIPT_CONTENT: &str = "\
-#!/bin/bash
+#!/bin/sh
 echo '{\"peak_gpu_memory_kb\": 5242880}' > \"$SIDE_CHANNEL_FILE\"
 exec \"$@\"
 ";
