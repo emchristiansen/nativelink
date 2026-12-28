@@ -25,6 +25,11 @@ pub(crate) async fn create_symlink(target: &Path, dst: &Path) -> Result<(), Erro
     tokio::fs::symlink(target, dst).await.map_err(Into::into)
 }
 
+/// Blocking counterpart to [`create_symlink`], for a batch on one blocking thread.
+pub(crate) fn create_symlink_blocking(target: &Path, dst: &Path) -> Result<(), Error> {
+    std::os::unix::fs::symlink(target, dst).map_err(Into::into)
+}
+
 /// Sets `dir` to mode `0o755` so it is writable regardless of process umask.
 pub(crate) async fn ensure_dir_writable_mode(dir: &Path) -> Result<(), Error> {
     tokio::fs::set_permissions(dir, Permissions::from_mode(0o755))

@@ -260,14 +260,19 @@ pub struct DigestHasherImpl {
 }
 
 impl DigestHasherImpl {
-    async fn hash_sha256_file(
+    /// Hashes `file` from its position to its end in one blocking task.
+    /// Used for SHA-256, and for BLAKE3 where `update_mmap` does not apply;
+    /// reading through `tokio::fs` instead costs a blocking-pool task per
+    /// chunk. `chunk_len` is the size of each `read(2)`.
+    async fn hash_file_blocking(
         mut self,
         file: fs::FileSlot,
+        chunk_len: usize,
     ) -> Result<(DigestInfo, fs::FileSlot), Error> {
         let (cancel, pending) = oneshot::channel::<()>();
         let result = file
             .with_blocking_file(move |file| {
-                let mut chunk = vec![0; SHA256_FILE_READ_BUFFER_SIZE];
+                let mut chunk = vec![0; chunk_len];
                 while !cancel.is_closed() {
                     match file.read(&mut chunk) {
                         Ok(0) => return Ok(self.finalize_digest()),
@@ -279,25 +284,13 @@ impl DigestHasherImpl {
                         }
                     }
                 }
-                Err(make_err!(Code::Cancelled, "SHA-256 file digest cancelled"))
+                Err(make_err!(Code::Cancelled, "File digest cancelled"))
             })
             .await
             .err_tip(|| "In digest_for_file");
         // Dropping the awaiting future closes the channel between blocking reads.
         drop(pending);
         result
-    }
-
-    #[inline]
-    async fn hash_file(
-        &mut self,
-        mut file: fs::FileSlot,
-    ) -> Result<(DigestInfo, fs::FileSlot), Error> {
-        let digest = self
-            .compute_from_reader(&mut file)
-            .await
-            .err_tip(|| "In digest_for_file")?;
-        Ok((digest, file))
     }
 }
 
@@ -323,7 +316,7 @@ impl DigestHasher for DigestHasherImpl {
     }
 
     async fn digest_for_file(
-        mut self,
+        self,
         file_path: impl AsRef<std::path::Path>,
         mut file: fs::FileSlot,
         size_hint: Option<u64>,
@@ -333,12 +326,17 @@ impl DigestHasher for DigestHasherImpl {
             .await
             .err_tip(|| "Couldn't get stream position in digest_for_file")?;
         match self.hash_func_impl {
-            DigestHasherFuncImpl::Sha256(_) => self.hash_sha256_file(file).await,
+            DigestHasherFuncImpl::Sha256(_) => {
+                self.hash_file_blocking(file, SHA256_FILE_READ_BUFFER_SIZE)
+                    .await
+            }
             DigestHasherFuncImpl::Blake3(_)
                 if file_position != 0
                     || size_hint.is_some_and(|size| size <= fs::DEFAULT_READ_BUFF_SIZE as u64) =>
             {
-                self.hash_file(file).await
+                // The chunk size `compute_from_reader` read these with.
+                self.hash_file_blocking(file, fs::DEFAULT_READ_BUFF_SIZE)
+                    .await
             }
             DigestHasherFuncImpl::Blake3(mut hasher) => {
                 let file_path = file_path.as_ref().to_path_buf();

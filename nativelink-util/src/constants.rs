@@ -36,3 +36,28 @@ pub const CACHE_EVICTED_AGE_BOUNDARIES_SECONDS: [f64; 14] = [
 /// Buck2 writes a configuration ID as sixteen hexadecimal digits before the package.
 /// Only strip components of this width so ordinary package names survive.
 pub const BUCK2_CONFIG_HASH_LEN: usize = 16;
+
+/// Most bytes one blocking task reads from a file before it returns the piece
+/// to its async caller, which streams it on and asks for the next piece.
+///
+/// Every `tokio::fs::File` read is its own blocking-pool task, and the pool
+/// serializes every spawn behind one mutex. On 2026-12-27 the io-investigator
+/// measured, on the live workstation `NativeLink` (build c5667da2, tokio 1.53.3,
+/// a uprobe on `Spawner::spawn_task` over 10 s), 72,221 such per-chunk reads
+/// plus 35,554 opens and 34,378 `fstat`s from store reads, and 1.15 million
+/// contended acquisitions of the pool's mutex in 15 s. Reading a whole part in
+/// one task removes nearly all of them, since almost every blob is far below
+/// this size. 16 MiB bounds what one read holds in memory and how long it
+/// holds a blocking thread (a few milliseconds from page cache); it was
+/// chosen by the io-investigator, not measured against alternatives.
+/// Reconsider it against the memory of concurrent large reads and the time a
+/// cold-disk read of this size keeps its thread.
+pub const FILE_READ_PIECE_BYTES: usize = 16 * 1024 * 1024;
+
+/// Largest chunk a `tokio::fs::File` read returned, whatever buffer it was
+/// given: tokio's `io::blocking::DEFAULT_MAX_BUF_SIZE`, 2 MiB in tokio 1.53.3
+/// (`src/io/blocking.rs` line 27). A piece read in one blocking task is sent
+/// on in chunks no larger than this, so readers see the chunk sizes they saw
+/// when each chunk was its own `tokio::fs` read. Check it against tokio's
+/// value when tokio is upgraded.
+pub const TOKIO_FS_MAX_READ_BYTES: usize = 2 * 1024 * 1024;

@@ -25,10 +25,11 @@ use core::time::Duration;
 use std::borrow::Cow;
 use std::collections::hash_map::DefaultHasher as StdHasher;
 use std::ffi::OsString;
+use std::io::Seek;
 use std::sync::{Arc, OnceLock};
 
 use async_trait::async_trait;
-use bytes::{Bytes, BytesMut};
+use bytes::Bytes;
 use futures::{Future, FutureExt, Stream, join, try_join};
 use nativelink_error::{Code, Error, ResultExt, error_if, make_err};
 use nativelink_metric::MetricsComponent;
@@ -36,11 +37,11 @@ use opentelemetry::KeyValue;
 use rand::rngs::StdRng;
 use rand::{RngCore, SeedableRng};
 use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tracing::warn;
 
 use crate::buf_channel::{DropCloserReadHalf, DropCloserWriteHalf, make_buf_channel_pair};
 use crate::common::DigestInfo;
+use crate::constants::FILE_READ_PIECE_BYTES;
 use crate::digest_hasher::{DigestHasher, DigestHasherFunc, default_digest_hasher_func};
 use crate::fs;
 use crate::health_utils::{HealthRegistryBuilder, HealthStatus, HealthStatusIndicator};
@@ -111,20 +112,21 @@ impl UploadSizeInfo {
 /// Local CAS output files are streamed in 1 MiB chunks to amortize asynchronous read and write dispatch.
 const LOCAL_FILE_UPLOAD_CHUNK_BYTES: usize = 1024 * 1024;
 
-/// Utility to send all the data to the store from a file.
+/// Utility to send all the data to the store from a file. Returns the size
+/// stored and the file, read to its end.
+///
+/// The file is read in pieces of up to [`FILE_READ_PIECE_BYTES`], each in one
+/// blocking task (the first after its rewind), and sent on in chunks of the
+/// same size as before, so the store sees the same stream with far fewer
+/// blocking-pool tasks than one `tokio::fs` read per chunk.
 // Note: This is not inlined because some code may want to bypass any underlying
 // optimizations that may be present in the inner store.
 pub async fn slow_update_store_with_file<S: StoreDriver + ?Sized>(
     store: Pin<&S>,
     digest: impl Into<StoreKey<'_>>,
-    file: &mut fs::FileSlot,
+    file: fs::FileSlot,
     upload_size: UploadSizeInfo,
-) -> Result<u64, Error> {
-    file.rewind()
-        .await
-        .err_tip(|| "Failed to rewind in upload_file_to_store")?;
-    let (mut tx, rx) = make_buf_channel_pair();
-
+) -> Result<(u64, fs::FileSlot), Error> {
     let key = digest.into();
     let buffer_size = if store
         .inner_store(Some(key.borrow()))
@@ -137,26 +139,66 @@ pub async fn slow_update_store_with_file<S: StoreDriver + ?Sized>(
     } else {
         fs::DEFAULT_READ_BUFF_SIZE
     };
+    // A file of known size gets a buffer for all of it; one that may be
+    // smaller than its bound starts at one chunk and grows.
+    let capacity = match upload_size {
+        UploadSizeInfo::ExactSize(size) => fs::piece_capacity(size),
+        UploadSizeInfo::MaxSize(_) => buffer_size,
+    };
+    let (first_piece, file) = file
+        .with_blocking_file(move |os_file| {
+            os_file
+                .rewind()
+                .err_tip(|| "Failed to rewind in upload_file_to_store")?;
+            Ok(fs::read_piece_blocking(
+                os_file,
+                FILE_READ_PIECE_BYTES as u64,
+                capacity,
+            ))
+        })
+        .await?;
+    let (mut tx, rx) = make_buf_channel_pair();
+
     let update_fut = store
         .update(key, rx, upload_size)
         .map(|r| r.err_tip(|| "Could not upload data to store in upload_file_to_store"));
     let read_data_fut = async move {
         let result = async {
+            let mut file = file;
+            let mut piece = first_piece;
+            let mut sent: u64 = 0;
             loop {
-                let mut buf = BytesMut::with_capacity(buffer_size);
-                let read = file
-                    .read_buf(&mut buf)
-                    .await
-                    .err_tip(|| "Failed to read in upload_file_to_store")?;
-                if read == 0 {
+                let fs::FilePiece { data, reached_end } =
+                    piece.err_tip(|| "Failed to read in upload_file_to_store")?;
+                sent += data.len() as u64;
+                for chunk in fs::piece_chunks(data, buffer_size) {
+                    tx.send(chunk)
+                        .await
+                        .err_tip(|| "Failed to send in upload_file_to_store")?;
+                }
+                if reached_end {
                     break;
                 }
-                tx.send(buf.freeze())
+                let capacity = match upload_size {
+                    UploadSizeInfo::ExactSize(size) => {
+                        fs::piece_capacity(size.saturating_sub(sent))
+                    }
+                    UploadSizeInfo::MaxSize(_) => buffer_size,
+                };
+                (piece, file) = file
+                    .with_blocking_file(move |os_file| {
+                        Ok(fs::read_piece_blocking(
+                            os_file,
+                            FILE_READ_PIECE_BYTES as u64,
+                            capacity,
+                        ))
+                    })
                     .await
-                    .err_tip(|| "Failed to send in upload_file_to_store")?;
+                    .err_tip(|| "Failed to read in upload_file_to_store")?;
             }
             tx.send_eof()
-                .err_tip(|| "Could not send EOF to store in upload_file_to_store")
+                .err_tip(|| "Could not send EOF to store in upload_file_to_store")?;
+            Ok(file)
         }
         .await;
         (result, tx.is_pipe_broken())
@@ -167,7 +209,10 @@ pub async fn slow_update_store_with_file<S: StoreDriver + ?Sized>(
         // A failed send follows from the store giving up, so its code (one
         // that may say to retry) is what the caller sees.
         (Err(update_err), Err(read_err)) if forwarding_failed => Err(update_err.merge(read_err)),
-        (update_res, read_res) => read_res.merge(update_res),
+        (Ok(size), Ok(file)) => Ok((size, file)),
+        (Ok(_), Err(read_err)) => Err(read_err),
+        (Err(update_err), Ok(_)) => Err(update_err),
+        (Err(update_err), Err(read_err)) => Err(read_err.merge(update_err)),
     }
 }
 
@@ -785,7 +830,7 @@ pub trait StoreDriver:
         self: Pin<&Self>,
         key: StoreKey<'_>,
         path: OsString,
-        mut file: fs::FileSlot,
+        file: fs::FileSlot,
         upload_size: UploadSizeInfo,
     ) -> Result<(u64, Option<fs::FileSlot>), Error> {
         let inner_store = self.inner_store(Some(key.borrow()));
@@ -798,7 +843,7 @@ pub trait StoreDriver:
                 .update_with_whole_file(key, path, file, upload_size)
                 .await;
         }
-        let size = slow_update_store_with_file(self, key, &mut file, upload_size).await?;
+        let (size, file) = slow_update_store_with_file(self, key, file, upload_size).await?;
         Ok((size, Some(file)))
     }
 

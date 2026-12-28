@@ -22,10 +22,12 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
 use nativelink_error::{Code, ResultExt};
 use nativelink_macro::nativelink_test;
+use nativelink_util::constants::{FILE_READ_PIECE_BYTES, TOKIO_FS_MAX_READ_BYTES};
 use nativelink_util::digest_hasher::{DigestHasher, DigestHasherFunc};
 use nativelink_util::fs::{
-    clone_file, clone_file_many, create_dir_many, exists_many, hard_link_many, open_file,
-    remove_dir_all,
+    FilePiece, OpenedFilePart, clone_file, clone_file_many, create_dir_many, exists_many,
+    hard_link_many, open_file, open_file_and_read_piece, piece_capacity, piece_chunks, read_piece,
+    remove_dir_all, symlink_many,
 };
 use tokio::io::{AsyncReadExt, AsyncSeekExt, SeekFrom};
 
@@ -480,5 +482,195 @@ async fn symlink_creates_file_and_dir_links() -> Result<(), Box<dyn core::error:
     assert!(fs::symlink_metadata(&dir_link)?.is_symlink());
 
     remove_dir_all(&dir).await?;
+    Ok(())
+}
+
+/// Reads `path` from `start` for at most `limit` bytes the way the store did
+/// before reads were batched: `open_file`, then `tokio::fs` reads to the end.
+/// Returns the bytes and the limit left on the reader.
+async fn read_part_through_tokio(
+    path: &std::path::Path,
+    start: u64,
+    limit: u64,
+) -> Result<(Vec<u8>, u64), nativelink_error::Error> {
+    let mut file = open_file(path, start, limit).await?;
+    let mut data = Vec::new();
+    file.read_to_end(&mut data).await?;
+    Ok((data, file.limit()))
+}
+
+/// Reads the same part in pieces: the open and first piece in one blocking
+/// task, then one task per further piece. Returns the bytes, the limit left
+/// and how many pieces it took.
+async fn read_part_in_pieces(
+    path: &std::path::Path,
+    start: u64,
+    limit: u64,
+) -> Result<(Vec<u8>, u64, usize), nativelink_error::Error> {
+    let opened = open_file_and_read_piece(
+        path,
+        start,
+        limit,
+        FILE_READ_PIECE_BYTES,
+        piece_capacity(limit),
+        |_| Ok(()),
+    )
+    .await?;
+    let OpenedFilePart::Opened {
+        mut file,
+        mut piece,
+    } = opened
+    else {
+        panic!("a check that passes cannot fail");
+    };
+    let mut data = Vec::new();
+    let mut pieces = 0;
+    loop {
+        let FilePiece {
+            data: bytes,
+            reached_end,
+        } = piece?;
+        pieces += 1;
+        data.extend_from_slice(&bytes);
+        if reached_end {
+            return Ok((data, file.limit(), pieces));
+        }
+        (file, piece) = read_piece(file, FILE_READ_PIECE_BYTES, FILE_READ_PIECE_BYTES).await?;
+    }
+}
+
+/// Reading a part in pieces returns the bytes, and leaves the limit, that
+/// reading it through `tokio::fs` did, for empty, small, piece-sized and
+/// multi-piece files, from offsets and with limits; a part that fits in one
+/// piece takes one piece, open included.
+#[nativelink_test]
+async fn pieces_read_the_same_bytes_as_tokio_reads() -> Result<(), Box<dyn core::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("blob");
+    let piece = FILE_READ_PIECE_BYTES;
+    for size in [0, 1, 16 * 1024, 16 * 1024 + 7, piece, piece + 3] {
+        let bytes: Vec<u8> = (0..size).map(|i| (i % 251) as u8).collect();
+        fs::write(&path, &bytes)?;
+        let size = size as u64;
+        for (start, limit) in [
+            (0, u64::MAX),
+            (0, 0),
+            (0, size),
+            (5, u64::MAX),
+            (5, 100),
+            (size, u64::MAX),
+            (size + 9, u64::MAX),
+            (1, piece as u64),
+        ] {
+            let (old, old_limit) = read_part_through_tokio(&path, start, limit).await?;
+            let (new, new_limit, pieces) = read_part_in_pieces(&path, start, limit).await?;
+            assert_eq!(old, new, "size {size}, start {start}, limit {limit}");
+            assert_eq!(
+                old_limit, new_limit,
+                "size {size}, start {start}, limit {limit}"
+            );
+            if (new.len() as u64) < piece as u64 {
+                assert_eq!(pieces, 1, "size {size}, start {start}, limit {limit}");
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A file that cannot be opened fails as `open_file` fails, and a refused
+/// check comes back as the check's own error with nothing read.
+#[nativelink_test]
+async fn pieces_fail_as_open_file_fails() -> Result<(), Box<dyn core::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let missing = dir.path().join("missing");
+    let old = open_file(&missing, 0, u64::MAX).await.unwrap_err();
+    let new = open_file_and_read_piece(&missing, 0, u64::MAX, FILE_READ_PIECE_BYTES, 0, |_| Ok(()))
+        .await
+        .unwrap_err();
+    assert_eq!(old.code, new.code);
+    assert_eq!(old.messages, new.messages);
+
+    let path = dir.path().join("present");
+    fs::write(&path, b"contents")?;
+    let refused = open_file_and_read_piece(&path, 0, u64::MAX, FILE_READ_PIECE_BYTES, 0, |_| {
+        Err(nativelink_error::make_err!(Code::NotFound, "refused"))
+    })
+    .await?;
+    let OpenedFilePart::CheckFailed(err) = refused else {
+        panic!("the check refused the file");
+    };
+    assert_eq!(err.code, Code::NotFound);
+    assert_eq!(err.messages, vec!["refused".to_string()]);
+    Ok(())
+}
+
+/// A piece is sent on in chunks of the asked size, none above what one
+/// `tokio::fs` read returned, sharing the piece's bytes in order.
+#[nativelink_test]
+async fn piece_chunks_match_tokio_read_sizes() -> Result<(), Box<dyn core::error::Error>> {
+    let data: Vec<u8> = (0..(2 * TOKIO_FS_MAX_READ_BYTES + 5))
+        .map(|i| (i % 251) as u8)
+        .collect();
+    for chunk_bytes in [1, 7, 16 * 1024, TOKIO_FS_MAX_READ_BYTES, 8 * 1024 * 1024] {
+        let chunks: Vec<_> = piece_chunks(data.clone(), chunk_bytes).collect();
+        let want = chunk_bytes.min(TOKIO_FS_MAX_READ_BYTES);
+        let (last, full) = chunks.split_last().expect("data is not empty");
+        assert!(
+            full.iter().all(|chunk| chunk.len() == want),
+            "{chunk_bytes}"
+        );
+        assert!(!last.is_empty() && last.len() <= want, "{chunk_bytes}");
+        assert_eq!(chunks.concat(), data, "{chunk_bytes}");
+    }
+    assert_eq!(piece_chunks(Vec::new(), 16).count(), 0);
+    Ok(())
+}
+
+/// `symlink_many` makes the links `symlink` makes, in order, and fails each
+/// one that fails, with the same error, without stopping the batch.
+#[nativelink_test]
+async fn symlink_many_matches_symlink() -> Result<(), Box<dyn core::error::Error>> {
+    let root = tempfile::tempdir()?;
+    let mut results = Vec::new();
+    for batch in [false, true] {
+        let dir = root.path().join(if batch { "batch" } else { "single" });
+        fs::create_dir_all(dir.join("target_dir"))?;
+        fs::write(dir.join("taken"), b"already here")?;
+        let links: Vec<_> = [
+            ("target.txt", dir.join("to_file")),
+            ("target_dir", dir.join("to_dir")),
+            ("anything", dir.join("taken")),
+            ("anything", dir.join("no_parent").join("link")),
+            ("../dangling", dir.join("dangling")),
+        ]
+        .into_iter()
+        .map(|(target, link)| (std::path::PathBuf::from(target), link))
+        .collect();
+        let outcome = if batch {
+            symlink_many(links).await?
+        } else {
+            let mut outcome = Vec::new();
+            for (target, link) in links {
+                outcome.push(nativelink_util::fs::symlink(&target, &link).await);
+            }
+            outcome
+        };
+        let mut made = Vec::new();
+        for name in ["to_file", "to_dir", "dangling"] {
+            made.push(fs::read_link(dir.join(name))?);
+        }
+        results.push((
+            outcome
+                .into_iter()
+                .map(|result| result.map_err(|err| (err.code, err.messages)))
+                .collect::<Vec<_>>(),
+            made,
+        ));
+    }
+    assert_eq!(results[0], results[1]);
+    let (outcome, _) = &results[1];
+    assert!(outcome[0].is_ok() && outcome[1].is_ok() && outcome[4].is_ok());
+    assert!(outcome[2].is_err() && outcome[3].is_err());
+    assert!(symlink_many(Vec::new()).await?.is_empty());
     Ok(())
 }

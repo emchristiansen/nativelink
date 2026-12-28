@@ -2228,14 +2228,15 @@ impl StoreDriver for FastSlowStore {
                 trace!("FastSlowStore::update_with_whole_file: uploading to slow_store");
                 let slow_start = std::time::Instant::now();
                 let slow_in_flight_guard = self.register_in_flight_slow_write(key.borrow());
-                let size = slow_update_store_with_file(
+                let (size, returned_file) = slow_update_store_with_file(
                     self.slow_store.as_store_driver_pin(),
                     key.borrow(),
-                    &mut file,
+                    file,
                     upload_size,
                 )
                 .await
                 .err_tip(|| "In FastSlowStore::update_with_whole_file slow_store")?;
+                file = returned_file;
                 slow_in_flight_guard.complete(Some(size));
                 trace!(
                     elapsed_ms = slow_start.elapsed().as_millis(),
@@ -2275,16 +2276,16 @@ impl StoreDriver for FastSlowStore {
             let maybe_size = if ignore_fast {
                 None
             } else {
-                Some(
-                    slow_update_store_with_file(
-                        self.fast_store.as_store_driver_pin(),
-                        key.borrow(),
-                        &mut file,
-                        upload_size,
-                    )
-                    .await
-                    .err_tip(|| "In FastSlowStore::update_with_whole_file fast_store")?,
+                let (size, returned_file) = slow_update_store_with_file(
+                    self.fast_store.as_store_driver_pin(),
+                    key.borrow(),
+                    file,
+                    upload_size,
                 )
+                .await
+                .err_tip(|| "In FastSlowStore::update_with_whole_file fast_store")?;
+                file = returned_file;
+                Some(size)
             };
             let ignore_slow = self.slow_direction == StoreDirection::ReadOnly
                 || self.slow_direction == StoreDirection::Get;
@@ -2313,7 +2314,7 @@ impl StoreDriver for FastSlowStore {
             return Ok((size, maybe_file_slot));
         }
 
-        let size = slow_update_store_with_file(self, key, &mut file, upload_size)
+        let (size, file) = slow_update_store_with_file(self, key, file, upload_size)
             .await
             .err_tip(|| "In FastSlowStore::update_with_whole_file")?;
         Ok((size, Some(file)))

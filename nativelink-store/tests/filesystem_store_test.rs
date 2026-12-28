@@ -194,6 +194,24 @@ impl<Hooks: FileEntryHooks + 'static + Sync + Send> FileEntry for TestFileEntry<
         result
     }
 
+    async fn read_file_part_with_first_piece(
+        &self,
+        offset: u64,
+        length: u64,
+        capacity: usize,
+    ) -> Result<(Take<fs::FileSlot>, Result<fs::FilePiece, Error>), Error> {
+        let result = self
+            .inner
+            .as_ref()
+            .unwrap()
+            .read_file_part_with_first_piece(offset, length, capacity)
+            .await;
+        if result.is_err() {
+            Hooks::on_read_error().await;
+        }
+        result
+    }
+
     async fn get_file_path_locked<
         T,
         Fut: Future<Output = Result<T, Error>> + Send,
@@ -8532,5 +8550,113 @@ async fn snapshot_checks_restored_files_before_serving_or_linking() -> Result<()
         assert_eq!(store.resident_bytes(), 0, "{mode}");
         assert_eq!(store.has(digest).await?, None);
     }
+    Ok(())
+}
+
+/// Reads `length` bytes of `digest` from `offset` through `get_part`, and
+/// returns each chunk's size and all the bytes, or the read's error.
+async fn get_part_chunks(
+    store: &Arc<FilesystemStore<FileEntryImpl>>,
+    digest: DigestInfo,
+    offset: u64,
+    length: Option<u64>,
+) -> Result<(Vec<usize>, Vec<u8>), Error> {
+    let (mut writer, mut reader) = make_buf_channel_pair();
+    let store = store.clone();
+    let read = spawn!("get_part_chunks", async move {
+        store.get_part(digest, &mut writer, offset, length).await
+    });
+    let mut sizes = Vec::new();
+    let mut data = Vec::new();
+    loop {
+        match reader.recv().await {
+            Ok(chunk) if chunk.is_empty() => break,
+            Ok(chunk) => {
+                sizes.push(chunk.len());
+                data.extend_from_slice(&chunk);
+            }
+            Err(_) => break,
+        }
+    }
+    read.await
+        .map_err(|err| make_err!(Code::Internal, "get_part task failed: {err:?}"))??;
+    Ok((sizes, data))
+}
+
+/// `get_part` reads a part in one blocking piece and still sends it on in
+/// chunks of the read buffer's size, the last shorter, with the bytes of the
+/// requested range; a file found shorter than its entry fails with
+/// "Unexpected EOF" as `NotFound` and leaves the map, as before.
+#[cfg(unix)]
+#[nativelink_test]
+async fn get_part_sends_read_buffer_sized_chunks_of_the_range() -> Result<(), Error> {
+    const READ_BUFFER: usize = 1000;
+    let value = make_random_data(3 * READ_BUFFER + 17);
+    let digest = DigestInfo::new(Sha256::digest(&value).into(), value.len() as u64);
+    let store = Arc::new(
+        FilesystemStore::<FileEntryImpl>::new_with_timeout_and_rename_fn(
+            &FilesystemSpec {
+                content_path: make_temp_path("content_path"),
+                temp_path: make_temp_path("temp_path"),
+                read_buffer_size: READ_BUFFER as u32,
+                ..Default::default()
+            },
+            |from, to| std::fs::rename(from, to),
+        )
+        .await?,
+    );
+    store
+        .update_oneshot(digest, Bytes::from(value.clone()))
+        .await?;
+    let size = value.len() as u64;
+    for (offset, length) in [
+        (0, None),
+        (0, Some(size)),
+        (10, Some(2500)),
+        (999, None),
+        (size, None),
+        (500, Some(0)),
+        (5, Some(size * 2)),
+    ] {
+        let (sizes, data) = get_part_chunks(&store, digest, offset, length).await?;
+        let start = usize::try_from(offset).unwrap();
+        let end = length.map_or(value.len(), |length| {
+            value.len().min(start + usize::try_from(length).unwrap())
+        });
+        assert_eq!(
+            data,
+            &value[start..end],
+            "offset {offset}, length {length:?}"
+        );
+        let (last, full) = sizes.split_last().unwrap_or((&0, &[]));
+        assert!(
+            full.iter().all(|&chunk| chunk == READ_BUFFER),
+            "offset {offset}, length {length:?}: {sizes:?}"
+        );
+        assert!(*last <= READ_BUFFER, "offset {offset}, length {length:?}");
+    }
+
+    let path = store
+        .get_file_entry_for_digest(&digest)
+        .await?
+        .get_file_path_locked(|path| async move { Ok(path) })
+        .await?;
+    // Published blobs are read-only.
+    std::fs::set_permissions(
+        &path,
+        <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o644),
+    )?;
+    let file = std::fs::OpenOptions::new().write(true).open(&path)?;
+    file.set_len(size - 5)?;
+    drop(file);
+    let err = get_part_chunks(&store, digest, 0, None).await.unwrap_err();
+    assert_eq!(err.code, Code::NotFound, "{err:?}");
+    assert!(
+        err.messages
+            .iter()
+            .any(|message| message.contains("Unexpected EOF")),
+        "{err:?}"
+    );
+    assert_eq!(store.has(digest).await?, None);
     Ok(())
 }

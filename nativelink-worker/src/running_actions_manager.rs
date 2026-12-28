@@ -2707,95 +2707,128 @@ async fn materialize_inline_nodes(
     downloads: &Semaphore,
 ) -> Result<(), Error> {
     let mut futures = Vec::with_capacity(nodes.len());
+    #[cfg(target_family = "unix")]
+    let mut symlinks = Vec::new();
     for node in nodes {
-        futures.push(async move {
-            match node {
-                #[cfg(target_family = "unix")]
-                InlineNode::Symlink { target, dst } => fs::symlink(&target, &dst)
-                    .await
-                    .err_tip(|| format!("Could not create symlink {target} -> {dst}")),
-                InlineNode::File {
-                    digest,
-                    dst: dest,
-                    is_executable,
-                    mtime,
-                    custom_unix_mode,
-                } => {
-                    // Competing link batches may already pin every other resident blob.
-                    let _pin = filesystem_store.get_ref().pin_digests(std::slice::from_ref(&digest));
-                    {
-                        let _permit = acquire_download_permit(downloads).await?;
-                        cas_store.populate_fast_store(digest.into()).await?;
-                    }
-                    async move {
-                        if is_zero_digest(digest) {
-                            // Zero-digest files are never persisted by the
-                            // FilesystemStore, so materialise them directly in
-                            // the worker exec dir.
-                            let mut file_slot = fs::create_file(&dest)
-                                .await
-                                .err_tip(|| format!("Could not create zero-digest file at {dest}"))?;
-                            file_slot
-                                .write_all(&[])
-                                .await
-                                .err_tip(|| format!("Could not write zero-digest file at {dest}"))?;
-                        } else {
-                            // Rare path: per-file metadata (a custom unix_mode or
-                            // an mtime) must land on a PRIVATE inode. A
-                            // chmod/utimes on a hardlink mutates the shared CAS
-                            // inode for every other action that hardlinked it
-                            // (the #2347 corruption class). Copy the blob into a
-                            // private inode, then stamp mode/mtime onto it below.
-                            let file_entry = filesystem_store
-                                .get_file_entry_for_digest(&digest)
-                                .await
-                                .err_tip(|| "During private copy")?;
-                            let src_path = file_entry
-                                .get_file_path_locked(|src| async move { Ok(src) })
-                                .await?;
-                            let spawned_dest = dest.clone();
-                            spawn_blocking!("download_to_directory_private_copy", move || {
-                                std::fs::copy(&src_path, &spawned_dest).map(|_| ()).map_err(|e| {
-                                    make_err!(
-                                        Code::Internal,
-                                        "Failed to copy CAS blob into a private inode at {spawned_dest}: {e:?}"
-                                    )
-                                })
-                            })
-                            .await
-                            .err_tip(|| {
-                                "Failed to launch spawn_blocking private copy in download_to_directory"
-                            })??;
-                        }
-
-                        // Private-inode tail (zero-digest or private copy only):
-                        // stamp the requested mode and mtime. Safe because the
-                        // inode is private to this action.
-                        stamp_unix_mode(&dest, is_executable, custom_unix_mode).await?;
-                        if let Some(mtime) = mtime {
-                            let spawned_dest = dest.clone();
-                            spawn_blocking!("download_to_directory_set_mtime", move || {
-                                set_file_mtime(&spawned_dest, mtime).err_tip(|| {
-                                    format!("Failed to set mtime in download_to_directory {spawned_dest}")
-                                })
-                            })
-                            .await
-                            .err_tip(
-                                || "Failed to launch spawn_blocking in download_to_directory",
-                            )??;
-                        }
-                        Ok(())
-                    }
-                    .await
-                    .map_err(|e: Error| e.append(format!("for digest {digest}")))
-                }
+        let (digest, dest, is_executable, mtime, custom_unix_mode) = match node {
+            // Symlinks are made together, in one blocking task; see
+            // `materialize_symlinks`.
+            #[cfg(target_family = "unix")]
+            InlineNode::Symlink { target, dst } => {
+                symlinks.push((target, dst));
+                continue;
             }
+            InlineNode::File {
+                digest,
+                dst,
+                is_executable,
+                mtime,
+                custom_unix_mode,
+            } => (digest, dst, is_executable, mtime, custom_unix_mode),
+        };
+        futures.push(async move {
+            // Competing link batches may already pin every other resident blob.
+            let _pin = filesystem_store.get_ref().pin_digests(std::slice::from_ref(&digest));
+            {
+                let _permit = acquire_download_permit(downloads).await?;
+                cas_store.populate_fast_store(digest.into()).await?;
+            }
+            async move {
+                if is_zero_digest(digest) {
+                    // Zero-digest files are never persisted by the
+                    // FilesystemStore, so materialise them directly in
+                    // the worker exec dir.
+                    let mut file_slot = fs::create_file(&dest)
+                        .await
+                        .err_tip(|| format!("Could not create zero-digest file at {dest}"))?;
+                    file_slot
+                        .write_all(&[])
+                        .await
+                        .err_tip(|| format!("Could not write zero-digest file at {dest}"))?;
+                } else {
+                    // Rare path: per-file metadata (a custom unix_mode or
+                    // an mtime) must land on a PRIVATE inode. A
+                    // chmod/utimes on a hardlink mutates the shared CAS
+                    // inode for every other action that hardlinked it
+                    // (the #2347 corruption class). Copy the blob into a
+                    // private inode, then stamp mode/mtime onto it below.
+                    let file_entry = filesystem_store
+                        .get_file_entry_for_digest(&digest)
+                        .await
+                        .err_tip(|| "During private copy")?;
+                    let src_path = file_entry
+                        .get_file_path_locked(|src| async move { Ok(src) })
+                        .await?;
+                    let spawned_dest = dest.clone();
+                    spawn_blocking!("download_to_directory_private_copy", move || {
+                        std::fs::copy(&src_path, &spawned_dest).map(|_| ()).map_err(|e| {
+                            make_err!(
+                                Code::Internal,
+                                "Failed to copy CAS blob into a private inode at {spawned_dest}: {e:?}"
+                            )
+                        })
+                    })
+                    .await
+                    .err_tip(|| {
+                        "Failed to launch spawn_blocking private copy in download_to_directory"
+                    })??;
+                }
+
+                // Private-inode tail (zero-digest or private copy only):
+                // stamp the requested mode and mtime. Safe because the
+                // inode is private to this action.
+                stamp_unix_mode(&dest, is_executable, custom_unix_mode).await?;
+                if let Some(mtime) = mtime {
+                    let spawned_dest = dest.clone();
+                    spawn_blocking!("download_to_directory_set_mtime", move || {
+                        set_file_mtime(&spawned_dest, mtime).err_tip(|| {
+                            format!("Failed to set mtime in download_to_directory {spawned_dest}")
+                        })
+                    })
+                    .await
+                    .err_tip(
+                        || "Failed to launch spawn_blocking in download_to_directory",
+                    )??;
+                }
+                Ok(())
+            }
+            .await
+            .map_err(|e: Error| e.append(format!("for digest {digest}")))
         });
     }
-    futures::stream::iter(futures)
+    let files = futures::stream::iter(futures)
         .buffer_unordered(DOWNLOAD_TO_DIRECTORY_CONCURRENCY)
-        .try_collect()
-        .await
+        .try_collect::<()>();
+    #[cfg(target_family = "unix")]
+    {
+        futures::try_join!(materialize_symlinks(symlinks), files)?;
+        Ok(())
+    }
+    #[cfg(not(target_family = "unix"))]
+    files.await
+}
+
+/// Makes an input tree's symlinks, `(target, link)` each, in one blocking task
+/// under one open-file permit, rather than a task and a permit for each. The
+/// error is the first failure in the walk's order, with the tip a link made
+/// alone carried.
+#[cfg(target_family = "unix")]
+async fn materialize_symlinks(symlinks: Vec<(String, String)>) -> Result<(), Error> {
+    if symlinks.is_empty() {
+        return Ok(());
+    }
+    let names = symlinks.clone();
+    let results = fs::symlink_many(
+        symlinks
+            .into_iter()
+            .map(|(target, dst)| (PathBuf::from(target), PathBuf::from(dst)))
+            .collect(),
+    )
+    .await?;
+    for ((target, dst), result) in names.iter().zip(results) {
+        result.err_tip(|| format!("Could not create symlink {target} -> {dst}"))?;
+    }
+    Ok(())
 }
 
 /// Prepares action inputs by first trying the directory cache (if available),
