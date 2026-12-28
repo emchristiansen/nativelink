@@ -5871,10 +5871,15 @@ exit 0
         // Alone on a disk with less free than an empty one would have: a
         // full disk, which must still send the action to a worker with room.
         let capacity_kb = disk_capacity_kb(&root_action_directory).expect("statvfs on unix");
+        // Shared ZFS pool usage can change even the reported capacity between
+        // statvfs calls. Stay inside the range that fits only on an empty disk.
+        let free_kb = free_disk_kb(&root_action_directory).expect("statvfs on unix");
+        let reservation_kb = free_kb.midpoint(capacity_kb);
+        assert!(free_kb < reservation_kb && reservation_kb <= capacity_kb);
         let full_disk = running_actions_manager
             .create_and_add_action(
                 WORKER_ID.to_string(),
-                dispatch_with_properties(action_digest, &[("disk_kb", capacity_kb.to_string())]),
+                dispatch_with_properties(action_digest, &[("disk_kb", reservation_kb.to_string())]),
             )
             .await?;
         let err = run_action(full_disk)
