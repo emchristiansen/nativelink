@@ -361,6 +361,18 @@ impl Rig {
     }
 
     async fn dispatch(&self, pool: &Pool, operation: &str) -> Result<(), Error> {
+        self.dispatch_with(pool, operation, PlatformProperties::default())
+            .await
+    }
+
+    /// Dispatches with the properties the scheduler reserved for the
+    /// action, as a real dispatch carries them.
+    async fn dispatch_with(
+        &self,
+        pool: &Pool,
+        operation: &str,
+        platform_properties: PlatformProperties,
+    ) -> Result<(), Error> {
         self.scheduler
             .worker_notify_run_action(
                 pool.worker_id(),
@@ -370,7 +382,7 @@ impl Rig {
                         SystemTime::UNIX_EPOCH,
                         DigestInfo::new([1u8; 32], 1),
                     ),
-                    platform_properties: PlatformProperties::default(),
+                    platform_properties,
                     origin_metadata: OriginMetadata::default(),
                     scheduler_start_execute_event_id: None,
                 },
@@ -1507,15 +1519,24 @@ async fn execution_complete_releases_nothing() -> Result<(), Error> {
 #[nativelink_test]
 async fn sent_message_without_final_releases_nothing() -> Result<(), Error> {
     let mut rig = Rig::new();
-    let pool = rig.register("worker", bounded(1, 1), &[]);
+    let pool = rig.register("worker", bounded(1, 1), &[("cpu", 4)]);
     rig.connect(&pool, 1).await?;
-    let grant = rig.grant("a", &pool);
-    rig.grant("b", &pool);
+    let grant = rig.grant_with("a", &pool, &claim(&[("cpu", 2)]));
+    rig.grant_with("b", &pool, &claim(&[("cpu", 2)]));
     rig.sync().await;
-    rig.dispatch(&pool, "a").await?;
-    rig.dispatch(&pool, "b").await?;
+    let reserved = properties(&claim(&[("cpu", 2)]).minimums);
+    rig.dispatch_with(&pool, "a", reserved.clone()).await?;
+    rig.dispatch_with(&pool, "b", reserved).await?;
 
     rig.message(&pool, "a").await?;
+    // Before any reread: the message gave back neither the slot nor the
+    // claimed minimum.
+    let at_once = rig.capacity(&pool).await;
+    assert_eq!(at_once.inflight_actions, 2);
+    assert_eq!(
+        at_once.available.properties.get("cpu"),
+        Some(&PlatformPropertyValue::Minimum(0))
+    );
     rig.door.read_finals();
     rig.sync().await;
     assert_eq!(rig.state.updates_for("a"), vec!["result"]);
@@ -1950,6 +1971,40 @@ async fn old_final_after_a_newer_pause_keeps_the_pause() -> Result<(), Error> {
     assert_eq!(rig.door.free_slots(1), Some(4));
     assert_eq!(rig.door.paused(1), Some(pause));
     assert!(rig.capacity(&pool).await.is_paused);
+    Ok(())
+}
+
+/// (b), continued: a keepalive from the worker lifts no pause that the
+/// door's record carries. On the path every release has had, a keepalive
+/// with room resumes a paused worker (api_worker_scheduler.rs 1190 to 1192
+/// at 65e6b969).
+#[nativelink_test]
+async fn a_keepalive_lifts_no_pause_the_door_carries() -> Result<(), Error> {
+    let mut rig = Rig::new();
+    let pool = rig.register("worker", bounded(1, 1), &[]);
+    rig.connect(&pool, 1).await?;
+    let grant = rig.grant("a", &pool);
+    rig.sync().await;
+    rig.dispatch(&pool, "a").await?;
+    let pause = Pause { needs_kb: None };
+    assert!(rig.publish_final(grant, FinalCategory::Backpressure, Some(pause.clone())));
+    rig.door.read_finals();
+    rig.sync().await;
+    assert!(rig.capacity(&pool).await.is_paused);
+
+    rig.scheduler
+        .worker_keep_alive_received(&pool.worker_id(), NOW + 1, None)
+        .await?;
+    assert!(
+        rig.capacity(&pool).await.is_paused,
+        "the keepalive lifted no pause"
+    );
+    assert_eq!(rig.door.paused(1), Some(pause));
+
+    // The door's own transition lifts it.
+    rig.door.unpause(1);
+    rig.sync().await;
+    assert!(!rig.capacity(&pool).await.is_paused);
     Ok(())
 }
 

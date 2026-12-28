@@ -1193,7 +1193,10 @@ impl ApiWorkerSchedulerImpl {
         if idle_decline_lifted {
             worker.idle_declined_kb = None;
         }
-        let resumed = worker.is_paused && load_fits;
+        // PROTOTYPE (O 20): on the grant path a pause is the door's, set
+        // with the release that carried it and lifted in the door's order;
+        // a keepalive lifts none.
+        let resumed = worker.is_paused && load_fits && worker.grant_accounting.is_none();
         if resumed {
             worker.is_paused = false;
             worker.pause_needs_kb = None;
