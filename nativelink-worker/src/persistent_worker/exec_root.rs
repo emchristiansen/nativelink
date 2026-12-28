@@ -53,6 +53,8 @@ pub struct ExecRoot {
     path: PathBuf,
     #[cfg(test)]
     removal_finished: Option<tokio::sync::oneshot::Sender<()>>,
+    #[cfg(test)]
+    stages: core::sync::atomic::AtomicUsize,
 }
 
 impl ExecRoot {
@@ -67,6 +69,8 @@ impl ExecRoot {
             path,
             #[cfg(test)]
             removal_finished: None,
+            #[cfg(test)]
+            stages: core::sync::atomic::AtomicUsize::new(0),
         })
     }
 
@@ -74,11 +78,19 @@ impl ExecRoot {
         &self.path
     }
 
+    #[cfg(test)]
+    pub(crate) fn stages(&self) -> usize {
+        self.stages.load(core::sync::atomic::Ordering::Relaxed)
+    }
+
     /// Make the exec root hold exactly the contents of `action_directory`:
     /// entries it lacks are removed, files are hard-linked (copied where a
     /// link cannot be made), symlinks recreated. A file already linked to
     /// the same inode is left alone, so the tool's files are untouched.
     pub async fn stage(&self, action_directory: &Path) -> Result<(), Error> {
+        #[cfg(test)]
+        self.stages
+            .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         let src = action_directory.to_path_buf();
         let dst = self.path.clone();
         spawn_blocking!("persistent_worker_stage", move || mirror(&src, &dst))
