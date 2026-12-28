@@ -35,7 +35,7 @@ use async_lock::RwLock;
 #[cfg(unix)]
 use async_lock::{Mutex, MutexGuardArc};
 use async_trait::async_trait;
-use bytes::{Bytes, BytesMut};
+use bytes::Bytes;
 use futures::stream::{FuturesUnordered, StreamExt, TryStreamExt};
 use futures::{Future, FutureExt, TryFutureExt};
 use jiff::Timestamp;
@@ -3575,6 +3575,19 @@ pub trait FileEntry: LenEntry + Send + Sync + Debug + 'static {
         length: u64,
     ) -> impl Future<Output = Result<Take<FileSlot>, Error>> + Send;
 
+    /// [`Self::read_file_part`] together with the part's first piece, of up
+    /// to `piece_bytes` bytes in a buffer that starts at `capacity`, opened,
+    /// checked and read in one blocking task. The outer
+    /// error is the one `read_file_part` would have returned; the inner one
+    /// is the first read's. The reader goes on from the end of the piece.
+    fn read_file_part_with_first_piece(
+        &self,
+        offset: u64,
+        length: u64,
+        piece_bytes: usize,
+        capacity: usize,
+    ) -> impl Future<Output = Result<(Take<FileSlot>, Result<fs::FilePiece, Error>), Error>> + Send;
+
     /// This function is a safe way to extract the file name of the underlying file. To protect users from
     /// accidentally creating undefined behavior we encourage users to do the logic they need to do with
     /// the filename inside this function instead of extracting the filename and doing the logic outside.
@@ -3885,32 +3898,20 @@ impl FileEntry for FileEntryImpl {
         length: u64,
     ) -> impl Future<Output = Result<Take<FileSlot>, Error>> + Send {
         async move {
-            let path = self.encoded_file_path.read().await;
-            let name = path.get_file_path().to_os_string();
-            let file = fs::open_file(&name, offset, length).await.err_tip(|| {
-                format!("Failed to open file in filesystem store {}", name.display())
-            })?;
-            #[cfg(unix)]
-            if let Some(inode) = path.snapshot_inode {
-                use std::os::unix::fs::MetadataExt;
-                // Check the descriptor we will read, even for a range request.
-                let meta = file
-                    .get_ref()
-                    .as_ref()
-                    .metadata()
-                    .await
-                    .map_err(Error::from)?;
-                if !meta.is_file() || meta.ino() != inode || meta.len() != self.data_size {
-                    return Err(make_err!(
-                        Code::NotFound,
-                        "Snapshot file changed: {}",
-                        name.display()
-                    ));
-                }
-                path.snapshot_verified.store(true, Ordering::Release);
-            }
+            let (file, _empty_piece) = self.open_part(offset, length, 0, 0).await?;
             Ok(file)
         }
+    }
+
+    fn read_file_part_with_first_piece(
+        &self,
+        offset: u64,
+        length: u64,
+        piece_bytes: usize,
+        capacity: usize,
+    ) -> impl Future<Output = Result<(Take<FileSlot>, Result<fs::FilePiece, Error>), Error>> + Send
+    {
+        self.open_part(offset, length, piece_bytes, capacity)
     }
 
     async fn get_file_path_locked<
@@ -3923,6 +3924,64 @@ impl FileEntry for FileEntryImpl {
     ) -> Result<T, Error> {
         let encoded_file_path = self.get_encoded_file_path().read().await;
         handler(encoded_file_path.get_file_path().to_os_string()).await
+    }
+}
+
+impl FileEntryImpl {
+    /// Opens the part at `offset` of up to `length` bytes, checks a snapshot
+    /// file's descriptor against what the snapshot recorded, and reads a
+    /// first piece of up to `first_piece_bytes`, all in one blocking task.
+    /// The path's read guard is held for the open and the check only, as
+    /// `read_file_part` held it, and released before the read.
+    /// The open's error carries the same tip `read_file_part` always gave it.
+    async fn open_part(
+        &self,
+        offset: u64,
+        length: u64,
+        first_piece_bytes: usize,
+        capacity: usize,
+    ) -> Result<(Take<FileSlot>, Result<fs::FilePiece, Error>), Error> {
+        let path = self.encoded_file_path.read_arc().await;
+        let name = path.get_file_path().to_os_string();
+        #[cfg(unix)]
+        let check = {
+            let data_size = self.data_size;
+            let name = name.clone();
+            move |file: &std::fs::File| -> Result<(), Error> {
+                use std::os::unix::fs::MetadataExt;
+                let Some(inode) = path.snapshot_inode else {
+                    drop(path);
+                    return Ok(());
+                };
+                // Check the descriptor we will read, even for a range request.
+                let meta = file.metadata().map_err(Error::from)?;
+                if !meta.is_file() || meta.ino() != inode || meta.len() != data_size {
+                    return Err(make_err!(
+                        Code::NotFound,
+                        "Snapshot file changed: {}",
+                        name.display()
+                    ));
+                }
+                path.snapshot_verified.store(true, Ordering::Release);
+                drop(path);
+                Ok(())
+            }
+        };
+        #[cfg(not(unix))]
+        let check = move |_: &std::fs::File| -> Result<(), Error> {
+            drop(path);
+            Ok(())
+        };
+        let opened =
+            fs::open_file_and_read_piece(&name, offset, length, first_piece_bytes, capacity, check)
+                .await
+                .err_tip(|| {
+                    format!("Failed to open file in filesystem store {}", name.display())
+                })?;
+        match opened {
+            fs::OpenedFilePart::CheckFailed(err) => Err(err),
+            fs::OpenedFilePart::Opened { file, piece } => Ok((file, piece)),
+        }
     }
 }
 
@@ -7649,23 +7708,30 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
                 // Lock the blob down as read-only before publishing it, as
                 // `emplace_file` does, but through the open file: setting
                 // permissions by path would take another open-file permit.
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    if let Err(err) = temp_file
-                        .as_ref()
-                        .set_permissions(std::fs::Permissions::from_mode(0o444))
-                        .await
-                    {
-                        warn!(?err, ?temp_file, "Failed to set CAS blob read-only");
-                    }
+                // Then take the first reading, on the open descriptor, after
+                // the fsync: the file counts it from its publication. Both run
+                // in one blocking task rather than one each.
+                let ((chmod, metadata), temp_file) = temp_file
+                    .with_blocking_file(|file| {
+                        #[cfg(unix)]
+                        let chmod = {
+                            use std::os::unix::fs::PermissionsExt;
+                            file.set_permissions(std::fs::Permissions::from_mode(0o444))
+                        };
+                        #[cfg(not(unix))]
+                        let chmod: std::io::Result<()> = Ok(());
+                        Ok((chmod, file.metadata()))
+                    })
+                    .await
+                    .err_tip(
+                        || "Failed to read the written file's allocation in filesystem store",
+                    )?;
+                if let Err(err) = chmod {
+                    warn!(?err, ?temp_file, "Failed to set CAS blob read-only");
                 }
-
-                // The first reading, on the open descriptor, after the
-                // fsync: the file counts it from its publication.
-                let metadata = temp_file.as_ref().metadata().await.err_tip(|| {
-                    "Failed to read the written file's allocation in filesystem store"
-                })?;
+                let metadata = metadata.err_tip(
+                    || "Failed to read the written file's allocation in filesystem store",
+                )?;
                 store
                     .count_first_reading(&final_key, &entry, &metadata, data_size)
                     .await?;
@@ -8260,8 +8326,20 @@ impl<Fe: FileEntry> StoreDriver for FilesystemStore<Fe> {
         })?;
         let read_limit = length.unwrap_or(u64::MAX);
         let expected = entry.data_size().saturating_sub(offset).min(read_limit);
-        let mut temp_file = match entry.read_file_part(offset, read_limit).await {
-            Ok(file) => file,
+        let piece_bytes = fs::piece_bytes(self.read_buffer_size);
+        // The part is read in pieces, each one blocking task (the first with
+        // the open), and sent on in chunks of the read buffer's size, as each
+        // chunk was when it was its own `tokio::fs` read.
+        let (mut temp_file, mut piece) = match entry
+            .read_file_part_with_first_piece(
+                offset,
+                read_limit,
+                piece_bytes,
+                fs::piece_capacity(expected, piece_bytes),
+            )
+            .await
+        {
+            Ok(opened) => opened,
             Err(err) => {
                 // If the file is not found, we need to remove it from the eviction map.
                 if err.code == Code::NotFound {
@@ -8284,14 +8362,20 @@ impl<Fe: FileEntry> StoreDriver for FilesystemStore<Fe> {
 
         let stopping = self.stopping.cancelled();
         tokio::pin!(stopping);
+        let mut read: u64 = 0;
         loop {
-            let mut buf = BytesMut::with_capacity(self.read_buffer_size);
-            temp_file
-                .read_buf(&mut buf)
-                .await
-                .err_tip(|| "Failed to read data in filesystem store")?;
-            if buf.is_empty() {
-                if read_limit - temp_file.limit() < expected {
+            let fs::FilePiece { data, reached_end } =
+                piece.err_tip(|| "Failed to read data in filesystem store")?;
+            read += data.len() as u64;
+            for chunk in fs::piece_chunks(data, self.read_buffer_size) {
+                tokio::select! {
+                    biased;
+                    () = &mut stopping => return Err(make_err!(Code::Unavailable, "Download interrupted by shutdown")),
+                    result = writer.send(chunk) => result,
+                }.err_tip(|| "Failed to send chunk in filesystem store get_part")?;
+            }
+            if reached_end {
+                if read < expected {
                     self.evicting_map
                         .remove_if(&owned_key, |current| Arc::ptr_eq(current, &entry))
                         .await;
@@ -8303,11 +8387,13 @@ impl<Fe: FileEntry> StoreDriver for FilesystemStore<Fe> {
                 }
                 break;
             }
-            tokio::select! {
-                biased;
-                () = &mut stopping => return Err(make_err!(Code::Unavailable, "Download interrupted by shutdown")),
-                result = writer.send(buf.freeze()) => result,
-            }.err_tip(|| "Failed to send chunk in filesystem store get_part")?;
+            (temp_file, piece) = fs::read_piece(
+                temp_file,
+                piece_bytes,
+                fs::piece_capacity(expected.saturating_sub(read), piece_bytes),
+            )
+            .await
+            .err_tip(|| "Failed to read data in filesystem store")?;
         }
         if self.evict_page_cache {
             temp_file.get_ref().advise_dontneed();

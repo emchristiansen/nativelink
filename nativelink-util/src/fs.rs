@@ -21,6 +21,7 @@ use std::path::{Path, PathBuf};
 
 pub(crate) mod sys;
 
+use bytes::Bytes;
 use nativelink_error::{Code, Error, ResultExt, make_err};
 use rlimit::increase_nofile_limit;
 pub use sys::{
@@ -35,6 +36,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeek, AsyncWrite, ReadBuf, SeekFro
 use tokio::sync::{Semaphore, SemaphorePermit};
 use tracing::{error, info, trace, warn};
 
+use crate::constants::{FILE_READ_PIECE_BYTES, TOKIO_FS_MAX_READ_BYTES};
 use crate::spawn_blocking;
 use crate::task::BLOCKING_STATS;
 
@@ -50,7 +52,7 @@ pub struct FileSlot {
 
 impl FileSlot {
     /// Run blocking work on the same open file while retaining its open-file permit.
-    pub(crate) async fn with_blocking_file<T: Send + 'static>(
+    pub async fn with_blocking_file<T: Send + 'static>(
         self,
         work: impl FnOnce(&mut std::fs::File) -> Result<T, Error> + Send + 'static,
     ) -> Result<(T, Self), Error> {
@@ -264,28 +266,190 @@ pub fn get_open_files_for_test() -> usize {
     OPEN_FILE_LIMIT.load(Ordering::Acquire) - OPEN_FILE_SEMAPHORE.available_permits()
 }
 
+/// Opens `path` for reading and seeks to `start`, on the calling blocking thread.
+fn open_at_blocking(path: &Path, start: u64) -> Result<std::fs::File, Error> {
+    let mut os_file =
+        std::fs::File::open(path).err_tip(|| format!("Could not open {}", path.display()))?;
+    if start > 0 {
+        os_file
+            .seek(SeekFrom::Start(start))
+            .err_tip(|| format!("Could not seek to {start} in {}", path.display()))?;
+    }
+    Ok(os_file)
+}
+
 pub async fn open_file(
     path: impl AsRef<Path>,
     start: u64,
     limit: u64,
 ) -> Result<Take<FileSlot>, Error> {
     let path = path.as_ref().to_owned();
-    let (permit, os_file) = call_with_permit(move |permit| {
-        let mut os_file =
-            std::fs::File::open(&path).err_tip(|| format!("Could not open {}", path.display()))?;
-        if start > 0 {
-            os_file
-                .seek(SeekFrom::Start(start))
-                .err_tip(|| format!("Could not seek to {start} in {}", path.display()))?;
-        }
-        Ok((permit, os_file))
-    })
-    .await?;
+    let (permit, os_file) =
+        call_with_permit(move |permit| Ok((permit, open_at_blocking(&path, start)?))).await?;
     Ok(FileSlot {
         permit,
         inner: tokio::fs::File::from_std(os_file),
     }
     .take(limit))
+}
+
+/// Bytes of a file read in one blocking task.
+#[derive(Debug)]
+pub struct FilePiece {
+    pub data: Vec<u8>,
+    /// Whether nothing more can be read: the file ended within the piece, or
+    /// the reader's limit is used up. A piece that filled exactly what was
+    /// asked for has not reached the end, even at the end of the file; the
+    /// next piece then comes back empty, as a further `tokio::fs` read did.
+    pub reached_end: bool,
+}
+
+/// Reads up to `requested` bytes from `file`'s position, as many `read(2)`s as
+/// it takes, on the calling blocking thread (for example inside
+/// [`FileSlot::with_blocking_file`]). The buffer starts at `capacity`
+/// (at most `requested`) and grows if the file holds more.
+pub fn read_piece_blocking(
+    file: &mut std::fs::File,
+    requested: u64,
+    capacity: usize,
+) -> io::Result<FilePiece> {
+    let capacity = usize::try_from(requested).map_or(capacity, |requested| capacity.min(requested));
+    let mut data = Vec::with_capacity(capacity);
+    if requested > 0 {
+        io::Read::read_to_end(&mut io::Read::take(file, requested), &mut data)?;
+    }
+    let reached_end = (data.len() as u64) < requested;
+    Ok(FilePiece { data, reached_end })
+}
+
+/// [`read_piece_blocking`] for a reader with `limit` bytes left, asking for at
+/// most `max_bytes`; the piece has reached its end once the limit is used up.
+fn read_limited_piece_blocking(
+    file: &mut std::fs::File,
+    limit: u64,
+    max_bytes: usize,
+    capacity: usize,
+) -> io::Result<FilePiece> {
+    let requested = limit.min(max_bytes as u64);
+    let mut piece = read_piece_blocking(file, requested, capacity)?;
+    piece.reached_end |= limit - piece.data.len() as u64 == 0;
+    Ok(piece)
+}
+
+/// The size of one send chunk for a reader asking for `chunk_bytes`: at
+/// least 1, and no more than one `tokio::fs` read returned.
+const fn send_chunk_bytes(chunk_bytes: usize) -> usize {
+    if chunk_bytes == 0 {
+        1
+    } else if chunk_bytes > TOKIO_FS_MAX_READ_BYTES {
+        TOKIO_FS_MAX_READ_BYTES
+    } else {
+        chunk_bytes
+    }
+}
+
+/// How many bytes to read per piece for a reader that sends `chunk_bytes`
+/// chunks: the most whole chunks that fit in [`FILE_READ_PIECE_BYTES`], and
+/// at least one. A whole number of chunks keeps every chunk but the last of
+/// the part full, as when each chunk was its own `tokio::fs` read.
+#[must_use]
+pub const fn piece_bytes(chunk_bytes: usize) -> usize {
+    let chunk = send_chunk_bytes(chunk_bytes);
+    let chunks = FILE_READ_PIECE_BYTES / chunk;
+    if chunks == 0 { chunk } else { chunks * chunk }
+}
+
+/// The capacity to give a piece buffer when `expected` more bytes are due:
+/// all of them, up to `piece_bytes`.
+#[must_use]
+pub fn piece_capacity(expected: u64, piece_bytes: usize) -> usize {
+    usize::try_from(expected).map_or(piece_bytes, |expected| expected.min(piece_bytes))
+}
+
+/// Splits a piece into the chunks a reader sends on: `chunk_bytes` each,
+/// the last one shorter, and none above [`TOKIO_FS_MAX_READ_BYTES`]. The
+/// chunks share the piece's own allocation, which is at most one piece.
+pub fn piece_chunks(data: Vec<u8>, chunk_bytes: usize) -> impl Iterator<Item = Bytes> + Send {
+    let chunk_bytes = send_chunk_bytes(chunk_bytes);
+    let mut rest = Bytes::from(data);
+    core::iter::from_fn(move || {
+        (!rest.is_empty()).then(|| rest.split_to(rest.len().min(chunk_bytes)))
+    })
+}
+
+/// What [`open_file_and_read_piece`] found.
+#[derive(Debug)]
+pub enum OpenedFilePart {
+    /// The file opened, but `check` refused its descriptor. Nothing was read,
+    /// and the file is closed.
+    CheckFailed(Error),
+    /// The file opened and passed `check`. `piece` is its first piece, or the
+    /// error reading it met; `file` reads on from the end of the piece.
+    Opened {
+        file: Take<FileSlot>,
+        piece: Result<FilePiece, Error>,
+    },
+}
+
+/// [`open_file`], then `check` on the open descriptor, then a first piece of up
+/// to `first_piece_bytes` (none if 0), all in one blocking task under one
+/// open-file permit.
+///
+/// Opening, checking and reading through `tokio::fs` costs a blocking-pool
+/// task each, and every chunk read another; see [`FILE_READ_PIECE_BYTES`] for
+/// what that cost was measured to be. Errors keep their kinds apart: the
+/// outer error is the open's or seek's, exactly as [`open_file`] reports it;
+/// a refused check and a failed read are told apart by the result.
+pub async fn open_file_and_read_piece(
+    path: impl AsRef<Path>,
+    start: u64,
+    limit: u64,
+    first_piece_bytes: usize,
+    piece_capacity: usize,
+    check: impl FnOnce(&std::fs::File) -> Result<(), Error> + Send + 'static,
+) -> Result<OpenedFilePart, Error> {
+    let path = path.as_ref().to_owned();
+    call_with_permit(move |permit| {
+        let mut os_file = open_at_blocking(&path, start)?;
+        if let Err(err) = check(&os_file) {
+            return Ok(OpenedFilePart::CheckFailed(err));
+        }
+        let piece =
+            read_limited_piece_blocking(&mut os_file, limit, first_piece_bytes, piece_capacity)
+                .map_err(Error::from);
+        let read = piece.as_ref().map_or(0, |piece| piece.data.len() as u64);
+        Ok(OpenedFilePart::Opened {
+            file: FileSlot {
+                permit,
+                inner: tokio::fs::File::from_std(os_file),
+            }
+            .take(limit - read),
+            piece,
+        })
+    })
+    .await
+}
+
+/// Reads the next piece of `file`, up to `max_bytes` of what its limit allows,
+/// in one blocking task, keeping its open-file permit. The outer error is a
+/// failure to run the task; the inner one is the read's.
+pub async fn read_piece(
+    file: Take<FileSlot>,
+    max_bytes: usize,
+    capacity: usize,
+) -> Result<(Take<FileSlot>, Result<FilePiece, Error>), Error> {
+    let limit = file.limit();
+    let (piece, slot) = file
+        .into_inner()
+        .with_blocking_file(move |os_file| {
+            Ok(
+                read_limited_piece_blocking(os_file, limit, max_bytes, capacity)
+                    .map_err(Error::from),
+            )
+        })
+        .await?;
+    let read = piece.as_ref().map_or(0, |piece| piece.data.len() as u64);
+    Ok((slot.take(limit - read), piece))
 }
 
 pub async fn create_file(path: impl AsRef<Path>) -> Result<FileSlot, Error> {
@@ -445,6 +609,30 @@ pub async fn symlink(src: impl AsRef<Path>, dst: impl AsRef<Path>) -> Result<(),
     // TODO: add a test for #2051: deadlock with large number of files
     let _permit = get_permit().await?;
     sys::create_symlink(src.as_ref(), dst.as_ref()).await
+}
+
+/// Makes symlinks `(target, link)` in order under a single permit and a single
+/// `spawn_blocking` dispatch, stopping at the first that fails. The inner
+/// error is that link's index with what [`symlink`] would have returned for
+/// it; the links before it are made and those after it are not attempted.
+/// The outer error is a failure to take the permit or run the task.
+///
+/// [`symlink`] pays a semaphore acquire and a blocking-pool task per link,
+/// both far dearer than `symlink(2)` itself; see [`hard_link_many`], whose
+/// bargain this is too. `symlink(2)` leaves no descriptor open, so one permit
+/// covers the batch.
+pub async fn symlink_many(
+    links: Vec<(PathBuf, PathBuf)>,
+) -> Result<Result<(), (usize, Error)>, Error> {
+    call_with_permit(move |_| {
+        for (index, (target, link)) in links.iter().enumerate() {
+            if let Err(err) = sys::create_symlink_blocking(target, link) {
+                return Ok(Err((index, err)));
+            }
+        }
+        Ok(Ok(()))
+    })
+    .await
 }
 
 /// Ensures `dir` has a stable writable mode (`0o755` on Unix, no-op on Windows).

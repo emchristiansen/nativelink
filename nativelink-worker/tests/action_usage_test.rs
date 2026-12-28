@@ -22,8 +22,9 @@ use nativelink_util::action_kind::TargetKey;
 use nativelink_util::action_messages::OperationId;
 use nativelink_util::common::DigestInfo;
 use nativelink_worker::action_usage::{
-    ActionExecution, ActionIdentity, ActionKind, ActionRequest, InputTreeUsage, PrepareUsage,
-    RustcArgumentFile, classify, record_finished_action,
+    ActionExecution, ActionIdentity, ActionKind, ActionRequest, InputDirectoryPath, InputTreeUsage,
+    InputWalkUsage, PrepareUsage, RustcArgumentFile, SlowDirectoryFetch, classify,
+    record_finished_action, record_slow_input_walk,
 };
 
 const PYTHON: &str = "/nix/store/lcfvy379m5j0parmzhs1icf6g0prck1q-python3-3.15.0/bin/python3";
@@ -279,6 +280,23 @@ async fn record_names_every_field() -> Result<(), Box<dyn core::error::Error>> {
                 create_dir_many_ms: 24,
                 materialize_inline_nodes_ms: 25,
                 materialize_links_ms: 26,
+                walk: InputWalkUsage {
+                    dir_permit_wait_ms: 40,
+                    dir_fetch_ms: 41,
+                    dir_fetch_count: 42,
+                    dir_fetch_max_ms: 43,
+                    dir_cache_hit_ms: 44,
+                    dir_cache_hit_count: 45,
+                    dir_decode_fast_ms: 46,
+                    dir_decode_fast_count: 47,
+                    dir_fill_slow_ms: 48,
+                    dir_fill_slow_count: 49,
+                    dir_joined_ms: 50,
+                    dir_joined_count: 51,
+                    mounts_prepare_ms: 52,
+                    mounts_prepare_count: 53,
+                    walk_max_depth: 54,
+                },
             },
             input_bytes: 27,
             input_cached_bytes: 28,
@@ -327,6 +345,21 @@ async fn record_names_every_field() -> Result<(), Box<dyn core::error::Error>> {
             "create_dir_many_ms=24",
             "materialize_inline_nodes_ms=25",
             "materialize_links_ms=26",
+            "dir_permit_wait_ms=40",
+            "dir_fetch_ms=41",
+            "dir_fetch_count=42",
+            "dir_fetch_max_ms=43",
+            "dir_cache_hit_ms=44",
+            "dir_cache_hit_count=45",
+            "dir_decode_fast_ms=46",
+            "dir_decode_fast_count=47",
+            "dir_fill_slow_ms=48",
+            "dir_fill_slow_count=49",
+            "dir_joined_ms=50",
+            "dir_joined_count=51",
+            "mounts_prepare_ms=52",
+            "mounts_prepare_count=53",
+            "walk_max_depth=54",
             "prepare_output_directories_ms=33",
             "file_permit_wait_ms=34",
             "blocking_queue_wait_ms=35",
@@ -390,6 +423,86 @@ async fn record_without_an_argument_file_has_no_args_suffix()
                 "expected one record without args_suffix, got {other:?}"
             )),
         }
+    });
+    Ok(())
+}
+
+#[nativelink_test]
+async fn slow_input_walk_names_its_slowest_directory_fetches()
+-> Result<(), Box<dyn core::error::Error>> {
+    use core::time::Duration;
+
+    let slowest = [
+        SlowDirectoryFetch {
+            path: "third-party/rust".into(),
+            digest: DigestInfo::new([0xcd; 32], 512),
+            path_taken: InputDirectoryPath::FillSlow,
+            elapsed: Duration::from_millis(812),
+        },
+        SlowDirectoryFetch {
+            path: ".".into(),
+            digest: DigestInfo::new([0xef; 32], 77),
+            path_taken: InputDirectoryPath::Joined,
+            elapsed: Duration::from_millis(9),
+        },
+    ];
+    let slow_tree = InputTreeUsage {
+        input_directories: 5_500,
+        collect_download_links_ms: 10_001,
+        walk: InputWalkUsage {
+            dir_permit_wait_ms: 61,
+            dir_fetch_ms: 62,
+            dir_fetch_count: 63,
+            dir_fetch_max_ms: 812,
+            walk_max_depth: 64,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let operation_id = OperationId::from("op-slow-input-walk");
+    let request = || ActionRequest {
+        operation_id: &operation_id,
+        digest: DigestInfo::new([0xab; 32], 123),
+        metadata: None,
+    };
+    record_slow_input_walk(request(), &slow_tree, &slowest);
+    // At the threshold itself nothing is logged: the walk must exceed it.
+    record_slow_input_walk(
+        request(),
+        &InputTreeUsage {
+            collect_download_links_ms: 10_000,
+            ..slow_tree
+        },
+        &slowest,
+    );
+    logs_assert(|lines: &[&str]| {
+        let records: Vec<&&str> = lines
+            .iter()
+            .filter(|line| line.contains("Slow input walk"))
+            .collect();
+        if records.len() != 1 {
+            return Err(format!("expected one slow-walk line, got {records:?}"));
+        }
+        let mut record = *records[0];
+        for field in [
+            "nativelink_worker::action_usage",
+            "operation_id=op-slow-input-walk",
+            "digest=\"abababababababababababababababababababababababababababababababab-123\"",
+            "collect_download_links_ms=10001",
+            "input_directories=5500",
+            "dir_permit_wait_ms=61",
+            "dir_fetch_ms=62",
+            "dir_fetch_count=63",
+            "dir_fetch_max_ms=812",
+            "walk_max_depth=64",
+            "slowest_dir_fetches=[\"third-party/rust\":cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd-512:fill_slow:812ms, \".\":efefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefef-77:joined:9ms]",
+        ] {
+            let Some((_, rest)) = record.split_once(field) else {
+                return Err(format!("{field} missing or out of order in {}", records[0]));
+            };
+            record = rest;
+        }
+        Ok(())
     });
     Ok(())
 }

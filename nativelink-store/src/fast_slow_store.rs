@@ -89,6 +89,57 @@ impl DirectorySlot {
         read
     }
 }
+/// Which way [`FastSlowStore::input_directory_traced`] produced a Directory.
+/// Measurement only: the worker sums the time of each way per action, and
+/// nothing decides anything by it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InputDirectoryPath {
+    /// A decoded Directory held in its slot, whose fast-tier file still checked out.
+    CacheHit,
+    /// Read and decoded by this call, the fast tier answering its first read.
+    DecodeFast,
+    /// Read and decoded by this call, the fast tier missing it on the first
+    /// read, so the bytes came from the slow tier (a fill of the fast tier,
+    /// whether led by this call or another reader of the same blob).
+    FillSlow,
+    /// Waited on another caller's in-flight read of the same Directory
+    /// through the shared slot, and took its result.
+    Joined,
+}
+
+impl InputDirectoryPath {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::CacheHit => "cache_hit",
+            Self::DecodeFast => "decode_fast",
+            Self::FillSlow => "fill_slow",
+            Self::Joined => "joined",
+        }
+    }
+}
+
+/// Whether the first fast-tier read made while it is in scope was served by
+/// the fast tier. Scoped by [`FastSlowStore::input_directory_traced`] around
+/// one decode; the first answer wins, so a nested fast-slow store's reads
+/// (it runs on the same task) and post-fill rereads do not overwrite it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FirstFastTierRead {
+    Hit,
+    Miss,
+}
+
+tokio::task_local! {
+    static FIRST_FAST_TIER_READ: core::cell::Cell<Option<FirstFastTierRead>>;
+}
+
+fn note_fast_tier_read(read: FirstFastTierRead) {
+    let _ = FIRST_FAST_TIER_READ.try_with(|first| {
+        if first.get().is_none() {
+            first.set(Some(read));
+        }
+    });
+}
+
 const DIRECTORY_SLOTS: usize = 16384;
 const MAX_CACHED_DIRECTORY_BYTES: u64 = 4096;
 
@@ -526,11 +577,22 @@ impl FastSlowStore {
     /// A fast-tier presence check refreshes the LRU and disk atime on every hit.
     /// Expiry, eviction or a failed check sends the reader through normal CAS recovery.
     pub async fn input_directory(&self, digest: DigestInfo) -> Result<Arc<Directory>, Error> {
+        self.input_directory_traced(digest)
+            .await
+            .map(|(directory, _)| directory)
+    }
+
+    /// [`Self::input_directory`], also saying which way the Directory was
+    /// produced. The work done is the same; only the report is added.
+    pub async fn input_directory_traced(
+        &self,
+        digest: DigestInfo,
+    ) -> Result<(Arc<Directory>, InputDirectoryPath), Error> {
         let Some(store) = self
             .fast_store
             .downcast_ref::<FilesystemStore>(Some(digest.into()))
         else {
-            return self.decode_directory(digest, None).await;
+            return self.decode_directory_traced(digest, None).await;
         };
         let slots = self
             .directories
@@ -552,7 +614,7 @@ impl FastSlowStore {
                 && matches!(entry.get_file_path_locked(|path| self.directory_checks.validate(path, digest.size_bytes())).await, Ok(true))
             {
                 self.touch_slow_store([digest.into()]);
-                return Ok(dir);
+                return Ok((dir, InputDirectoryPath::CacheHit));
             }
         }
         // A filesystem fill already shares the slow download, but each follower
@@ -563,15 +625,50 @@ impl FastSlowStore {
             .downcast_ref::<FilesystemStore>(Some(digest.into()))
             .is_none()
         {
-            return self.decode_directory(digest, retain).await;
+            return self.decode_directory_traced(digest, retain).await;
         }
         let read = slot.lock().read(digest, digest_hasher_func_from_context());
+        // Set only when this call's own initializer ran; a reader that took
+        // another's result leaves it empty. A `OnceLock` rather than a `Cell`
+        // so the future stays `Send`.
+        let led: OnceLock<InputDirectoryPath> = OnceLock::new();
         // Cancellation hands initialization to a waiting reader.
         // The slot itself owns no result or task once the readers leave.
-        read.result
-            .get_or_init(|| self.decode_directory(digest, retain))
+        let directory = read
+            .result
+            .get_or_init(|| async {
+                let decoded = self.decode_directory_traced(digest, retain).await;
+                decoded.map(|(directory, path)| {
+                    let _ = led.set(path);
+                    directory
+                })
+            })
             .await
-            .clone()
+            .clone()?;
+        Ok((
+            directory,
+            led.get().copied().unwrap_or(InputDirectoryPath::Joined),
+        ))
+    }
+
+    /// [`Self::decode_directory`], saying whether the fast tier answered its
+    /// first read. Every fast-slow read tries the fast tier first, so a
+    /// successful read always leaves an answer; none is read as a slow fill.
+    async fn decode_directory_traced(
+        &self,
+        digest: DigestInfo,
+        slot: Option<&Mutex<DirectorySlot>>,
+    ) -> Result<(Arc<Directory>, InputDirectoryPath), Error> {
+        FIRST_FAST_TIER_READ
+            .scope(core::cell::Cell::new(None), async {
+                let directory = self.decode_directory(digest, slot).await?;
+                let path = match FIRST_FAST_TIER_READ.with(core::cell::Cell::get) {
+                    Some(FirstFastTierRead::Hit) => InputDirectoryPath::DecodeFast,
+                    Some(FirstFastTierRead::Miss) | None => InputDirectoryPath::FillSlow,
+                };
+                Ok((directory, path))
+            })
+            .await
     }
 
     async fn decode_directory(
@@ -1272,8 +1369,41 @@ impl FastSlowStore {
     /// true (the post-loop final probe), non-reader fast-tier errors that
     /// occur before any bytes are written fall back to the slow store without
     /// counting an unconfirmed miss.
+    ///
+    /// Notes the first answer for [`FIRST_FAST_TIER_READ`] when a traced
+    /// Directory decode is in scope; the read itself is unchanged.
     #[allow(clippy::too_many_arguments)]
     async fn try_read_fast_tier(
+        self: Pin<&Self>,
+        key: StoreKey<'_>,
+        writer: &mut DropCloserWriteHalf,
+        offset: &mut u64,
+        length: &mut Option<u64>,
+        after_fill: bool,
+        counted_missing_after_fill: &mut bool,
+        fallback_on_error: bool,
+    ) -> Result<FastTierAttempt, Error> {
+        let attempt = self
+            .try_read_fast_tier_untraced(
+                key,
+                writer,
+                offset,
+                length,
+                after_fill,
+                counted_missing_after_fill,
+                fallback_on_error,
+            )
+            .await;
+        match &attempt {
+            Ok(FastTierAttempt::Done) => note_fast_tier_read(FirstFastTierRead::Hit),
+            Ok(FastTierAttempt::Miss { .. }) => note_fast_tier_read(FirstFastTierRead::Miss),
+            Err(_) => {}
+        }
+        attempt
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn try_read_fast_tier_untraced(
         self: Pin<&Self>,
         key: StoreKey<'_>,
         writer: &mut DropCloserWriteHalf,
@@ -2098,14 +2228,15 @@ impl StoreDriver for FastSlowStore {
                 trace!("FastSlowStore::update_with_whole_file: uploading to slow_store");
                 let slow_start = std::time::Instant::now();
                 let slow_in_flight_guard = self.register_in_flight_slow_write(key.borrow());
-                let size = slow_update_store_with_file(
+                let (size, returned_file) = slow_update_store_with_file(
                     self.slow_store.as_store_driver_pin(),
                     key.borrow(),
-                    &mut file,
+                    file,
                     upload_size,
                 )
                 .await
                 .err_tip(|| "In FastSlowStore::update_with_whole_file slow_store")?;
+                file = returned_file;
                 slow_in_flight_guard.complete(Some(size));
                 trace!(
                     elapsed_ms = slow_start.elapsed().as_millis(),
@@ -2145,16 +2276,16 @@ impl StoreDriver for FastSlowStore {
             let maybe_size = if ignore_fast {
                 None
             } else {
-                Some(
-                    slow_update_store_with_file(
-                        self.fast_store.as_store_driver_pin(),
-                        key.borrow(),
-                        &mut file,
-                        upload_size,
-                    )
-                    .await
-                    .err_tip(|| "In FastSlowStore::update_with_whole_file fast_store")?,
+                let (size, returned_file) = slow_update_store_with_file(
+                    self.fast_store.as_store_driver_pin(),
+                    key.borrow(),
+                    file,
+                    upload_size,
                 )
+                .await
+                .err_tip(|| "In FastSlowStore::update_with_whole_file fast_store")?;
+                file = returned_file;
+                Some(size)
             };
             let ignore_slow = self.slow_direction == StoreDirection::ReadOnly
                 || self.slow_direction == StoreDirection::Get;
@@ -2183,7 +2314,7 @@ impl StoreDriver for FastSlowStore {
             return Ok((size, maybe_file_slot));
         }
 
-        let size = slow_update_store_with_file(self, key, &mut file, upload_size)
+        let (size, file) = slow_update_store_with_file(self, key, file, upload_size)
             .await
             .err_tip(|| "In FastSlowStore::update_with_whole_file")?;
         Ok((size, Some(file)))

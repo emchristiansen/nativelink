@@ -596,3 +596,51 @@ async fn retiring_count_returns_to_zero_when_removed_entries_drop() -> Result<()
     assert_eq!((retiring.files, retiring.bytes), (0, 0));
     Ok(())
 }
+
+/// A whole-file upload to a store without file updates goes through
+/// `slow_update_store_with_file`, which reads the file in large pieces, each
+/// one blocking task: the store still gets every byte from the start of the
+/// file wherever its cursor was, the size comes back, and so does the file,
+/// at its end, for one piece, several pieces, and exact and bounded sizes.
+#[nativelink_test]
+async fn update_with_whole_file_streams_every_byte_in_pieces() -> Result<(), Error> {
+    use nativelink_util::constants::FILE_READ_PIECE_BYTES;
+    use nativelink_util::fs;
+    use tokio::io::AsyncSeekExt;
+
+    let dir = tempfile::tempdir()?;
+    for (size, exact) in [
+        (1, true),
+        (1, false),
+        (16 * 1024 + 3, true),
+        (16 * 1024 + 3, false),
+        (FILE_READ_PIECE_BYTES, false),
+        (FILE_READ_PIECE_BYTES + 3, true),
+    ] {
+        let data: Vec<u8> = (0..size).map(|i| (i % 251) as u8).collect();
+        let digest = DigestInfo::new(Sha256::digest(&data).into(), size as u64);
+        let path = dir.path().join(format!("blob-{size}-{exact}"));
+        std::fs::write(&path, &data)?;
+        let mut file = fs::open_file(&path, 0, u64::MAX).await?.into_inner();
+        // The upload starts from the beginning wherever the cursor is.
+        file.seek(std::io::SeekFrom::Start(size as u64 / 2)).await?;
+        let upload_size = if exact {
+            UploadSizeInfo::ExactSize(size as u64)
+        } else {
+            UploadSizeInfo::MaxSize(size as u64 * 2 + 1)
+        };
+        let store = Store::new(MemoryStore::new(&MemorySpec::default()));
+        let (stored, file) = store
+            .update_with_whole_file(digest, path.clone().into_os_string(), file, upload_size)
+            .await?;
+        assert_eq!(stored, size as u64, "size {size}, exact {exact}");
+        let mut file = file.expect("a memory store hands the file back");
+        assert_eq!(file.stream_position().await?, size as u64);
+        assert_eq!(
+            store.get_part_unchunked(digest, 0, None).await?,
+            Bytes::from(data),
+            "size {size}, exact {exact}"
+        );
+    }
+    Ok(())
+}

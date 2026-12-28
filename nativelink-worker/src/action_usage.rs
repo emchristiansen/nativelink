@@ -16,18 +16,21 @@
 //! used. Measurement only: nothing reads the record back, nothing waits on
 //! it, and it changes neither scheduling, enforcement nor caching.
 
+use core::time::Duration;
+
 use jiff::Timestamp;
 use nativelink_proto::build::bazel::remote::execution::v2::RequestMetadata;
 use nativelink_proto::com::github::trace_machina::nativelink::remote_execution::{
     ActionResourceUsage, ResourceOutcome,
 };
+pub use nativelink_store::fast_slow_store::InputDirectoryPath;
 use nativelink_util::action_messages::OperationId;
 use nativelink_util::common::DigestInfo;
 use tracing::info;
 
 pub use nativelink_util::action_kind::{ActionIdentity, ActionKind, RustcArgumentFile, classify};
 
-use crate::constants::ACTION_USAGE_LOG_TARGET;
+use crate::constants::{ACTION_USAGE_LOG_TARGET, SLOW_INPUT_WALK_TRACE_THRESHOLD};
 
 /// Work in the successful input-tree walk, excluding the work root.
 #[derive(Debug, Default, Clone, Copy)]
@@ -39,6 +42,101 @@ pub struct InputTreeUsage {
     pub create_dir_many_ms: u64,
     pub materialize_inline_nodes_ms: u64,
     pub materialize_links_ms: u64,
+    pub walk: InputWalkUsage,
+}
+
+/// What the directory walk inside `collect_download_links_ms` spent its time
+/// on, summed over every directory it fetched. The walk fetches many
+/// directories at once, so the sums can exceed `collect_download_links_ms`.
+/// Each `_ms` is summed in nanoseconds and rounded once, so many short waits
+/// stay visible.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct InputWalkUsage {
+    /// Waiting for a permit of the shared input download pool, per directory.
+    pub dir_permit_wait_ms: u64,
+    /// Inside `FastSlowStore::input_directory`, failed calls included.
+    pub dir_fetch_ms: u64,
+    pub dir_fetch_count: u64,
+    /// The longest single `input_directory` call.
+    pub dir_fetch_max_ms: u64,
+    /// The successful `input_directory` calls, by the way each produced its
+    /// Directory (`InputDirectoryPath`).
+    pub dir_cache_hit_ms: u64,
+    pub dir_cache_hit_count: u64,
+    pub dir_decode_fast_ms: u64,
+    pub dir_decode_fast_count: u64,
+    pub dir_fill_slow_ms: u64,
+    pub dir_fill_slow_count: u64,
+    pub dir_joined_ms: u64,
+    pub dir_joined_count: u64,
+    /// `InputMounts::prepare`, once per subdirectory when mounts are selected.
+    pub mounts_prepare_ms: u64,
+    pub mounts_prepare_count: u64,
+    /// The deepest directory fetched; the input root is depth 0.
+    pub walk_max_depth: u64,
+}
+
+/// One `input_directory` call of a walk, kept when it is among the slowest.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SlowDirectoryFetch {
+    /// Relative to the input root; the root itself is `.`.
+    pub path: String,
+    pub digest: DigestInfo,
+    pub path_taken: InputDirectoryPath,
+    pub elapsed: Duration,
+}
+
+/// Renders `[path:digest:way:Nms, ...]`, the path quoted so any character
+/// in a name stays unambiguous.
+struct SlowDirectoryFetches<'a>(&'a [SlowDirectoryFetch]);
+
+impl core::fmt::Display for SlowDirectoryFetches<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("[")?;
+        for (index, fetch) in self.0.iter().enumerate() {
+            if index > 0 {
+                f.write_str(", ")?;
+            }
+            write!(
+                f,
+                "{:?}:{}:{}:{}ms",
+                fetch.path,
+                fetch.digest,
+                fetch.path_taken.as_str(),
+                fetch.elapsed.as_millis()
+            )?;
+        }
+        f.write_str("]")
+    }
+}
+
+/// Logs the trace of a slow input walk: at most once per action (the caller
+/// calls it once, for the attempt that fetched the inputs), and only when
+/// `collect_download_links_ms` exceeds [`SLOW_INPUT_WALK_TRACE_THRESHOLD`].
+/// `slowest` is the walk's slowest `input_directory` calls, slowest first.
+pub fn record_slow_input_walk(
+    request: ActionRequest<'_>,
+    tree: &InputTreeUsage,
+    slowest: &[SlowDirectoryFetch],
+) {
+    if u128::from(tree.collect_download_links_ms) <= SLOW_INPUT_WALK_TRACE_THRESHOLD.as_millis() {
+        return;
+    }
+    let walk = &tree.walk;
+    info!(
+        target: ACTION_USAGE_LOG_TARGET,
+        operation_id = %request.operation_id,
+        digest = request.digest.to_string(),
+        collect_download_links_ms = tree.collect_download_links_ms,
+        input_directories = tree.input_directories,
+        dir_permit_wait_ms = walk.dir_permit_wait_ms,
+        dir_fetch_ms = walk.dir_fetch_ms,
+        dir_fetch_count = walk.dir_fetch_count,
+        dir_fetch_max_ms = walk.dir_fetch_max_ms,
+        walk_max_depth = walk.walk_max_depth,
+        slowest_dir_fetches = %SlowDirectoryFetches(slowest),
+        "Slow input walk",
+    );
 }
 
 /// Preparation is measured even when command resource sampling is off.
@@ -118,6 +216,21 @@ pub fn record_finished_action(
         create_dir_many_ms = prepare.tree.create_dir_many_ms,
         materialize_inline_nodes_ms = prepare.tree.materialize_inline_nodes_ms,
         materialize_links_ms = prepare.tree.materialize_links_ms,
+        dir_permit_wait_ms = prepare.tree.walk.dir_permit_wait_ms,
+        dir_fetch_ms = prepare.tree.walk.dir_fetch_ms,
+        dir_fetch_count = prepare.tree.walk.dir_fetch_count,
+        dir_fetch_max_ms = prepare.tree.walk.dir_fetch_max_ms,
+        dir_cache_hit_ms = prepare.tree.walk.dir_cache_hit_ms,
+        dir_cache_hit_count = prepare.tree.walk.dir_cache_hit_count,
+        dir_decode_fast_ms = prepare.tree.walk.dir_decode_fast_ms,
+        dir_decode_fast_count = prepare.tree.walk.dir_decode_fast_count,
+        dir_fill_slow_ms = prepare.tree.walk.dir_fill_slow_ms,
+        dir_fill_slow_count = prepare.tree.walk.dir_fill_slow_count,
+        dir_joined_ms = prepare.tree.walk.dir_joined_ms,
+        dir_joined_count = prepare.tree.walk.dir_joined_count,
+        mounts_prepare_ms = prepare.tree.walk.mounts_prepare_ms,
+        mounts_prepare_count = prepare.tree.walk.mounts_prepare_count,
+        walk_max_depth = prepare.tree.walk.walk_max_depth,
         prepare_output_directories_ms = prepare.prepare_output_directories_ms,
         file_permit_wait_ms = prepare.file_permit_wait_ms,
         blocking_queue_wait_ms = prepare.blocking_queue_wait_ms,

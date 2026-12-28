@@ -1368,9 +1368,11 @@ impl DirectoryCache {
                     self.create_subdirectory(dest_path, dir_node, protos, lease, code_files),
                 ));
             }
-            for symlink in &directory.symlinks {
+            // This level's symlinks are made together, in one blocking task.
+            if !directory.symlinks.is_empty() {
+                let symlinks = &directory.symlinks;
                 node_futures.push(Box::pin(async move {
-                    self.create_symlink(dest_path, symlink).await.map(|()| 0)
+                    Self::create_symlinks(dest_path, symlinks).await.map(|()| 0)
                 }));
             }
             total_size += futures::stream::iter(node_futures)
@@ -1919,18 +1921,27 @@ impl DirectoryCache {
             .await
     }
 
-    /// Creates a symlink from a `SymlinkNode`
-    async fn create_symlink(&self, parent: &Path, symlink: &SymlinkNode) -> Result<(), Error> {
-        let link_path = parent.join(&symlink.name);
-        let target = Path::new(&symlink.target);
-
-        trace!(?link_path, ?target, "Creating symlink");
-
-        nl_fs::symlink(target, &link_path)
-            .await
-            .err_tip(|| format!("Failed to create symlink: {}", link_path.display()))?;
-
-        Ok(())
+    /// Creates every symlink of one directory level, from its `SymlinkNode`s,
+    /// in one blocking task under one open-file permit, rather than a task and
+    /// a permit for each, stopping at the first that fails. Its error carries
+    /// the tip a symlink made alone carried; if the batch cannot run at all,
+    /// the first symlink's.
+    async fn create_symlinks(parent: &Path, symlinks: &[SymlinkNode]) -> Result<(), Error> {
+        let links: Vec<(PathBuf, PathBuf)> = symlinks
+            .iter()
+            .map(|symlink| (PathBuf::from(&symlink.target), parent.join(&symlink.name)))
+            .collect();
+        let Some((_, first_link)) = links.first().cloned() else {
+            return Ok(());
+        };
+        trace!(?links, "Creating symlinks");
+        let link_paths: Vec<PathBuf> = links.iter().map(|(_, link)| link.clone()).collect();
+        let (link_path, err) = match nl_fs::symlink_many(links).await {
+            Ok(Ok(())) => return Ok(()),
+            Ok(Err((index, err))) => (&link_paths[index], err),
+            Err(err) => (&first_link, err),
+        };
+        Err(err).err_tip(|| format!("Failed to create symlink: {}", link_path.display()))
     }
 
     /// Selects and removes victim entries from the in-memory `cache` map until

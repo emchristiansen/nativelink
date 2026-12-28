@@ -17,9 +17,15 @@
 //! The worker credits only ARC bytes above c_min, rounded down to KiB, or zero if arcstats is unavailable or invalid.
 //! The scheduler's minimum ledger subtracts reservations and never adds the reported ARC credit again.
 //!
-//! Every landing action (priority 100 or higher) can start at its own wait bound.
-//! Below priority 100, only the queue head can start at the bound, and the next
-//! such head waits until earlier forced starts reach their reservations or end.
+//! An action that does not fit waits in the queue, in the queue's order.
+//! Only the action at the head of the waiting queue may start without fitting, at any priority.
+//! It may do so once it has waited its bound: `landing_head_max_wait_s` (60 s in the live config) for a landing head, priority 100 or higher, and `max_wait_s` (300 s) for any other head.
+//! Such starts go one at a time: the next head may start without fitting only when the previous such start holds its whole reservation or has ended.
+//! A started action is never stopped, slowed or killed.
+//!
+//! Authority: Blackboard's `docs/gates.md`, gate-363, and `docs/design/memory-admission.md`, section 6 ("So the bound belongs to the head of the queue alone"), approved by Eric on 2026-12-12 at 16:02 as MG 0 and MG 1.
+//! The 60 s landing-head bound is Eric's of 2026-12-22 09:49, on M 2: "M2 - waiting 300s is implausibly long - 60s is better".
+//! Fork PR #89 let every landing action start at its bound; Eric never approved that, and it is reverted here.
 
 use core::time::Duration;
 use std::collections::HashMap;
@@ -191,9 +197,11 @@ impl AdmissionSettings {
 pub struct MemoryAdmission {
     /// The `minimum` property carrying reservations and capacities.
     pub property: String,
-    /// Wait bound for the queue head below priority 100 and fallback for landing.
+    /// How long the head of the waiting queue waits before it starts
+    /// regardless; never under `MIN_MEMORY_ADMISSION_MAX_WAIT_S`.
     max_wait: Duration,
-    /// Wait bound for each landing action.
+    /// The same bound for a head with execution priority 100 or higher
+    /// (a landing head); `max_wait` unless `landing_head_max_wait_s` is set.
     landing_head_max_wait: Duration,
 }
 
@@ -303,7 +311,7 @@ enum ForcedStage {
     Running,
 }
 
-/// A forced start that a head below priority 100 must wait for.
+/// The one action started at the bound that the next such start waits for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ForcedStart {
     operation_id: OperationId,
@@ -312,18 +320,19 @@ struct ForcedStart {
     stage: ForcedStage,
 }
 
-/// Track the waiting head for wake-ups at all priorities. Only below priority
-/// 100 do forced starts proceed one at a time, restricted to the pass head.
+/// The release of the head of the waiting queue at the bound.
 #[derive(Debug, Default)]
 pub struct MemoryRelease {
-    /// The first action this pass found waiting for room.
+    /// The first action this pass found waiting for room: the head of the
+    /// waiting queue, the only one that may start at the bound.
     pass_head: Option<OperationId>,
     /// The Memory-Reservation of the head the last pass found, kept past
     /// the pass: a capacity report that brings a worker's room up to it
     /// wakes the matcher however small the rise (`wakes_matcher`).
     head_reservation_kb: Option<u64>,
-    /// Landing can force multiple starts while an earlier one is still outstanding.
-    forced: Vec<ForcedStart>,
+    /// The last action started at the bound, until it holds its whole
+    /// reservation or has ended.
+    forced: Option<ForcedStart>,
 }
 
 impl MemoryRelease {
@@ -332,15 +341,21 @@ impl MemoryRelease {
     /// on its worker or its dispatch failed and nothing waits for it.
     pub fn begin_pass<'a>(&mut self, find_worker: impl Fn(&WorkerId) -> Option<&'a Worker>) {
         self.pass_head = None;
-        for forced in &mut self.forced {
-            forced.stage = ForcedStage::Running;
+        if let Some(forced) = &mut self.forced
+            && forced.stage == ForcedStage::Dispatching
+        {
+            if find_worker(&forced.worker_id)
+                .and_then(|worker| worker.running_action_infos.get(&forced.operation_id))
+                .is_some()
+            {
+                forced.stage = ForcedStage::Running;
+            } else {
+                self.forced = None;
+            }
         }
-        // Drop completed and failed dispatches even if only landing work is queued.
-        self.outstanding(find_worker);
     }
 
-    /// Record the first waiter for capacity wake-ups. Only below priority 100
-    /// must an action be this head to start at the bound, one at a time.
+    /// Only the first waiting operation in a pass, at any priority, can start at the bound.
     /// Uncacheable executions can share a qualifier but have distinct operation IDs.
     pub fn is_pass_head(&mut self, operation_id: &OperationId, reservation_kb: u64) -> bool {
         if self.pass_head.is_none() {
@@ -357,21 +372,26 @@ impl MemoryRelease {
         wakes_matcher(before_kb, after_kb, self.head_reservation_kb)
     }
 
-    /// Only heads below priority 100 wait for earlier forced starts. Forget
-    /// each start once it reaches its reservation or finishes.
+    /// Whether the last action started at the bound still holds back the
+    /// next: it is running and its reported memory is under its reservation,
+    /// or its dispatch is still in flight. Forgets it once it does not.
     pub fn outstanding<'a>(
         &mut self,
         find_worker: impl Fn(&WorkerId) -> Option<&'a Worker>,
     ) -> bool {
-        self.forced.retain(|forced| {
-            match find_worker(&forced.worker_id)
-                .and_then(|worker| worker.running_action_infos.get(&forced.operation_id))
-            {
-                Some(pending) => pending.reported_peak_memory_kb < forced.reservation_kb,
-                None => forced.stage == ForcedStage::Dispatching,
-            }
-        });
-        !self.forced.is_empty()
+        let Some(forced) = &self.forced else {
+            return false;
+        };
+        let held_back = match find_worker(&forced.worker_id)
+            .and_then(|worker| worker.running_action_infos.get(&forced.operation_id))
+        {
+            Some(pending) => pending.reported_peak_memory_kb < forced.reservation_kb,
+            None => forced.stage == ForcedStage::Dispatching,
+        };
+        if !held_back {
+            self.forced = None;
+        }
+        held_back
     }
 
     /// Whether `worker`'s report may have freed the next start at the
@@ -379,7 +399,7 @@ impl MemoryRelease {
     /// reservation.
     #[must_use]
     pub fn reached_by(&self, worker: &Worker) -> bool {
-        self.forced.iter().any(|forced| {
+        self.forced.as_ref().is_some_and(|forced| {
             forced.worker_id == worker.id
                 && worker
                     .running_action_infos
@@ -388,9 +408,9 @@ impl MemoryRelease {
         })
     }
 
-    /// Record every forced start so a later head below priority 100 waits for it.
+    /// Records the action just started at the bound.
     pub fn started(&mut self, operation_id: OperationId, worker_id: WorkerId, reservation_kb: u64) {
-        self.forced.push(ForcedStart {
+        self.forced = Some(ForcedStart {
             operation_id,
             worker_id,
             reservation_kb,
