@@ -4706,3 +4706,79 @@ async fn read_path_futures_stay_small() -> Result<(), Error> {
     );
     Ok(())
 }
+
+#[nativelink_test]
+async fn traced_directory_reads_name_the_way_each_was_produced() -> Result<(), Error> {
+    use nativelink_proto::build::bazel::remote::execution::v2::{Directory, SymlinkNode};
+    use nativelink_store::fast_slow_store::InputDirectoryPath;
+
+    let root = tempfile::tempdir()?;
+    let tier_spec = |name: &str| FilesystemSpec {
+        content_path: root.path().join(name).join("content").display().to_string(),
+        temp_path: root.path().join(name).join("tmp").display().to_string(),
+        ..Default::default()
+    };
+    let fast_spec = tier_spec("fast");
+    let slow_spec = tier_spec("slow");
+    let fast = FilesystemStore::<FileEntryImpl>::new(&fast_spec).await?;
+    let slow = FilesystemStore::<FileEntryImpl>::new(&slow_spec).await?;
+    let store = FastSlowStore::new(
+        &FastSlowSpec {
+            fast: StoreSpec::Filesystem(fast_spec),
+            slow: StoreSpec::Filesystem(slow_spec),
+            fast_direction: StoreDirection::default(),
+            slow_direction: StoreDirection::default(),
+            bypass_dedup_threshold_bytes: 0,
+            has_slow_write_wait_timeout_s: 0,
+            leader_inactivity_timeout_s: 0,
+        },
+        Store::new(fast),
+        Store::new(slow.clone()),
+    );
+    let directory_of = |links: usize| Directory {
+        symlinks: (0..links)
+            .map(|i| SymlinkNode {
+                name: format!("link-{i:02}"),
+                target: "target".into(),
+                ..Default::default()
+            })
+            .collect(),
+        ..Default::default()
+    };
+    let put = |directory: &Directory| {
+        let bytes = directory.encode_to_vec();
+        let digest = compute_buf_digest(&bytes, &mut DigestHasherFunc::Sha256.hasher());
+        let slow = Store::new(slow.clone());
+        async move {
+            slow.update_oneshot(digest, bytes.into()).await?;
+            Ok::<_, Error>(digest)
+        }
+    };
+
+    // Small enough to keep decoded: the slow fill, then the slot.
+    let small = directory_of(1);
+    let small_digest = put(&small).await?;
+    let (first, path) = store.input_directory_traced(small_digest).await?;
+    assert_eq!((&*first, path), (&small, InputDirectoryPath::FillSlow));
+    let (again, path) = store.input_directory_traced(small_digest).await?;
+    assert_eq!(path, InputDirectoryPath::CacheHit);
+    assert!(Arc::ptr_eq(&first, &again));
+
+    // Too large to keep decoded: an overlapping reader joins the leader's
+    // slow fill, and a later read decodes from the fast tier.
+    let large = directory_of(65);
+    let large_digest = put(&large).await?;
+    let entry = slow.get_file_entry_for_digest(&large_digest).await?;
+    let held = entry.get_encoded_file_path().write().await;
+    let mut leader = Box::pin(store.input_directory_traced(large_digest));
+    let mut follower = Box::pin(store.input_directory_traced(large_digest));
+    assert!(futures::poll!(&mut leader).is_pending());
+    assert!(futures::poll!(&mut follower).is_pending());
+    drop(held);
+    let ((_, leader_path), (_, follower_path)) = futures::try_join!(leader, follower)?;
+    assert_eq!(leader_path, InputDirectoryPath::FillSlow);
+    assert_eq!(follower_path, InputDirectoryPath::Joined);
+    let (later, path) = store.input_directory_traced(large_digest).await?;
+    assert_eq!((&*later, path), (&large, InputDirectoryPath::DecodeFast));
+    Ok(())
+}

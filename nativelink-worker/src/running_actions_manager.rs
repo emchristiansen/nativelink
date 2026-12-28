@@ -94,10 +94,12 @@ use tracing::{debug, error, info, trace, warn};
 use uuid::Uuid;
 
 use crate::action_usage::{
-    ActionExecution, ActionRequest, InputTreeUsage, PrepareUsage, record_finished_action,
+    ActionExecution, ActionRequest, InputTreeUsage, PrepareUsage, SlowDirectoryFetch,
+    record_finished_action, record_slow_input_walk,
 };
 use crate::buck2_file_capture::Buck2FileCapture;
 use crate::input_mounts::{InputMounts, Selection};
+use crate::input_walk::{INPUT_WALK_STATS, InputWalkStats};
 use crate::persistent_worker::{
     EXEC_ROOTS_DIR, Input as PersistentWorkerInput, PersistentWorkerPool, PoolConfig, WireFormat,
     WorkRequest, WorkerKey, is_flagfile_arg,
@@ -1681,6 +1683,8 @@ async fn release_filesystem_stores(
 #[derive(Debug, Default)]
 pub struct InputFetchStats {
     tree: Mutex<InputTreeUsage>,
+    /// The slowest `input_directory` calls of the walk `tree` describes.
+    slowest_dir_fetches: Mutex<Vec<SlowDirectoryFetch>>,
     total_bytes: AtomicU64,
     cached_bytes: AtomicU64,
 }
@@ -1848,15 +1852,21 @@ fn download_to_directory_with_mounts<'a>(
             private_inode_libraries,
         } = staging;
         let start = Instant::now();
-        let (dirs, files, inline_nodes) = collect_download_links(
-            cas_store,
-            digest,
-            current_directory,
-            input_lease,
-            input_mounts,
-            downloads,
-        )
-        .await?;
+        let walk_stats = Arc::new(InputWalkStats::new(current_directory));
+        let (dirs, files, inline_nodes) = INPUT_WALK_STATS
+            .scope(
+                walk_stats.clone(),
+                collect_download_links(
+                    cas_store,
+                    digest,
+                    current_directory,
+                    input_lease,
+                    input_mounts,
+                    downloads,
+                    0,
+                ),
+            )
+            .await?;
 
         let collected = Instant::now();
         let input_files = files.len()
@@ -1909,7 +1919,9 @@ fn download_to_directory_with_mounts<'a>(
                 create_dir_many_ms: (created - resolved).as_millis() as u64,
                 materialize_inline_nodes_ms: (inline - created).as_millis() as u64,
                 materialize_links_ms: inline.elapsed().as_millis() as u64,
+                walk: walk_stats.usage(),
             };
+            *stats.slowest_dir_fetches.lock() = walk_stats.slowest();
         });
         Ok(())
     }
@@ -2446,20 +2458,36 @@ fn collect_download_links<'a>(
     input_lease: Option<Arc<ActionInputLease>>,
     input_mounts: Option<Arc<InputMounts>>,
     downloads: &'a Semaphore,
+    depth: u64,
 ) -> BoxFuture<'a, Result<CollectedTree, Error>> {
     async move {
         if let Some(input_lease) = &input_lease {
             input_lease.lease_digest(digest);
         }
+        // Measurement only; absent outside a walk's scope, as in tests that
+        // call the walk directly.
+        let walk_stats = INPUT_WALK_STATS.try_with(Arc::clone).ok();
+        if let Some(stats) = &walk_stats {
+            stats.record_depth(depth);
+        }
         // The permit covers the fetch alone, never the walk below it: a
         // parent holding one while its children wait for theirs would
         // deadlock a tree deeper than the pool.
         let directory = {
+            let waiting = Instant::now();
             let _permit = acquire_download_permit(downloads).await?;
-            cas_store
-                .input_directory(*digest)
-                .await
-                .err_tip(|| "Converting digest to Directory")?
+            let fetching = Instant::now();
+            let fetched = cas_store.input_directory_traced(*digest).await;
+            if let Some(stats) = &walk_stats {
+                stats.record_permit_wait(fetching - waiting);
+                stats.record_fetch(
+                    current_directory,
+                    *digest,
+                    fetched.as_ref().ok().map(|(_, path_taken)| *path_taken),
+                    fetching.elapsed(),
+                );
+            }
+            fetched.err_tip(|| "Converting digest to Directory")?.0
         };
         let mut futures = Vec::new();
         let mut pending_files = Vec::new();
@@ -2528,9 +2556,13 @@ fn collect_download_links<'a>(
                         let lease = input_lease
                             .as_deref()
                             .map(|lease| -> &dyn crate::directory_cache::DigestLease { lease });
-                        match mounts
+                        let preparing = Instant::now();
+                        let prepared = mounts
                             .prepare(Path::new(&new_directory_path), digest, lease)
-                            .await
+                            .await;
+                        let _ = INPUT_WALK_STATS
+                            .try_with(|stats| stats.record_mounts_prepare(preparing.elapsed()));
+                        match prepared
                             .err_tip(|| {
                                 format!("in download_to_directory : {new_directory_path}")
                             })? {
@@ -2577,6 +2609,7 @@ fn collect_download_links<'a>(
                         input_lease,
                         input_mounts,
                         downloads,
+                        depth + 1,
                     )
                     .await
                     .err_tip(|| format!("in download_to_directory : {new_directory_path}"))?;
@@ -4025,6 +4058,16 @@ impl RunningActionImpl {
                         state.prepare.input_cached_bytes = cached.saturating_sub(fetched_earlier);
                         state.prepare.tree = *stats.tree.lock();
                     }
+                    // One successful attempt per action, so at most one line.
+                    record_slow_input_walk(
+                        ActionRequest {
+                            operation_id: &self.operation_id,
+                            digest: self.action_info.digest(),
+                            metadata: self.request_metadata.as_ref(),
+                        },
+                        &stats.tree.lock(),
+                        &stats.slowest_dir_fetches.lock(),
+                    );
                     if attempt > 1 {
                         info!(
                             operation_id = %self.operation_id,
