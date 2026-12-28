@@ -347,7 +347,7 @@ fn reduce_platform_properties(
     }
 }
 
-/// The last reported capacity includes reclaimable ARC and held reservations, in KiB.
+/// The last reported capacity: MemAvailable plus held reservations, in KiB (the ARC is reported apart, for the logs).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReportedMemoryCapacity {
     pub property: String,

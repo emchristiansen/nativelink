@@ -643,7 +643,7 @@ fn admission_capacity_reads_mem_available_before_what_is_held() {
 }
 
 #[test]
-fn admission_credits_only_whole_kib_above_the_arc_minimum() {
+fn admission_reports_the_arc_above_its_minimum_without_counting_it_as_room() {
     use nativelink_worker::capacity::admission_capacity_kb_with;
     let sample = "35 1 0x01 148 40256 1249435196 5272773931359
 name                            type data
