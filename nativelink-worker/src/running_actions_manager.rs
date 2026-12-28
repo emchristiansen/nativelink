@@ -8682,7 +8682,8 @@ mod tests {
         use std::io::Read;
         use std::os::unix::process::CommandExt;
 
-        let child = std::process::Command::new("/bin/bash")
+        // NixOS has /bin/sh but no /bin/bash.
+        let child = std::process::Command::new("/bin/sh")
             .args(["-c", "printf x; read -r ack"])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
