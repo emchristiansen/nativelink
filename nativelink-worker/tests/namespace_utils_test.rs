@@ -771,8 +771,10 @@ async fn test_maybe_namespaced_child_try_wait() -> Result<(), Error> {
     }
 
     // Test with a running process
-    let mut command_running = tokio::process::Command::new("sleep");
-    command_running.arg("10");
+    let mut command_running = tokio::process::Command::new("/bin/sh");
+    command_running
+        .args(["-c", "read -r ack"])
+        .stdin(Stdio::piped());
     let root_dir = CString::new("/tmp").unwrap();
     let action_dir = CString::new("/tmp/action").unwrap();
     unsafe {
@@ -783,9 +785,6 @@ async fn test_maybe_namespaced_child_try_wait() -> Result<(), Error> {
     let child_running = command_running.spawn()?;
     let mut namespaced_child_running =
         namespace_utils::MaybeNamespacedChild::new(true, child_running);
-
-    // Give it a moment to start
-    tokio::time::sleep(Duration::from_millis(50)).await;
 
     // try_wait should return None as it's still running
     assert!(namespaced_child_running.try_wait()?.is_none());
@@ -809,8 +808,8 @@ async fn test_maybe_namespaced_child_try_wait() -> Result<(), Error> {
     let mut namespaced_child_exited =
         namespace_utils::MaybeNamespacedChild::new(true, child_exited);
 
-    // Wait for it to exit
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    // Tokio retains the exit status for subsequent try_wait calls.
+    namespaced_child_exited.wait().await?;
 
     // try_wait should return Some(status)
     let status = namespaced_child_exited.try_wait()?;

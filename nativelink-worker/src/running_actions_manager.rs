@@ -1327,7 +1327,10 @@ fn sample_process_group(
             *slot = (*slot).max(ticks);
         }
     }
-    members_memory_kb(&member_pids, memory_gate, exact)
+    let kb = members_memory_kb(&member_pids, memory_gate, exact);
+    #[cfg(all(test, target_os = "linux"))]
+    tests::probe_group_sample(member_pids.len(), kb);
+    kb
 }
 
 /// How long the sampler may reuse an exact memory figure; see
@@ -5383,6 +5386,36 @@ impl RunningActionImpl {
         let mut action_group = crate::action_cgroup::action_group(self.action_info.priority)
             .transpose()
             .err_tip(|| "Could not make the action's own cgroup")?;
+        // The disk reservation, held to only with `disk: soft`; disk is
+        // measured whenever the enforcement names a disk property.
+        let disk_enforcement = self
+            .running_actions_manager
+            .execution_configuration
+            .resource_enforcement
+            .as_ref()
+            .and_then(|enforcement| {
+                let property = enforcement.disk_property_name.as_deref()?;
+                let reserved_kb = self
+                    .action_info
+                    .platform_properties
+                    .get(property)
+                    .and_then(|value| value.parse::<u64>().ok())
+                    .unwrap_or(0);
+                let limit_kb = (enforcement.disk_soft && reserved_kb > 0).then(|| {
+                    reserved_kb.saturating_mul(100 + enforcement.disk_headroom_percent) / 100
+                });
+                Some((reserved_kb, limit_kb))
+            });
+        // A child can finish writing its outputs before spawn_action returns.
+        // Take the cutoff after input preparation but before the child can run.
+        let disk_directory = disk_enforcement.map(|_| {
+            let directory = PathBuf::from(&self.action_directory);
+            let since = directory_stamp(&directory).unwrap_or_else(|err| {
+                warn!(?err, "Timing the disk walk by the wall clock instead");
+                SystemTime::now()
+            });
+            (directory, since)
+        });
         let (mut child_process, mut process_group, _owned_child) = spawn_action(
             &program,
             &args,
@@ -5443,26 +5476,6 @@ impl RunningActionImpl {
             memory_reservation.map_or(0, |(reserved_kb, _)| reserved_kb),
             Ordering::Relaxed,
         );
-        // The disk reservation, held to only with `disk: soft`; disk is
-        // measured whenever the enforcement names a disk property.
-        let disk_enforcement = self
-            .running_actions_manager
-            .execution_configuration
-            .resource_enforcement
-            .as_ref()
-            .and_then(|enforcement| {
-                let property = enforcement.disk_property_name.as_deref()?;
-                let reserved_kb = self
-                    .action_info
-                    .platform_properties
-                    .get(property)
-                    .and_then(|value| value.parse::<u64>().ok())
-                    .unwrap_or(0);
-                let limit_kb = (enforcement.disk_soft && reserved_kb > 0).then(|| {
-                    reserved_kb.saturating_mul(100 + enforcement.disk_headroom_percent) / 100
-                });
-                Some((reserved_kb, limit_kb))
-            });
         let (over_limit_tx, over_limit_rx) = oneshot::channel::<OverLimit>();
         // Holds the sender when no ceiling is enforced, so the receiver
         // below stays pending instead of resolving closed.
@@ -5487,14 +5500,6 @@ impl RunningActionImpl {
                 (memory_limit_kb.is_some() || disk_limit_kb.is_some() || pressure_kill_armed)
                     .then(|| over_limit_keepalive.take())
                     .flatten();
-            let disk_directory = disk_enforcement.map(|_| {
-                let directory = PathBuf::from(&self.action_directory);
-                let since = directory_stamp(&directory).unwrap_or_else(|err| {
-                    warn!(?err, "Timing the disk walk by the wall clock instead");
-                    SystemTime::now()
-                });
-                (directory, since)
-            });
             start_action_resource_usage_sampler(
                 pgid,
                 Ceilings {
@@ -8943,6 +8948,16 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
+    tokio::task_local! {
+        static GROUP_SAMPLES: std::cell::RefCell<Vec<(usize, Option<u64>)>>;
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn probe_group_sample(members: usize, kb: Option<u64>) {
+        let _ = GROUP_SAMPLES.try_with(|samples| samples.borrow_mut().push((members, kb)));
+    }
+
+    #[cfg(target_os = "linux")]
     async fn sample_then_stop(pgid: u32, memory: Arc<ActionMemoryWatch>) -> SampledResourceUsage {
         let (stop, rx) = watch::channel(false);
         stop.send(true).unwrap();
@@ -9014,37 +9029,24 @@ mod tests {
             }
 
             let pgid = pgid as u32;
-            let table = live_process_table();
-            let inline = || {
-                let mut ticks = HashMap::new();
-                let kb = sample_process_group(
-                    pgid,
-                    &table,
-                    &ActionMemoryWatch::default(),
-                    &mut ticks,
-                    &mut ExactMemoryGate::new(None),
-                    true,
-                )
-                .unwrap();
-                assert_eq!(ticks.len(), count);
-                assert!(kb > 0);
-                kb
-            };
-            // Shared library Pss can move as unrelated processes start or exit.
-            for attempt in 1..=20 {
-                let expected = inline();
-                let memory = Arc::new(ActionMemoryWatch::default());
-                let usage = sample_then_stop(pgid, memory.clone()).await;
-                if inline() != expected {
-                    assert!(attempt < 20, "no stable reference sample");
-                    continue;
-                }
-                assert_eq!(memory.peak_memory_kb(), expected);
-                assert_eq!(memory.last_memory_kb(), 0);
-                assert_eq!(usage.last_memory_kb, expected);
-                assert_eq!(usage.peak_memory_kb, expected);
-                break;
-            }
+            // Pss can change even between two identical reference reads.
+            // Compare with the actual periodic and final group samples.
+            GROUP_SAMPLES
+                .scope(Default::default(), async {
+                    let memory = Arc::new(ActionMemoryWatch::default());
+                    let usage = sample_then_stop(pgid, memory.clone()).await;
+                    let samples = GROUP_SAMPLES.with(|samples| samples.take());
+                    let [(first_count, Some(first)), (last_count, Some(last))] = samples[..] else {
+                        panic!("expected two group samples, got {samples:?}");
+                    };
+                    assert_eq!((first_count, last_count), (count, count));
+                    assert!(first > 0 && last > 0);
+                    assert_eq!(memory.peak_memory_kb(), first);
+                    assert_eq!(memory.last_memory_kb(), 0);
+                    assert_eq!(usage.last_memory_kb, last);
+                    assert_eq!(usage.peak_memory_kb, first.max(last));
+                })
+                .await;
         }
         Ok(())
     }
