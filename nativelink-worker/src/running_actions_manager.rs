@@ -5132,9 +5132,9 @@ impl RunningActionImpl {
             }
             Ok((child_process, process_group, owned_child))
         };
-        // Declared first so it is dropped last: its cgroup is removed only after the action's processes are collected.
+        // Declared first so it is dropped last: its cgroup is released only after the action's processes are collected.
         #[cfg(target_os = "linux")]
-        let action_group = crate::action_cgroup::action_group(self.action_info.priority)
+        let mut action_group = crate::action_cgroup::action_group(self.action_info.priority)
             .transpose()
             .err_tip(|| "Could not make the action's own cgroup")?;
         let (mut child_process, mut process_group, _owned_child) = spawn_action(
@@ -5149,6 +5149,10 @@ impl RunningActionImpl {
         )
         .await
         .err_tip(|| format!("Could not execute command {args:?}"))?;
+        #[cfg(target_os = "linux")]
+        if let Some(group) = &mut action_group {
+            group.launched();
+        }
         let stdout_reader = child_process
             .stdout
             .take()

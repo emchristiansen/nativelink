@@ -31,8 +31,8 @@
 //! else that's a part of the build system."
 //! Only `landing/cpu.weight` is set to 10000. The shared leaf keeps the kernel
 //! default of 100. These weights divide CPU time under contention and let
-//! either leaf use idle CPU. We set no limits or memory protections and never
-//! freeze or kill actions via `cgroup.freeze` or `cgroup.kill`.
+//! either leaf use idle CPU. We set no limits or memory protections and use
+//! `cgroup.kill` to drain leftovers at startup and after actions end.
 //!
 //! If the process is not in a delegated cgroup v2 hierarchy (non-Linux,
 //! cgroup v1, non-cgroup2 mount, missing `Delegate=yes`, unavailable
@@ -44,12 +44,16 @@ use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use parking_lot::Mutex;
 use tracing::{info, warn};
 
-use crate::constants::{LANDING_PRIORITY_THRESHOLD, LEFTOVER_EXIT_POLL, LEFTOVER_EXIT_WAIT};
+use crate::constants::{
+    LANDING_PRIORITY_THRESHOLD, LEFTOVER_EXIT_POLL, LEFTOVER_EXIT_WAIT,
+    MAX_IDLE_ACTION_GROUPS_PER_LEAF,
+};
 
 #[cfg(target_os = "linux")]
 pub mod launcher;
@@ -729,13 +733,13 @@ fn enable_per_action(leaf: &Path) -> ActionPlacement {
     }
     let path = leaf.join("cgroup.subtree_control");
     let mut result = std::fs::write(&path, "+memory\n");
-    if result.as_ref().is_err_and(|e| e.raw_os_error() == Some(libc::EBUSY)) {
+    if result
+        .as_ref()
+        .is_err_and(|e| e.raw_os_error() == Some(libc::EBUSY))
+    {
         drop(std::fs::write(leaf.join("cgroup.kill"), "1\n"));
         let started = std::time::Instant::now();
-        while started.elapsed() < LEFTOVER_EXIT_WAIT
-            && !std::fs::read_to_string(leaf.join("cgroup.events"))
-                .is_ok_and(|events| events.lines().any(|line| line == "populated 0"))
-        {
+        while started.elapsed() < LEFTOVER_EXIT_WAIT && populated(leaf) != Some(false) {
             std::thread::sleep(LEFTOVER_EXIT_POLL);
         }
         result = std::fs::write(&path, "+memory\n");
@@ -752,24 +756,47 @@ fn enable_per_action(leaf: &Path) -> ActionPlacement {
 /// Names per-action cgroups uniquely within one server process.
 static NEXT_ACTION_GROUP: AtomicU64 = AtomicU64::new(0);
 
-/// Per-action groups whose removal found processes still exiting; each new group retries them.
+// The server has two leaves. Keep filesystem operations outside the locks.
+static IDLE_GROUPS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+static DRAINING_GROUPS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 static UNREMOVED_GROUPS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 
-/// The cgroup one action runs in, with the rank the kernel uses to choose it at a memory limit.
-/// The group is removed when this value is dropped after the action ends.
+fn populated(dir: &Path) -> Option<bool> {
+    std::fs::read_to_string(dir.join("cgroup.events"))
+        .ok()?
+        .lines()
+        .find_map(|line| match line {
+            "populated 0" => Some(false),
+            "populated 1" => Some(true),
+            _ => None,
+        })
+}
+
+/// Exclusive use of an OOM group. Its memory counters span all uses;
+/// the worker samples the action's processes for its individual peak.
 #[derive(Debug)]
 pub struct ActionGroup {
     dir: PathBuf,
     rank: OomRank,
+    reusable: bool,
 }
 
 impl ActionGroup {
-    /// Makes `dir` as an action's own group; dropping the value removes it.
     pub fn make(dir: PathBuf, rank: OomRank) -> std::io::Result<Self> {
         std::fs::create_dir(&dir)?;
-        let group = Self { dir, rank };
+        let group = Self {
+            dir,
+            rank,
+            reusable: false,
+        };
         std::fs::write(group.dir.join("memory.oom.group"), "1\n")?;
         Ok(group)
+    }
+
+    /// Until the launcher confirms entry, cancellation could leave a
+    /// launcher about to join an apparently empty group. Retire that path.
+    pub(crate) fn launched(&mut self) {
+        self.reusable = true;
     }
 
     /// The directory whose `cgroup.procs` the launcher joins.
@@ -784,26 +811,67 @@ impl ActionGroup {
 
 impl Drop for ActionGroup {
     fn drop(&mut self) {
-        let dir = &mut self.dir;
-        if std::fs::remove_dir(&*dir).is_ok() {
-            return;
-        }
-        // The action has ended; anything it left behind goes with its group, and a later action removes the group.
-        drop(std::fs::write(dir.join("cgroup.kill"), "1\n"));
-        if std::fs::remove_dir(&*dir).is_err() {
-            if let Ok(mut unremoved) = UNREMOVED_GROUPS.lock() {
-                unremoved.push(core::mem::take(dir));
-            }
+        let dir = core::mem::take(&mut self.dir);
+        if self.reusable {
+            recycle(dir);
+        } else {
+            retire(dir);
         }
     }
 }
 
-fn retry_unremoved_groups() {
-    if let Ok(mut unremoved) = UNREMOVED_GROUPS.lock() {
-        unremoved.retain(|dir| {
-            std::fs::remove_dir(dir).is_err_and(|e| e.kind() != ErrorKind::NotFound)
-        });
+fn retire(dir: PathBuf) {
+    if std::fs::remove_dir(&dir).is_err_and(|e| e.kind() != ErrorKind::NotFound) {
+        drop(std::fs::write(dir.join("cgroup.kill"), "1\n"));
+        UNREMOVED_GROUPS.lock().push(dir);
     }
+}
+
+fn recycle(dir: PathBuf) {
+    match populated(&dir) {
+        Some(false) => {}
+        Some(true) => {
+            drop(std::fs::write(dir.join("cgroup.kill"), "1\n"));
+            DRAINING_GROUPS.lock().push(dir);
+            return;
+        }
+        // A broken events file must not grow the pool or the drain queue.
+        None => return retire(dir),
+    }
+    let mut idle = IDLE_GROUPS.lock();
+    if idle
+        .iter()
+        .filter(|path| path.parent() == dir.parent())
+        .count()
+        < MAX_IDLE_ACTION_GROUPS_PER_LEAF
+    {
+        idle.push(dir);
+    } else {
+        drop(idle);
+        retire(dir);
+    }
+}
+
+fn pending(groups: &Mutex<Vec<PathBuf>>, leaf: &Path) -> Vec<PathBuf> {
+    groups
+        .lock()
+        .extract_if(.., |dir| dir.parent() == Some(leaf))
+        .collect()
+}
+
+fn retry_unremoved_groups(leaf: &Path) {
+    for dir in pending(&UNREMOVED_GROUPS, leaf) {
+        retire(dir);
+    }
+    for dir in pending(&DRAINING_GROUPS, leaf) {
+        recycle(dir);
+    }
+}
+
+fn take_idle(leaf: &Path) -> Option<PathBuf> {
+    let mut idle = IDLE_GROUPS.lock();
+    let index = idle.iter().rposition(|dir| dir.parent() == Some(leaf))?;
+    Some(idle.swap_remove(index))
 }
 
 impl DelegatedCgroupRoot {
@@ -821,13 +889,24 @@ impl DelegatedCgroupRoot {
             // Setup could not delegate memory here yet; every action tries again, and fails until the leaf can.
             std::fs::write(leaf.join("cgroup.subtree_control"), "+memory\n")?;
         }
-        retry_unremoved_groups();
+        retry_unremoved_groups(leaf);
+        let rank = OomRank::of_priority(priority);
+        while let Some(dir) = take_idle(leaf) {
+            if populated(&dir) == Some(false) {
+                return Ok(ActionGroup {
+                    dir,
+                    rank,
+                    reusable: false,
+                });
+            }
+            recycle(dir);
+        }
         let name = format!(
             "{}-{}",
             std::process::id(),
             NEXT_ACTION_GROUP.fetch_add(1, Ordering::Relaxed)
         );
-        ActionGroup::make(leaf.join(name), OomRank::of_priority(priority))
+        ActionGroup::make(leaf.join(name), rank)
     }
 }
 
@@ -1220,6 +1299,85 @@ mod tests {
                 "1\n"
             );
         }
+    }
+
+    fn pool_root(service: &Path) -> DelegatedCgroupRoot {
+        write_controllers(service, "memory cpu pids\n");
+        let probe = MockProbe {
+            cgroup2: true,
+            delegated: true,
+            env_marker: None,
+        };
+        DelegatedCgroupRoot::setup_in_dir_with(service, 4242, &probe).unwrap()
+    }
+
+    fn finish_group(mut group: ActionGroup, events: &str) -> PathBuf {
+        group.launched();
+        std::fs::write(group.dir().join("cgroup.events"), events).unwrap();
+        group.dir().to_owned()
+    }
+
+    #[test]
+    fn idle_groups_are_exclusive_and_stay_in_their_leaf() {
+        let tmp = tempdir().unwrap();
+        let root = pool_root(tmp.path());
+        let dir = finish_group(
+            root.group_for_priority(0).unwrap(),
+            "populated 0\nfrozen 0\n",
+        );
+        let landing = root.group_for_priority(100).unwrap();
+        assert_ne!(landing.dir(), dir);
+        let reused = root.group_for_priority(50).unwrap();
+        assert_eq!(reused.dir(), dir);
+        assert_ne!(root.group_for_priority(0).unwrap().dir(), dir);
+        // Cancellation before the launcher confirms entry retires the path.
+        drop(reused);
+        assert_ne!(root.group_for_priority(0).unwrap().dir(), dir);
+    }
+
+    #[test]
+    fn only_confirmed_empty_groups_can_be_reused() {
+        let tmp = tempdir().unwrap();
+        let root = pool_root(tmp.path());
+        let dir = finish_group(root.group_for_priority(0).unwrap(), "populated 1\n");
+        assert_eq!(
+            std::fs::read_to_string(dir.join("cgroup.kill")).unwrap(),
+            "1\n"
+        );
+        assert_ne!(root.group_for_priority(0).unwrap().dir(), dir);
+        std::fs::write(dir.join("cgroup.events"), "populated 0\n").unwrap();
+        let reused = root.group_for_priority(0).unwrap();
+        assert_eq!(reused.dir(), dir);
+        finish_group(reused, "populated 0\n");
+        std::fs::write(dir.join("cgroup.events"), "populated 1\n").unwrap();
+        assert_ne!(root.group_for_priority(0).unwrap().dir(), dir);
+        std::fs::write(dir.join("cgroup.events"), "frozen 0\n").unwrap();
+        assert_ne!(root.group_for_priority(0).unwrap().dir(), dir);
+    }
+
+    #[test]
+    fn excess_returns_are_retired() {
+        let tmp = tempdir().unwrap();
+        let root = pool_root(tmp.path());
+        let groups: Vec<_> = (0..=MAX_IDLE_ACTION_GROUPS_PER_LEAF)
+            .map(|_| root.group_for_priority(0).unwrap())
+            .collect();
+        let dirs: Vec<_> = groups
+            .into_iter()
+            .map(|group| finish_group(group, "populated 0\n"))
+            .collect();
+        // Ordinary files block rmdir in this mock hierarchy. Remove them
+        // and verify that the excess group is retried for removal only.
+        let excess = dirs.last().unwrap();
+        for name in ["memory.oom.group", "cgroup.events", "cgroup.kill"] {
+            std::fs::remove_file(excess.join(name)).unwrap();
+        }
+        retry_unremoved_groups(&root.actions_leaf);
+        assert!(!excess.exists());
+        for _ in 0..MAX_IDLE_ACTION_GROUPS_PER_LEAF {
+            assert!(dirs.contains(&take_idle(&root.actions_leaf).unwrap()));
+        }
+        assert!(take_idle(&root.actions_leaf).is_none());
     }
 
     #[test]
