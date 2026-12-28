@@ -198,13 +198,14 @@ impl<Hooks: FileEntryHooks + 'static + Sync + Send> FileEntry for TestFileEntry<
         &self,
         offset: u64,
         length: u64,
+        piece_bytes: usize,
         capacity: usize,
     ) -> Result<(Take<fs::FileSlot>, Result<fs::FilePiece, Error>), Error> {
         let result = self
             .inner
             .as_ref()
             .unwrap()
-            .read_file_part_with_first_piece(offset, length, capacity)
+            .read_file_part_with_first_piece(offset, length, piece_bytes, capacity)
             .await;
         if result.is_err() {
             Hooks::on_read_error().await;
@@ -8583,15 +8584,17 @@ async fn get_part_chunks(
     Ok((sizes, data))
 }
 
-/// `get_part` reads a part in one blocking piece and still sends it on in
-/// chunks of the read buffer's size, the last shorter, with the bytes of the
+/// `get_part` reads a part in blocking pieces of whole chunks and still sends
+/// it on in chunks of the read buffer's size, only the last shorter, even
+/// across pieces, with the bytes of the
 /// requested range; a file found shorter than its entry fails with
 /// "Unexpected EOF" as `NotFound` and leaves the map, as before.
 #[cfg(unix)]
 #[nativelink_test]
 async fn get_part_sends_read_buffer_sized_chunks_of_the_range() -> Result<(), Error> {
     const READ_BUFFER: usize = 1000;
-    let value = make_random_data(3 * READ_BUFFER + 17);
+    // More than two pieces, so chunks cross piece boundaries.
+    let value = make_random_data(2 * 1024 * 1024 + 17);
     let digest = DigestInfo::new(Sha256::digest(&value).into(), value.len() as u64);
     let store = Arc::new(
         FilesystemStore::<FileEntryImpl>::new_with_timeout_and_rename_fn(
@@ -8617,6 +8620,8 @@ async fn get_part_sends_read_buffer_sized_chunks_of_the_range() -> Result<(), Er
         (size, None),
         (500, Some(0)),
         (5, Some(size * 2)),
+        (1_048_000 - 3, None),
+        (7, Some(1_048_000 + 2_000)),
     ] {
         let (sizes, data) = get_part_chunks(&store, digest, offset, length).await?;
         let start = usize::try_from(offset).unwrap();

@@ -26,8 +26,8 @@ use nativelink_util::constants::{FILE_READ_PIECE_BYTES, TOKIO_FS_MAX_READ_BYTES}
 use nativelink_util::digest_hasher::{DigestHasher, DigestHasherFunc};
 use nativelink_util::fs::{
     FilePiece, OpenedFilePart, clone_file, clone_file_many, create_dir_many, exists_many,
-    hard_link_many, open_file, open_file_and_read_piece, piece_capacity, piece_chunks, read_piece,
-    remove_dir_all, symlink_many,
+    hard_link_many, open_file, open_file_and_read_piece, piece_bytes, piece_capacity, piece_chunks,
+    read_piece, remove_dir_all, symlink_many,
 };
 use tokio::io::{AsyncReadExt, AsyncSeekExt, SeekFrom};
 
@@ -512,7 +512,7 @@ async fn read_part_in_pieces(
         start,
         limit,
         FILE_READ_PIECE_BYTES,
-        piece_capacity(limit),
+        piece_capacity(limit, FILE_READ_PIECE_BYTES),
         |_| Ok(()),
     )
     .await?;
@@ -626,8 +626,10 @@ async fn piece_chunks_match_tokio_read_sizes() -> Result<(), Box<dyn core::error
     Ok(())
 }
 
-/// `symlink_many` makes the links `symlink` makes, in order, and fails each
-/// one that fails, with the same error, without stopping the batch.
+/// `symlink_many` makes the links `symlink` makes, in order, and stops at the
+/// first that fails, with the error `symlink` gives it and its index; the
+/// links after it are not attempted, as one at a time stopping at the first
+/// error.
 #[nativelink_test]
 async fn symlink_many_matches_symlink() -> Result<(), Box<dyn core::error::Error>> {
     let root = tempfile::tempdir()?;
@@ -639,9 +641,9 @@ async fn symlink_many_matches_symlink() -> Result<(), Box<dyn core::error::Error
         let links: Vec<_> = [
             ("target.txt", dir.join("to_file")),
             ("target_dir", dir.join("to_dir")),
-            ("anything", dir.join("taken")),
-            ("anything", dir.join("no_parent").join("link")),
             ("../dangling", dir.join("dangling")),
+            ("anything", dir.join("taken")),
+            ("anything", dir.join("after_failure")),
         ]
         .into_iter()
         .map(|(target, link)| (std::path::PathBuf::from(target), link))
@@ -649,9 +651,12 @@ async fn symlink_many_matches_symlink() -> Result<(), Box<dyn core::error::Error
         let outcome = if batch {
             symlink_many(links).await?
         } else {
-            let mut outcome = Vec::new();
-            for (target, link) in links {
-                outcome.push(nativelink_util::fs::symlink(&target, &link).await);
+            let mut outcome = Ok(());
+            for (index, (target, link)) in links.into_iter().enumerate() {
+                if let Err(err) = nativelink_util::fs::symlink(&target, &link).await {
+                    outcome = Err((index, err));
+                    break;
+                }
             }
             outcome
         };
@@ -659,18 +664,41 @@ async fn symlink_many_matches_symlink() -> Result<(), Box<dyn core::error::Error
         for name in ["to_file", "to_dir", "dangling"] {
             made.push(fs::read_link(dir.join(name))?);
         }
+        assert!(
+            fs::symlink_metadata(dir.join("after_failure")).is_err(),
+            "batch {batch}: a link after the failure was attempted"
+        );
         results.push((
-            outcome
-                .into_iter()
-                .map(|result| result.map_err(|err| (err.code, err.messages)))
-                .collect::<Vec<_>>(),
+            outcome.map_err(|(index, err)| (index, err.code, err.messages)),
             made,
         ));
     }
     assert_eq!(results[0], results[1]);
     let (outcome, _) = &results[1];
-    assert!(outcome[0].is_ok() && outcome[1].is_ok() && outcome[4].is_ok());
-    assert!(outcome[2].is_err() && outcome[3].is_err());
-    assert!(symlink_many(Vec::new()).await?.is_empty());
+    assert!(matches!(outcome, Err((3, _, _))), "{outcome:?}");
+    assert!(symlink_many(Vec::new()).await?.is_ok());
+    Ok(())
+}
+
+/// A piece is a whole number of send chunks, at least one, and no more than
+/// `FILE_READ_PIECE_BYTES` unless one chunk is larger.
+#[nativelink_test]
+async fn piece_bytes_holds_whole_chunks() -> Result<(), Box<dyn core::error::Error>> {
+    for chunk in [
+        0,
+        1,
+        1000,
+        16 * 1024,
+        FILE_READ_PIECE_BYTES,
+        TOKIO_FS_MAX_READ_BYTES,
+        usize::MAX,
+    ] {
+        let piece = piece_bytes(chunk);
+        let sent = chunk.clamp(1, TOKIO_FS_MAX_READ_BYTES);
+        assert_eq!(piece % sent, 0, "{chunk}");
+        assert!(piece >= sent, "{chunk}");
+        assert!(piece <= FILE_READ_PIECE_BYTES.max(sent), "{chunk}");
+    }
+    assert_eq!(piece_bytes(1000), 1_048_000);
     Ok(())
 }

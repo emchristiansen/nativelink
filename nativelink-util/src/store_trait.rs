@@ -41,7 +41,6 @@ use tracing::warn;
 
 use crate::buf_channel::{DropCloserReadHalf, DropCloserWriteHalf, make_buf_channel_pair};
 use crate::common::DigestInfo;
-use crate::constants::FILE_READ_PIECE_BYTES;
 use crate::digest_hasher::{DigestHasher, DigestHasherFunc, default_digest_hasher_func};
 use crate::fs;
 use crate::health_utils::{HealthRegistryBuilder, HealthStatus, HealthStatusIndicator};
@@ -115,7 +114,7 @@ const LOCAL_FILE_UPLOAD_CHUNK_BYTES: usize = 1024 * 1024;
 /// Utility to send all the data to the store from a file. Returns the size
 /// stored and the file, read to its end.
 ///
-/// The file is read in pieces of up to [`FILE_READ_PIECE_BYTES`], each in one
+/// The file is read in pieces of up to [`fs::piece_bytes`], each in one
 /// blocking task (the first after its rewind), and sent on in chunks of the
 /// same size as before, so the store sees the same stream with far fewer
 /// blocking-pool tasks than one `tokio::fs` read per chunk.
@@ -139,10 +138,12 @@ pub async fn slow_update_store_with_file<S: StoreDriver + ?Sized>(
     } else {
         fs::DEFAULT_READ_BUFF_SIZE
     };
+    // A whole number of chunks per piece, so only the last chunk is short.
+    let piece_bytes = fs::piece_bytes(buffer_size);
     // A file of known size gets a buffer for all of it; one that may be
     // smaller than its bound starts at one chunk and grows.
     let capacity = match upload_size {
-        UploadSizeInfo::ExactSize(size) => fs::piece_capacity(size),
+        UploadSizeInfo::ExactSize(size) => fs::piece_capacity(size, piece_bytes),
         UploadSizeInfo::MaxSize(_) => buffer_size,
     };
     let (first_piece, file) = file
@@ -152,7 +153,7 @@ pub async fn slow_update_store_with_file<S: StoreDriver + ?Sized>(
                 .err_tip(|| "Failed to rewind in upload_file_to_store")?;
             Ok(fs::read_piece_blocking(
                 os_file,
-                FILE_READ_PIECE_BYTES as u64,
+                piece_bytes as u64,
                 capacity,
             ))
         })
@@ -181,7 +182,7 @@ pub async fn slow_update_store_with_file<S: StoreDriver + ?Sized>(
                 }
                 let capacity = match upload_size {
                     UploadSizeInfo::ExactSize(size) => {
-                        fs::piece_capacity(size.saturating_sub(sent))
+                        fs::piece_capacity(size.saturating_sub(sent), piece_bytes)
                     }
                     UploadSizeInfo::MaxSize(_) => buffer_size,
                 };
@@ -189,7 +190,7 @@ pub async fn slow_update_store_with_file<S: StoreDriver + ?Sized>(
                     .with_blocking_file(move |os_file| {
                         Ok(fs::read_piece_blocking(
                             os_file,
-                            FILE_READ_PIECE_BYTES as u64,
+                            piece_bytes as u64,
                             capacity,
                         ))
                     })

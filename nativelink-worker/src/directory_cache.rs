@@ -1923,20 +1923,25 @@ impl DirectoryCache {
 
     /// Creates every symlink of one directory level, from its `SymlinkNode`s,
     /// in one blocking task under one open-file permit, rather than a task and
-    /// a permit for each. The error is the first failure in the level's order,
-    /// with the tip a symlink made alone carried.
+    /// a permit for each, stopping at the first that fails. Its error carries
+    /// the tip a symlink made alone carried; if the batch cannot run at all,
+    /// the first symlink's.
     async fn create_symlinks(parent: &Path, symlinks: &[SymlinkNode]) -> Result<(), Error> {
         let links: Vec<(PathBuf, PathBuf)> = symlinks
             .iter()
             .map(|symlink| (PathBuf::from(&symlink.target), parent.join(&symlink.name)))
             .collect();
+        let Some((_, first_link)) = links.first().cloned() else {
+            return Ok(());
+        };
         trace!(?links, "Creating symlinks");
         let link_paths: Vec<PathBuf> = links.iter().map(|(_, link)| link.clone()).collect();
-        let results = nl_fs::symlink_many(links).await?;
-        for (link_path, result) in link_paths.iter().zip(results) {
-            result.err_tip(|| format!("Failed to create symlink: {}", link_path.display()))?;
-        }
-        Ok(())
+        let (link_path, err) = match nl_fs::symlink_many(links).await {
+            Ok(Ok(())) => return Ok(()),
+            Ok(Err((index, err))) => (&link_paths[index], err),
+            Err(err) => (&first_link, err),
+        };
+        Err(err).err_tip(|| format!("Failed to create symlink: {}", link_path.display()))
     }
 
     /// Selects and removes victim entries from the in-memory `cache` map until

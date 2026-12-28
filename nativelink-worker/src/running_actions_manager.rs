@@ -2809,26 +2809,28 @@ async fn materialize_inline_nodes(
 }
 
 /// Makes an input tree's symlinks, `(target, link)` each, in one blocking task
-/// under one open-file permit, rather than a task and a permit for each. The
-/// error is the first failure in the walk's order, with the tip a link made
-/// alone carried.
+/// under one open-file permit, rather than a task and a permit for each,
+/// stopping at the first that fails. Its error carries the tip a link made
+/// alone carried; if the batch cannot run at all, the first link's.
 #[cfg(target_family = "unix")]
 async fn materialize_symlinks(symlinks: Vec<(String, String)>) -> Result<(), Error> {
-    if symlinks.is_empty() {
+    let Some((first_target, first_dst)) = symlinks.first().cloned() else {
         return Ok(());
+    };
+    let links = symlinks
+        .iter()
+        .map(|(target, dst)| (PathBuf::from(target), PathBuf::from(dst)))
+        .collect();
+    match fs::symlink_many(links).await {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err((index, err))) => {
+            let (target, dst) = &symlinks[index];
+            Err(err).err_tip(|| format!("Could not create symlink {target} -> {dst}"))
+        }
+        Err(err) => {
+            Err(err).err_tip(|| format!("Could not create symlink {first_target} -> {first_dst}"))
+        }
     }
-    let names = symlinks.clone();
-    let results = fs::symlink_many(
-        symlinks
-            .into_iter()
-            .map(|(target, dst)| (PathBuf::from(target), PathBuf::from(dst)))
-            .collect(),
-    )
-    .await?;
-    for ((target, dst), result) in names.iter().zip(results) {
-        result.err_tip(|| format!("Could not create symlink {target} -> {dst}"))?;
-    }
-    Ok(())
 }
 
 /// Prepares action inputs by first trying the directory cache (if available),

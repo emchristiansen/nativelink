@@ -336,20 +336,41 @@ fn read_limited_piece_blocking(
     Ok(piece)
 }
 
-/// The capacity to give a piece buffer when `expected` more bytes are due:
-/// all of them, up to [`FILE_READ_PIECE_BYTES`].
+/// The size of one send chunk for a reader asking for `chunk_bytes`: at
+/// least 1, and no more than one `tokio::fs` read returned.
+const fn send_chunk_bytes(chunk_bytes: usize) -> usize {
+    if chunk_bytes == 0 {
+        1
+    } else if chunk_bytes > TOKIO_FS_MAX_READ_BYTES {
+        TOKIO_FS_MAX_READ_BYTES
+    } else {
+        chunk_bytes
+    }
+}
+
+/// How many bytes to read per piece for a reader that sends `chunk_bytes`
+/// chunks: the most whole chunks that fit in [`FILE_READ_PIECE_BYTES`], and
+/// at least one. A whole number of chunks keeps every chunk but the last of
+/// the part full, as when each chunk was its own `tokio::fs` read.
 #[must_use]
-pub fn piece_capacity(expected: u64) -> usize {
-    usize::try_from(expected).map_or(FILE_READ_PIECE_BYTES, |expected| {
-        expected.min(FILE_READ_PIECE_BYTES)
-    })
+pub const fn piece_bytes(chunk_bytes: usize) -> usize {
+    let chunk = send_chunk_bytes(chunk_bytes);
+    let chunks = FILE_READ_PIECE_BYTES / chunk;
+    if chunks == 0 { chunk } else { chunks * chunk }
+}
+
+/// The capacity to give a piece buffer when `expected` more bytes are due:
+/// all of them, up to `piece_bytes`.
+#[must_use]
+pub fn piece_capacity(expected: u64, piece_bytes: usize) -> usize {
+    usize::try_from(expected).map_or(piece_bytes, |expected| expected.min(piece_bytes))
 }
 
 /// Splits a piece into the chunks a reader sends on: `chunk_bytes` each,
 /// the last one shorter, and none above [`TOKIO_FS_MAX_READ_BYTES`]. The
-/// chunks share the piece's allocation.
+/// chunks share the piece's own allocation, which is at most one piece.
 pub fn piece_chunks(data: Vec<u8>, chunk_bytes: usize) -> impl Iterator<Item = Bytes> + Send {
-    let chunk_bytes = chunk_bytes.clamp(1, TOKIO_FS_MAX_READ_BYTES);
+    let chunk_bytes = send_chunk_bytes(chunk_bytes);
     let mut rest = Bytes::from(data);
     core::iter::from_fn(move || {
         (!rest.is_empty()).then(|| rest.split_to(rest.len().min(chunk_bytes)))
@@ -590,20 +611,26 @@ pub async fn symlink(src: impl AsRef<Path>, dst: impl AsRef<Path>) -> Result<(),
     sys::create_symlink(src.as_ref(), dst.as_ref()).await
 }
 
-/// Makes many symlinks under a single permit and a single `spawn_blocking`
-/// dispatch, returning one result per `(target, link)` in the same order, each
-/// what [`symlink`] would have returned for it.
+/// Makes symlinks `(target, link)` in order under a single permit and a single
+/// `spawn_blocking` dispatch, stopping at the first that fails. The inner
+/// error is that link's index with what [`symlink`] would have returned for
+/// it; the links before it are made and those after it are not attempted.
+/// The outer error is a failure to take the permit or run the task.
 ///
 /// [`symlink`] pays a semaphore acquire and a blocking-pool task per link,
 /// both far dearer than `symlink(2)` itself; see [`hard_link_many`], whose
 /// bargain this is too. `symlink(2)` leaves no descriptor open, so one permit
 /// covers the batch.
-pub async fn symlink_many(links: Vec<(PathBuf, PathBuf)>) -> Result<Vec<Result<(), Error>>, Error> {
+pub async fn symlink_many(
+    links: Vec<(PathBuf, PathBuf)>,
+) -> Result<Result<(), (usize, Error)>, Error> {
     call_with_permit(move |_| {
-        Ok(links
-            .into_iter()
-            .map(|(target, link)| sys::create_symlink_blocking(&target, &link))
-            .collect())
+        for (index, (target, link)) in links.iter().enumerate() {
+            if let Err(err) = sys::create_symlink_blocking(target, link) {
+                return Ok(Err((index, err)));
+            }
+        }
+        Ok(Ok(()))
     })
     .await
 }

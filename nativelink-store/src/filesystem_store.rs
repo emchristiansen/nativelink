@@ -51,7 +51,6 @@ use nativelink_util::evicting_map::{
     EvictingMap, EvictionBounds, EvictionSnapshot, InsertCleanup, LenEntry, RemoveFuture, Residence,
     ResidenceState, RetiringCount, UnlinkReport,
 };
-use nativelink_util::constants::FILE_READ_PIECE_BYTES;
 use nativelink_util::fs::FileSlot;
 use nativelink_util::health_utils::{HealthRegistryBuilder, HealthStatus, HealthStatusIndicator};
 use nativelink_util::metrics::{CACHE_METRICS, CACHE_RETIREMENT_LANE};
@@ -3577,14 +3576,15 @@ pub trait FileEntry: LenEntry + Send + Sync + Debug + 'static {
     ) -> impl Future<Output = Result<Take<FileSlot>, Error>> + Send;
 
     /// [`Self::read_file_part`] together with the part's first piece, of up
-    /// to [`FILE_READ_PIECE_BYTES`] bytes in a buffer that starts at
-    /// `capacity`, opened, checked and read in one blocking task. The outer
+    /// to `piece_bytes` bytes in a buffer that starts at `capacity`, opened,
+    /// checked and read in one blocking task. The outer
     /// error is the one `read_file_part` would have returned; the inner one
     /// is the first read's. The reader goes on from the end of the piece.
     fn read_file_part_with_first_piece(
         &self,
         offset: u64,
         length: u64,
+        piece_bytes: usize,
         capacity: usize,
     ) -> impl Future<Output = Result<(Take<FileSlot>, Result<fs::FilePiece, Error>), Error>> + Send;
 
@@ -3907,10 +3907,11 @@ impl FileEntry for FileEntryImpl {
         &self,
         offset: u64,
         length: u64,
+        piece_bytes: usize,
         capacity: usize,
     ) -> impl Future<Output = Result<(Take<FileSlot>, Result<fs::FilePiece, Error>), Error>> + Send
     {
-        self.open_part(offset, length, FILE_READ_PIECE_BYTES, capacity)
+        self.open_part(offset, length, piece_bytes, capacity)
     }
 
     async fn get_file_path_locked<
@@ -3930,6 +3931,8 @@ impl FileEntryImpl {
     /// Opens the part at `offset` of up to `length` bytes, checks a snapshot
     /// file's descriptor against what the snapshot recorded, and reads a
     /// first piece of up to `first_piece_bytes`, all in one blocking task.
+    /// The path's read guard is held for the open and the check only, as
+    /// `read_file_part` held it, and released before the read.
     /// The open's error carries the same tip `read_file_part` always gave it.
     async fn open_part(
         &self,
@@ -3938,16 +3941,16 @@ impl FileEntryImpl {
         first_piece_bytes: usize,
         capacity: usize,
     ) -> Result<(Take<FileSlot>, Result<fs::FilePiece, Error>), Error> {
-        let path = self.encoded_file_path.read().await;
+        let path = self.encoded_file_path.read_arc().await;
         let name = path.get_file_path().to_os_string();
         #[cfg(unix)]
         let check = {
-            let snapshot_inode = path.snapshot_inode;
             let data_size = self.data_size;
             let name = name.clone();
             move |file: &std::fs::File| -> Result<(), Error> {
                 use std::os::unix::fs::MetadataExt;
-                let Some(inode) = snapshot_inode else {
+                let Some(inode) = path.snapshot_inode else {
+                    drop(path);
                     return Ok(());
                 };
                 // Check the descriptor we will read, even for a range request.
@@ -3959,11 +3962,16 @@ impl FileEntryImpl {
                         name.display()
                     ));
                 }
+                path.snapshot_verified.store(true, Ordering::Release);
+                drop(path);
                 Ok(())
             }
         };
         #[cfg(not(unix))]
-        let check = |_: &std::fs::File| -> Result<(), Error> { Ok(()) };
+        let check = move |_: &std::fs::File| -> Result<(), Error> {
+            drop(path);
+            Ok(())
+        };
         let opened =
             fs::open_file_and_read_piece(&name, offset, length, first_piece_bytes, capacity, check)
                 .await
@@ -3972,13 +3980,7 @@ impl FileEntryImpl {
                 })?;
         match opened {
             fs::OpenedFilePart::CheckFailed(err) => Err(err),
-            fs::OpenedFilePart::Opened { file, piece } => {
-                #[cfg(unix)]
-                if path.snapshot_inode.is_some() {
-                    path.snapshot_verified.store(true, Ordering::Release);
-                }
-                Ok((file, piece))
-            }
+            fs::OpenedFilePart::Opened { file, piece } => Ok((file, piece)),
         }
     }
 }
@@ -8324,11 +8326,17 @@ impl<Fe: FileEntry> StoreDriver for FilesystemStore<Fe> {
         })?;
         let read_limit = length.unwrap_or(u64::MAX);
         let expected = entry.data_size().saturating_sub(offset).min(read_limit);
+        let piece_bytes = fs::piece_bytes(self.read_buffer_size);
         // The part is read in pieces, each one blocking task (the first with
         // the open), and sent on in chunks of the read buffer's size, as each
         // chunk was when it was its own `tokio::fs` read.
         let (mut temp_file, mut piece) = match entry
-            .read_file_part_with_first_piece(offset, read_limit, fs::piece_capacity(expected))
+            .read_file_part_with_first_piece(
+                offset,
+                read_limit,
+                piece_bytes,
+                fs::piece_capacity(expected, piece_bytes),
+            )
             .await
         {
             Ok(opened) => opened,
@@ -8381,8 +8389,8 @@ impl<Fe: FileEntry> StoreDriver for FilesystemStore<Fe> {
             }
             (temp_file, piece) = fs::read_piece(
                 temp_file,
-                FILE_READ_PIECE_BYTES,
-                fs::piece_capacity(expected.saturating_sub(read)),
+                piece_bytes,
+                fs::piece_capacity(expected.saturating_sub(read), piece_bytes),
             )
             .await
             .err_tip(|| "Failed to read data in filesystem store")?;
