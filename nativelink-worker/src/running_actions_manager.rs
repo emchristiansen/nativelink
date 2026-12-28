@@ -94,10 +94,12 @@ use tracing::{debug, error, info, trace, warn};
 use uuid::Uuid;
 
 use crate::action_usage::{
-    ActionExecution, ActionRequest, InputTreeUsage, PrepareUsage, record_finished_action,
+    ActionExecution, ActionRequest, InputTreeUsage, PrepareUsage, SlowDirectoryFetch,
+    record_finished_action, record_slow_input_walk,
 };
 use crate::buck2_file_capture::Buck2FileCapture;
 use crate::input_mounts::{InputMounts, Selection};
+use crate::input_walk::{INPUT_WALK_STATS, InputWalkStats};
 use crate::persistent_worker::{
     EXEC_ROOTS_DIR, Input as PersistentWorkerInput, PersistentWorkerPool, PoolConfig, WireFormat,
     WorkRequest, WorkerKey, is_flagfile_arg,
@@ -879,6 +881,24 @@ async fn finish_action_resource_usage_sampler(
     sampler.handle.await.ok()
 }
 
+// Keep the read and its result in sequence for identical values and publication
+// timing. Unlike spawn_blocking, block_in_place needs no queued job or await.
+// Worker tests also use current-thread runtimes, and Drop can run outside Tokio.
+fn read_process_data<T>(read: impl FnOnce() -> T) -> T {
+    if matches!(
+        tokio::runtime::Handle::try_current().map(|handle| handle.runtime_flavor()),
+        Ok(tokio::runtime::RuntimeFlavor::MultiThread)
+    ) {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "process reads must complete inline before publication or signalling"
+        )]
+        tokio::task::block_in_place(read)
+    } else {
+        read()
+    }
+}
+
 async fn sample_action_resource_usage(
     pgid: u32,
     mut stop_rx: watch::Receiver<bool>,
@@ -912,8 +932,9 @@ async fn sample_action_resource_usage(
                         memory_gate: &mut ExactMemoryGate,
                         exact: bool| {
         let table = process_table.current().await;
-        let observed =
-            sample_process_group(pgid, &table, &watch, cpu_ticks_by_pid, memory_gate, exact);
+        let observed = read_process_data(|| {
+            sample_process_group(pgid, &table, &watch, cpu_ticks_by_pid, memory_gate, exact)
+        });
         if let Some(memory_kb) = observed {
             *peak_memory_kb = (*peak_memory_kb).max(memory_kb);
         }
@@ -935,7 +956,7 @@ async fn sample_action_resource_usage(
             last_memory_kb = memory_kb;
             ceilings.watch.observe(memory_kb);
         }
-        if observed.is_none() && !process_exists(pgid) {
+        if observed.is_none() && !read_process_data(|| process_exists(pgid)) {
             // The group leader has been reaped and no member process remains,
             // so the action is finished.
             break;
@@ -1148,7 +1169,7 @@ pub fn action_membership(
 /// The action's members on the live system; see [`action_membership`].
 /// The kills resolve the groups to signal through this.
 pub fn action_membership_live(seed_groups: &[u32]) -> ActionMembers {
-    let table: Vec<ProcEntry> = live_process_table()
+    let table: Vec<ProcEntry> = read_process_data(live_process_table)
         .into_iter()
         .map(|(entry, _)| entry)
         .collect();
@@ -1278,6 +1299,9 @@ impl ExactMemoryGate {
 /// is read only when `exact` asks for it or `memory_gate` cannot reuse the
 /// last one.
 fn members_memory_kb(pids: &[u32], memory_gate: &mut ExactMemoryGate, exact: bool) -> Option<u64> {
+    #[cfg(all(test, target_os = "linux"))]
+    tests::probe_memory_read(exact);
+
     let sum = |read: fn(u32) -> Option<u64>| {
         pids.iter()
             .filter_map(|&pid| read(pid))
@@ -1659,6 +1683,8 @@ async fn release_filesystem_stores(
 #[derive(Debug, Default)]
 pub struct InputFetchStats {
     tree: Mutex<InputTreeUsage>,
+    /// The slowest `input_directory` calls of the walk `tree` describes.
+    slowest_dir_fetches: Mutex<Vec<SlowDirectoryFetch>>,
     total_bytes: AtomicU64,
     cached_bytes: AtomicU64,
 }
@@ -1826,15 +1852,21 @@ fn download_to_directory_with_mounts<'a>(
             private_inode_libraries,
         } = staging;
         let start = Instant::now();
-        let (dirs, files, inline_nodes) = collect_download_links(
-            cas_store,
-            digest,
-            current_directory,
-            input_lease,
-            input_mounts,
-            downloads,
-        )
-        .await?;
+        let walk_stats = Arc::new(InputWalkStats::new(current_directory));
+        let (dirs, files, inline_nodes) = INPUT_WALK_STATS
+            .scope(
+                walk_stats.clone(),
+                collect_download_links(
+                    cas_store,
+                    digest,
+                    current_directory,
+                    input_lease,
+                    input_mounts,
+                    downloads,
+                    0,
+                ),
+            )
+            .await?;
 
         let collected = Instant::now();
         let input_files = files.len()
@@ -1887,7 +1919,9 @@ fn download_to_directory_with_mounts<'a>(
                 create_dir_many_ms: (created - resolved).as_millis() as u64,
                 materialize_inline_nodes_ms: (inline - created).as_millis() as u64,
                 materialize_links_ms: inline.elapsed().as_millis() as u64,
+                walk: walk_stats.usage(),
             };
+            *stats.slowest_dir_fetches.lock() = walk_stats.slowest();
         });
         Ok(())
     }
@@ -2424,20 +2458,36 @@ fn collect_download_links<'a>(
     input_lease: Option<Arc<ActionInputLease>>,
     input_mounts: Option<Arc<InputMounts>>,
     downloads: &'a Semaphore,
+    depth: u64,
 ) -> BoxFuture<'a, Result<CollectedTree, Error>> {
     async move {
         if let Some(input_lease) = &input_lease {
             input_lease.lease_digest(digest);
         }
+        // Measurement only; absent outside a walk's scope, as in tests that
+        // call the walk directly.
+        let walk_stats = INPUT_WALK_STATS.try_with(Arc::clone).ok();
+        if let Some(stats) = &walk_stats {
+            stats.record_depth(depth);
+        }
         // The permit covers the fetch alone, never the walk below it: a
         // parent holding one while its children wait for theirs would
         // deadlock a tree deeper than the pool.
         let directory = {
+            let waiting = Instant::now();
             let _permit = acquire_download_permit(downloads).await?;
-            cas_store
-                .input_directory(*digest)
-                .await
-                .err_tip(|| "Converting digest to Directory")?
+            let fetching = Instant::now();
+            let fetched = cas_store.input_directory_traced(*digest).await;
+            if let Some(stats) = &walk_stats {
+                stats.record_permit_wait(fetching - waiting);
+                stats.record_fetch(
+                    current_directory,
+                    *digest,
+                    fetched.as_ref().ok().map(|(_, path_taken)| *path_taken),
+                    fetching.elapsed(),
+                );
+            }
+            fetched.err_tip(|| "Converting digest to Directory")?.0
         };
         let mut futures = Vec::new();
         let mut pending_files = Vec::new();
@@ -2506,9 +2556,13 @@ fn collect_download_links<'a>(
                         let lease = input_lease
                             .as_deref()
                             .map(|lease| -> &dyn crate::directory_cache::DigestLease { lease });
-                        match mounts
+                        let preparing = Instant::now();
+                        let prepared = mounts
                             .prepare(Path::new(&new_directory_path), digest, lease)
-                            .await
+                            .await;
+                        let _ = INPUT_WALK_STATS
+                            .try_with(|stats| stats.record_mounts_prepare(preparing.elapsed()));
+                        match prepared
                             .err_tip(|| {
                                 format!("in download_to_directory : {new_directory_path}")
                             })? {
@@ -2555,6 +2609,7 @@ fn collect_download_links<'a>(
                         input_lease,
                         input_mounts,
                         downloads,
+                        depth + 1,
                     )
                     .await
                     .err_tip(|| format!("in download_to_directory : {new_directory_path}"))?;
@@ -2652,95 +2707,130 @@ async fn materialize_inline_nodes(
     downloads: &Semaphore,
 ) -> Result<(), Error> {
     let mut futures = Vec::with_capacity(nodes.len());
+    #[cfg(target_family = "unix")]
+    let mut symlinks = Vec::new();
     for node in nodes {
-        futures.push(async move {
-            match node {
-                #[cfg(target_family = "unix")]
-                InlineNode::Symlink { target, dst } => fs::symlink(&target, &dst)
-                    .await
-                    .err_tip(|| format!("Could not create symlink {target} -> {dst}")),
-                InlineNode::File {
-                    digest,
-                    dst: dest,
-                    is_executable,
-                    mtime,
-                    custom_unix_mode,
-                } => {
-                    // Competing link batches may already pin every other resident blob.
-                    let _pin = filesystem_store.get_ref().pin_digests(std::slice::from_ref(&digest));
-                    {
-                        let _permit = acquire_download_permit(downloads).await?;
-                        cas_store.populate_fast_store(digest.into()).await?;
-                    }
-                    async move {
-                        if is_zero_digest(digest) {
-                            // Zero-digest files are never persisted by the
-                            // FilesystemStore, so materialise them directly in
-                            // the worker exec dir.
-                            let mut file_slot = fs::create_file(&dest)
-                                .await
-                                .err_tip(|| format!("Could not create zero-digest file at {dest}"))?;
-                            file_slot
-                                .write_all(&[])
-                                .await
-                                .err_tip(|| format!("Could not write zero-digest file at {dest}"))?;
-                        } else {
-                            // Rare path: per-file metadata (a custom unix_mode or
-                            // an mtime) must land on a PRIVATE inode. A
-                            // chmod/utimes on a hardlink mutates the shared CAS
-                            // inode for every other action that hardlinked it
-                            // (the #2347 corruption class). Copy the blob into a
-                            // private inode, then stamp mode/mtime onto it below.
-                            let file_entry = filesystem_store
-                                .get_file_entry_for_digest(&digest)
-                                .await
-                                .err_tip(|| "During private copy")?;
-                            let src_path = file_entry
-                                .get_file_path_locked(|src| async move { Ok(src) })
-                                .await?;
-                            let spawned_dest = dest.clone();
-                            spawn_blocking!("download_to_directory_private_copy", move || {
-                                std::fs::copy(&src_path, &spawned_dest).map(|_| ()).map_err(|e| {
-                                    make_err!(
-                                        Code::Internal,
-                                        "Failed to copy CAS blob into a private inode at {spawned_dest}: {e:?}"
-                                    )
-                                })
-                            })
-                            .await
-                            .err_tip(|| {
-                                "Failed to launch spawn_blocking private copy in download_to_directory"
-                            })??;
-                        }
-
-                        // Private-inode tail (zero-digest or private copy only):
-                        // stamp the requested mode and mtime. Safe because the
-                        // inode is private to this action.
-                        stamp_unix_mode(&dest, is_executable, custom_unix_mode).await?;
-                        if let Some(mtime) = mtime {
-                            let spawned_dest = dest.clone();
-                            spawn_blocking!("download_to_directory_set_mtime", move || {
-                                set_file_mtime(&spawned_dest, mtime).err_tip(|| {
-                                    format!("Failed to set mtime in download_to_directory {spawned_dest}")
-                                })
-                            })
-                            .await
-                            .err_tip(
-                                || "Failed to launch spawn_blocking in download_to_directory",
-                            )??;
-                        }
-                        Ok(())
-                    }
-                    .await
-                    .map_err(|e: Error| e.append(format!("for digest {digest}")))
-                }
+        let (digest, dest, is_executable, mtime, custom_unix_mode) = match node {
+            // Symlinks are made together, in one blocking task; see
+            // `materialize_symlinks`.
+            #[cfg(target_family = "unix")]
+            InlineNode::Symlink { target, dst } => {
+                symlinks.push((target, dst));
+                continue;
             }
+            InlineNode::File {
+                digest,
+                dst,
+                is_executable,
+                mtime,
+                custom_unix_mode,
+            } => (digest, dst, is_executable, mtime, custom_unix_mode),
+        };
+        futures.push(async move {
+            // Competing link batches may already pin every other resident blob.
+            let _pin = filesystem_store.get_ref().pin_digests(std::slice::from_ref(&digest));
+            {
+                let _permit = acquire_download_permit(downloads).await?;
+                cas_store.populate_fast_store(digest.into()).await?;
+            }
+            async move {
+                if is_zero_digest(digest) {
+                    // Zero-digest files are never persisted by the
+                    // FilesystemStore, so materialise them directly in
+                    // the worker exec dir.
+                    let mut file_slot = fs::create_file(&dest)
+                        .await
+                        .err_tip(|| format!("Could not create zero-digest file at {dest}"))?;
+                    file_slot
+                        .write_all(&[])
+                        .await
+                        .err_tip(|| format!("Could not write zero-digest file at {dest}"))?;
+                } else {
+                    // Rare path: per-file metadata (a custom unix_mode or
+                    // an mtime) must land on a PRIVATE inode. A
+                    // chmod/utimes on a hardlink mutates the shared CAS
+                    // inode for every other action that hardlinked it
+                    // (the #2347 corruption class). Copy the blob into a
+                    // private inode, then stamp mode/mtime onto it below.
+                    let file_entry = filesystem_store
+                        .get_file_entry_for_digest(&digest)
+                        .await
+                        .err_tip(|| "During private copy")?;
+                    let src_path = file_entry
+                        .get_file_path_locked(|src| async move { Ok(src) })
+                        .await?;
+                    let spawned_dest = dest.clone();
+                    spawn_blocking!("download_to_directory_private_copy", move || {
+                        std::fs::copy(&src_path, &spawned_dest).map(|_| ()).map_err(|e| {
+                            make_err!(
+                                Code::Internal,
+                                "Failed to copy CAS blob into a private inode at {spawned_dest}: {e:?}"
+                            )
+                        })
+                    })
+                    .await
+                    .err_tip(|| {
+                        "Failed to launch spawn_blocking private copy in download_to_directory"
+                    })??;
+                }
+
+                // Private-inode tail (zero-digest or private copy only):
+                // stamp the requested mode and mtime. Safe because the
+                // inode is private to this action.
+                stamp_unix_mode(&dest, is_executable, custom_unix_mode).await?;
+                if let Some(mtime) = mtime {
+                    let spawned_dest = dest.clone();
+                    spawn_blocking!("download_to_directory_set_mtime", move || {
+                        set_file_mtime(&spawned_dest, mtime).err_tip(|| {
+                            format!("Failed to set mtime in download_to_directory {spawned_dest}")
+                        })
+                    })
+                    .await
+                    .err_tip(
+                        || "Failed to launch spawn_blocking in download_to_directory",
+                    )??;
+                }
+                Ok(())
+            }
+            .await
+            .map_err(|e: Error| e.append(format!("for digest {digest}")))
         });
     }
-    futures::stream::iter(futures)
+    let files = futures::stream::iter(futures)
         .buffer_unordered(DOWNLOAD_TO_DIRECTORY_CONCURRENCY)
-        .try_collect()
-        .await
+        .try_collect::<()>();
+    #[cfg(target_family = "unix")]
+    {
+        futures::try_join!(materialize_symlinks(symlinks), files)?;
+        Ok(())
+    }
+    #[cfg(not(target_family = "unix"))]
+    files.await
+}
+
+/// Makes an input tree's symlinks, `(target, link)` each, in one blocking task
+/// under one open-file permit, rather than a task and a permit for each,
+/// stopping at the first that fails. Its error carries the tip a link made
+/// alone carried; if the batch cannot run at all, the first link's.
+#[cfg(target_family = "unix")]
+async fn materialize_symlinks(symlinks: Vec<(String, String)>) -> Result<(), Error> {
+    let Some((first_target, first_dst)) = symlinks.first().cloned() else {
+        return Ok(());
+    };
+    let links = symlinks
+        .iter()
+        .map(|(target, dst)| (PathBuf::from(target), PathBuf::from(dst)))
+        .collect();
+    match fs::symlink_many(links).await {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err((index, err))) => {
+            let (target, dst) = &symlinks[index];
+            Err(err).err_tip(|| format!("Could not create symlink {target} -> {dst}"))
+        }
+        Err(err) => {
+            Err(err).err_tip(|| format!("Could not create symlink {first_target} -> {first_dst}"))
+        }
+    }
 }
 
 /// Prepares action inputs by first trying the directory cache (if available),
@@ -4003,6 +4093,16 @@ impl RunningActionImpl {
                         state.prepare.input_cached_bytes = cached.saturating_sub(fetched_earlier);
                         state.prepare.tree = *stats.tree.lock();
                     }
+                    // One successful attempt per action, so at most one line.
+                    record_slow_input_walk(
+                        ActionRequest {
+                            operation_id: &self.operation_id,
+                            digest: self.action_info.digest(),
+                            metadata: self.request_metadata.as_ref(),
+                        },
+                        &stats.tree.lock(),
+                        &stats.slowest_dir_fetches.lock(),
+                    );
                     if attempt > 1 {
                         info!(
                             operation_id = %self.operation_id,
@@ -8537,6 +8637,128 @@ mod tests {
             retries.retried();
         }
         assert_eq!(*recorded.borrow(), vec!["retried", "abandoned"]);
+    }
+
+    #[cfg(target_os = "linux")]
+    tokio::task_local! {
+        static READS: std::cell::RefCell<Vec<bool>>;
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn probe_memory_read(exact: bool) {
+        let _ = READS.try_with(|reads| {
+            // Re-entering Tokio panics if the reader is still in async context.
+            #[expect(clippy::disallowed_methods, reason = "probe only polls a ready future")]
+            tokio::runtime::Handle::current().block_on(core::future::ready(()));
+            reads.borrow_mut().push(exact);
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn sample_then_stop(pgid: u32, memory: Arc<ActionMemoryWatch>) -> SampledResourceUsage {
+        let (stop, rx) = watch::channel(false);
+        stop.send(true).unwrap();
+        sample_action_resource_usage(
+            pgid,
+            rx,
+            Ceilings {
+                memory_limit_kb: None,
+                disk_limit_kb: None,
+                over_limit_tx: None,
+                watch: memory,
+                pod_near_limit: None,
+            },
+            None,
+            None,
+            Arc::new(ProcessTableCache::new(RESOURCE_USAGE_SAMPLE_INTERVAL)),
+        )
+        .await
+    }
+
+    #[cfg(target_os = "linux")]
+    fn idle_member(
+        pgid: i32,
+    ) -> std::io::Result<impl std::ops::Deref<Target = std::process::Child>> {
+        use std::io::Read;
+        use std::os::unix::process::CommandExt;
+
+        // NixOS has /bin/sh but no /bin/bash.
+        let child = std::process::Command::new("/bin/sh")
+            .args(["-c", "printf x; read -r ack"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .process_group(pgid)
+            .spawn()?;
+        let mut child = guard(child, |mut child| {
+            drop(child.kill());
+            drop(child.wait());
+        });
+        child.stdout.take().unwrap().read_exact(&mut [0])?;
+        Ok(child)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[nativelink_test(flavor = "multi_thread", worker_threads = 1)]
+    async fn periodic_and_final_memory_reads_block_in_place() {
+        let child = idle_member(0).unwrap();
+        READS
+            .scope(Default::default(), async {
+                let usage = sample_then_stop(child.id(), Arc::default()).await;
+                assert!(usage.last_memory_kb > 0);
+                READS.with(|reads| assert_eq!(*reads.borrow(), vec![false, true]));
+            })
+            .await;
+    }
+
+    #[cfg(target_os = "linux")]
+    #[nativelink_test(flavor = "multi_thread", worker_threads = 1)]
+    async fn published_memory_matches_inline_group_samples() -> std::io::Result<()> {
+        let mut children = Vec::new();
+        let mut pgid = 0;
+        for count in 1..=3 {
+            let child = idle_member(pgid)?;
+            if pgid == 0 {
+                pgid = i32::try_from(child.id()).unwrap();
+            }
+            children.push(child);
+            if count == 2 {
+                continue;
+            }
+
+            let pgid = pgid as u32;
+            let table = live_process_table();
+            let inline = || {
+                let mut ticks = HashMap::new();
+                let kb = sample_process_group(
+                    pgid,
+                    &table,
+                    &ActionMemoryWatch::default(),
+                    &mut ticks,
+                    &mut ExactMemoryGate::new(None),
+                    true,
+                )
+                .unwrap();
+                assert_eq!(ticks.len(), count);
+                assert!(kb > 0);
+                kb
+            };
+            // Shared library Pss can move as unrelated processes start or exit.
+            for attempt in 1..=20 {
+                let expected = inline();
+                let memory = Arc::new(ActionMemoryWatch::default());
+                let usage = sample_then_stop(pgid, memory.clone()).await;
+                if inline() != expected {
+                    assert!(attempt < 20, "no stable reference sample");
+                    continue;
+                }
+                assert_eq!(memory.peak_memory_kb(), expected);
+                assert_eq!(memory.last_memory_kb(), 0);
+                assert_eq!(usage.last_memory_kb, expected);
+                assert_eq!(usage.peak_memory_kb, expected);
+                break;
+            }
+        }
+        Ok(())
     }
 
     /// Near the pod's limit the guard wakes the sampler every 10 ms; memory

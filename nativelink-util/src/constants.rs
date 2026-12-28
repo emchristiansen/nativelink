@@ -36,3 +36,33 @@ pub const CACHE_EVICTED_AGE_BOUNDARIES_SECONDS: [f64; 14] = [
 /// Buck2 writes a configuration ID as sixteen hexadecimal digits before the package.
 /// Only strip components of this width so ordinary package names survive.
 pub const BUCK2_CONFIG_HASH_LEN: usize = 16;
+
+/// Most bytes one blocking task reads from a file before it returns the piece
+/// to its async caller, which sends it on and only then asks for the next
+/// piece, so a reader holds at most one piece at a time.
+///
+/// Every `tokio::fs::File` read is its own blocking-pool task, and the pool
+/// serializes every spawn behind one mutex. On 2026-12-27 the io-investigator
+/// measured, on the live workstation `NativeLink` (build c5667da2, tokio 1.53.3,
+/// a uprobe on `Spawner::spawn_task` over 10 s), 72,221 such per-chunk reads
+/// plus 35,554 opens and 34,378 `fstat`s from store reads, and 1.15 million
+/// contended acquisitions of the pool's mutex in 15 s. Reading a part in one
+/// task per piece removes nearly all of them, since almost every blob is far
+/// below this size.
+///
+/// 1 MiB, not more, because it is what each concurrent reader holds:
+/// concurrent reads are bounded only by the open-file budget (about 24,576),
+/// and 1,000 reads at once hold 1 GiB at 1 MiB against 16 GiB at the 16 MiB
+/// first chosen (lowered on a non-author read of the change, 2026-12-28). A
+/// piece is rounded down to a whole number of send chunks (see
+/// [`crate::fs::piece_bytes`]). Reconsider it against the memory of concurrent
+/// reads and the share of blobs larger than one piece.
+pub const FILE_READ_PIECE_BYTES: usize = 1024 * 1024;
+
+/// Largest chunk a `tokio::fs::File` read returned, whatever buffer it was
+/// given: tokio's `io::blocking::DEFAULT_MAX_BUF_SIZE`, 2 MiB in tokio 1.53.3
+/// (`src/io/blocking.rs` line 27). A piece read in one blocking task is sent
+/// on in chunks no larger than this, so readers see the chunk sizes they saw
+/// when each chunk was its own `tokio::fs` read. Check it against tokio's
+/// value when tokio is upgraded.
+pub const TOKIO_FS_MAX_READ_BYTES: usize = 2 * 1024 * 1024;

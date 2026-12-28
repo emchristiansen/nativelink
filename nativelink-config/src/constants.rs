@@ -25,13 +25,13 @@
 /// gate-363. Before changing it, re-measure the spells under the floor.
 pub const DEFAULT_MEMORY_ADMISSION_MAX_WAIT_S: u64 = 300;
 
-/// Opt-in wait in seconds for every landing action (execution priority 100 or higher).
-/// Each can start at its bound without waiting for memory or an earlier forced start.
+/// Opt-in wait in seconds for a landing head (execution priority 100 or higher).
+/// Only the head of the waiting queue may start at its bound, one forced start at a time (gate-363).
 /// Eric, 2026-12-22: "M2 - waiting 300s is implausibly long - 60s is better".
 pub const LANDING_HEAD_MAX_WAIT_S: u64 = 60;
 
 /// The landing service sends this REAPI priority through `slot_re_priority`.
-/// Only priorities below this threshold force starts one queue head at a time.
+/// At or above it, a queue head uses `landing_head_max_wait_s` as its wait bound.
 /// The I/O investigator chose the boundary on 2026-12-13 to preserve landing CPU share after dispatch.
 /// Revisit it if the service changes the priority it sends.
 pub const LANDING_PRIORITY_THRESHOLD: i32 = 100;
@@ -40,6 +40,7 @@ pub const LANDING_PRIORITY_THRESHOLD: i32 = 100;
 // Eric, 2026-12-07: "We really should prioritize landing PRs over anything else that's a part of the build system."
 // From 19:23 to 19:25 PST on 2026-12-21, NativeLink recorded mean waits of 631 s for 534 priority-0 starts and 355 s for 26 priority-100 starts.
 // The old three seconds per point let ordinary work erase a 300 s lead.
+// The memory admission bound above still applies to the current waiting head.
 
 /// The least the Memory-Admission's wait bound may be, in seconds. A
 /// configured value under it is raised to it.

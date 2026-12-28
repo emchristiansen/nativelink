@@ -19,6 +19,7 @@ rust_library(
         "src/constants.rs",
         "src/directory_cache.rs",
         "src/input_mounts.rs",
+        "src/input_walk.rs",
         "src/lib.rs",
         "src/local_worker.rs",
         "src/persistent_worker/exec_root.rs",

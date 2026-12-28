@@ -156,6 +156,25 @@ pub(crate) async fn create_symlink(target: &Path, dst: &Path) -> Result<(), Erro
     }
 }
 
+/// Blocking counterpart to [`create_symlink`], for a batch on one blocking
+/// thread; it chooses the link's kind the same way.
+pub(crate) fn create_symlink_blocking(target: &Path, dst: &Path) -> Result<(), Error> {
+    let resolved = if !target.is_absolute()
+        && let Some(parent) = dst.parent()
+    {
+        Cow::Owned(parent.join(target))
+    } else {
+        Cow::Borrowed(target)
+    };
+    if std::fs::metadata(resolved.as_ref()).is_ok_and(|meta| meta.is_dir()) {
+        std::os::windows::fs::symlink_dir(target, dst)
+            .err_tip(|| format!("Failed to create directory symlink: {}", dst.display()))
+    } else {
+        std::os::windows::fs::symlink_file(target, dst)
+            .err_tip(|| format!("Failed to create file symlink: {}", dst.display()))
+    }
+}
+
 /// On Windows directories are already writable; no-op.
 #[allow(clippy::unnecessary_wraps)]
 pub(crate) async fn ensure_dir_writable_mode(_dir: &Path) -> Result<(), Error> {

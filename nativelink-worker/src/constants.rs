@@ -71,3 +71,29 @@ pub const CGROUP_DELEGATED_ENV_VAR: &str = "NATIVELINK_CGROUP_DELEGATED";
 
 /// Exact value of [`CGROUP_DELEGATED_ENV_VAR`] that enables delegated cgroup setup.
 pub const CGROUP_DELEGATED_ENV_VALUE: &str = "1";
+
+/// An action whose input-directory walk (`collect_download_links_ms` on its
+/// "Action finished" record) takes longer than this also logs one
+/// "Slow input walk" line with its slowest `input_directory` calls.
+///
+/// Provenance: chosen by the io-investigator on 2026-12-27 while tracing
+/// slow input staging. Under that day's load (load average about 600) the
+/// walk took 33 to 54 s for trees of about 5,500 directories, against 3 to
+/// 20 s of execution, while an ordinary walk takes well under a second. 10 s
+/// keeps the line to the actions whose staging rivals their execution and
+/// off the ordinary ones. Measurement only: nothing waits on or reads the
+/// line. Before changing it, count how many actions a day exceed it from
+/// the "Action finished" records' `collect_download_links_ms`.
+pub const SLOW_INPUT_WALK_TRACE_THRESHOLD: core::time::Duration =
+    core::time::Duration::from_secs(10);
+
+/// How many of a walk's slowest `input_directory` calls the "Slow input
+/// walk" line names.
+///
+/// Provenance: chosen by the io-investigator on 2026-12-27 with
+/// [`SLOW_INPUT_WALK_TRACE_THRESHOLD`]. Five show whether one directory or a
+/// spread of them holds the walk up while keeping the line short; keeping
+/// them costs one atomic comparison per directory once five are held.
+/// Before changing it, check whether the fifth slowest call on real slow
+/// lines still differs from the walk's typical call.
+pub const SLOW_INPUT_WALK_TRACE_DIRECTORIES: usize = 5;

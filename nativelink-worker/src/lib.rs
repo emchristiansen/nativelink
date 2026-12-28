@@ -20,6 +20,7 @@ pub mod capacity;
 pub mod constants;
 pub mod directory_cache;
 pub mod input_mounts;
+pub mod input_walk;
 pub mod local_worker;
 #[cfg(target_os = "linux")]
 pub mod namespace_utils;
