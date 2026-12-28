@@ -38,7 +38,7 @@ pub use super::OomRank;
 
 fn rank_argument(rank: OomRank) -> OsString {
     match rank {
-        OomRank::Landing => INHERIT_OOM_SCORE.into(),
+        OomRank::Landing => crate::constants::LANDING_OOM_SCORE_ADJ.to_string().into(),
         OomRank::Ordinary => crate::constants::ORDINARY_OOM_SCORE_ADJ.to_string().into(),
     }
 }
@@ -90,11 +90,13 @@ impl<'a> Launch<'a> {
         let payload = serde_json::to_vec(environment)?;
         self.status.write_all(&payload).await?;
         let errno = self.status.read_i32().await?;
-        self.status.write_u8(EXECUTE).await?;
         if errno != 0 {
+            // Never released: an action outside its group would escape the actions group's memory limit (J 23, n3355).
             let error = io::Error::from_raw_os_error(errno);
-            warn!(%error, path = %self.leaf.display(), "Could not enter action cgroup or set its out-of-memory score, continuing");
+            warn!(%error, path = %self.leaf.display(), "Could not enter action cgroup or set its out-of-memory score");
+            return Err(error);
         }
+        self.status.write_u8(EXECUTE).await?;
         Ok(())
     }
 

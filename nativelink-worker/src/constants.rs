@@ -52,10 +52,23 @@ pub const BELOW_LANDING_NICE: i32 = 19;
 /// Eric approved J 23 on 2026-12-24 07:36:47: at the memory limit the kernel ends ordinary build actions first, the largest
 /// first, and landing last; the Orchestrator restated that order in n3355 on 2026-12-28 after the several-limits floor
 /// cut landing slots at 23:46:52 on 2026-12-27. The io-investigator chose 1000 on 2026-12-28: landing actions keep the
-/// adjustment they inherit (200 from the user manager), and 1000 adds the whole of memory to an ordinary process's
-/// score, so any ordinary process outranks every landing one and the largest ordinary process goes first.
-/// An unprivileged process may raise its own adjustment but not lower it, so landing cannot be ranked below 200 here.
+/// adjustment `LANDING_OOM_SCORE_ADJ`, and the kernel adds adjustment / 1000 of the limit to each process's size, so an
+/// ordinary process outranks a landing one unless that landing process alone holds more than 90% of the group's limit
+/// beyond the ordinary process (`mm/oom_kill.c` oom_badness); among ordinary processes the largest goes first.
 pub const ORDINARY_OOM_SCORE_ADJ: i32 = 1000;
+
+/// The out-of-memory score adjustment of every landing action: the lowest an action may set here.
+/// Without CAP_SYS_RESOURCE a process cannot go below the adjustment a privileged writer last set, which is the user
+/// manager's 100 (set by PID 1); a probe on 2026-12-28 by the io-investigator set 100 and was refused 50 and 0.
+/// A strictly landing-last order would need a landing adjustment near -1000, which needs that capability.
+pub const LANDING_OOM_SCORE_ADJ: i32 = 100;
+
+/// How long startup waits for processes an earlier server left in an action leaf to exit after they are ended.
+/// At least 60 seconds under Eric's timeout rule of 2026-12-09; a killed process normally exits within milliseconds.
+pub const LEFTOVER_EXIT_WAIT: core::time::Duration = core::time::Duration::from_secs(60);
+
+/// How often startup looks whether those leftover processes have exited; short, since it runs once per leaf at startup.
+pub const LEFTOVER_EXIT_POLL: core::time::Duration = core::time::Duration::from_millis(100);
 
 // Non-landing actions keep Linux's normal scheduling class at BELOW_LANDING_NICE (io-investigator, 2026-12-18).
 // From 2026-12-14 to 2026-12-18 compiles and other non-test actions ran in SCHED_IDLE, chosen on 2026-12-14 at 20:10 PST

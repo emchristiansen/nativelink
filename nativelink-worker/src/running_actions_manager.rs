@@ -828,7 +828,8 @@ impl Drop for ActionProcess {
 
 type StartedAction = (process::Child, ActionProcess, crate::reaper::OwnedChild);
 
-/// A launcher failure is recoverable only until we release it to exec.
+/// A launcher failure fails the action: started any other way, it would run outside its group and so outside the
+/// actions group's memory limit (J 23, n3355). The scheduler retries a failed action.
 async fn spawn_action(
     program: &Path,
     args: &[&OsStr],
@@ -845,7 +846,7 @@ async fn spawn_action(
                 Launch::prepare(executable, group.dir(), group.rank(), program, args)?;
             let mut started = spawn(command)?;
             if let Err(error) = launch.release(environment).await {
-                // Reap the unreleased launcher before registering the direct child.
+                // Reap the unreleased launcher; the action never starts.
                 drop(launch);
                 if let Err(cleanup) = started.0.kill().await {
                     warn!(%cleanup, "Could not reap the unreleased action launcher");
@@ -854,17 +855,10 @@ async fn spawn_action(
             }
             Ok((started, launch))
         };
-        match attempt.await {
-            Ok((started, launch)) => {
-                // Once released, even a lost reply could mean the action ran.
-                launch.exec_result().await?;
-                return Ok(started);
-            }
-            Err(error) => warn!(
-                ?error,
-                "Action launcher failed before release, starting directly"
-            ),
-        }
+        let (started, launch) = attempt.await?;
+        // Once released, even a lost reply could mean the action ran.
+        launch.exec_result().await?;
+        return Ok(started);
     }
 
     let mut command = process::Command::new(program);
@@ -5140,7 +5134,9 @@ impl RunningActionImpl {
         };
         // Declared first so it is dropped last: its cgroup is removed only after the action's processes are collected.
         #[cfg(target_os = "linux")]
-        let action_group = crate::action_cgroup::action_group(self.action_info.priority);
+        let action_group = crate::action_cgroup::action_group(self.action_info.priority)
+            .transpose()
+            .err_tip(|| "Could not make the action's own cgroup")?;
         let (mut child_process, mut process_group, _owned_child) = spawn_action(
             &program,
             &args,
@@ -8138,11 +8134,8 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[nativelink_test]
-    async fn launcher_failure_runs_directly_once_with_procfs_accounting()
+    async fn launcher_failure_fails_the_action_without_running_it()
     -> Result<(), Box<dyn core::error::Error>> {
-        use std::os::fd::OwnedFd;
-        use std::os::unix::net::UnixStream;
-
         use crate::action_cgroup::launcher::SUBCOMMAND;
 
         let root = tempfile::tempdir()?;
@@ -8158,19 +8151,10 @@ mod tests {
             rank: crate::action_cgroup::OomRank::Landing,
         };
         for launcher in [Path::new("/bin/sh"), missing.as_path()] {
-            // Keep the action alive while the real procfs sampler reads its process group.
-            let (worker, action) = UnixStream::pair()?;
-            worker.set_nonblocking(true)?;
-            let mut worker = tokio::net::UnixStream::from_std(worker)?;
             let watch = Arc::new(ActionMemoryWatch::default());
-            let args = [
-                "sh",
-                "-c",
-                r#"printf '%s\n' "$EXPLICIT" >> runs; printf x; read -r ack <&1"#,
-            ]
-            .map(OsStr::new);
+            let args = ["sh", "-c", r#"printf '%s\n' "$EXPLICIT" >> runs"#].map(OsStr::new);
             let environment = BTreeMap::from([("EXPLICIT".into(), "requested=value".into())]);
-            let (mut child, registration, _owned) = spawn_action(
+            let started = spawn_action(
                 Path::new("/bin/sh"),
                 &args,
                 &environment,
@@ -8178,7 +8162,6 @@ mod tests {
                 |mut command| {
                     command
                         .current_dir(root.path())
-                        .stdout(OwnedFd::from(action.try_clone()?))
                         .process_group(0)
                         .kill_on_drop(true);
                     let (child, registration) =
@@ -8187,28 +8170,10 @@ mod tests {
                     Ok((child, registration, owned))
                 },
             )
-            .await?;
-            drop(action);
-            assert_eq!(worker.read_u8().await?, b'x');
-            let memory = sample_process_group(
-                child.id().unwrap(),
-                &live_process_table(),
-                &watch,
-                &mut HashMap::new(),
-                &mut ExactMemoryGate::new(None),
-                true,
-            );
-            assert!(memory.is_some_and(|kb| kb > 0));
-            worker.write_all(b"ok\n").await?;
-            assert_eq!(processes.groups.lock().len(), 1);
-            assert!(child.wait().await?.success());
-            drop(registration);
+            .await;
+            assert!(started.is_err());
             assert!(processes.groups.lock().is_empty());
-            assert_eq!(
-                std::fs::read_to_string(root.path().join("runs"))?,
-                "requested=value\n"
-            );
-            std::fs::remove_file(root.path().join("runs"))?;
+            assert!(!root.path().join("runs").try_exists()?);
         }
         assert_eq!(
             std::fs::read_to_string(root.path().join("launches"))?,

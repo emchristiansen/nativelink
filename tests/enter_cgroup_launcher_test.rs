@@ -163,7 +163,7 @@ async fn successive_launches_use_one_shared_leaf() -> io::Result<()> {
 }
 
 #[nativelink_test]
-async fn failed_move_runs_action_without_changing_stderr() -> io::Result<()> {
+async fn failed_move_never_runs_the_action() -> io::Result<()> {
     let leaf = shared_leaf();
     let args = ["sh", "-c", r#"printf %s "$RESULT" >&2; exit 17"#].map(OsStr::new);
     let (mut command, launch) = Launch::prepare(
@@ -175,12 +175,16 @@ async fn failed_move_runs_action_without_changing_stderr() -> io::Result<()> {
     )?;
     let child = command.stderr(Stdio::piped()).spawn()?;
     drop(command);
-    launch
+    // The leaf has no cgroup.procs, so the move fails and the launcher is never released.
+    let error = launch
         .finish(&BTreeMap::from([("RESULT".into(), "action".into())]))
-        .await?;
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::NotFound);
     let output = child.wait_with_output().await?;
-    assert_eq!(output.status.code(), Some(17));
-    assert_eq!(output.stderr, b"action");
+    assert!(!output.status.success());
+    // The action itself never ran, so its own stderr text never appears.
+    assert!(!String::from_utf8_lossy(&output.stderr).contains("action"), "{output:?}");
     Ok(())
 }
 
@@ -241,6 +245,8 @@ async fn missing_executable_is_a_spawn_error() -> io::Result<()> {
 #[nativelink_test]
 async fn drop_kills_the_execed_action() -> io::Result<()> {
     let leaf = shared_leaf();
+    // The launcher must enter the leaf before it may exec.
+    std::fs::write(leaf.join("cgroup.procs"), [])?;
     let args = ["sh", "-c", "printf x; exec sleep 300"].map(OsStr::new);
     let (mut command, launch) = Launch::prepare(
         Path::new(SERVER),
@@ -326,15 +332,17 @@ __attribute__((constructor)) static void observe(void) {
 }
 
 #[nativelink_test]
-async fn ordinary_actions_raise_their_out_of_memory_score_and_landing_keeps_its_own()
+async fn ordinary_actions_rank_first_and_landing_last()
 -> io::Result<()> {
-    let inherited = std::fs::read_to_string("/proc/self/oom_score_adj")?;
     for (rank, expected) in [
         (
             OomRank::Ordinary,
             format!("{}\n", nativelink_worker::constants::ORDINARY_OOM_SCORE_ADJ),
         ),
-        (OomRank::Landing, inherited.clone()),
+        (
+            OomRank::Landing,
+            format!("{}\n", nativelink_worker::constants::LANDING_OOM_SCORE_ADJ),
+        ),
     ] {
         let leaf = shared_leaf();
         std::fs::write(leaf.join("cgroup.procs"), [])?;
