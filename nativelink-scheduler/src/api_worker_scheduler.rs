@@ -25,7 +25,6 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use async_lock::Mutex;
 use futures::{StreamExt, future};
 use lru::LruCache;
-use nativelink_config::constants::LANDING_PRIORITY_THRESHOLD;
 use nativelink_config::schedulers::{
     MemoryAdmissionSpec, MemoryEscalationSpec, ReservationHoldSpec, WorkerAllocationStrategy,
     WorkerOutcomeTripwireSpec,
@@ -935,7 +934,8 @@ struct ApiWorkerSchedulerImpl {
     memory_admission: Option<MemoryAdmission>,
     /// The active floor for this pass, or None when admission is disabled.
     admission_floor_kb: Option<u64>,
-    /// Track the waiting head and serialize forced starts below priority 100.
+    /// The release of the head of the waiting queue at the Memory-Admission's
+    /// bound; idle while it is off.
     memory_release: MemoryRelease,
     /// How a memory kill is turned into a retry with a larger reservation;
     /// unset means the kill fails the action.
@@ -2397,9 +2397,12 @@ impl ApiWorkerSchedulerImpl {
         outcome
     }
 
-    /// At the wait bound, waive only memory for worker selection. Every landing
-    /// action can start. Below priority 100, release only the pass head and
-    /// wait for earlier forced starts to reach their reservations or finish.
+    /// The Memory-Admission's bound: `action` found no room and is waiting.
+    /// If it is the head of the waiting queue (at any priority), carries a
+    /// Memory-Reservation, has waited its bound (`max_wait_for`), and no earlier
+    /// start at the bound still holds back the next, it starts on a worker that
+    /// fits everything it asks but memory. Each such start is logged as the
+    /// gate being wrong. Nothing while the Memory-Admission is off.
     fn release_at_memory_bound(
         &mut self,
         platform_properties: &PlatformProperties,
@@ -2414,21 +2417,17 @@ impl ApiWorkerSchedulerImpl {
             .filter(|_| self.admission_floor_kb.is_some())?;
         let reservation_kb = admission.reservation_kb(platform_properties)?;
         let max_wait = admission.max_wait_for(action.priority);
-        let landing = action.priority >= LANDING_PRIORITY_THRESHOLD;
-        // Record the first waiter at any priority for capacity-report wake-ups.
-        let is_head = self
+        if !self
             .memory_release
-            .is_pass_head(&action.order.operation_id, reservation_kb);
-        if (!landing && !is_head)
+            .is_pass_head(&action.order.operation_id, reservation_kb)
             || !crate::memory_admission::waited_the_bound(max_wait, action.insert_timestamp, now)
         {
             return None;
         }
         let workers = &self.workers;
-        if !landing
-            && self
-                .memory_release
-                .outstanding(|worker_id| workers.peek(worker_id))
+        if self
+            .memory_release
+            .outstanding(|worker_id| workers.peek(worker_id))
         {
             return None;
         }
@@ -2462,7 +2461,7 @@ impl ApiWorkerSchedulerImpl {
             waited_s,
             max_wait_s = max_wait.as_secs(),
             priority = action.priority,
-            "Memory-Admission: action waited the bound and starts without room; the gate's picture is wrong"
+            "Memory-Admission: the head of the waiting queue waited the bound and starts without room; the gate's picture is wrong"
         );
         self.memory_release.started(
             action.order.operation_id.clone(),
