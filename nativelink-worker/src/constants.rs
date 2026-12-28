@@ -123,3 +123,10 @@ pub const SLOW_INPUT_WALK_TRACE_DIRECTORIES: usize = 5;
 /// The io-investigator, 2026-12-28: this worker runs up to 384 actions.
 /// Retain a full burst per leaf to avoid mkdir/rmdir after warm-up.
 pub const MAX_IDLE_ACTION_GROUPS_PER_LEAF: usize = 384;
+
+/// The io-investigator, 2026-12-28. A victim may exit before either counter
+/// advances. The same oom_kill_process call selects the victim and scans
+/// its group, so a scan still pending after a minute implies a minute-long
+/// OOM killer stall and wider host trouble. Waiting narrows the race but
+/// cannot prove that no scan remains.
+pub const REUSE_QUARANTINE: core::time::Duration = core::time::Duration::from_secs(60);

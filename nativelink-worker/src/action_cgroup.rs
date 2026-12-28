@@ -40,7 +40,7 @@
 //! the server and all actions running in the service cgroup exactly as before.
 
 use core::fmt;
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::ffi::OsStr;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -53,7 +53,7 @@ use tracing::{info, warn};
 
 use crate::constants::{
     LANDING_PRIORITY_THRESHOLD, LEFTOVER_EXIT_POLL, LEFTOVER_EXIT_WAIT,
-    MAX_IDLE_ACTION_GROUPS_PER_LEAF,
+    MAX_IDLE_ACTION_GROUPS_PER_LEAF, REUSE_QUARANTINE,
 };
 
 #[cfg(target_os = "linux")]
@@ -757,8 +757,14 @@ fn enable_per_action(leaf: &Path) -> ActionPlacement {
 /// Names per-action cgroups uniquely within one server process.
 static NEXT_ACTION_GROUP: AtomicU64 = AtomicU64::new(0);
 
+struct IdleGroup {
+    dir: PathBuf,
+    returned_at: Instant,
+    oom: (u64, u64),
+}
+
 // The server has two leaves. Keep filesystem operations outside the locks.
-static IDLE_GROUPS: Mutex<BTreeMap<PathBuf, Vec<PathBuf>>> = Mutex::new(BTreeMap::new());
+static IDLE_GROUPS: Mutex<BTreeMap<PathBuf, VecDeque<IdleGroup>>> = Mutex::new(BTreeMap::new());
 type RemovalQueue = BTreeSet<(Instant, u32, PathBuf)>;
 static PENDING: Mutex<BTreeMap<PathBuf, RemovalQueue>> = Mutex::new(BTreeMap::new());
 
@@ -798,14 +804,15 @@ pub struct ActionGroup {
 impl ActionGroup {
     pub fn make(dir: PathBuf, rank: OomRank) -> std::io::Result<Self> {
         std::fs::create_dir(&dir)?;
-        let group = Self::checkout(dir, rank);
+        let initial_oom = oom_counts(&dir);
+        let group = Self::checkout(dir, rank, initial_oom);
         std::fs::write(group.dir.join("memory.oom.group"), "1\n")?;
         Ok(group)
     }
 
-    fn checkout(dir: PathBuf, rank: OomRank) -> Self {
+    fn checkout(dir: PathBuf, rank: OomRank, initial_oom: Option<(u64, u64)>) -> Self {
         Self {
-            initial_oom: oom_counts(&dir),
+            initial_oom,
             dir,
             rank,
             reusable: false,
@@ -835,10 +842,10 @@ impl Drop for ActionGroup {
         // group. Check oom_kill too, after observing the empty group.
         if self.reusable
             && populated(&dir) == Some(false)
-            && self.initial_oom.is_some()
-            && oom_counts(&dir) == self.initial_oom
+            && let Some(oom) = oom_counts(&dir)
+            && Some(oom) == self.initial_oom
         {
-            recycle(dir);
+            recycle(dir, oom);
         } else {
             retire(dir);
         }
@@ -861,12 +868,17 @@ fn schedule_removal(dir: PathBuf, attempt: u32, now: Instant) {
     }
 }
 
-fn recycle(dir: PathBuf) {
+fn recycle(dir: PathBuf, oom: (u64, u64)) {
     if let Some(leaf) = dir.parent() {
         let mut idle = IDLE_GROUPS.lock();
         let groups = idle.entry(leaf.to_owned()).or_default();
         if groups.len() < MAX_IDLE_ACTION_GROUPS_PER_LEAF {
-            groups.push(dir);
+            // Timestamp under the lock so concurrent returns stay in FIFO order.
+            groups.push_back(IdleGroup {
+                dir,
+                returned_at: Instant::now(),
+                oom,
+            });
             return;
         }
     }
@@ -899,8 +911,11 @@ fn retry_unremoved_groups(leaf: &Path, now: Instant) {
     }
 }
 
-fn take_idle(leaf: &Path) -> Option<PathBuf> {
-    IDLE_GROUPS.lock().get_mut(leaf)?.pop()
+fn take_idle(leaf: &Path, now: Instant) -> Option<IdleGroup> {
+    IDLE_GROUPS
+        .lock()
+        .get_mut(leaf)?
+        .pop_front_if(|group| now.duration_since(group.returned_at) >= REUSE_QUARANTINE)
 }
 
 impl DelegatedCgroupRoot {
@@ -908,6 +923,10 @@ impl DelegatedCgroupRoot {
     /// memory the action could not join the leaf itself, and an action outside its own group would escape the actions
     /// group's limit or its whole-action kill (J 23, n3355).
     fn group_for_priority(&self, priority: i32) -> std::io::Result<ActionGroup> {
+        self.group_for_priority_at(priority, Instant::now())
+    }
+
+    fn group_for_priority_at(&self, priority: i32, now: Instant) -> std::io::Result<ActionGroup> {
         let leaf = self.leaf_for_priority(priority);
         let placement = if self.landing_leaf.as_deref() == Some(leaf) {
             self.landing_placement
@@ -918,13 +937,15 @@ impl DelegatedCgroupRoot {
             // Setup could not delegate memory here yet; every action tries again, and fails until the leaf can.
             std::fs::write(leaf.join("cgroup.subtree_control"), "+memory\n")?;
         }
-        retry_unremoved_groups(leaf, Instant::now());
+        retry_unremoved_groups(leaf, now);
         let rank = OomRank::of_priority(priority);
-        if let Some(dir) = take_idle(leaf) {
-            if populated(&dir) == Some(false) {
-                return Ok(ActionGroup::checkout(dir, rank));
+        while let Some(idle) = take_idle(leaf, now) {
+            // Only the worker assigns these groups. Recheck emptiness before
+            // sampling both counters for the next action.
+            if populated(&idle.dir) == Some(false) && oom_counts(&idle.dir) == Some(idle.oom) {
+                return Ok(ActionGroup::checkout(idle.dir, rank, Some(idle.oom)));
             }
-            retire(dir);
+            retire(idle.dir);
         }
         let name = format!(
             "{}-{}",
@@ -1354,19 +1375,72 @@ mod tests {
         group.dir().to_owned()
     }
 
+    fn after_quarantine() -> Instant {
+        Instant::now() + REUSE_QUARANTINE
+    }
+
+    #[test]
+    fn unchanged_counters_do_not_allow_early_reuse() {
+        let tmp = tempdir().unwrap();
+        let root = pool_root(tmp.path());
+        let before_return = Instant::now();
+        let dir = finish_group(fake_group(&root), "populated 0\n");
+        let early = before_return + REUSE_QUARANTINE - Duration::from_millis(1);
+        assert_ne!(root.group_for_priority_at(0, early).unwrap().dir(), dir);
+        assert!(!dir.join("cgroup.kill").exists());
+    }
+
+    #[test]
+    fn oldest_clean_group_is_reused_after_quarantine() {
+        let tmp = tempdir().unwrap();
+        let root = pool_root(tmp.path());
+        let first = finish_group(fake_group(&root), "populated 0\n");
+        let second = finish_group(fake_group(&root), "populated 0\n");
+        let now = after_quarantine();
+        assert_eq!(root.group_for_priority_at(0, now).unwrap().dir(), first);
+        assert_eq!(root.group_for_priority_at(0, now).unwrap().dir(), second);
+    }
+
+    #[test]
+    fn counter_change_during_quarantine_retires_group() {
+        let tmp = tempdir().unwrap();
+        let root = pool_root(tmp.path());
+        for events in [
+            // The victim exited before the kernel found an mm to kill.
+            "oom_kill 7\noom_group_kill 3\n",
+            "oom_kill 8\noom_group_kill 2\n",
+        ] {
+            let dir = finish_group(fake_group(&root), "populated 0\n");
+            std::fs::write(dir.join("memory.events"), events).unwrap();
+            let next = root.group_for_priority_at(0, after_quarantine()).unwrap();
+            assert_ne!(next.dir(), dir);
+            assert!(dir.join("cgroup.kill").exists());
+        }
+    }
+
     #[test]
     fn idle_groups_are_exclusive_and_stay_in_their_leaf() {
         let tmp = tempdir().unwrap();
         let root = pool_root(tmp.path());
         let dir = finish_group(fake_group(&root), "populated 0\nfrozen 0\n");
-        let landing = root.group_for_priority(100).unwrap();
+        let landing = root.group_for_priority_at(100, after_quarantine()).unwrap();
         assert_ne!(landing.dir(), dir);
-        let reused = root.group_for_priority(50).unwrap();
+        let reused = root.group_for_priority_at(50, after_quarantine()).unwrap();
         assert_eq!(reused.dir(), dir);
-        assert_ne!(root.group_for_priority(0).unwrap().dir(), dir);
+        assert_ne!(
+            root.group_for_priority_at(0, after_quarantine())
+                .unwrap()
+                .dir(),
+            dir
+        );
         // Cancellation before the launcher confirms entry retires the path.
         drop(reused);
-        assert_ne!(root.group_for_priority(0).unwrap().dir(), dir);
+        assert_ne!(
+            root.group_for_priority_at(0, after_quarantine())
+                .unwrap()
+                .dir(),
+            dir
+        );
     }
 
     #[test]
@@ -1380,12 +1454,12 @@ mod tests {
             "oom_kill 7\n",
         ] {
             let dir = finish_group(fake_group(&root), "populated 0\n");
-            let group = root.group_for_priority(0).unwrap();
+            let group = root.group_for_priority_at(0, after_quarantine()).unwrap();
             assert_eq!(group.dir(), dir);
             std::fs::write(dir.join("memory.events"), events).unwrap();
             finish_group(group, "populated 0\n");
             assert!(dir.join("cgroup.kill").exists());
-            assert!(take_idle(&root.actions_leaf).is_none());
+            assert!(take_idle(&root.actions_leaf, after_quarantine()).is_none());
         }
     }
 
@@ -1396,11 +1470,21 @@ mod tests {
         for events in ["populated 1\n", "frozen 0\n"] {
             let dir = finish_group(fake_group(&root), events);
             std::fs::write(dir.join("cgroup.events"), "populated 0\n").unwrap();
-            assert_ne!(root.group_for_priority(0).unwrap().dir(), dir);
+            assert_ne!(
+                root.group_for_priority_at(0, after_quarantine())
+                    .unwrap()
+                    .dir(),
+                dir
+            );
         }
         let dir = finish_group(fake_group(&root), "populated 0\n");
         std::fs::write(dir.join("cgroup.events"), "populated 1\n").unwrap();
-        assert_ne!(root.group_for_priority(0).unwrap().dir(), dir);
+        assert_ne!(
+            root.group_for_priority_at(0, after_quarantine())
+                .unwrap()
+                .dir(),
+            dir
+        );
     }
 
     #[test]
@@ -1460,16 +1544,16 @@ mod tests {
         assert!(!excess.exists());
         // Check out another full burst without returning any groups.
         let burst: Vec<_> = (0..MAX_IDLE_ACTION_GROUPS_PER_LEAF)
-            .map(|_| root.group_for_priority(0).unwrap())
+            .map(|_| root.group_for_priority_at(0, after_quarantine()).unwrap())
             .collect();
         for group in burst {
             assert!(dirs.iter().any(|dir| dir == group.dir()));
             finish_group(group, "populated 0\n");
         }
         for _ in 0..MAX_IDLE_ACTION_GROUPS_PER_LEAF {
-            assert!(take_idle(&root.actions_leaf).is_some());
+            assert!(take_idle(&root.actions_leaf, after_quarantine()).is_some());
         }
-        assert!(take_idle(&root.actions_leaf).is_none());
+        assert!(take_idle(&root.actions_leaf, after_quarantine()).is_none());
     }
 
     #[test]
