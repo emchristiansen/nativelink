@@ -8236,7 +8236,8 @@ exit 0
                 "-c".to_string(),
                 // Thirty MiB of its own under the action directory, then a
                 // long sleep: a disk sample sees it past the reservation.
-                "dd if=/dev/zero of=fill.bin bs=1M count=30 status=none; sleep 60".to_string(),
+                // Zero-filled blocks may take almost no space on compressed filesystems.
+                "head -c 31457280 /dev/urandom > fill.bin && sleep 60".to_string(),
             ],
             working_directory: ".".to_string(),
             environment_variables: vec![EnvironmentVariable {
@@ -8338,18 +8339,27 @@ exit 0
     #[cfg(target_family = "unix")]
     #[test]
     fn directory_private_kb_counts_only_files_newer_than_the_start() {
+        use std::io::Read;
+        use std::os::unix::fs::MetadataExt;
+
+        // Allocate real blocks even on filesystems that elide zero-filled blocks.
+        let mut data = vec![0u8; 64 * 1024];
+        std::fs::File::open("/dev/urandom")
+            .unwrap()
+            .read_exact(&mut data)
+            .unwrap();
         let dir = tempfile::tempdir().unwrap();
         let before = SystemTime::now() - Duration::from_secs(90);
         // An input with one link, as after the store evicted its blob, and
         // one with two: both older than the action, both left out.
         let input = dir.path().join("input.bin");
-        std::fs::write(&input, vec![0u8; 64 * 1024]).unwrap();
+        std::fs::write(&input, &data).unwrap();
         std::fs::File::open(&input)
             .unwrap()
             .set_modified(before)
             .unwrap();
         let linked = dir.path().join("linked.bin");
-        std::fs::write(&linked, vec![0u8; 64 * 1024]).unwrap();
+        std::fs::write(&linked, &data).unwrap();
         std::fs::File::open(&linked)
             .unwrap()
             .set_modified(before)
@@ -8358,20 +8368,17 @@ exit 0
         let since =
             nativelink_worker::running_actions_manager::directory_stamp(dir.path()).unwrap();
         let own = dir.path().join("own.bin");
-        std::fs::write(&own, vec![0u8; 64 * 1024]).unwrap();
+        std::fs::write(&own, &data).unwrap();
         std::fs::create_dir(dir.path().join("sub")).unwrap();
-        std::fs::write(
-            dir.path().join("sub").join("deep.bin"),
-            vec![0u8; 32 * 1024],
-        )
-        .unwrap();
+        let deep = dir.path().join("sub/deep.bin");
+        std::fs::write(&deep, &data[..32 * 1024]).unwrap();
         std::os::unix::fs::symlink(&own, dir.path().join("own-symlink")).unwrap();
         let kb =
             nativelink_worker::running_actions_manager::directory_private_kb(dir.path(), since);
-        assert!(
-            (90..=100).contains(&kb),
-            "own 64 KiB plus deep 32 KiB, not the inputs: {kb} KiB"
-        );
+        let own_blocks = own.metadata().unwrap().blocks();
+        let deep_blocks = deep.metadata().unwrap().blocks();
+        assert!(own_blocks > 0 && deep_blocks > 0);
+        assert_eq!(kb, (own_blocks + deep_blocks) / 2);
     }
 
     /// A timed-out action gets SIGTERM first and keeps what it printed;
