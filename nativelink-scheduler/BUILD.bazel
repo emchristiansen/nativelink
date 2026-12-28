@@ -80,6 +80,7 @@ rust_test_suite(
         "tests/admin_test.rs",
         "tests/backpressure_test.rs",
         "tests/cache_lookup_scheduler_test.rs",
+        "tests/capacity_channel_test.rs",
         "tests/completion_count_test.rs",
         "tests/deep_queue_test.rs",
         "tests/dispatch_ack_test.rs",
@@ -117,6 +118,7 @@ rust_test_suite(
     ],
     compile_data = [
         "tests/utils/scheduler_utils.rs",
+        "tests/utils/stub_door.rs",
     ],
     proc_macro_deps = [
         "//nativelink-macro",

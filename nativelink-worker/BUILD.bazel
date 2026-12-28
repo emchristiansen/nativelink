@@ -16,6 +16,7 @@ rust_library(
         "src/action_usage.rs",
         "src/buck2_file_capture.rs",
         "src/capacity.rs",
+        "src/capacity_pool.rs",
         "src/constants.rs",
         "src/directory_cache.rs",
         "src/input_mounts.rs",
@@ -81,6 +82,7 @@ rust_test_suite(
     timeout = "short",
     srcs = [
         "tests/action_usage_test.rs",
+        "tests/capacity_final_test.rs",
         "tests/capacity_test.rs",
         "tests/directory_cache_stress_test.rs",
         "tests/directory_cache_test.rs",

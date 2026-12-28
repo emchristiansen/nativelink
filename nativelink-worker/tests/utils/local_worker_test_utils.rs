@@ -29,6 +29,7 @@ use nativelink_util::channel_body_for_tests::ChannelBody;
 use nativelink_util::shutdown_guard::ShutdownGuard;
 use nativelink_util::spawn;
 use nativelink_util::task::JoinHandleDropGuard;
+use nativelink_worker::capacity_pool::CapacityPool;
 use nativelink_worker::local_worker::{LocalWorker, WorkerRegistration};
 use nativelink_worker::worker_api_client_wrapper::WorkerApiClientTrait;
 use tokio::sync::{broadcast, mpsc};
@@ -360,6 +361,16 @@ pub(crate) fn setup_grpc_stream() -> (
 pub(crate) async fn setup_local_worker_with_config(
     local_worker_config: LocalWorkerConfig,
 ) -> TestContext {
+    setup_local_worker_with_pool(local_worker_config, None).await
+}
+
+/// PROTOTYPE (O 20): as `setup_local_worker_with_config`, with the worker's
+/// pool at the lifetime of the process when `pool` is given.
+#[allow(dead_code, reason = "https://github.com/rust-lang/rust/issues/46379")]
+pub(crate) async fn setup_local_worker_with_pool(
+    local_worker_config: LocalWorkerConfig,
+    pool: Option<Arc<CapacityPool>>,
+) -> TestContext {
     let mock_worker_api_client = MockWorkerApiClient::new();
     let mock_worker_api_client_clone = mock_worker_api_client.clone();
     let actions_manager = Arc::new(MockRunningActionsManager::new());
@@ -375,6 +386,10 @@ pub(crate) async fn setup_local_worker_with_config(
         // runtime a chance to drop aborted tasks, as real sleeps do.
         Box::new(move |_| Box::pin(async move { tokio::task::yield_now().await })),
     );
+    let worker = match pool {
+        Some(pool) => worker.with_capacity_pool(pool),
+        None => worker,
+    };
     let (shutdown_tx_test, _) = broadcast::channel::<ShutdownGuard>(BROADCAST_CAPACITY);
 
     let shutdown_rx = shutdown_tx_test.subscribe();
