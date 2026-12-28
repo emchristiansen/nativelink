@@ -1212,7 +1212,10 @@ fn sample_process_group(
             *slot = (*slot).max(ticks);
         }
     }
-    members_memory_kb(&member_pids, memory_gate, exact)
+    let kb = members_memory_kb(&member_pids, memory_gate, exact);
+    #[cfg(all(test, target_os = "linux"))]
+    tests::probe_group_sample(member_pids.len(), kb);
+    kb
 }
 
 /// How long the sampler may reuse an exact memory figure; see
@@ -8655,6 +8658,16 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
+    tokio::task_local! {
+        static GROUP_SAMPLES: std::cell::RefCell<Vec<(usize, Option<u64>)>>;
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn probe_group_sample(members: usize, kb: Option<u64>) {
+        let _ = GROUP_SAMPLES.try_with(|samples| samples.borrow_mut().push((members, kb)));
+    }
+
+    #[cfg(target_os = "linux")]
     async fn sample_then_stop(pgid: u32, memory: Arc<ActionMemoryWatch>) -> SampledResourceUsage {
         let (stop, rx) = watch::channel(false);
         stop.send(true).unwrap();
@@ -8726,37 +8739,24 @@ mod tests {
             }
 
             let pgid = pgid as u32;
-            let table = live_process_table();
-            let inline = || {
-                let mut ticks = HashMap::new();
-                let kb = sample_process_group(
-                    pgid,
-                    &table,
-                    &ActionMemoryWatch::default(),
-                    &mut ticks,
-                    &mut ExactMemoryGate::new(None),
-                    true,
-                )
-                .unwrap();
-                assert_eq!(ticks.len(), count);
-                assert!(kb > 0);
-                kb
-            };
-            // Shared library Pss can move as unrelated processes start or exit.
-            for attempt in 1..=20 {
-                let expected = inline();
-                let memory = Arc::new(ActionMemoryWatch::default());
-                let usage = sample_then_stop(pgid, memory.clone()).await;
-                if inline() != expected {
-                    assert!(attempt < 20, "no stable reference sample");
-                    continue;
-                }
-                assert_eq!(memory.peak_memory_kb(), expected);
-                assert_eq!(memory.last_memory_kb(), 0);
-                assert_eq!(usage.last_memory_kb, expected);
-                assert_eq!(usage.peak_memory_kb, expected);
-                break;
-            }
+            // Pss can change even between two identical reference reads.
+            // Compare with the actual periodic and final group samples.
+            GROUP_SAMPLES
+                .scope(Default::default(), async {
+                    let memory = Arc::new(ActionMemoryWatch::default());
+                    let usage = sample_then_stop(pgid, memory.clone()).await;
+                    let samples = GROUP_SAMPLES.with(|samples| samples.take());
+                    let [(first_count, Some(first)), (last_count, Some(last))] = samples[..] else {
+                        panic!("expected two group samples, got {samples:?}");
+                    };
+                    assert_eq!((first_count, last_count), (count, count));
+                    assert!(first > 0 && last > 0);
+                    assert_eq!(memory.peak_memory_kb(), first);
+                    assert_eq!(memory.last_memory_kb(), 0);
+                    assert_eq!(usage.last_memory_kb, last);
+                    assert_eq!(usage.peak_memory_kb, first.max(last));
+                })
+                .await;
         }
         Ok(())
     }
