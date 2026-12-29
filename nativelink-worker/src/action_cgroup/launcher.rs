@@ -15,7 +15,7 @@
 //! Enter an action cgroup before any action code can fork.
 
 mod spawn;
-pub use spawn::{Child, Launcher};
+pub use spawn::{Child, Launcher, PlacementError};
 use std::collections::BTreeMap;
 use std::ffi::{CString, OsStr, OsString};
 use std::io::{self, BufReader, Read, Write};

@@ -26,6 +26,35 @@ use tokio::io::unix::AsyncFd;
 use tokio::process::{ChildStderr, ChildStdout};
 
 #[derive(Debug)]
+pub enum PlacementError {
+    Open { leaf: PathBuf, source: io::Error },
+    Clone { leaf: PathBuf, source: io::Error },
+}
+
+impl core::fmt::Display for PlacementError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Open { leaf, source } => {
+                write!(f, "open action cgroup {}: {source}", leaf.display())
+            }
+            Self::Clone { leaf, source } => write!(
+                f,
+                "clone3(CLONE_INTO_CGROUP) into {}: {source}",
+                leaf.display()
+            ),
+        }
+    }
+}
+
+impl core::error::Error for PlacementError {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        match self {
+            Self::Open { source, .. } | Self::Clone { source, .. } => Some(source),
+        }
+    }
+}
+
+#[derive(Debug)]
 pub struct Launcher {
     pub(super) leaf: PathBuf,
     pub(super) argv: Vec<CString>,
@@ -135,7 +164,16 @@ impl Launcher {
         let leaf = OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_DIRECTORY | libc::O_PATH)
-            .open(&self.leaf)?;
+            .open(&self.leaf)
+            .map_err(|source| {
+                io::Error::new(
+                    source.kind(),
+                    PlacementError::Open {
+                        leaf: self.leaf.clone(),
+                        source,
+                    },
+                )
+            })?;
         let mut pidfd: libc::c_int = -1;
         // Linux uapi/linux/sched.h, clone_args version 2. libc exposes
         // CLONE_INTO_CGROUP as a truncated c_int on some targets.
@@ -150,7 +188,15 @@ impl Launcher {
         // and writable pidfd. Only fork-safe operations until exec or _exit.
         let pid = unsafe { libc::syscall(libc::SYS_clone3, &raw const args, size_of_val(&args)) };
         if pid < 0 {
-            return Err(io::Error::last_os_error());
+            // An action outside its group would escape the actions group's memory limit.
+            let source = io::Error::last_os_error();
+            return Err(io::Error::new(
+                source.kind(),
+                PlacementError::Clone {
+                    leaf: self.leaf,
+                    source,
+                },
+            ));
         }
         if pid == 0 {
             // SAFETY: All strings, descriptor numbers and pointer vectors were
