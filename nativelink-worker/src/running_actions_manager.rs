@@ -860,17 +860,29 @@ impl ActionProcesses {
         command: &mut process::Command,
         group: ActionProcessGroup,
     ) -> Result<(process::Child, ActionProcess), Error> {
+        self.spawn_with(group, || {
+            let child = command.spawn()?;
+            let pid = child.id();
+            Ok((child, pid))
+        })
+    }
+
+    fn spawn_with<C>(
+        self: &Arc<Self>,
+        group: ActionProcessGroup,
+        spawn: impl FnOnce() -> Result<(C, Option<u32>), Error>,
+    ) -> Result<(C, ActionProcess), Error> {
         let stopped = self.stopped.read();
         if *stopped {
             return Err(WorkerShuttingDown.into());
         }
-        // Keep the timestamp with the successful child, including launcher fallback.
+        // Keep the timestamp with the successful child, including grouped launches.
         let spawned_at = Timestamp::now();
-        let child = command.spawn()?;
+        let (child, pid) = spawn()?;
         #[cfg(target_family = "unix")]
         let group = {
             let group = Arc::new(group);
-            if let Some(pgid) = child.id() {
+            if let Some(pgid) = pid {
                 self.groups.lock().insert(pgid, group.clone());
             }
             group
@@ -884,7 +896,7 @@ impl ActionProcesses {
             #[cfg(target_family = "unix")]
             processes: self.clone(),
             #[cfg(target_family = "unix")]
-            pgid: child.id(),
+            pgid: pid,
             #[cfg(target_family = "unix")]
             group,
         };
@@ -992,7 +1004,18 @@ impl Drop for ActionProcess {
     }
 }
 
-type StartedAction = (process::Child, ActionProcess, crate::reaper::OwnedChild);
+#[cfg(target_os = "linux")]
+use crate::namespace_utils::ActionChild;
+#[cfg(not(target_os = "linux"))]
+type ActionChild = process::Child;
+
+enum ActionCommand {
+    Direct(process::Command),
+    #[cfg(target_os = "linux")]
+    Grouped(crate::action_cgroup::launcher::Launcher),
+}
+
+type StartedAction = (ActionChild, ActionProcess, crate::reaper::OwnedChild);
 
 /// A launcher failure fails the action: started any other way, it would run outside its group and so outside the
 /// actions group's memory limit (J 23, n3355). The scheduler retries a failed action.
@@ -1001,7 +1024,7 @@ async fn spawn_action(
     args: &[&OsStr],
     environment: &BTreeMap<String, String>,
     #[cfg(target_os = "linux")] launcher: Option<(&Path, &crate::action_cgroup::ActionGroup)>,
-    spawn: impl Fn(process::Command) -> Result<StartedAction, Error>,
+    spawn: impl Fn(ActionCommand) -> Result<StartedAction, Error>,
 ) -> Result<StartedAction, Error> {
     #[cfg(target_os = "linux")]
     if let Some((executable, group)) = launcher {
@@ -1010,7 +1033,7 @@ async fn spawn_action(
         let attempt = async {
             let (command, mut launch) =
                 Launch::prepare(executable, group.dir(), group.rank(), program, args)?;
-            let mut started = spawn(command)?;
+            let mut started = spawn(ActionCommand::Grouped(command))?;
             if let Err(error) = launch.release(environment).await {
                 // Reap the unreleased launcher; the action never starts.
                 drop(launch);
@@ -1032,7 +1055,7 @@ async fn spawn_action(
     command.arg0(args[0]);
     command.args(&args[1..]).stdin(Stdio::null());
     command.env_clear().envs(environment);
-    spawn(command)
+    spawn(ActionCommand::Direct(command))
 }
 
 async fn finish_action_resource_usage_sampler(
@@ -5380,32 +5403,47 @@ impl RunningActionImpl {
             }
         };
 
-        let spawn = |mut command_builder: process::Command| {
-            command_builder
-                .kill_on_drop(true)
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .current_dir(&command_directory);
-            #[cfg(target_os = "linux")]
-            if let Some(configure) = namespace.clone() {
-                // SAFETY: Only the fork-safe namespace setup runs in the child.
-                unsafe {
-                    command_builder.pre_exec(move || configure());
-                }
-            }
-            // Run the action as its own process-group leader (pgid == child
-            // pid) on every unix. The resource-usage sampler attributes memory
-            // by process group, and the kill at exit ends the group, so this
-            // keeps the whole action together, including processes reparented
-            // to the worker when an intermediate shell exits, and never
-            // conflates it with the worker's own group.
-            #[cfg(target_family = "unix")]
-            command_builder.process_group(0);
+        let spawn = |command: ActionCommand| {
+            let (child_process, process_group) =
+                self.running_actions_manager.processes.spawn_with(
+                    ActionProcessGroup::Action(self.memory_watch.clone()),
+                    || {
+                        let child: ActionChild = match command {
+                            #[cfg(target_os = "linux")]
+                            ActionCommand::Grouped(launcher) => ActionChild::Grouped(
+                                launcher.spawn_with(Path::new(&command_directory), || {
+                                    namespace.as_ref().map_or(Ok(()), |configure| configure())
+                                })?,
+                            ),
+                            ActionCommand::Direct(mut command_builder) => {
+                                command_builder
+                                    .kill_on_drop(true)
+                                    .stdout(Stdio::piped())
+                                    .stderr(Stdio::piped())
+                                    .current_dir(&command_directory);
+                                #[cfg(target_os = "linux")]
+                                if let Some(configure) = namespace.clone() {
+                                    // SAFETY: Only the fork-safe namespace setup runs in the child.
+                                    unsafe {
+                                        command_builder.pre_exec(move || configure());
+                                    }
+                                }
+                                // Run the action as its own process-group leader (pgid == child
+                                // pid) on every unix. The resource-usage sampler attributes memory
+                                // by process group, and the kill at exit ends the group, so this
+                                // keeps the whole action together, including processes reparented
+                                // to the worker when an intermediate shell exits, and never
+                                // conflates it with the worker's own group.
+                                #[cfg(target_family = "unix")]
+                                command_builder.process_group(0);
 
-            let (child_process, process_group) = self.running_actions_manager.processes.spawn(
-                &mut command_builder,
-                ActionProcessGroup::Action(self.memory_watch.clone()),
-            )?;
+                                command_builder.spawn()?.into()
+                            }
+                        };
+                        let pid = child.id();
+                        Ok((child, pid))
+                    },
+                )?;
             // Ours until the wait below collects it; the reaper leaves it alone.
             let owned_child = crate::reaper::OwnedChild::new(child_process.id());
             #[cfg(target_os = "linux")]
@@ -5488,14 +5526,14 @@ impl RunningActionImpl {
         if let Some(group) = &mut action_group {
             group.launched();
         }
-        let stdout_reader = child_process
-            .stdout
-            .take()
-            .err_tip(|| "Expected stdout to exist on command this should never happen")?;
-        let stderr_reader = child_process
-            .stderr
-            .take()
-            .err_tip(|| "Expected stderr to exist on command this should never happen")?;
+        #[cfg(target_os = "linux")]
+        let (stdout, stderr) = child_process.outputs();
+        #[cfg(not(target_os = "linux"))]
+        let (stdout, stderr) = (child_process.stdout.take(), child_process.stderr.take());
+        let stdout_reader =
+            stdout.err_tip(|| "Expected stdout to exist on command this should never happen")?;
+        let stderr_reader =
+            stderr.err_tip(|| "Expected stderr to exist on command this should never happen")?;
 
         #[cfg(target_os = "linux")]
         // Wrap the child process to send SIGTERM rather than SIGKILL if namespaced to
@@ -8534,13 +8572,16 @@ mod tests {
                 &args,
                 &environment,
                 Some((launcher, &group)),
-                |mut command| {
-                    command
-                        .current_dir(root.path())
-                        .process_group(0)
-                        .kill_on_drop(true);
+                |command| {
+                    let super::ActionCommand::Grouped(command) = command else {
+                        panic!("unexpected fallback")
+                    };
                     let (child, registration) =
-                        processes.spawn(&mut command, ActionProcessGroup::Action(watch.clone()))?;
+                        processes.spawn_with(ActionProcessGroup::Action(watch.clone()), || {
+                            let child = command.spawn(root.path())?;
+                            let pid = child.id();
+                            Ok((super::ActionChild::Grouped(child), pid))
+                        })?;
                     let owned = crate::reaper::OwnedChild::new(child.id());
                     Ok((child, registration, owned))
                 },

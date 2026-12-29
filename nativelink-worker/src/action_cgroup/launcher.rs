@@ -14,10 +14,12 @@
 
 //! Enter an action cgroup before any action code can fork.
 
+mod spawn;
+pub use spawn::{Child, Launcher};
 use std::collections::BTreeMap;
-use std::ffi::{OsStr, OsString};
+use std::ffi::{CString, OsStr, OsString};
 use std::io::{self, BufReader, Read, Write};
-use std::os::fd::{AsFd, OwnedFd};
+use std::os::fd::AsFd;
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
@@ -58,20 +60,26 @@ impl<'a> Launch<'a> {
         rank: OomRank,
         program: &Path,
         args: &[&OsStr],
-    ) -> io::Result<(tokio::process::Command, Self)> {
+    ) -> io::Result<(Launcher, Self)> {
         let (worker, child) = UnixStream::pair()?;
         worker.set_nonblocking(true)?;
         let status = tokio::net::UnixStream::from_std(worker)?;
-        let mut command = tokio::process::Command::new(executable);
-        command
-            // Even the dynamic loader must run without action-controlled variables.
-            .env_clear()
-            .arg(SUBCOMMAND)
-            .arg(leaf.join("cgroup.procs"))
-            .arg(rank_argument(rank))
-            .arg(program)
-            .args(args)
-            .stdin(OwnedFd::from(child));
+        let rank = rank_argument(rank);
+        let argv = [
+            executable.as_os_str(),
+            OsStr::new(SUBCOMMAND),
+            &rank,
+            program.as_os_str(),
+        ]
+        .into_iter()
+        .chain(args.iter().copied())
+        .map(|arg| CString::new(arg.as_encoded_bytes()))
+        .collect::<Result<_, _>>()?;
+        let command = Launcher {
+            leaf: leaf.to_owned(),
+            argv,
+            stdin: child,
+        };
         Ok((command, Self { leaf, status }))
     }
 
@@ -93,7 +101,7 @@ impl<'a> Launch<'a> {
         if errno != 0 {
             // Never released: an action outside its group would escape the actions group's memory limit (J 23, n3355).
             let error = io::Error::from_raw_os_error(errno);
-            warn!(%error, path = %self.leaf.display(), "Could not enter action cgroup or set its out-of-memory score");
+            warn!(%error, path = %self.leaf.display(), "Could not set action out-of-memory score");
             return Err(error);
         }
         self.status.write_u8(EXECUTE).await?;
@@ -116,8 +124,7 @@ impl<'a> Launch<'a> {
 /// Called by the server binary before runtime initialization.
 /// The canonical executable and the requested argv[0] can differ.
 pub fn enter(mut args: impl Iterator<Item = OsString>) -> io::Result<()> {
-    let (Some(procs), Some(oom_score), Some(program), Some(argv0)) =
-        (args.next(), args.next(), args.next(), args.next())
+    let (Some(oom_score), Some(program), Some(argv0)) = (args.next(), args.next(), args.next())
     else {
         return Err(io::ErrorKind::InvalidInput.into());
     };
@@ -128,20 +135,14 @@ pub fn enter(mut args: impl Iterator<Item = OsString>) -> io::Result<()> {
     let environment = BTreeMap::<String, String>::deserialize(
         &mut serde_json::Deserializer::from_reader(&mut input),
     )?;
-    let result = std::fs::OpenOptions::new()
-        .write(true)
-        .open(procs)
-        .and_then(|mut file| file.write_all(b"0\n"))
-        // The score is set after the move and before exec, so every process of the action inherits it.
-        .and_then(|()| {
-            if oom_score == INHERIT_OOM_SCORE {
-                return Ok(());
-            }
-            std::fs::OpenOptions::new()
-                .write(true)
-                .open("/proc/self/oom_score_adj")
-                .and_then(|mut file| file.write_all(oom_score.as_encoded_bytes()))
-        });
+    let result = if oom_score == INHERIT_OOM_SCORE {
+        Ok(())
+    } else {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open("/proc/self/oom_score_adj")
+            .and_then(|mut file| file.write_all(oom_score.as_encoded_bytes()))
+    };
     let errno = result
         .err()
         .map_or(0, |e| e.raw_os_error().unwrap_or(libc::EIO));

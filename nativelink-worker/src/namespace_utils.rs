@@ -16,13 +16,67 @@ use std::io::Error;
 
 use tracing::{error, warn};
 
+#[derive(Debug)]
+pub enum ActionChild {
+    Direct(tokio::process::Child),
+    Grouped(crate::action_cgroup::launcher::Child),
+}
+
+impl From<tokio::process::Child> for ActionChild {
+    fn from(child: tokio::process::Child) -> Self {
+        Self::Direct(child)
+    }
+}
+
+impl ActionChild {
+    pub(crate) fn id(&self) -> Option<u32> {
+        match self {
+            Self::Direct(child) => child.id(),
+            Self::Grouped(child) => child.id(),
+        }
+    }
+
+    pub(crate) fn outputs(
+        &mut self,
+    ) -> (
+        Option<tokio::process::ChildStdout>,
+        Option<tokio::process::ChildStderr>,
+    ) {
+        match self {
+            Self::Direct(child) => (child.stdout.take(), child.stderr.take()),
+            Self::Grouped(child) => (child.stdout.take(), child.stderr.take()),
+        }
+    }
+
+    pub(crate) async fn kill(&mut self) -> Result<(), Error> {
+        match self {
+            Self::Direct(child) => child.kill().await,
+            Self::Grouped(child) => child.kill().await,
+        }
+    }
+
+    fn try_wait(&mut self) -> Result<Option<std::process::ExitStatus>, Error> {
+        match self {
+            Self::Direct(child) => child.try_wait(),
+            Self::Grouped(child) => child.try_wait(),
+        }
+    }
+
+    async fn wait(&mut self) -> Result<std::process::ExitStatus, Error> {
+        match self {
+            Self::Direct(child) => child.wait().await,
+            Self::Grouped(child) => child.wait().await,
+        }
+    }
+}
+
 /// A wrapper around a Child that may be the stub of a PID namespace. A
 /// SIGTERM to the stub is passed on to the action; a SIGKILL to the stub
 /// ends the whole namespace, which is the hard kill.
 #[derive(Debug)]
 pub struct MaybeNamespacedChild {
     namespaced: bool,
-    child: tokio::process::Child,
+    child: ActionChild,
 }
 
 /// SIGKILL to every process in the group `pgid` leads. ESRCH means the
@@ -49,8 +103,11 @@ fn kill_process_group(pgid: u32) {
 }
 
 impl MaybeNamespacedChild {
-    pub const fn new(namespaced: bool, child: tokio::process::Child) -> Self {
-        Self { namespaced, child }
+    pub fn new(namespaced: bool, child: impl Into<ActionChild>) -> Self {
+        Self {
+            namespaced,
+            child: child.into(),
+        }
     }
 
     pub fn id(&self) -> Option<u32> {

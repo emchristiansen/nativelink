@@ -866,13 +866,13 @@ impl ActionGroup {
         }
     }
 
-    /// Until the launcher confirms entry, cancellation could leave a
-    /// launcher about to join an apparently empty group. Retire that path.
+    /// Until the launcher confirms exec, cancellation can leave a
+    /// partially initialized launcher. Retire that path.
     pub(crate) fn launched(&mut self) {
         self.reusable = true;
     }
 
-    /// The directory whose `cgroup.procs` the launcher joins.
+    /// The directory in which clone3 creates the launcher.
     pub fn dir(&self) -> &Path {
         &self.dir
     }
