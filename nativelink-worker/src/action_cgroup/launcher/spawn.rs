@@ -21,6 +21,9 @@ use std::os::unix::net::UnixStream;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::ExitStatus;
+use std::sync::{Arc, Mutex, Once};
+use std::thread;
+use std::time::Duration;
 
 use tokio::io::unix::AsyncFd;
 use tokio::process::{ChildStderr, ChildStdout};
@@ -66,11 +69,21 @@ pub struct Child {
     pub stdout: Option<ChildStdout>,
     pub stderr: Option<ChildStderr>,
     process: Process,
-    ready: AsyncFd<OwnedFd>,
+    ready: AsyncFd<PidFd>,
+}
+
+#[derive(Debug)]
+struct PidFd(Arc<OwnedFd>);
+
+impl AsRawFd for PidFd {
+    fn as_raw_fd(&self) -> i32 {
+        self.0.as_raw_fd()
+    }
 }
 
 #[derive(Debug)]
 struct Process {
+    pidfd: Arc<OwnedFd>,
     pid: libc::pid_t,
     status: Option<ExitStatus>,
     #[cfg(test)]
@@ -109,26 +122,89 @@ impl Process {
     }
 }
 
+// The queue survives even a failed thread start. The next cancellation
+// retries startup with all previously queued descriptors still owned.
+struct Reaper {
+    pending: Vec<Arc<OwnedFd>>,
+    worker: Option<thread::Thread>,
+}
+
+static REAPER: Mutex<Reaper> = Mutex::new(Reaper {
+    pending: Vec::new(),
+    worker: None,
+});
+
+fn hand_off(pidfd: Arc<OwnedFd>) {
+    let mut reaper = REAPER.lock().unwrap();
+    reaper.pending.push(pidfd);
+    if let Some(worker) = &reaper.worker {
+        worker.unpark();
+        return;
+    }
+    match thread::Builder::new()
+        .name("launcher-reaper".into())
+        .spawn(reap)
+    {
+        Ok(handle) => reaper.worker = Some(handle.thread().clone()),
+        Err(error) => {
+            drop(reaper);
+            static LOG_START_FAILURE: Once = Once::new();
+            LOG_START_FAILURE.call_once(|| {
+                tracing::error!(?error, "Failed to start launcher reaper, retaining pidfds");
+            });
+        }
+    }
+}
+
+fn reap() {
+    let mut children = Vec::new();
+    loop {
+        children.append(&mut REAPER.lock().unwrap().pending);
+        // Never hold the handoff lock during a sweep. An unpark racing
+        // with the sweep leaves a token for the following park.
+        children.retain(|pidfd| {
+            // SAFETY: waitid writes siginfo and the owned pidfd stays open.
+            let mut info: libc::siginfo_t = unsafe { core::mem::zeroed() };
+            let result = unsafe {
+                libc::waitid(
+                    libc::P_PIDFD,
+                    pidfd.as_raw_fd() as libc::id_t,
+                    &raw mut info,
+                    libc::WEXITED | libc::WNOHANG,
+                )
+            };
+            if result == 0 {
+                // SAFETY: WEXITED reports a child PID, or zero for no exit.
+                return unsafe { info.si_pid() } == 0;
+            }
+            let error = io::Error::last_os_error();
+            match error.raw_os_error() {
+                Some(libc::ECHILD) => false,
+                Some(libc::EINTR) => true,
+                _ => {
+                    static LOG_WAIT_FAILURE: Once = Once::new();
+                    LOG_WAIT_FAILURE.call_once(|| {
+                        tracing::error!(?error, "Failed to reap launcher, will retry");
+                    });
+                    true
+                }
+            }
+        });
+        if children.is_empty() {
+            thread::park();
+        } else {
+            thread::park_timeout(Duration::from_millis(50));
+        }
+    }
+}
+
 impl Drop for Process {
     fn drop(&mut self) {
         if self.status.is_none() {
             drop(self.terminate());
             if let Ok(None) = self.collect(libc::WNOHANG) {
-                // SIGKILL may be pending behind uninterruptible I/O. Transfer
-                // only the wait, never signal the PID again after handoff.
-                let pid = self.pid;
-                let reap = move || {
-                    // SAFETY: This is our child, and we discard its status.
-                    while unsafe { libc::waitpid(pid, core::ptr::null_mut(), 0) } == -1
-                        && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted
-                    {
-                    }
-                };
-                if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-                    drop(runtime.spawn_blocking(reap));
-                } else {
-                    drop(std::thread::Builder::new().spawn(reap));
-                }
+                // SIGKILL may be pending behind uninterruptible I/O.
+                hand_off(self.pidfd.clone());
             }
         }
     }
@@ -256,15 +332,18 @@ impl Launcher {
                 libc::_exit(127);
             }
         }
+        // SAFETY: CLONE_PIDFD returned a new descriptor owned by this parent.
+        let pidfd = Arc::new(unsafe { OwnedFd::from_raw_fd(pidfd) });
         let process = Process {
+            pidfd: pidfd.clone(),
             pid: pid as libc::pid_t,
             status: None,
             #[cfg(test)]
             kill_signal: libc::SIGKILL,
         };
-        // SAFETY: CLONE_PIDFD returned a new descriptor owned by this parent.
-        // OwnedFd keeps it open and stable throughout registration.
-        let ready = unsafe { AsyncFd::register(OwnedFd::from_raw_fd(pidfd)) }?;
+        // SAFETY: Both owners keep the same descriptor stable, including
+        // during cancellation and failed registration.
+        let ready = unsafe { AsyncFd::register(PidFd(pidfd)) }?;
         drop(report);
         let mut errno = Vec::new();
         errors.read_to_end(&mut errno)?;
@@ -283,33 +362,63 @@ impl Launcher {
 }
 
 #[cfg(test)]
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn cancellation_returns_before_the_child_can_exit() -> io::Result<()> {
-    use core::time::Duration;
+#[test]
+fn cancellation_reaps_out_of_order_across_runtime_shutdown() -> io::Result<()> {
     use std::process::{Command, Stdio};
+    use std::time::Instant;
 
-    let mut child = Command::new("/bin/sh")
-        .args(["-c", "read -r release"])
-        .stdin(Stdio::piped())
-        .spawn()?;
-    let pid = child.id();
-    let process = Process {
-        pid: pid as libc::pid_t,
-        status: None,
-        // Signal zero checks the PID but leaves the child blocked on the
-        // pipe, simulating a kill that cannot take effect until I/O ends.
-        kill_signal: 0,
-    };
-    let path = format!("/proc/{pid}");
-    tokio::time::timeout(Duration::from_secs(120), async {
-        tokio::spawn(async move { drop(process) }).await?;
-        assert!(Path::new(&path).exists());
-        drop(child.stdin.take());
-        // A zombie still has a proc entry until the background wait succeeds.
-        while Path::new(&path).try_exists()? {
-            tokio::task::yield_now().await;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .max_blocking_threads(1)
+        .build()?;
+    let mut children = Vec::new();
+    for _ in 0..5 {
+        let child = Command::new("/bin/sh")
+            .args(["-c", "read -r release"])
+            .stdin(Stdio::piped())
+            .spawn()?;
+        let pid = child.id() as libc::pid_t;
+        // SAFETY: pid is our unreaped child and flags are zero.
+        let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
         }
-        Ok::<_, io::Error>(())
-    })
-    .await?
+        let process = Process {
+            // SAFETY: pidfd_open returned a new owned descriptor.
+            pidfd: Arc::new(unsafe { OwnedFd::from_raw_fd(fd as i32) }),
+            pid,
+            status: None,
+            // Signal zero leaves the child blocked on its input pipe.
+            kill_signal: 0,
+        };
+        children.push((child, process));
+    }
+
+    let (mut pipes, processes): (Vec<_>, Vec<_>) = children.into_iter().unzip();
+    let (done, shutdown) = std::sync::mpsc::channel();
+    let worker = thread::spawn(move || {
+        runtime.block_on(async move { drop(processes) });
+        drop(runtime);
+        let _ = done.send(());
+    });
+    let watchdog = Duration::from_secs(120);
+    shutdown
+        .recv_timeout(watchdog)
+        .expect("cancellation or runtime shutdown stalled");
+    worker.join().unwrap();
+
+    let release = |mut child: std::process::Child| -> io::Result<()> {
+        let path = format!("/proc/{}", child.id());
+        assert!(Path::new(&path).try_exists()?);
+        drop(child.stdin.take());
+        let deadline = Instant::now() + watchdog;
+        // A zombie still has a proc entry until the reaper collects it.
+        while Path::new(&path).try_exists()? {
+            assert!(Instant::now() < deadline, "unreaped child at {path}");
+            thread::yield_now();
+        }
+        Ok(())
+    };
+    // The last handoff must be collected while all earlier children are stuck.
+    release(pipes.pop().unwrap())?;
+    pipes.into_iter().try_for_each(release)
 }
