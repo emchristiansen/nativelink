@@ -8483,6 +8483,97 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn launches_allow_timer_progress() -> std::io::Result<()> {
+        use std::os::fd::AsRawFd;
+
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let Some(leaf) = crate::action_cgroup::launcher::scratch_leaf()? else {
+            return Ok(());
+        };
+        // Hold children before exec until an unrelated timer has ticked.
+        // poll without consuming the byte so one release opens every gate.
+        let (mut timer, gate) = tokio::net::UnixStream::pair()?;
+        let gate = Arc::new(gate);
+        let start = Instant::now();
+        let heartbeat = spawn!("launcher_heartbeat", async move {
+            timer.read_exact(&mut [0; 4]).await?;
+            let mut interval = tokio::time::interval(Duration::from_millis(10));
+            for _ in 0..10 {
+                interval.tick().await;
+            }
+            timer.write_all(&[1]).await?;
+            Ok::<_, std::io::Error>((start.elapsed(), timer))
+        });
+        let mut launches = tokio::task::JoinSet::new();
+        let limit = Arc::new(Semaphore::new(16));
+        for index in 0..200 {
+            let leaf = leaf.clone();
+            let gate = gate.clone();
+            let limit = limit.clone();
+            launches.spawn(async move {
+                let _permit = limit.acquire().await.unwrap();
+                let result = spawn_action(
+                    Path::new("/bin/true"),
+                    &[OsStr::new("true")],
+                    &BTreeMap::new(),
+                    Some((
+                        Path::new("/nonexistent-launcher"),
+                        &leaf,
+                        crate::action_cgroup::OomRank::Landing,
+                    )),
+                    move |command| {
+                        let ActionCommand::Grouped(command) = command else {
+                            panic!("unexpected fallback")
+                        };
+                        let fd = gate.as_raw_fd();
+                        let error = command
+                            .spawn_with(Path::new("/"), || {
+                                if index >= 4 {
+                                    return Ok(());
+                                }
+                                let mut event = libc::pollfd {
+                                    fd,
+                                    events: libc::POLLIN,
+                                    revents: 0,
+                                };
+                                // SAFETY: The socket stays open, both buffers are valid,
+                                // and only fork-safe syscalls run before exec.
+                                unsafe {
+                                    if libc::write(fd, [1u8].as_ptr().cast(), 1) != 1
+                                        || libc::poll(&raw mut event, 1, 60_000) < 0
+                                    {
+                                        return Err(std::io::Error::last_os_error());
+                                    }
+                                }
+                                Ok(())
+                            })
+                            .err()
+                            .expect("missing launcher");
+                        assert_eq!(error.raw_os_error(), Some(libc::ENOENT));
+                        Err(error.into())
+                    },
+                )
+                .await;
+                assert!(result.is_err());
+            });
+        }
+        while let Some(result) = launches.join_next().await {
+            result.unwrap();
+        }
+        let (elapsed, _timer) = heartbeat.await??;
+        drop(gate);
+        std::fs::remove_dir(leaf)?;
+        eprintln!("ten heartbeat ticks in {elapsed:?}");
+        assert!(
+            elapsed < Duration::from_secs(60),
+            "timer starved for {elapsed:?}"
+        );
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
     #[nativelink_test]
     async fn launcher_failure_fails_the_action_without_running_it()
     -> Result<(), Box<dyn core::error::Error>> {
