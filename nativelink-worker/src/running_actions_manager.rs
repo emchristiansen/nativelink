@@ -962,27 +962,79 @@ use crate::namespace_utils::ActionChild;
 #[cfg(not(target_os = "linux"))]
 type ActionChild = process::Child;
 
-struct DirectCommand {
-    command: process::Command,
-    cancelled: Arc<Mutex<bool>>,
+static SPAWNS: Semaphore = Semaphore::const_new(crate::constants::MAX_BLOCKING_SPAWNS);
+
+#[derive(Debug, Default)]
+struct SpawnState {
+    cancelled: bool,
+    // Until claimed, cancellation owns the kill-on-drop child and its registration.
+    started: Option<StartedAction>,
 }
 
-impl DirectCommand {
-    fn spawn(mut self) -> Result<process::Child, Error> {
-        // Serialize cancellation with the actual spawn syscall. If spawn wins,
-        // directory cleanup must wait for it, just as with inline spawn.
-        let cancelled = self.cancelled.lock();
-        if *cancelled {
-            return Err(make_err!(Code::Cancelled, "Action cancelled before spawn"));
+impl SpawnState {
+    fn check(&self) -> Result<(), Error> {
+        if self.cancelled {
+            return Err(make_err!(Code::Cancelled, "Action cancelled during launch"));
         }
-        // An unclaimed result drops the kill-on-drop child (Tokio reaps it)
-        // and the process-group registration (which kills descendants).
+        Ok(())
+    }
+}
+
+#[derive(Debug)]
+struct ActionKill {
+    token: watch::Sender<bool>,
+    channel: Mutex<Option<oneshot::Sender<()>>>,
+    spawn: Arc<Mutex<SpawnState>>,
+}
+
+impl ActionKill {
+    fn new() -> (Self, oneshot::Receiver<()>) {
+        let (tx, rx) = oneshot::channel();
+        (
+            Self {
+                token: watch::channel(false).0,
+                channel: Mutex::new(Some(tx)),
+                spawn: Arc::default(),
+            },
+            rx,
+        )
+    }
+
+    fn kill_operation(&self) {
+        cancel_spawn(&self.spawn);
+        self.token.send_replace(true);
+        if let Some(tx) = self.channel.lock().take() {
+            let _ = tx.send(());
+        }
+    }
+}
+
+fn cancel_spawn(spawn: &Mutex<SpawnState>) {
+    let mut state = spawn.lock();
+    state.cancelled = true;
+    let started = state.started.take();
+    drop(state);
+    drop(started);
+}
+
+struct DirectCommand<'a, 'b> {
+    command: process::Command,
+    state: &'a Mutex<SpawnState>,
+    decision: &'b mut Option<parking_lot::MutexGuard<'a, SpawnState>>,
+}
+
+impl DirectCommand<'_, '_> {
+    fn spawn(mut self) -> Result<process::Child, Error> {
+        // The blocking caller retains the guard through process-group registration.
+        let state = self.state.lock();
+        state.check()?;
+        *self.decision = Some(state);
         Ok(self.command.kill_on_drop(true).spawn()?)
     }
 }
 
-enum ActionCommand {
-    Direct(DirectCommand),
+enum ActionCommand<'a, 'b> {
+    Direct(DirectCommand<'a, 'b>),
     #[cfg(target_os = "linux")]
     Grouped(crate::action_cgroup::launcher::Launcher),
 }
@@ -992,15 +1044,22 @@ type StartedAction = (ActionChild, ActionProcess, crate::reaper::OwnedChild);
 /// A launcher failure fails the action: started any other way, it would run outside its group and so outside the
 /// actions group's memory limit (J 23, n3355). The scheduler retries a failed action.
 async fn spawn_action(
+    kill: &ActionKill,
+    spawns: &'static Semaphore,
     program: &Path,
     args: &[&OsStr],
     environment: &BTreeMap<String, String>,
     #[cfg(target_os = "linux")] launcher: Option<(&Path, &Path, crate::action_cgroup::OomRank)>,
     spawn: impl FnOnce(ActionCommand) -> Result<StartedAction, Error> + Send + 'static,
 ) -> Result<StartedAction, Error> {
-    static SPAWNS: Semaphore = Semaphore::const_new(crate::constants::MAX_BLOCKING_SPAWNS);
+    let state = kill.spawn.clone();
+    let cancel = guard(state.clone(), |state| cancel_spawn(&state));
     // The blocking job keeps the permit even when its caller is cancelled.
-    let permit = SPAWNS.acquire().await.expect("spawn semaphore never closes");
+    let permit = spawns
+        .acquire()
+        .await
+        .expect("spawn semaphore never closes");
+    state.lock().check()?;
     #[cfg(target_os = "linux")]
     if let Some((executable, leaf, rank)) = launcher {
         use crate::action_cgroup::launcher::Launch;
@@ -1017,7 +1076,7 @@ async fn spawn_action(
                 spawn(ActionCommand::Grouped(command))
             })
             .await??;
-            if let Err(error) = launch.release(environment).await {
+            if let Err(error) = launch.prepare_release(environment).await {
                 // Reap the unreleased launcher; the action never starts.
                 drop(launch);
                 if let Err(cleanup) = started.0.kill().await {
@@ -1025,12 +1084,23 @@ async fn spawn_action(
                 }
                 return Err(Error::from(error));
             }
-            Ok((started, launch))
+            // Never hold a mutex across socket readiness waits. Each poll that
+            // could send EXECUTE is serialized with cancellation.
+            state.lock().started = Some(started);
+            let mut release = Box::pin(launch.release());
+            core::future::poll_fn(|cx| {
+                let gate = state.lock();
+                gate.check()?;
+                release.as_mut().poll(cx).map_err(Error::from)
+            })
+            .await?;
+            drop(release);
+            Ok::<_, Error>(launch)
         };
-        let (started, launch) = attempt.await?;
+        let launch = attempt.await?;
         // Once released, even a lost reply could mean the action ran.
         launch.exec_result().await?;
-        return Ok(started);
+        return claim_spawn(cancel);
     }
 
     let mut command = process::Command::new(program);
@@ -1038,14 +1108,29 @@ async fn spawn_action(
     command.arg0(args[0]);
     command.args(&args[1..]).stdin(Stdio::null());
     command.env_clear().envs(environment);
-    let cancelled = Arc::new(Mutex::new(false));
-    let _cancel = guard(cancelled.clone(), |flag| *flag.lock() = true);
-    let command = DirectCommand { command, cancelled };
+
     spawn_blocking!("spawn_direct_action", move || {
         let _permit = permit;
-        spawn(ActionCommand::Direct(command))
+        let mut decision = None;
+        let started = spawn(ActionCommand::Direct(DirectCommand {
+            command,
+            state: &state,
+            decision: &mut decision,
+        }))?;
+        decision.expect("direct spawn took the gate").started = Some(started);
+        Ok::<_, Error>(())
     })
-    .await?
+    .await??;
+    claim_spawn(cancel)
+}
+
+fn claim_spawn(
+    cancel: ScopeGuard<Arc<Mutex<SpawnState>>, impl FnOnce(Arc<Mutex<SpawnState>>)>,
+) -> Result<StartedAction, Error> {
+    let state = ScopeGuard::into_inner(cancel);
+    let mut state = state.lock();
+    state.check()?;
+    Ok(state.started.take().expect("registered child"))
 }
 
 async fn finish_action_resource_usage_sampler(
@@ -4079,9 +4164,6 @@ struct RunningActionImplExecutionResult {
 #[derive(Debug)]
 struct RunningActionImplState {
     command_proto: Option<ProtoCommand>,
-    // TODO(palfrey) Kill is not implemented yet, but is instrumented.
-    // However, it is used if the worker disconnects to destroy current jobs.
-    kill_channel_tx: Option<oneshot::Sender<()>>,
     kill_channel_rx: Option<oneshot::Receiver<()>>,
     execution_result: Option<RunningActionImplExecutionResult>,
     action_result: Option<ActionResult>,
@@ -4116,7 +4198,7 @@ pub struct RunningActionImpl {
     running_actions_manager: Arc<RunningActionsManagerImpl>,
     /// Set on a kill; every phase that can wait watches it, so a kill ends
     /// a fetch or an upload as surely as it ends the command.
-    kill_token: watch::Sender<bool>,
+    kill: ActionKill,
     state: Mutex<RunningActionImplState>,
     has_manager_entry: AtomicBool,
     did_cleanup: AtomicBool,
@@ -4170,10 +4252,9 @@ impl RunningActionImpl {
                 action_info.input_root_digest,
             )
         });
-        let (kill_channel_tx, kill_channel_rx) = oneshot::channel();
-        let (kill_token, _) = watch::channel(false);
+        let (kill, kill_channel_rx) = ActionKill::new();
         Self {
-            kill_token,
+            kill,
             operation_id,
             request_metadata: None,
             action_directory,
@@ -4187,7 +4268,6 @@ impl RunningActionImpl {
             state: Mutex::new(RunningActionImplState {
                 command_proto: None,
                 kill_channel_rx: Some(kill_channel_rx),
-                kill_channel_tx: Some(kill_channel_tx),
                 execution_result: None,
                 action_result: None,
                 resource_usage: None,
@@ -5462,6 +5542,8 @@ impl RunningActionImpl {
         .await?
         .err_tip(|| "Could not make the action's own cgroup")?;
         let (mut child_process, mut process_group, _owned_child) = spawn_action(
+            &self.kill,
+            &SPAWNS,
             &program,
             &args,
             &environment,
@@ -6511,7 +6593,7 @@ impl RunningAction for RunningActionImpl {
         let operation_id = self.operation_id.clone();
         let manager = self.running_actions_manager.clone();
         let metrics = self.metrics().clone();
-        let mut kill_rx = self.kill_token.subscribe();
+        let mut kill_rx = self.kill.token.subscribe();
         // The retry loop inside stops short of this; the timeout below is
         // the backstop for an attempt that never answers. The retries are
         // also bounded by the action's own timeout: the scheduler ends the
@@ -6605,7 +6687,7 @@ impl RunningAction for RunningActionImpl {
             "upload_results: starting with timeout",
         );
         let metrics = self.metrics().clone();
-        let kill_token = self.kill_token.clone();
+        let kill_token = self.kill.token.clone();
         let upload_fut = metrics
             .upload_results
             .wrap(Self::inner_upload_results(self));
@@ -7888,21 +7970,7 @@ impl RunningActionsManagerImpl {
             operation_id = ?action.operation_id,
             "Sending kill to running operation",
         );
-        // The token first: a phase waiting on it (a fetch, an upload) ends
-        // now, whether or not the command ever started.
-        action.kill_token.send_replace(true);
-        let kill_channel_tx = {
-            let mut action_state = action.state.lock();
-            action_state.kill_channel_tx.take()
-        };
-        if let Some(kill_channel_tx) = kill_channel_tx
-            && kill_channel_tx.send(()).is_err()
-        {
-            error!(
-                operation_id = ?action.operation_id,
-                "Error sending kill to running operation",
-            );
-        }
+        action.kill.kill_operation();
     }
 
     /// Marks the operation as being cleaned and returns the guard that
@@ -8333,7 +8401,8 @@ impl RunningActionsManager for RunningActionsManagerImpl {
             .filter_map(Weak::upgrade)
             .collect();
         for action in actions {
-            action.kill_token.send_replace(true);
+            cancel_spawn(&action.kill.spawn);
+            action.kill.token.send_replace(true);
         }
     }
 
@@ -8526,6 +8595,40 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[tokio::test]
+    async fn scheduler_kill_while_queued_prevents_spawn() {
+        static LIMIT: Semaphore = Semaphore::const_new(1);
+        let permit = LIMIT.acquire().await.unwrap();
+        let (kill, killed) = ActionKill::new();
+        let root = tempfile::tempdir().unwrap();
+        let marker = root.path().join("ran");
+        let args = [OsStr::new("touch"), marker.as_os_str()];
+        let env = BTreeMap::new();
+        let mut start = core::pin::pin!(spawn_action(
+            &kill,
+            &LIMIT,
+            Path::new("/bin/touch"),
+            &args,
+            &env,
+            None,
+            |command| {
+                let ActionCommand::Direct(direct) = command else {
+                    panic!("expected direct command")
+                };
+                let _child = direct.spawn()?;
+                panic!("cancelled action spawned")
+            },
+        ));
+        assert!(futures::poll!(&mut start).is_pending());
+        kill.kill_operation();
+        killed.await.unwrap();
+        assert!(*kill.token.borrow());
+        drop(permit);
+        assert_eq!(start.await.unwrap_err().code, Code::Cancelled);
+        assert!(!marker.exists());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
     async fn cancelled_direct_action_never_spawns() {
         let root = tempfile::tempdir().unwrap();
         let marker = root.path().join("ran");
@@ -8535,6 +8638,8 @@ mod tests {
         let (done, finished) = oneshot::channel();
         let task = tokio::spawn(async move {
             spawn_action(
+                &ActionKill::new().0,
+                &SPAWNS,
                 Path::new("/bin/touch"),
                 &[OsStr::new("touch"), path.as_os_str()],
                 &BTreeMap::new(),
@@ -8568,7 +8673,9 @@ mod tests {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         let Some(leaf) = crate::action_cgroup::launcher::scratch_leaf()? else {
-            eprintln!("SKIP launches_allow_timer_progress requires NATIVELINK_TEST_DELEGATED_CGROUP=1 and cgroup delegation");
+            eprintln!(
+                "SKIP launches_allow_timer_progress requires NATIVELINK_TEST_DELEGATED_CGROUP=1 and cgroup delegation"
+            );
             return Ok(());
         };
         // Hold children before exec until an unrelated timer has ticked.
@@ -8597,6 +8704,8 @@ mod tests {
             launches.spawn(async move {
                 let _permit = limit.acquire().await.unwrap();
                 let result = spawn_action(
+                    &ActionKill::new().0,
+                    &SPAWNS,
                     Path::new("/bin/true"),
                     &[OsStr::new("true")],
                     &BTreeMap::new(),
@@ -8685,6 +8794,8 @@ mod tests {
             let registry = processes.clone();
             let cwd = root.path().to_owned();
             let started = spawn_action(
+                &ActionKill::new().0,
+                &SPAWNS,
                 Path::new("/bin/sh"),
                 &args,
                 &environment,

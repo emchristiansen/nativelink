@@ -86,12 +86,13 @@ impl<'a> Launch<'a> {
     /// Release the launcher after setting the process group's nice value.
     /// The close-on-exec socket distinguishes an exec error from an action exit.
     pub async fn finish(mut self, environment: &BTreeMap<String, String>) -> io::Result<()> {
-        self.release(environment).await?;
+        self.prepare_release(environment).await?;
+        self.release().await?;
         self.exec_result().await
     }
 
     // The launcher cannot exec until it receives the single release byte.
-    pub(crate) async fn release(
+    pub(crate) async fn prepare_release(
         &mut self,
         environment: &BTreeMap<String, String>,
     ) -> io::Result<()> {
@@ -104,8 +105,11 @@ impl<'a> Launch<'a> {
             warn!(%error, path = %self.leaf.display(), "Could not set action out-of-memory score");
             return Err(error);
         }
-        self.status.write_u8(EXECUTE).await?;
         Ok(())
+    }
+
+    pub(crate) async fn release(&mut self) -> io::Result<()> {
+        self.status.write_u8(EXECUTE).await
     }
 
     // After release, neither a protocol error nor an actual exec error permits a retry.
