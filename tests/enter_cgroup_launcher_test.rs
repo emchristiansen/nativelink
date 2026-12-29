@@ -140,8 +140,8 @@ async fn successive_launches_use_one_shared_leaf() -> io::Result<()> {
     use std::os::unix::fs::MetadataExt;
 
     let leaf = shared_leaf()?;
-    let before = std::fs::metadata(&leaf)?;
-    let entries = std::fs::read_dir(&leaf)?.count();
+    let before = std::fs::metadata(&*leaf)?;
+    let entries = std::fs::read_dir(&*leaf)?.count();
     for _ in 0..2 {
         let args = [
             "sh",
@@ -159,10 +159,10 @@ async fn successive_launches_use_one_shared_leaf() -> io::Result<()> {
         let mut child = command.spawn(&leaf)?;
         launch.finish(&BTreeMap::new()).await?;
         assert!(child.wait().await?.success());
-        let after = std::fs::metadata(&leaf)?;
+        let after = std::fs::metadata(&*leaf)?;
         assert_eq!(after.ino(), before.ino());
         assert_eq!(after.modified()?, before.modified()?);
-        assert_eq!(std::fs::read_dir(&leaf)?.count(), entries);
+        assert_eq!(std::fs::read_dir(&*leaf)?.count(), entries);
     }
     Ok(())
 }
