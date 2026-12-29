@@ -8530,9 +8530,9 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let marker = root.path().join("ran");
         let path = marker.clone();
-        let (paused, ready) = tokio::sync::oneshot::channel();
+        let (paused, ready) = oneshot::channel();
         let (resume, gate) = std::sync::mpsc::channel();
-        let (done, finished) = tokio::sync::oneshot::channel();
+        let (done, finished) = oneshot::channel();
         let task = tokio::spawn(async move {
             spawn_action(
                 Path::new("/bin/touch"),
