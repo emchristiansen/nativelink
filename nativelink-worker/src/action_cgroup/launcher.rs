@@ -165,23 +165,31 @@ pub fn enter(mut args: impl Iterator<Item = OsString>) -> io::Result<()> {
 }
 
 #[cfg(test)]
-pub(crate) fn scratch_leaf() -> io::Result<std::path::PathBuf> {
+pub(crate) fn scratch_leaf() -> io::Result<Option<std::path::PathBuf>> {
+    // Explicit opt-in makes a missing delegation a hard failure on test hosts.
+    if std::env::var_os("NATIVELINK_TEST_DELEGATED_CGROUP").is_none() {
+        return Ok(None);
+    }
     let membership = std::fs::read_to_string("/proc/self/cgroup")?;
     let relative = membership
         .lines()
         .find_map(|line| line.strip_prefix("0::/"))
         .ok_or(io::ErrorKind::Unsupported)?;
     let parent = Path::new("/sys/fs/cgroup").join(relative);
-    Ok(tempfile::Builder::new()
-        .prefix("nl-action-")
-        .tempdir_in(parent)?
-        .keep())
+    Ok(Some(
+        tempfile::Builder::new()
+            .prefix("nl-action-")
+            .tempdir_in(parent)?
+            .keep(),
+    ))
 }
 
 #[cfg(test)]
 #[tokio::test]
 async fn born_in_delegated_leaf_before_exec() -> io::Result<()> {
-    let leaf = scratch_leaf()?;
+    let Some(leaf) = scratch_leaf()? else {
+        return Ok(());
+    };
     let executable = which::which("true").expect("true on PATH");
     let (launcher, _status) = Launch::prepare(
         &executable,
@@ -244,7 +252,9 @@ fn grouped_namespace_launches_during_allocation() -> io::Result<()> {
             .build()
             .unwrap()
             .block_on(async {
-                let leaf = scratch_leaf()?;
+                let Some(leaf) = scratch_leaf()? else {
+                    return Ok(());
+                };
                 let executable = which::which("true").expect("true on PATH");
                 let mut stops = Vec::new();
                 for _ in 0..2 {

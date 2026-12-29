@@ -51,7 +51,12 @@ impl Drop for Leaf {
     }
 }
 
-fn shared_leaf() -> io::Result<Leaf> {
+// Run with NATIVELINK_TEST_DELEGATED_CGROUP=1 on a delegated v2 host.
+// Once requested, any setup or placement failure must fail the test.
+fn shared_leaf() -> io::Result<Option<Leaf>> {
+    if std::env::var_os("NATIVELINK_TEST_DELEGATED_CGROUP").is_none() {
+        return Ok(None);
+    }
     let membership = std::fs::read_to_string("/proc/self/cgroup")?;
     let relative = membership
         .lines()
@@ -61,7 +66,7 @@ fn shared_leaf() -> io::Result<Leaf> {
         .join(relative)
         .join(format!("nl-test-{}", rand::random::<u64>()));
     std::fs::create_dir(&leaf)?;
-    Ok(Leaf(leaf))
+    Ok(Some(Leaf(leaf)))
 }
 
 async fn output(
@@ -85,7 +90,9 @@ async fn output(
 
 #[nativelink_test]
 async fn enters_before_exec_and_preserves_the_action_process() -> io::Result<()> {
-    let leaf = shared_leaf()?;
+    let Some(leaf) = shared_leaf()? else {
+        return Ok(());
+    };
     let script = r#"
         read -r pid < cgroup.procs && test "$pid" = "$$" || exit 1
         read -r stat < /proc/self/stat
@@ -139,7 +146,9 @@ async fn enters_before_exec_and_preserves_the_action_process() -> io::Result<()>
 async fn successive_launches_use_one_shared_leaf() -> io::Result<()> {
     use std::os::unix::fs::MetadataExt;
 
-    let leaf = shared_leaf()?;
+    let Some(leaf) = shared_leaf()? else {
+        return Ok(());
+    };
     let before = std::fs::metadata(&*leaf)?;
     let entries = std::fs::read_dir(&*leaf)?.count();
     for _ in 0..2 {
@@ -227,7 +236,9 @@ async fn losing_the_worker_before_release_cannot_start_the_action() -> io::Resul
 
 #[nativelink_test]
 async fn missing_executable_is_a_spawn_error() -> io::Result<()> {
-    let leaf = shared_leaf()?;
+    let Some(leaf) = shared_leaf()? else {
+        return Ok(());
+    };
     let (command, launch) = Launch::prepare(
         Path::new(SERVER),
         &leaf,
@@ -246,7 +257,9 @@ async fn missing_executable_is_a_spawn_error() -> io::Result<()> {
 
 #[nativelink_test]
 async fn drop_kills_the_execed_action() -> io::Result<()> {
-    let leaf = shared_leaf()?;
+    let Some(leaf) = shared_leaf()? else {
+        return Ok(());
+    };
 
     let args = ["sh", "-c", "printf x; exec sleep 300"].map(OsStr::new);
     let (command, launch) = Launch::prepare(
@@ -278,7 +291,9 @@ async fn drop_kills_the_execed_action() -> io::Result<()> {
 #[cfg(not(target_feature = "crt-static"))]
 #[nativelink_test]
 async fn preload_runs_once_in_the_leaf_with_the_action_environment() -> io::Result<()> {
-    let leaf = shared_leaf()?;
+    let Some(leaf) = shared_leaf()? else {
+        return Ok(());
+    };
     let dir = work_dir();
     let library = dir.join("observe.so");
     let source = dir.join("observe.c");
@@ -340,7 +355,9 @@ async fn ordinary_actions_rank_first_and_landing_last() -> io::Result<()> {
             format!("{}\n", nativelink_worker::constants::LANDING_OOM_SCORE_ADJ),
         ),
     ] {
-        let leaf = shared_leaf()?;
+        let Some(leaf) = shared_leaf()? else {
+            return Ok(());
+        };
 
         let args = [
             OsStr::new("sh"),
@@ -371,7 +388,9 @@ async fn spawn_never_opens_cgroup_procs_for_writing() -> io::Result<()> {
         fn inotify_init1(flags: i32) -> i32;
         fn inotify_add_watch(fd: i32, path: *const core::ffi::c_char, mask: u32) -> i32;
     }
-    let leaf = shared_leaf()?;
+    let Some(leaf) = shared_leaf()? else {
+        return Ok(());
+    };
     let path = CString::new(leaf.join("cgroup.procs").as_os_str().as_bytes())?;
     // SAFETY: Linux IN_NONBLOCK | IN_CLOEXEC. The returned fd has one owner.
     let fd = unsafe { inotify_init1(0o4000 | 0o2000000) };
@@ -408,5 +427,52 @@ async fn spawn_never_opens_cgroup_procs_for_writing() -> io::Result<()> {
             .open(leaf.join("cgroup.procs"))?,
     );
     assert!(events.read(&mut buf)? > 0);
+    Ok(())
+}
+
+// Exercise the launcher protocol independently of the worker's clone3 placement.
+#[nativelink_test]
+async fn launcher_preserves_arguments_environment_and_exec_errors_without_delegation()
+-> io::Result<()> {
+    use std::io::{Read, Write};
+    use std::os::fd::OwnedFd;
+    use std::os::unix::net::UnixStream;
+
+    use nativelink_worker::action_cgroup::launcher::{INHERIT_OOM_SCORE, SUBCOMMAND};
+
+    let dir = work_dir();
+    for program in ["/bin/sh", "/no/such/action"] {
+        let (mut worker, launcher) = UnixStream::pair()?;
+        let child = tokio::process::Command::new(SERVER)
+            .env_clear()
+            .current_dir(&dir)
+            .args([SUBCOMMAND, INHERIT_OOM_SCORE, program, "sh", "-c"])
+            .arg(r#"printf '%s:%s' "$ACTION" "$1"; test /proc/self/fd/0 -ef /dev/null"#)
+            .arg("--")
+            .arg(OsStr::from_bytes(b"a b\xff"))
+            .stdin(OwnedFd::from(launcher))
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()?;
+        worker.write_all(br#"{"ACTION":"requested"}"#)?;
+        let mut status = [0; 4];
+        worker.read_exact(&mut status)?;
+        assert_eq!(i32::from_be_bytes(status), 0);
+        worker.write_all(&[1])?;
+        let output = child.wait_with_output().await?;
+        if program == "/bin/sh" {
+            assert!(output.status.success(), "{output:?}");
+            assert_eq!(output.stdout, b"requested:a b\xff");
+            assert_eq!(worker.read(&mut status)?, 0);
+        } else {
+            assert!(!output.status.success());
+            worker.read_exact(&mut status)?;
+            assert_eq!(
+                io::Error::from_raw_os_error(i32::from_be_bytes(status)).kind(),
+                io::ErrorKind::NotFound
+            );
+        }
+    }
     Ok(())
 }

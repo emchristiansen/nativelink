@@ -2750,10 +2750,9 @@ fn collect_download_links<'a>(
                             .await;
                         let _ = INPUT_WALK_STATS
                             .try_with(|stats| stats.record_mounts_prepare(preparing.elapsed()));
-                        match prepared
-                            .err_tip(|| {
-                                format!("in download_to_directory : {new_directory_path}")
-                            })? {
+                        match prepared.err_tip(|| {
+                            format!("in download_to_directory : {new_directory_path}")
+                        })? {
                             Selection::Ordinary => {}
                             Selection::MountPoint => {
                                 return Ok::<_, Error>((
@@ -8558,8 +8557,16 @@ mod tests {
         )?;
         let processes = Arc::new(ActionProcesses::default());
         let missing = root.path().join("missing");
-        let leaf = crate::action_cgroup::launcher::scratch_leaf()?;
-        for launcher in [Path::new("/bin/sh"), missing.as_path()] {
+        let delegated = crate::action_cgroup::launcher::scratch_leaf()?;
+        // Always exercise refusal without a cgroup, then real launcher
+        // failures on hosts running the delegated tests.
+        let cases = [(Path::new("/bin/sh"), root.path())];
+        for (launcher, leaf) in cases.into_iter().chain(
+            delegated
+                .as_deref()
+                .into_iter()
+                .flat_map(|leaf| [(Path::new("/bin/sh"), leaf), (missing.as_path(), leaf)]),
+        ) {
             let watch = Arc::new(ActionMemoryWatch::default());
             let args = ["sh", "-c", r#"printf '%s\n' "$EXPLICIT" >> runs"#].map(OsStr::new);
             let environment = BTreeMap::from([("EXPLICIT".into(), "requested=value".into())]);
@@ -8567,7 +8574,7 @@ mod tests {
                 Path::new("/bin/sh"),
                 &args,
                 &environment,
-                Some((launcher, &leaf, crate::action_cgroup::OomRank::Landing)),
+                Some((launcher, leaf, crate::action_cgroup::OomRank::Landing)),
                 |command| {
                     let ActionCommand::Grouped(command) = command else {
                         panic!("unexpected fallback")
@@ -8587,6 +8594,10 @@ mod tests {
             assert!(processes.groups.lock().is_empty());
             assert!(!root.path().join("runs").try_exists()?);
         }
+        let Some(leaf) = delegated else {
+            assert!(!root.path().join("launches").try_exists()?);
+            return Ok(());
+        };
         std::fs::remove_dir(&leaf)?;
         assert_eq!(
             std::fs::read_to_string(root.path().join("launches"))?,
