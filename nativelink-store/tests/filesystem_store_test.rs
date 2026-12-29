@@ -1656,8 +1656,8 @@ async fn settle_pass_falls_back_to_time_and_follows_a_slow_sync() -> Result<(), 
     assert_eq!(probe.readings_of(SLOW), 1);
     assert_eq!(store.settle_accounting().unsettled_files, 2);
 
-    // Due by time; it still reads 2 blocks.
-    let due = start + SETTLE_TIME + Duration::from_secs(1);
+    // Advance past both initial readings regardless of how long the writes took.
+    let due = Instant::now() + SETTLE_TIME;
     store.settle_pass_for_test(due).await?;
     assert_eq!(probe.readings_of(SLOW), 2);
     assert_eq!(entry.len(), MIN_FILE_DISK_BYTES);
