@@ -90,7 +90,9 @@ async fn make_cas_store(slow_store: Arc<MemoryStore>) -> Arc<FastSlowStore> {
 // The backing filesystem store can warn independently about slow scans.
 fn no_directory_cache_warnings(lines: &[&str]) -> Result<(), String> {
     for line in lines {
-        if line.contains("WARN") && line.contains("nativelink_worker::directory_cache:") {
+        if line.contains("WARN")
+            && !line.contains("nativelink_store::filesystem_store: Finished scanning filesystem store")
+        {
             return Err((*line).to_owned());
         }
     }
