@@ -8568,6 +8568,7 @@ mod tests {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         let Some(leaf) = crate::action_cgroup::launcher::scratch_leaf()? else {
+            eprintln!("SKIP launches_allow_timer_progress requires NATIVELINK_TEST_DELEGATED_CGROUP=1 and cgroup delegation");
             return Ok(());
         };
         // Hold children before exec until an unrelated timer has ticked.
@@ -8576,7 +8577,10 @@ mod tests {
         let gate = Arc::new(gate);
         let start = Instant::now();
         let heartbeat = spawn!("launcher_heartbeat", async move {
-            timer.read_exact(&mut [0; 4]).await?;
+            // A failed launch can leave the gate open without sending a byte.
+            tokio::time::timeout(Duration::from_secs(60), timer.read_exact(&mut [0; 4]))
+                .await
+                .map_err(|_| std::io::ErrorKind::TimedOut)??;
             let mut interval = tokio::time::interval(Duration::from_millis(10));
             for _ in 0..10 {
                 interval.tick().await;
