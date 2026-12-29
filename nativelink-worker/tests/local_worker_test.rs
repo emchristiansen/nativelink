@@ -19,9 +19,6 @@ use std::collections::HashMap;
 #[cfg(target_family = "unix")]
 use std::env;
 use std::ffi::OsString;
-use std::io::Write;
-#[cfg(target_family = "unix")]
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::SystemTime;
@@ -746,30 +743,15 @@ async fn experimental_precondition_script_fails() -> Result<(), Error> {
     #[cfg(target_family = "windows")]
     const EXPECTED_MSG: &str = "Preconditions script returned status exit code: 1 - ";
 
-    let temp_path = make_temp_path("scripts");
-    fs::create_dir_all(temp_path.clone()).await?;
+    // A concurrent fork can inherit a writable script descriptor and cause ETXTBSY.
     #[cfg(target_family = "unix")]
-    let precondition_script = {
-        let precondition_script = format!("{temp_path}/precondition.sh");
-        let precondition_script_tmp = format!("{precondition_script}.tmp");
-
-        {
-            // Close the writable handle before publishing the executable.
-            let mut file = std::fs::OpenOptions::new()
-                .create(true)
-                .truncate(true)
-                .write(true)
-                .mode(0o777)
-                .open(OsString::from(&precondition_script_tmp))
-                .unwrap();
-            file.write_all(b"#!/bin/sh\nexit 1\n").unwrap();
-            file.sync_all().unwrap();
-        }
-        std::fs::rename(&precondition_script_tmp, &precondition_script).unwrap();
-        precondition_script
-    };
+    let precondition_script = "/bin/sh -c 'exit 1'".to_string();
     #[cfg(target_family = "windows")]
     let precondition_script = {
+        use std::io::Write;
+
+        let temp_path = make_temp_path("scripts");
+        fs::create_dir_all(temp_path.clone()).await?;
         let precondition_script = format!("{}/precondition.bat", temp_path);
         let mut file = std::fs::File::create(OsString::from(&precondition_script))?;
         file.write_all(b"@echo off\r\nexit 1")?;
