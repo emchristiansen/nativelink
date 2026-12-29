@@ -30,6 +30,7 @@ use tokio::process::{ChildStderr, ChildStdout};
 
 #[derive(Debug)]
 pub enum PlacementError {
+    Reaper { source: io::Error },
     Open { leaf: PathBuf, source: io::Error },
     Clone { leaf: PathBuf, source: io::Error },
 }
@@ -37,6 +38,7 @@ pub enum PlacementError {
 impl core::fmt::Display for PlacementError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
+            Self::Reaper { source } => write!(f, "start launcher reaper: {source}"),
             Self::Open { leaf, source } => {
                 write!(f, "open action cgroup {}: {source}", leaf.display())
             }
@@ -52,7 +54,9 @@ impl core::fmt::Display for PlacementError {
 impl core::error::Error for PlacementError {
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self {
-            Self::Open { source, .. } | Self::Clone { source, .. } => Some(source),
+            Self::Reaper { source } | Self::Open { source, .. } | Self::Clone { source, .. } => {
+                Some(source)
+            }
         }
     }
 }
@@ -122,8 +126,6 @@ impl Process {
     }
 }
 
-// The queue survives even a failed thread start. The next cancellation
-// retries startup with all previously queued descriptors still owned.
 struct Reaper {
     pending: Vec<Arc<OwnedFd>>,
     worker: Option<thread::Thread>,
@@ -134,26 +136,37 @@ static REAPER: Mutex<Reaper> = Mutex::new(Reaper {
     worker: None,
 });
 
+fn start_reaper() -> io::Result<thread::Thread> {
+    let handle = thread::Builder::new()
+        .name("launcher-reaper".into())
+        .spawn(reap)?;
+    Ok(handle.thread().clone())
+}
+
+// Serialize startup, but release the queue lock before creating any child.
+fn launch<T>(
+    queue: &Mutex<Reaper>,
+    start: impl FnOnce() -> io::Result<thread::Thread>,
+    spawn: impl FnOnce() -> io::Result<T>,
+) -> io::Result<T> {
+    let mut reaper = queue.lock().unwrap();
+    if reaper.worker.is_none() {
+        let worker = start()
+            .map_err(|source| io::Error::new(source.kind(), PlacementError::Reaper { source }))?;
+        reaper.worker = Some(worker);
+    }
+    drop(reaper);
+    spawn()
+}
+
 fn hand_off(pidfd: Arc<OwnedFd>) {
     let mut reaper = REAPER.lock().unwrap();
     reaper.pending.push(pidfd);
-    if let Some(worker) = &reaper.worker {
-        worker.unpark();
-        return;
-    }
-    match thread::Builder::new()
-        .name("launcher-reaper".into())
-        .spawn(reap)
-    {
-        Ok(handle) => reaper.worker = Some(handle.thread().clone()),
-        Err(error) => {
-            drop(reaper);
-            static LOG_START_FAILURE: Once = Once::new();
-            LOG_START_FAILURE.call_once(|| {
-                tracing::error!(?error, "Failed to start launcher reaper, retaining pidfds");
-            });
-        }
-    }
+    reaper
+        .worker
+        .as_ref()
+        .expect("started before clone3")
+        .unpark();
 }
 
 fn reap() {
@@ -246,6 +259,16 @@ impl Launcher {
 
     /// The namespace hook must be fork-safe, just like Command::pre_exec.
     pub(crate) fn spawn_with(
+        self,
+        cwd: &Path,
+        namespace: impl Fn() -> io::Result<()>,
+    ) -> io::Result<Child> {
+        launch(&REAPER, start_reaper, || {
+            self.clone_into_cgroup(cwd, namespace)
+        })
+    }
+
+    fn clone_into_cgroup(
         self,
         cwd: &Path,
         namespace: impl Fn() -> io::Result<()>,
@@ -363,10 +386,45 @@ impl Launcher {
 
 #[cfg(test)]
 #[test]
+fn failed_reaper_start_prevents_child_and_next_launch_retries() -> io::Result<()> {
+    let queue = Mutex::new(Reaper {
+        pending: Vec::new(),
+        worker: None,
+    });
+    let attempts = std::cell::Cell::new(0);
+    let spawn = || {
+        attempts.set(attempts.get() + 1);
+        std::process::Command::new("/bin/sh")
+            .args(["-c", "exit 0"])
+            .spawn()
+    };
+    let fail = || Err(io::Error::from_raw_os_error(libc::EAGAIN));
+    let error = launch(&queue, fail, spawn).unwrap_err();
+    assert!(matches!(
+        error.get_ref().and_then(|e| e.downcast_ref::<PlacementError>()),
+        Some(PlacementError::Reaper { source }) if source.raw_os_error() == Some(libc::EAGAIN)
+    ));
+    assert_eq!(attempts.get(), 0);
+
+    let start = || {
+        thread::Builder::new()
+            .spawn(|| {})
+            .map(|h| h.thread().clone())
+    };
+    let mut child = launch(&queue, start, spawn)?;
+    assert!(child.wait()?.success());
+    assert_eq!(attempts.get(), 1);
+    assert!(queue.lock().unwrap().worker.is_some());
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
 fn cancellation_reaps_out_of_order_across_runtime_shutdown() -> io::Result<()> {
     use std::process::{Command, Stdio};
     use std::time::Instant;
 
+    launch(&REAPER, start_reaper, || Ok(()))?;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .max_blocking_threads(1)
         .build()?;
