@@ -163,3 +163,69 @@ pub fn enter(mut args: impl Iterator<Item = OsString>) -> io::Result<()> {
     status.write_all(&error.raw_os_error().unwrap_or(libc::EIO).to_be_bytes())?;
     Err(error)
 }
+
+#[cfg(test)]
+pub(crate) fn scratch_leaf() -> io::Result<std::path::PathBuf> {
+    let membership = std::fs::read_to_string("/proc/self/cgroup")?;
+    let relative = membership
+        .lines()
+        .find_map(|line| line.strip_prefix("0::/"))
+        .ok_or(io::ErrorKind::Unsupported)?;
+    let parent = Path::new("/sys/fs/cgroup").join(relative);
+    Ok(tempfile::Builder::new()
+        .prefix("nl-action-")
+        .tempdir_in(parent)?
+        .keep())
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn born_in_delegated_leaf_before_exec() -> io::Result<()> {
+    let leaf = scratch_leaf()?;
+    let executable = which::which("true").expect("true on PATH");
+    let (launcher, _status) = Launch::prepare(
+        &executable,
+        &leaf,
+        OomRank::Landing,
+        &executable,
+        &[OsStr::new("true")],
+    )?;
+    // The first child hook runs after dup2/chdir/setpgid and before any
+    // namespace setup, launcher code, loader or action can change membership.
+    let mut child = launcher.spawn_with(Path::new("/"), || {
+        let mut buf = [0_u8; 4096];
+        // SAFETY: Only async-signal-safe calls on live, bounded storage.
+        unsafe {
+            let fd = libc::open(
+                c"/proc/self/cgroup".as_ptr(),
+                libc::O_RDONLY | libc::O_CLOEXEC,
+            );
+            if fd < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let n = libc::read(fd, buf.as_mut_ptr().cast(), buf.len());
+            if n < 0 || libc::write(1, buf.as_ptr().cast(), n as usize) != n {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        Ok(())
+    })?;
+    let mut membership = String::new();
+    child
+        .stdout
+        .take()
+        .unwrap()
+        .read_to_string(&mut membership)
+        .await?;
+    let status = child.wait().await?;
+    std::fs::remove_dir(&leaf)?;
+    assert!(status.success());
+    let relative = leaf.strip_prefix("/sys/fs/cgroup").unwrap();
+    assert!(
+        membership
+            .lines()
+            .any(|line| line == format!("0::/{}", relative.display())),
+        "{membership}"
+    );
+    Ok(())
+}

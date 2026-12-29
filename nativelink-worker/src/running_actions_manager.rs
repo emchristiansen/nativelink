@@ -8573,14 +8573,14 @@ mod tests {
                 &environment,
                 Some((launcher, &group)),
                 |command| {
-                    let super::ActionCommand::Grouped(command) = command else {
+                    let ActionCommand::Grouped(command) = command else {
                         panic!("unexpected fallback")
                     };
                     let (child, registration) =
                         processes.spawn_with(ActionProcessGroup::Action(watch.clone()), || {
                             let child = command.spawn(root.path())?;
                             let pid = child.id();
-                            Ok((super::ActionChild::Grouped(child), pid))
+                            Ok((ActionChild::Grouped(child), pid))
                         })?;
                     let owned = crate::reaper::OwnedChild::new(child.id());
                     Ok((child, registration, owned))
