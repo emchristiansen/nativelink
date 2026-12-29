@@ -977,7 +977,7 @@ async fn spawn_action(
     args: &[&OsStr],
     environment: &BTreeMap<String, String>,
     #[cfg(target_os = "linux")] launcher: Option<(&Path, &Path, crate::action_cgroup::OomRank)>,
-    spawn: impl Fn(ActionCommand) -> Result<StartedAction, Error>,
+    spawn: impl FnOnce(ActionCommand) -> Result<StartedAction, Error> + Send + 'static,
 ) -> Result<StartedAction, Error> {
     #[cfg(target_os = "linux")]
     if let Some((executable, leaf, rank)) = launcher {
@@ -985,7 +985,15 @@ async fn spawn_action(
 
         let attempt = async {
             let (command, mut launch) = Launch::prepare(executable, leaf, rank, program, args)?;
-            let mut started = spawn(ActionCommand::Grouped(command))?;
+            // Hold the shutdown guard and register the child in the same blocking
+            // job as clone3. The CLOEXEC pipe can wait on namespace setup or
+            // even another concurrent child that inherited its writer.
+            // Only this future can send the release byte, so cancellation
+            // cannot let an unfinished blocking job run the action.
+            let mut started = spawn_blocking!("spawn_grouped_action", move || {
+                spawn(ActionCommand::Grouped(command))
+            })
+            .await??;
             if let Err(error) = launch.release(environment).await {
                 // Reap the unreleased launcher; the action never starts.
                 drop(launch);
@@ -1007,7 +1015,10 @@ async fn spawn_action(
     command.arg0(args[0]);
     command.args(&args[1..]).stdin(Stdio::null());
     command.env_clear().envs(environment);
-    spawn(ActionCommand::Direct(command))
+    spawn_blocking!("spawn_direct_action", move || {
+        spawn(ActionCommand::Direct(command))
+    })
+    .await?
 }
 
 async fn finish_action_resource_usage_sampler(
@@ -5351,47 +5362,49 @@ impl RunningActionImpl {
             }
         };
 
-        let spawn = |command: ActionCommand| {
+        let processes = self.running_actions_manager.processes.clone();
+        let watch = self.memory_watch.clone();
+        let cwd = command_directory.clone();
+        #[cfg(target_os = "linux")]
+        let priority = self.action_info.priority;
+        let spawn = move |command: ActionCommand| {
             let (child_process, process_group) =
-                self.running_actions_manager.processes.spawn_with(
-                    ActionProcessGroup::Action(self.memory_watch.clone()),
-                    || {
-                        let child: ActionChild = match command {
+                processes.spawn_with(ActionProcessGroup::Action(watch), || {
+                    let child: ActionChild = match command {
+                        #[cfg(target_os = "linux")]
+                        ActionCommand::Grouped(launcher) => {
+                            ActionChild::Grouped(launcher.spawn_with(Path::new(&cwd), || {
+                                namespace.as_ref().map_or(Ok(()), |configure| configure())
+                            })?)
+                        }
+                        ActionCommand::Direct(mut command_builder) => {
+                            command_builder
+                                .kill_on_drop(true)
+                                .stdout(Stdio::piped())
+                                .stderr(Stdio::piped())
+                                .current_dir(&cwd);
                             #[cfg(target_os = "linux")]
-                            ActionCommand::Grouped(launcher) => ActionChild::Grouped(
-                                launcher.spawn_with(Path::new(&command_directory), || {
-                                    namespace.as_ref().map_or(Ok(()), |configure| configure())
-                                })?,
-                            ),
-                            ActionCommand::Direct(mut command_builder) => {
-                                command_builder
-                                    .kill_on_drop(true)
-                                    .stdout(Stdio::piped())
-                                    .stderr(Stdio::piped())
-                                    .current_dir(&command_directory);
-                                #[cfg(target_os = "linux")]
-                                if let Some(configure) = namespace.clone() {
-                                    // SAFETY: Only the fork-safe namespace setup runs in the child.
-                                    unsafe {
-                                        command_builder.pre_exec(move || configure());
-                                    }
+                            if let Some(configure) = namespace.clone() {
+                                // SAFETY: Only the fork-safe namespace setup runs in the child.
+                                unsafe {
+                                    command_builder.pre_exec(move || configure());
                                 }
-                                // Run the action as its own process-group leader (pgid == child
-                                // pid) on every unix. The resource-usage sampler attributes memory
-                                // by process group, and the kill at exit ends the group, so this
-                                // keeps the whole action together, including processes reparented
-                                // to the worker when an intermediate shell exits, and never
-                                // conflates it with the worker's own group.
-                                #[cfg(target_family = "unix")]
-                                command_builder.process_group(0);
-
-                                command_builder.spawn()?.into()
                             }
-                        };
-                        let pid = child.id();
-                        Ok((child, pid))
-                    },
-                )?;
+                            // Run the action as its own process-group leader (pgid == child
+                            // pid) on every unix. The resource-usage sampler attributes memory
+                            // by process group, and the kill at exit ends the group, so this
+                            // keeps the whole action together, including processes reparented
+                            // to the worker when an intermediate shell exits, and never
+                            // conflates it with the worker's own group.
+                            #[cfg(target_family = "unix")]
+                            command_builder.process_group(0);
+
+                            command_builder.spawn()?.into()
+                        }
+                    };
+                    let pid = child.id();
+                    Ok((child, pid))
+                })?;
             // Ours until the wait below collects it; the reaper leaves it alone.
             let owned_child = crate::reaper::OwnedChild::new(child_process.id());
             #[cfg(target_os = "linux")]
@@ -5401,7 +5414,7 @@ impl RunningActionImpl {
                 // A pre_exec hook forces fork, letting another action inherit a writable
                 // executable until exec and leaving concurrent users exposed to ETXTBSY.
                 // Adjust the whole group so children already started share the new nice.
-                if self.action_info.priority < LANDING_PRIORITY_THRESHOLD
+                if priority < LANDING_PRIORITY_THRESHOLD
                     && let Some(pgid) = child_process.id()
                 {
                     // SAFETY: process_group(0) made this child the leader of its own group.
@@ -5416,9 +5429,11 @@ impl RunningActionImpl {
         };
         // Declared first so it is dropped last: its cgroup is released only after the action's processes are collected.
         #[cfg(target_os = "linux")]
-        let mut action_group = crate::action_cgroup::action_group(self.action_info.priority)
-            .transpose()
-            .err_tip(|| "Could not make the action's own cgroup")?;
+        let mut action_group = spawn_blocking!("checkout_action_group", move || {
+            crate::action_cgroup::action_group(priority).transpose()
+        })
+        .await?
+        .err_tip(|| "Could not make the action's own cgroup")?;
         let (mut child_process, mut process_group, _owned_child) = spawn_action(
             &program,
             &args,
@@ -8600,18 +8615,20 @@ mod tests {
             let watch = Arc::new(ActionMemoryWatch::default());
             let args = ["sh", "-c", r#"printf '%s\n' "$EXPLICIT" >> runs"#].map(OsStr::new);
             let environment = BTreeMap::from([("EXPLICIT".into(), "requested=value".into())]);
+            let registry = processes.clone();
+            let cwd = root.path().to_owned();
             let started = spawn_action(
                 Path::new("/bin/sh"),
                 &args,
                 &environment,
                 Some((launcher, leaf, crate::action_cgroup::OomRank::Landing)),
-                |command| {
+                move |command| {
                     let ActionCommand::Grouped(command) = command else {
                         panic!("unexpected fallback")
                     };
                     let (child, registration) =
-                        processes.spawn_with(ActionProcessGroup::Action(watch.clone()), || {
-                            let child = command.spawn(root.path())?;
+                        registry.spawn_with(ActionProcessGroup::Action(watch), || {
+                            let child = command.spawn(&cwd)?;
                             let pid = child.id();
                             Ok((ActionChild::Grouped(child), pid))
                         })?;
