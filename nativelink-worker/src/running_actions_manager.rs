@@ -1376,7 +1376,7 @@ fn sample_process_group(
     }
     let kb = members_memory_kb(&member_pids, memory_gate, exact);
     #[cfg(all(test, target_os = "linux"))]
-    tests::probe_group_sample(member_pids.len(), kb);
+    tests::probe_group_sample(member_pids.len(), cpu_ticks_by_pid.len(), kb);
     kb
 }
 
@@ -9009,8 +9009,11 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
-    pub(super) fn probe_group_sample(members: usize, kb: Option<u64>) {
-        let _ = GROUP_SAMPLES.try_with(|samples| samples.borrow_mut().push((members, kb)));
+    pub(super) fn probe_group_sample(members: usize, tick_entries: usize, kb: Option<u64>) {
+        let _ = GROUP_SAMPLES.try_with(|samples| {
+            assert_eq!(tick_entries, members);
+            samples.borrow_mut().push((members, kb));
+        });
     }
 
     #[cfg(target_os = "linux")]
