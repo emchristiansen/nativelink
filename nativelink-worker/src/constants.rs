@@ -77,7 +77,7 @@ pub const LEFTOVER_EXIT_POLL: core::time::Duration = core::time::Duration::from_
 // runnable SCHED_IDLE holder starved of CPU looks like (suspected priority inversion), and the hardware watchdog reset the host.
 // A nice 19 task always gets a small steady share, so it releases a kernel lock promptly; what is given up is the extra landing share.
 
-/// Read the ZFS ARC size and minimum here to report the cache above c_min beside the room; it is not counted as room.
+/// Read the ZFS ARC size and minimum here to credit the cache above c_min as room (n2064; removed and restored 2026-12-28, n3425).
 /// The io-investigator chose this source on 2026-12-15 under ruling n2064 to credit it as room; that credit reached host memory
 /// safety and the Orchestrator reversed n2064 on 2026-12-28 (n3387, n3388), restoring the room Eric approved in MG 0.
 pub const ZFS_ARCSTATS_PATH: &str = "/proc/spl/kstat/zfs/arcstats";

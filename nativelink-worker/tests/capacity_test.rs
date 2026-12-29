@@ -643,7 +643,7 @@ fn admission_capacity_reads_mem_available_before_what_is_held() {
 }
 
 #[test]
-fn admission_reports_the_arc_above_its_minimum_without_counting_it_as_room() {
+fn admission_credits_only_whole_kib_above_the_arc_minimum() {
     use nativelink_worker::capacity::admission_capacity_kb_with;
     let sample = "35 1 0x01 148 40256 1249435196 5272773931359
 name                            type data
@@ -669,8 +669,8 @@ size                            4    169651208193
     assert_eq!(
         report(sample),
         AdmissionCapacity {
-            // The ARC above c_min is reported, not counted as room (n3387).
-            capacity_kb: 350_000,
+            // The ARC above c_min counts as room (n2064, restored n3425).
+            capacity_kb: 350_000 + (62 << 20),
             arc_reclaimable_kb: 62 << 20
         }
     );
