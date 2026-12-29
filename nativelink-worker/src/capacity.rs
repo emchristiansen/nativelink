@@ -577,6 +577,13 @@ pub const fn memory_is_limited() -> bool {
     false
 }
 
+/// What the keepalive reports free: `free_kb`, the worker's reading, with
+/// the idle persistent workers' memory counted as free, since ending them
+/// gives it back. Nothing without a reading.
+pub fn free_memory_with_idle_kb(free_kb: Option<u64>, idle_kb: u64) -> Option<u64> {
+    free_kb.map(|free_kb| free_kb.saturating_add(idle_kb))
+}
+
 /// What the worker reports on each keepalive. Linux only; elsewhere the
 /// worker reports nothing and is never vetoed.
 #[cfg(target_os = "linux")]
@@ -635,7 +642,12 @@ impl ArcStats {
     }
 }
 
-/// The ARC credit is already included in capacity_kb.
+/// capacity_kb is MemAvailable plus the ZFS ARC above c_min (arc_reclaimable_kb) plus the part of reservations already held.
+/// The ARC credit is the Orchestrator's ruling n2064 of 2026-12-15 under Eric's word of 2026-12-13 11:09 ("up to correctness or
+/// crashing the machine, you can do whatever you want"); it was removed on 2026-12-28 (n3387, n3388) after a burst with the memory
+/// floor off took available memory to 2.31 GiB at 05:33:59, and restored the same day (n3425) because the memory floor, on since
+/// 09:13:05, caps the actions group the credit admits into (current + MemAvailable - 8 GiB): its 11 cuts to 13:2x ended nothing.
+/// It comes out again at once if the floor starts ending actions or outside growth takes available memory to its line.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AdmissionCapacity {
     pub capacity_kb: u64,

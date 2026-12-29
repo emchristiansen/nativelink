@@ -159,6 +159,8 @@ fn main() -> Result<(), Box<dyn core::error::Error>> {
     // before any worker starts or action runs. Falls back cleanly with one log line
     // if the service cgroup is not delegated.
     nativelink_worker::action_cgroup::setup_delegated_cgroups();
+    #[expect(clippy::disallowed_methods, reason = "cgroup reporting on main runtime")]
+    runtime.spawn(nativelink_worker::action_cgroup::log_group_churn());
 
     // Parse after tracing is up, so the parser's warnings are logged.
     let mut cfg = CasConfig::try_from_json5_file(&args.config_file)?;

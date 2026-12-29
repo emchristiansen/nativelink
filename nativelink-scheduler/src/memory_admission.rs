@@ -13,8 +13,8 @@
 // limitations under the License.
 
 //! Memory-Admission (gate-363) starts an action when its reservation fits in the worker's room.
-//! Room is MemAvailable plus reclaimable ZFS ARC and held reservations, less the floor and all running reservations.
-//! The worker credits only ARC bytes above c_min, rounded down to KiB, or zero if arcstats is unavailable or invalid.
+//! Room is MemAvailable plus the ZFS ARC above c_min plus held reservations, less the floor and all running reservations.
+//! The ARC credit is n2064 (2026-12-15), removed and restored on 2026-12-28 (n3387, n3425) once the memory floor caps the actions group.
 //! The scheduler's minimum ledger subtracts reservations and never adds the reported ARC credit again.
 //!
 //! An action that does not fit waits in the queue, in the queue's order.

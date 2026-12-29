@@ -24,7 +24,7 @@ use std::process::Stdio;
 
 use nativelink_macro::nativelink_test;
 use nativelink_util::common::make_temp_path;
-use nativelink_worker::action_cgroup::launcher::Launch;
+use nativelink_worker::action_cgroup::launcher::{Launch, OomRank};
 use nativelink_worker::constants::BELOW_LANDING_NICE;
 use tokio::io::AsyncReadExt;
 
@@ -59,8 +59,13 @@ async fn enters_before_exec_and_preserves_the_action_process() -> io::Result<()>
         OsStr::from_bytes(b"a b\xff"),
     ];
     let path = std::env::var("PATH").unwrap();
-    let (mut command, launch) =
-        Launch::prepare(Path::new(SERVER), &leaf, Path::new("/bin/sh"), &args)?;
+    let (mut command, launch) = Launch::prepare(
+        Path::new(SERVER),
+        &leaf,
+        OomRank::Landing,
+        Path::new("/bin/sh"),
+        &args,
+    )?;
     let child = command
         .current_dir(&leaf)
         .process_group(0)
@@ -132,8 +137,13 @@ async fn successive_launches_use_one_shared_leaf() -> io::Result<()> {
             "read -r moved < cgroup.procs && test \"$moved\" = 0",
         ]
         .map(OsStr::new);
-        let (mut command, launch) =
-            Launch::prepare(Path::new(SERVER), &leaf, Path::new("/bin/sh"), &args)?;
+        let (mut command, launch) = Launch::prepare(
+            Path::new(SERVER),
+            &leaf,
+            OomRank::Landing,
+            Path::new("/bin/sh"),
+            &args,
+        )?;
         let mut child = command.current_dir(&leaf).spawn()?;
         drop(command);
         launch.finish(&BTreeMap::new()).await?;
@@ -141,7 +151,8 @@ async fn successive_launches_use_one_shared_leaf() -> io::Result<()> {
         let after = std::fs::metadata(&leaf)?;
         assert_eq!(after.ino(), before.ino());
         assert_eq!(after.modified()?, before.modified()?);
-        assert_eq!(std::fs::read_dir(&leaf)?.count(), 1);
+        // cgroup.procs, and cgroup.subtree_control where setup let each action have its own group.
+        assert_eq!(std::fs::read_dir(&leaf)?.count(), 2);
         assert_eq!(
             std::fs::metadata(&root.actions_dir)?.modified()?,
             parent.modified()?
@@ -152,19 +163,28 @@ async fn successive_launches_use_one_shared_leaf() -> io::Result<()> {
 }
 
 #[nativelink_test]
-async fn failed_move_runs_action_without_changing_stderr() -> io::Result<()> {
+async fn failed_move_never_runs_the_action() -> io::Result<()> {
     let leaf = shared_leaf();
     let args = ["sh", "-c", r#"printf %s "$RESULT" >&2; exit 17"#].map(OsStr::new);
-    let (mut command, launch) =
-        Launch::prepare(Path::new(SERVER), &leaf, Path::new("/bin/sh"), &args)?;
+    let (mut command, launch) = Launch::prepare(
+        Path::new(SERVER),
+        &leaf,
+        OomRank::Landing,
+        Path::new("/bin/sh"),
+        &args,
+    )?;
     let child = command.stderr(Stdio::piped()).spawn()?;
     drop(command);
-    launch
+    // The leaf has no cgroup.procs, so the move fails and the launcher is never released.
+    let error = launch
         .finish(&BTreeMap::from([("RESULT".into(), "action".into())]))
-        .await?;
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::NotFound);
     let output = child.wait_with_output().await?;
-    assert_eq!(output.status.code(), Some(17));
-    assert_eq!(output.stderr, b"action");
+    assert!(!output.status.success());
+    // The action itself never ran, so its own stderr text never appears.
+    assert!(!String::from_utf8_lossy(&output.stderr).contains("action"), "{output:?}");
     Ok(())
 }
 
@@ -184,6 +204,7 @@ async fn losing_the_worker_before_release_cannot_start_the_action() -> io::Resul
         .current_dir(&leaf)
         .arg(nativelink_worker::action_cgroup::launcher::SUBCOMMAND)
         .arg(&procs)
+        .arg(nativelink_worker::action_cgroup::launcher::INHERIT_OOM_SCORE)
         .args(["/bin/sh", "sh", "-c", "echo started > ran"])
         .stdin(OwnedFd::from(launcher))
         .stderr(Stdio::null())
@@ -207,6 +228,7 @@ async fn missing_executable_is_a_spawn_error() -> io::Result<()> {
     let (mut command, launch) = Launch::prepare(
         Path::new(SERVER),
         &leaf,
+        OomRank::Landing,
         Path::new("/no/such/action"),
         &[OsStr::new("action")],
     )?;
@@ -223,9 +245,16 @@ async fn missing_executable_is_a_spawn_error() -> io::Result<()> {
 #[nativelink_test]
 async fn drop_kills_the_execed_action() -> io::Result<()> {
     let leaf = shared_leaf();
+    // The launcher must enter the leaf before it may exec.
+    std::fs::write(leaf.join("cgroup.procs"), [])?;
     let args = ["sh", "-c", "printf x; exec sleep 300"].map(OsStr::new);
-    let (mut command, launch) =
-        Launch::prepare(Path::new(SERVER), &leaf, Path::new("/bin/sh"), &args)?;
+    let (mut command, launch) = Launch::prepare(
+        Path::new(SERVER),
+        &leaf,
+        OomRank::Landing,
+        Path::new("/bin/sh"),
+        &args,
+    )?;
     let mut child = command
         .stdout(Stdio::piped())
         .kill_on_drop(true)
@@ -283,8 +312,13 @@ __attribute__((constructor)) static void observe(void) {
         ("OBSERVE_VALUE".into(), "requested=value".into()),
     ]);
     let args = ["sh", "-c", ":"].map(OsStr::new);
-    let (mut command, launch) =
-        Launch::prepare(Path::new(SERVER), &leaf, Path::new("/bin/sh"), &args)?;
+    let (mut command, launch) = Launch::prepare(
+        Path::new(SERVER),
+        &leaf,
+        OomRank::Landing,
+        Path::new("/bin/sh"),
+        &args,
+    )?;
     let child = command.current_dir(&leaf).stderr(Stdio::piped()).spawn()?;
     drop(command);
     launch.finish(&environment).await?;
@@ -293,6 +327,47 @@ __attribute__((constructor)) static void observe(void) {
     assert_eq!(output.stderr, b"0:requested=value\n");
     for path in [source, library, procs] {
         std::fs::remove_file(path)?;
+    }
+    Ok(())
+}
+
+#[nativelink_test]
+async fn ordinary_actions_rank_first_and_landing_last()
+-> io::Result<()> {
+    for (rank, expected) in [
+        (
+            OomRank::Ordinary,
+            format!("{}\n", nativelink_worker::constants::ORDINARY_OOM_SCORE_ADJ),
+        ),
+        (
+            OomRank::Landing,
+            format!("{}\n", nativelink_worker::constants::LANDING_OOM_SCORE_ADJ),
+        ),
+    ] {
+        let leaf = shared_leaf();
+        std::fs::write(leaf.join("cgroup.procs"), [])?;
+        let args = [
+            OsStr::new("sh"),
+            OsStr::new("-c"),
+            OsStr::new("read -r score < /proc/self/oom_score_adj; printf '%s\\n' \"$score\""),
+        ];
+        let (mut command, launch) =
+            Launch::prepare(Path::new(SERVER), &leaf, rank, Path::new("/bin/sh"), &args)?;
+        let child = command
+            .current_dir(&leaf)
+            .kill_on_drop(true)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        drop(command);
+        launch.finish(&BTreeMap::new()).await?;
+        let output = child.wait_with_output().await?;
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout),
+            expected,
+            "{rank:?}"
+        );
     }
     Ok(())
 }
