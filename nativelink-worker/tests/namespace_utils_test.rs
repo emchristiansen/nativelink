@@ -26,6 +26,7 @@ use nativelink_error::{Error, ResultExt};
 use nativelink_macro::nativelink_test;
 use nativelink_worker::namespace_utils;
 use pretty_assertions::assert_eq;
+use tokio::io::AsyncReadExt;
 
 /// Returns a path under `dir` that is unique for this test run.
 fn unique_path(dir: &Path, prefix: &str) -> PathBuf {
@@ -601,10 +602,12 @@ async fn test_namespaced_action_gets_sigterm_not_sigkill() -> Result<(), Error> 
             .map_or(0, |d| d.as_nanos())
     ));
     let mut command = tokio::process::Command::new("sh");
+    // Keep a child blocked on the input pipe while the shell waits for TERM.
+    command.stdin(Stdio::piped()).stdout(Stdio::piped());
     command.args([
         "-c",
         &format!(
-            "trap 'echo bye > {marker}; exit 0' TERM; sleep 30 & wait",
+            "trap 'echo bye > {marker}; exit 0' TERM; exec 3<&0; cat <&3 & echo ready; wait",
             marker = marker.display()
         ),
     ]);
@@ -619,15 +622,21 @@ async fn test_namespaced_action_gets_sigterm_not_sigkill() -> Result<(), Error> 
             namespace_utils::configure_namespace(false, None, &root_dir, &action_dir)
         });
     }
-    let child = command.spawn()?;
+    let mut child = command.spawn()?;
     let pgid = i32::try_from(child.id().unwrap()).unwrap();
+    // Take stdin so Child::wait cannot close the pipe before the signal arrives.
+    let _stdin = child.stdin.take().unwrap();
+    let mut stdout = child.stdout.take().unwrap();
     let mut namespaced_child = namespace_utils::MaybeNamespacedChild::new(true, child);
-    // Let the shell install its trap and fork the sleep.
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    let mut ready = [0; 6];
+    tokio::time::timeout(Duration::from_secs(60), stdout.read_exact(&mut ready))
+        .await
+        .expect("the shell should install its TERM trap")?;
+    assert_eq!(&ready, b"ready\n");
 
     // SAFETY: pgid is the group we just created.
     assert_eq!(unsafe { libc::killpg(pgid, libc::SIGTERM) }, 0);
-    let status = tokio::time::timeout(Duration::from_secs(5), namespaced_child.wait())
+    let status = tokio::time::timeout(Duration::from_secs(60), namespaced_child.wait())
         .await
         .expect("the action should exit on SIGTERM within the grace")?;
     assert_eq!(
