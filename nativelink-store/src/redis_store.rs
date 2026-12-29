@@ -4109,6 +4109,22 @@ mod sentinel_reresolve_tests {
     const FIXTURE_TIMEOUT: Duration = Duration::from_secs(60);
     type SentinelStore = RedisStore<ConnectionManager, StandardRedisManager<ConnectionManager>>;
 
+    // redis-rs uses a fixed 500 ms response timeout during Sentinel discovery.
+    // Pause only for setup. A blocking task prevents Tokio from advancing time
+    // while loopback I/O is pending and bounds setup by real elapsed time.
+    async fn connect_fixture(spec: RedisSpec) -> Arc<SentinelStore> {
+        let (done, wait) = std::sync::mpsc::channel::<()>();
+        tokio::time::pause();
+        let deadline = tokio::task::spawn_blocking(move || wait.recv_timeout(FIXTURE_TIMEOUT));
+        let store = tokio::select! {
+            result = SentinelStore::new_standard(spec) => result.unwrap(),
+            _ = deadline => panic!("Sentinel fixture setup timed out"),
+        };
+        tokio::time::resume();
+        drop(done);
+        store
+    }
+
     /// A fake node: the sentinel names the node on `master_port`; a data node
     /// answers GET with its own name.
     struct Node {
@@ -4234,14 +4250,13 @@ mod sentinel_reresolve_tests {
             let (_sentinel, sentinel_port) = start("sentinel", master_port.clone()).await;
             master_port.store(old_port, Ordering::Release);
 
-            let store = RedisStore::new_standard(RedisSpec {
+            let store = connect_fixture(RedisSpec {
                 addresses: vec![format!("redis+sentinel://127.0.0.1:{sentinel_port}/")],
                 mode: RedisMode::Sentinel,
                 connection_timeout_ms: FIXTURE_TIMEOUT.as_millis() as u64,
                 ..Default::default()
             })
-            .await
-            .unwrap();
+            .await;
             let get = || async {
                 let (mut connection, _) = store.connection_manager.get_connection().await.unwrap();
                 connection.get::<_, String>("key").await.unwrap()
@@ -4291,7 +4306,7 @@ mod sentinel_reresolve_tests {
                 connection_timeout_ms: FIXTURE_TIMEOUT.as_millis() as u64,
                 ..Default::default()
             };
-            let mut store = SentinelStore::new_standard(spec.clone()).await.unwrap();
+            let mut store = connect_fixture(spec.clone()).await;
 
             // The 300 ms exception models a silent sentinel within the one-second
             // sharing assertion and must not apply to fixture setup or recovery.
@@ -4352,14 +4367,13 @@ mod sentinel_reresolve_tests {
     async fn store_with_a_channel(
         sentinel_port: u16,
     ) -> Arc<SentinelStore> {
-        RedisStore::new_standard(RedisSpec {
+        connect_fixture(RedisSpec {
             addresses: vec![format!("redis+sentinel://127.0.0.1:{sentinel_port}/")],
             mode: RedisMode::Sentinel,
             experimental_pub_sub_channel: Some("BEP".to_string()),
             ..Default::default()
         })
         .await
-        .unwrap()
     }
 
     fn writes(node: &Node) -> Vec<String> {
@@ -4426,15 +4440,14 @@ mod sentinel_reresolve_tests {
             let (new, new_port) = start("new", master_port.clone()).await;
             let (_sentinel, sentinel_port) = start("sentinel", master_port.clone()).await;
             master_port.store(old_port, Ordering::Release);
-            let store = RedisStore::new_standard(RedisSpec {
+            let store = connect_fixture(RedisSpec {
                 addresses: vec![format!("redis+sentinel://127.0.0.1:{sentinel_port}/")],
                 mode: RedisMode::Sentinel,
                 experimental_pub_sub_channel: Some("BEP".to_string()),
                 command_timeout_ms: 500,
                 ..Default::default()
             })
-            .await
-            .unwrap();
+            .await;
 
             master_port.store(new_port, Ordering::Release);
             old.silent.store(true, Ordering::Release);
