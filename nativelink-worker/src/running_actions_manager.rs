@@ -5370,11 +5370,11 @@ impl RunningActionImpl {
                 };
 
                 let input_mounts = self.state.lock().input_mounts.clone();
-                let bind_mounts = input_mounts
-                    .as_ref()
-                    .map(|mounts| mounts.bind_mounts())
-                    .transpose()?
-                    .unwrap_or_default();
+                let bind_mounts = if let Some(mounts) = input_mounts {
+                    spawn_blocking!("prepare_input_mounts", move || mounts.bind_mounts()).await??
+                } else {
+                    Vec::new()
+                };
                 Some(Arc::new(move || {
                     crate::namespace_utils::configure_namespace_with_input_mounts(
                         mount,
