@@ -709,7 +709,7 @@ mod tests {
         // A worker that never reads/writes — shutdown grace expires, we SIGKILL.
         let dir = tempfile::tempdir().unwrap();
         let script = echo_script(dir.path(), "exec sleep 30\n", "Start-Sleep -Seconds 30\n");
-        let worker = LiveWorker::spawn(
+        let mut worker = LiveWorker::spawn(
             &script.executable,
             script.startup_args(),
             WireFormat::Json,
@@ -718,10 +718,21 @@ mod tests {
             false,
         )
         .unwrap();
-        let start = Instant::now();
-        worker.shutdown(Duration::from_millis(100)).await;
-        // SIGKILL should arrive well within a second.
-        assert!(start.elapsed() < Duration::from_secs(2));
+        // Observe the kill directly, before shutdown's reap discards the status.
+        let status = tokio::time::timeout(Duration::from_secs(60), async {
+            worker.stop(Duration::from_millis(100)).await;
+            worker.child.wait().await
+        })
+        .await
+        .expect("worker did not terminate")
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::ExitStatusExt;
+            assert_eq!(status.signal(), Some(libc::SIGKILL));
+        }
+        #[cfg(windows)]
+        assert!(!status.success());
     }
 
     #[nativelink_test]
