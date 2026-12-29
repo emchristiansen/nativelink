@@ -244,11 +244,15 @@ impl Launcher {
                     .err()
                     .and_then(|e| e.raw_os_error())
                     .unwrap_or(libc::EIO);
-                libc::write(
+                // A blocking pipe write smaller than PIPE_BUF is atomic.
+                // EINTR before delivery must not look like exec's clean EOF.
+                while libc::write(
                     report.as_raw_fd(),
                     (&raw const errno).cast(),
                     size_of_val(&errno),
-                );
+                ) < 0
+                    && *libc::__errno_location() == libc::EINTR
+                {}
                 libc::_exit(127);
             }
         }
