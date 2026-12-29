@@ -1023,16 +1023,15 @@ async fn spawn_action(
     program: &Path,
     args: &[&OsStr],
     environment: &BTreeMap<String, String>,
-    #[cfg(target_os = "linux")] launcher: Option<(&Path, &crate::action_cgroup::ActionGroup)>,
+    #[cfg(target_os = "linux")] launcher: Option<(&Path, &Path, crate::action_cgroup::OomRank)>,
     spawn: impl Fn(ActionCommand) -> Result<StartedAction, Error>,
 ) -> Result<StartedAction, Error> {
     #[cfg(target_os = "linux")]
-    if let Some((executable, group)) = launcher {
+    if let Some((executable, leaf, rank)) = launcher {
         use crate::action_cgroup::launcher::Launch;
 
         let attempt = async {
-            let (command, mut launch) =
-                Launch::prepare(executable, group.dir(), group.rank(), program, args)?;
+            let (command, mut launch) = Launch::prepare(executable, leaf, rank, program, args)?;
             let mut started = spawn(ActionCommand::Grouped(command))?;
             if let Err(error) = launch.release(environment).await {
                 // Reap the unreleased launcher; the action never starts.
@@ -5517,7 +5516,7 @@ impl RunningActionImpl {
             #[cfg(target_os = "linux")]
             action_group
                 .as_ref()
-                .map(|group| (Path::new("/proc/self/exe"), group)),
+                .map(|group| (Path::new("/proc/self/exe"), group.dir(), group.rank())),
             spawn,
         )
         .await
@@ -8559,10 +8558,7 @@ mod tests {
         )?;
         let processes = Arc::new(ActionProcesses::default());
         let missing = root.path().join("missing");
-        let group = crate::action_cgroup::ActionGroup::make(
-            root.path().join("group"),
-            crate::action_cgroup::OomRank::Landing,
-        )?;
+        let leaf = crate::action_cgroup::launcher::scratch_leaf()?;
         for launcher in [Path::new("/bin/sh"), missing.as_path()] {
             let watch = Arc::new(ActionMemoryWatch::default());
             let args = ["sh", "-c", r#"printf '%s\n' "$EXPLICIT" >> runs"#].map(OsStr::new);
@@ -8571,7 +8567,7 @@ mod tests {
                 Path::new("/bin/sh"),
                 &args,
                 &environment,
-                Some((launcher, &group)),
+                Some((launcher, &leaf, crate::action_cgroup::OomRank::Landing)),
                 |command| {
                     let ActionCommand::Grouped(command) = command else {
                         panic!("unexpected fallback")
@@ -8591,6 +8587,7 @@ mod tests {
             assert!(processes.groups.lock().is_empty());
             assert!(!root.path().join("runs").try_exists()?);
         }
+        std::fs::remove_dir(&leaf)?;
         assert_eq!(
             std::fs::read_to_string(root.path().join("launches"))?,
             "entered\n"
