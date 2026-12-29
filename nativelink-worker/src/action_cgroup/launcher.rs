@@ -229,3 +229,57 @@ async fn born_in_delegated_leaf_before_exec() -> io::Result<()> {
     );
     Ok(())
 }
+
+#[cfg(test)]
+#[test]
+fn grouped_namespace_launches_during_allocation() -> io::Result<()> {
+    use std::sync::mpsc;
+    use std::thread;
+
+    // A runtime timer cannot interrupt a synchronous error-pipe read.
+    let (done, result) = mpsc::channel();
+    thread::spawn(move || {
+        let outcome = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let leaf = scratch_leaf()?;
+                let executable = which::which("true").expect("true on PATH");
+                let mut stops = Vec::new();
+                for _ in 0..2 {
+                    let (stop, running) = mpsc::channel::<()>();
+                    let (started, ready) = mpsc::channel();
+                    thread::spawn(move || {
+                        let mut blocks = Vec::new();
+                        started.send(()).unwrap();
+                        while running.try_recv() == Err(mpsc::TryRecvError::Empty) {
+                            blocks.extend((1..128).map(|n| vec![0u8; n * 32]));
+                            core::hint::black_box(&blocks);
+                            blocks.clear();
+                        }
+                    });
+                    ready.recv().unwrap();
+                    stops.push(stop);
+                }
+                for _ in 0..16 {
+                    let (launcher, _status) = Launch::prepare(
+                        &executable,
+                        &leaf,
+                        OomRank::Landing,
+                        &executable,
+                        &[OsStr::new("true")],
+                    )?;
+                    let mut child = launcher.spawn_with(Path::new("/"), || {
+                        crate::namespace_utils::configure_namespace(false, None, c"/", c"/")
+                    })?;
+                    assert!(child.wait().await?.success());
+                }
+                std::fs::remove_dir(leaf)
+            });
+        done.send(outcome).unwrap();
+    });
+    result
+        .recv_timeout(core::time::Duration::from_secs(120))
+        .expect("grouped namespace launch stalled or panicked")
+}

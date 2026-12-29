@@ -993,10 +993,18 @@ pub fn configure_namespace_with_input_mounts(
         }
     }
 
-    // Fork to enter the PID namespace.
-    // SAFETY: We are already in a required async-signal-safe environment, we
-    // will continue to ensure that ongoing.
-    match unsafe { libc::fork() } {
+    // The grouped launcher was itself raw-cloned, so libc fork preparation
+    // could take locks inherited from absent threads. Enter the PID namespace
+    // without libc handlers. Legacy clone also works where clone3 is blocked
+    // for direct (ungrouped) actions. s390x reverses stack and flags.
+    #[cfg(target_arch = "s390x")]
+    let (first, second) = (0, libc::SIGCHLD);
+    #[cfg(not(target_arch = "s390x"))]
+    let (first, second) = (libc::SIGCHLD, 0);
+    // SAFETY: No CLONE_VM, so a null stack copies the caller's stack.
+    // No pointer arguments are accessed with just SIGCHLD.
+    let child = unsafe { libc::syscall(libc::SYS_clone, first, second, 0, 0, 0) };
+    match child as libc::pid_t {
         0 => {
             // SAFETY: This function is async-signal-safe and references no memory or resources.
             if unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) } != 0 {
