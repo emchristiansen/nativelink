@@ -626,7 +626,7 @@ fn start_action_resource_usage_sampler(
     pgid: u32,
     ceilings: Ceilings,
     oom_limit_kb: Option<u64>,
-    disk_directory: Option<(PathBuf, Arc<DiskBaseline>)>,
+    disk_directory: Option<(PathBuf, SystemTime)>,
     process_table: Arc<ProcessTableCache>,
 ) -> ActionResourceUsageSampler {
     let (stop_tx, stop_rx) = watch::channel(false);
@@ -644,46 +644,18 @@ fn start_action_resource_usage_sampler(
     ActionResourceUsageSampler { stop_tx, handle }
 }
 
-/// A CAS eviction can change link count and ctime without a write.
-#[cfg(unix)]
-#[derive(PartialEq, Eq, Hash)]
-struct StagedFile {
-    device: u64,
-    inode: u64,
-    modified: SystemTime,
-    size: u64,
-}
-
-/// Only retain inputs that could pass the inclusive cutoff, including
-/// private copies made in the same clock tick and future-dated inputs.
-pub struct DiskBaseline {
-    #[cfg(unix)]
-    since: SystemTime,
-    #[cfg(unix)]
-    staged: HashSet<StagedFile>,
-}
-
-impl DiskBaseline {
-    pub fn capture(directory: &Path, since: SystemTime) -> Self {
-        #[cfg(unix)]
-        {
-            let mut staged = HashSet::new();
-            visit_recent_files(directory, since, |file, _| {
-                staged.insert(file);
-            });
-            Self { since, staged }
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = (directory, since);
-            Self {}
-        }
-    }
-}
-
-/// Walk regular files without following symlinks, on the blocking pool.
-#[cfg(unix)]
-fn visit_recent_files(directory: &Path, since: SystemTime, mut visit: impl FnMut(StagedFile, u64)) {
+/// KiB on disk of the files under `directory` that the action wrote: regular
+/// files modified at or after `since`, the directory's stamp from just
+/// before its command started (see [`directory_stamp`]). Its
+/// inputs were materialized before that, as hard links into the CAS store
+/// or private copies, and keep their earlier times, so they are told apart
+/// by time rather than by link count: a hard link drops to one link the
+/// moment the store evicts the blob, and would then pass for the action's
+/// own. Symlinks and the directories' own blocks are not counted. Blocking;
+/// run it on the blocking pool.
+#[cfg(target_family = "unix")]
+pub fn directory_private_kb(directory: &Path, since: SystemTime) -> u64 {
+    let mut total_blocks: u64 = 0;
     let mut pending = vec![directory.to_path_buf()];
     while let Some(dir) = pending.pop() {
         let Ok(entries) = std::fs::read_dir(&dir) else {
@@ -697,37 +669,18 @@ fn visit_recent_files(directory: &Path, since: SystemTime, mut visit: impl FnMut
             if file_type.is_dir() {
                 pending.push(entry.path());
             } else if file_type.is_file()
-                && let Ok(modified) = metadata.modified()
-                && modified >= since
+                && metadata.modified().is_ok_and(|modified| modified >= since)
             {
-                visit(
-                    StagedFile {
-                        device: metadata.dev(),
-                        inode: metadata.ino(),
-                        modified,
-                        size: metadata.len(),
-                    },
-                    metadata.blocks(),
-                );
+                total_blocks = total_blocks.saturating_add(metadata.blocks());
             }
         }
     }
-}
-
-#[cfg(unix)]
-pub fn directory_private_kb(directory: &Path, baseline: &DiskBaseline) -> u64 {
-    let mut total_blocks = 0u64;
-    visit_recent_files(directory, baseline.since, |file, blocks| {
-        if !baseline.staged.contains(&file) {
-            total_blocks = total_blocks.saturating_add(blocks);
-        }
-    });
     // st_blocks are 512-byte units whatever the filesystem's block size.
     total_blocks / 2
 }
 
 #[cfg(not(target_family = "unix"))]
-pub fn directory_private_kb(_directory: &Path, _baseline: &DiskBaseline) -> u64 {
+pub fn directory_private_kb(_directory: &Path, _since: SystemTime) -> u64 {
     0
 }
 
@@ -766,11 +719,11 @@ pub fn directory_stamp(_directory: &Path) -> Result<SystemTime, Error> {
 /// pool as a task of its own, so the memory samples carry on while a large
 /// tree is being walked. `None` when there is no directory to measure.
 fn start_disk_sample(
-    directory: Option<&(PathBuf, Arc<DiskBaseline>)>,
+    directory: Option<&(PathBuf, SystemTime)>,
 ) -> Option<JoinHandleDropGuard<u64>> {
-    let (directory, baseline) = directory?.clone();
+    let (directory, since) = directory?.clone();
     Some(spawn_blocking!("action_disk_sample", move || {
-        directory_private_kb(&directory, &baseline)
+        directory_private_kb(&directory, since)
     }))
 }
 
@@ -1087,7 +1040,7 @@ async fn sample_action_resource_usage(
     mut stop_rx: watch::Receiver<bool>,
     mut ceilings: Ceilings,
     oom_limit_kb: Option<u64>,
-    disk_directory: Option<(PathBuf, Arc<DiskBaseline>)>,
+    disk_directory: Option<(PathBuf, SystemTime)>,
     process_table: Arc<ProcessTableCache>,
 ) -> SampledResourceUsage {
     let mut peak_memory_kb = 0;
@@ -5469,45 +5422,6 @@ impl RunningActionImpl {
         let mut action_group = crate::action_cgroup::action_group(self.action_info.priority)
             .transpose()
             .err_tip(|| "Could not make the action's own cgroup")?;
-        // The disk reservation, held to only with `disk: soft`; disk is
-        // measured whenever the enforcement names a disk property.
-        let disk_enforcement = self
-            .running_actions_manager
-            .execution_configuration
-            .resource_enforcement
-            .as_ref()
-            .and_then(|enforcement| {
-                let property = enforcement.disk_property_name.as_deref()?;
-                let reserved_kb = self
-                    .action_info
-                    .platform_properties
-                    .get(property)
-                    .and_then(|value| value.parse::<u64>().ok())
-                    .unwrap_or(0);
-                let limit_kb = (enforcement.disk_soft && reserved_kb > 0).then(|| {
-                    reserved_kb.saturating_mul(100 + enforcement.disk_headroom_percent) / 100
-                });
-                Some((reserved_kb, limit_kb))
-            });
-        // A child can finish writing its outputs before spawn_action returns.
-        // Take the cutoff after input preparation but before the child can run.
-        let disk_directory = if disk_enforcement.is_some() {
-            let directory = PathBuf::from(&self.action_directory);
-            let since = directory_stamp(&directory).unwrap_or_else(|err| {
-                warn!(?err, "Timing the disk walk by the wall clock instead");
-                SystemTime::now()
-            });
-            Some(
-                spawn_blocking!("action_disk_baseline", move || {
-                    let baseline = DiskBaseline::capture(&directory, since);
-                    (directory, Arc::new(baseline))
-                })
-                .await
-                .err_tip(|| "Recording staged inputs for disk accounting")?,
-            )
-        } else {
-            None
-        };
         let (mut child_process, mut process_group, _owned_child) = spawn_action(
             &program,
             &args,
@@ -5568,6 +5482,26 @@ impl RunningActionImpl {
             memory_reservation.map_or(0, |(reserved_kb, _)| reserved_kb),
             Ordering::Relaxed,
         );
+        // The disk reservation, held to only with `disk: soft`; disk is
+        // measured whenever the enforcement names a disk property.
+        let disk_enforcement = self
+            .running_actions_manager
+            .execution_configuration
+            .resource_enforcement
+            .as_ref()
+            .and_then(|enforcement| {
+                let property = enforcement.disk_property_name.as_deref()?;
+                let reserved_kb = self
+                    .action_info
+                    .platform_properties
+                    .get(property)
+                    .and_then(|value| value.parse::<u64>().ok())
+                    .unwrap_or(0);
+                let limit_kb = (enforcement.disk_soft && reserved_kb > 0).then(|| {
+                    reserved_kb.saturating_mul(100 + enforcement.disk_headroom_percent) / 100
+                });
+                Some((reserved_kb, limit_kb))
+            });
         let (over_limit_tx, over_limit_rx) = oneshot::channel::<OverLimit>();
         // Holds the sender when no ceiling is enforced, so the receiver
         // below stays pending instead of resolving closed.
@@ -5592,6 +5526,14 @@ impl RunningActionImpl {
                 (memory_limit_kb.is_some() || disk_limit_kb.is_some() || pressure_kill_armed)
                     .then(|| over_limit_keepalive.take())
                     .flatten();
+            let disk_directory = disk_enforcement.map(|_| {
+                let directory = PathBuf::from(&self.action_directory);
+                let since = directory_stamp(&directory).unwrap_or_else(|err| {
+                    warn!(?err, "Timing the disk walk by the wall clock instead");
+                    SystemTime::now()
+                });
+                (directory, since)
+            });
             start_action_resource_usage_sampler(
                 pgid,
                 Ceilings {
@@ -9192,10 +9134,7 @@ mod tests {
                 pod_near_limit: Some(near_rx),
             },
             None,
-            Some((
-                dir.path().to_path_buf(),
-                Arc::new(DiskBaseline::capture(dir.path(), since)),
-            )),
+            Some((dir.path().to_path_buf(), since)),
             Arc::new(ProcessTableCache::new(RESOURCE_USAGE_SAMPLE_INTERVAL)),
         );
         // Allow the first process scan to run on a busy host before measuring wakeups.

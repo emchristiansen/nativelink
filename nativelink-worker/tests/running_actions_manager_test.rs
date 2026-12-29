@@ -8415,16 +8415,6 @@ exit 0
         std::fs::hard_link(&linked, dir.path().join("linked-2.bin")).unwrap();
         let since =
             nativelink_worker::running_actions_manager::directory_stamp(dir.path()).unwrap();
-        // A private input and an immediate output share the filesystem tick.
-        let staged = dir.path().join("staged.bin");
-        std::fs::write(&staged, &data).unwrap();
-        let file = std::fs::File::open(&staged).unwrap();
-        file.set_modified(since).unwrap();
-        file.sync_all().unwrap();
-        assert_eq!(file.metadata().unwrap().modified().unwrap(), since);
-        assert!(file.metadata().unwrap().blocks() > 0);
-        let baseline =
-            nativelink_worker::running_actions_manager::DiskBaseline::capture(dir.path(), since);
         let own = dir.path().join("own.bin");
         std::fs::write(&own, &data).unwrap();
         std::fs::create_dir(dir.path().join("sub")).unwrap();
@@ -8439,7 +8429,7 @@ exit 0
         }
         std::os::unix::fs::symlink(&own, dir.path().join("own-symlink")).unwrap();
         let kb =
-            nativelink_worker::running_actions_manager::directory_private_kb(dir.path(), &baseline);
+            nativelink_worker::running_actions_manager::directory_private_kb(dir.path(), since);
         let own_blocks = own.metadata().unwrap().blocks();
         let deep_blocks = deep.metadata().unwrap().blocks();
         assert!(own_blocks > 0 && deep_blocks > 0);
