@@ -1546,7 +1546,9 @@ mod tests {
         let tmp = tempdir().unwrap();
         let root = pool_root(tmp.path());
         let leaf = &root.actions_leaf;
-        let dirs = [0, 1].map(|_| finish_group(fake_group(&root), "populated 1\n"));
+        // Creating a group can retry pending removals. Queue neither until both exist.
+        let groups = [fake_group(&root), fake_group(&root)];
+        let dirs = groups.map(|group| finish_group(group, "populated 1\n"));
         for dir in &dirs {
             assert_eq!(
                 std::fs::read_to_string(dir.join("cgroup.kill")).unwrap(),
