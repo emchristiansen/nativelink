@@ -814,11 +814,18 @@ async fn test_maybe_namespaced_child_try_wait() -> Result<(), Error> {
         });
     }
     let child_exited = command_exited.spawn()?;
+    let pid = child_exited.id().expect("new child has a pid");
     let mut namespaced_child_exited =
         namespace_utils::MaybeNamespacedChild::new(true, child_exited);
 
-    // Tokio retains the exit status for subsequent try_wait calls.
-    namespaced_child_exited.wait().await?;
+    // Observe the exit but leave the status for try_wait to collect.
+    let mut info = core::mem::MaybeUninit::<libc::siginfo_t>::uninit();
+    // SAFETY: info provides writable storage for waitid and is never read here.
+    if unsafe { libc::waitid(libc::P_PID, pid, info.as_mut_ptr(), libc::WEXITED | libc::WNOWAIT) }
+        != 0
+    {
+        return Err(std::io::Error::last_os_error().into());
+    }
 
     // try_wait should return Some(status)
     let status = namespaced_child_exited.try_wait()?;
