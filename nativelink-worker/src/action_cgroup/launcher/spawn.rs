@@ -73,6 +73,8 @@ pub struct Child {
 struct Process {
     pid: libc::pid_t,
     status: Option<ExitStatus>,
+    #[cfg(test)]
+    kill_signal: i32,
 }
 
 impl Process {
@@ -96,7 +98,11 @@ impl Process {
 
     fn terminate(&self) -> io::Result<()> {
         // SAFETY: The child remains registered and unreaped until collect succeeds.
-        if self.status.is_none() && unsafe { libc::kill(self.pid, libc::SIGKILL) } < 0 {
+        #[cfg(test)]
+        let signal = self.kill_signal;
+        #[cfg(not(test))]
+        let signal = libc::SIGKILL;
+        if self.status.is_none() && unsafe { libc::kill(self.pid, signal) } < 0 {
             return Err(io::Error::last_os_error());
         }
         Ok(())
@@ -107,7 +113,23 @@ impl Drop for Process {
     fn drop(&mut self) {
         if self.status.is_none() {
             drop(self.terminate());
-            drop(self.collect(0));
+            if let Ok(None) = self.collect(libc::WNOHANG) {
+                // SIGKILL may be pending behind uninterruptible I/O. Transfer
+                // only the wait, never signal the PID again after handoff.
+                let pid = self.pid;
+                let reap = move || {
+                    // SAFETY: This is our child, and we discard its status.
+                    while unsafe { libc::waitpid(pid, core::ptr::null_mut(), 0) } == -1
+                        && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted
+                    {
+                    }
+                };
+                if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+                    drop(runtime.spawn_blocking(reap));
+                } else {
+                    drop(std::thread::Builder::new().spawn(reap));
+                }
+            }
         }
     }
 }
@@ -233,6 +255,8 @@ impl Launcher {
         let process = Process {
             pid: pid as libc::pid_t,
             status: None,
+            #[cfg(test)]
+            kill_signal: libc::SIGKILL,
         };
         // SAFETY: CLONE_PIDFD returned a new descriptor owned by this parent.
         // OwnedFd keeps it open and stable throughout registration.
@@ -252,4 +276,36 @@ impl Launcher {
             ready,
         })
     }
+}
+
+#[cfg(test)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancellation_returns_before_the_child_can_exit() -> io::Result<()> {
+    use core::time::Duration;
+    use std::process::{Command, Stdio};
+
+    let mut child = Command::new("/bin/sh")
+        .args(["-c", "read -r release"])
+        .stdin(Stdio::piped())
+        .spawn()?;
+    let pid = child.id();
+    let process = Process {
+        pid: pid as libc::pid_t,
+        status: None,
+        // Signal zero checks the PID but leaves the child blocked on the
+        // pipe, simulating a kill that cannot take effect until I/O ends.
+        kill_signal: 0,
+    };
+    let path = format!("/proc/{pid}");
+    tokio::time::timeout(Duration::from_secs(120), async {
+        tokio::spawn(async move { drop(process) }).await?;
+        assert!(Path::new(&path).exists());
+        drop(child.stdin.take());
+        // A zombie still has a proc entry until the background wait succeeds.
+        while Path::new(&path).try_exists()? {
+            tokio::task::yield_now().await;
+        }
+        Ok::<_, io::Error>(())
+    })
+    .await?
 }
