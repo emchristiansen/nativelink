@@ -962,8 +962,27 @@ use crate::namespace_utils::ActionChild;
 #[cfg(not(target_os = "linux"))]
 type ActionChild = process::Child;
 
+struct DirectCommand {
+    command: process::Command,
+    cancelled: Arc<Mutex<bool>>,
+}
+
+impl DirectCommand {
+    fn spawn(mut self) -> Result<process::Child, Error> {
+        // Serialize cancellation with the actual spawn syscall. If spawn wins,
+        // directory cleanup must wait for it, just as with inline spawn.
+        let cancelled = self.cancelled.lock();
+        if *cancelled {
+            return Err(make_err!(Code::Cancelled, "Action cancelled before spawn"));
+        }
+        // An unclaimed result drops the kill-on-drop child (Tokio reaps it)
+        // and the process-group registration (which kills descendants).
+        Ok(self.command.kill_on_drop(true).spawn()?)
+    }
+}
+
 enum ActionCommand {
-    Direct(process::Command),
+    Direct(DirectCommand),
     #[cfg(target_os = "linux")]
     Grouped(crate::action_cgroup::launcher::Launcher),
 }
@@ -1015,6 +1034,9 @@ async fn spawn_action(
     command.arg0(args[0]);
     command.args(&args[1..]).stdin(Stdio::null());
     command.env_clear().envs(environment);
+    let cancelled = Arc::new(Mutex::new(false));
+    let _cancel = guard(cancelled.clone(), |flag| *flag.lock() = true);
+    let command = DirectCommand { command, cancelled };
     spawn_blocking!("spawn_direct_action", move || {
         spawn(ActionCommand::Direct(command))
     })
@@ -5377,9 +5399,9 @@ impl RunningActionImpl {
                                 namespace.as_ref().map_or(Ok(()), |configure| configure())
                             })?)
                         }
-                        ActionCommand::Direct(mut command_builder) => {
+                        ActionCommand::Direct(mut direct) => {
+                            let command_builder = &mut direct.command;
                             command_builder
-                                .kill_on_drop(true)
                                 .stdout(Stdio::piped())
                                 .stderr(Stdio::piped())
                                 .current_dir(&cwd);
@@ -5399,7 +5421,7 @@ impl RunningActionImpl {
                             #[cfg(target_family = "unix")]
                             command_builder.process_group(0);
 
-                            command_builder.spawn()?.into()
+                            direct.spawn()?.into()
                         }
                     };
                     let pid = child.id();
@@ -8495,6 +8517,42 @@ mod tests {
             };
             assert!(usage.has_sample());
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn cancelled_direct_action_never_spawns() {
+        let root = tempfile::tempdir().unwrap();
+        let marker = root.path().join("ran");
+        let path = marker.clone();
+        let (paused, ready) = tokio::sync::oneshot::channel();
+        let (resume, gate) = std::sync::mpsc::channel();
+        let (done, finished) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(async move {
+            spawn_action(
+                Path::new("/bin/touch"),
+                &[OsStr::new("touch"), path.as_os_str()],
+                &BTreeMap::new(),
+                None,
+                move |command| {
+                    let ActionCommand::Direct(direct) = command else {
+                        panic!("expected direct command")
+                    };
+                    paused.send(()).unwrap();
+                    gate.recv_timeout(Duration::from_secs(10)).unwrap();
+                    let error = direct.spawn().unwrap_err();
+                    done.send(error.code).unwrap();
+                    Err(error)
+                },
+            )
+            .await
+        });
+        ready.await.unwrap();
+        task.abort();
+        assert!(matches!(task.await, Err(error) if error.is_cancelled()));
+        resume.send(()).unwrap();
+        assert_eq!(finished.await.unwrap(), Code::Cancelled);
+        assert!(!marker.exists());
     }
 
     #[cfg(target_os = "linux")]
