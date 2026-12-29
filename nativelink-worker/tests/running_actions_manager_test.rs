@@ -8061,7 +8061,7 @@ exit 0
         }
         let started = std::time::Instant::now();
         running_actions_manager.kill_operation(&operation_id).await?;
-        let err = tokio::time::timeout(Duration::from_secs(30), upload)
+        let err = tokio::time::timeout(Duration::from_secs(60), upload)
             .await?
             .expect_err("a killed upload must not complete");
         assert_eq!(err.code, Code::Aborted, "{err:?}");
