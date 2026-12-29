@@ -7570,12 +7570,16 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
         trace.enter(WritePhase::Write);
         let stopping = self.stopping.cancelled();
         tokio::pin!(stopping);
+        // Tokio dispatches each file write to the blocking pool. Coalesce
+        // small chunks and split oversized ones below Tokio's 2 MiB limit.
+        // Keep the wait for a full piece (or EOF) interruptible by shutdown.
+        const WRITE_PIECE_BYTES: usize = 1024 * 1024;
         let mut data_size = 0;
         loop {
             let mut data = tokio::select! {
                 biased;
                 () = &mut stopping => return Err(make_err!(Code::Unavailable, "Upload interrupted by shutdown")),
-                result = reader.recv() => result,
+                result = reader.consume(Some(WRITE_PIECE_BYTES)) => result,
             }.err_tip(|| "Failed to receive data in filesystem store")?;
             let data_len = data.len();
             if data_len == 0 {

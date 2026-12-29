@@ -881,7 +881,9 @@ async fn eviction_on_insert_calls_unref_once() -> Result<(), Error> {
 #[nativelink_test]
 async fn rename_on_insert_fails_due_to_filesystem_error_proper_cleanup_happens() -> Result<(), Error>
 {
-    const INITIAL_CONTENT: &str = "hello";
+    // Send more than one write piece so the first reaches disk before EOF.
+    const PIECE: usize = 1024 * 1024;
+    const SIZE: usize = PIECE + 1;
 
     async fn wait_for_temp_file<Fut: Future<Output = Result<(), Error>>, F: Fn() -> Fut>(
         content_path: &str,
@@ -904,7 +906,7 @@ async fn rename_on_insert_fails_due_to_filesystem_error_proper_cleanup_happens()
                 // Ensure we have written to the file too. This ensures we have an open file handle.
                 // Failing to do this may result in the file existing, but the `update_fut` not actually
                 // sending data to it yet.
-                if std::fs::metadata(path)?.len() >= INITIAL_CONTENT.len() as u64 {
+                if std::fs::metadata(path)?.len() >= PIECE as u64 {
                     return Ok(path.clone());
                 }
             }
@@ -925,7 +927,7 @@ async fn rename_on_insert_fails_due_to_filesystem_error_proper_cleanup_happens()
         }
     }
 
-    let digest = DigestInfo::try_new(HASH1, VALUE1.len())?;
+    let digest = DigestInfo::try_new(HASH1, SIZE)?;
 
     let content_path = make_temp_path("content_path");
     let temp_path = make_temp_path("temp_path");
@@ -944,16 +946,16 @@ async fn rename_on_insert_fails_due_to_filesystem_error_proper_cleanup_happens()
     let update_fut = Arc::new(async_lock::Mutex::new(store.update(
         digest,
         rx,
-        UploadSizeInfo::MaxSize(100),
+        UploadSizeInfo::MaxSize(SIZE as u64),
     )));
     // This will process as much of the future as it can before it needs to pause.
     // Our temp file will be created and opened and ready to have contents streamed
     // to it.
     assert_eq!(poll!(&mut *update_fut.lock().await)?, Poll::Pending);
-    tx.send(INITIAL_CONTENT.into()).await?;
+    tx.send(Bytes::from(vec![1; SIZE])).await?;
 
     // Now we extract that temp file that is generated.
-    wait_for_temp_file(&content_path, || {
+    let written = wait_for_temp_file(&content_path, || {
         let update_fut_clone = update_fut.clone();
         async move {
             // This will ensure we yield to our future and other potential spawns.
@@ -961,8 +963,10 @@ async fn rename_on_insert_fails_due_to_filesystem_error_proper_cleanup_happens()
             assert_eq!(poll!(&mut *update_fut_clone.lock().await)?, Poll::Pending);
             Ok(())
         }
-    })
-    .await?;
+    });
+    tokio::time::timeout(TASK_JOIN_LIMIT, written)
+        .await
+        .expect("first write did not reach the temp file")?;
 
     // Now make it impossible for the file to be moved into the final path.
     // This will trigger an error on `rename()`.
@@ -3874,6 +3878,34 @@ async fn main_executable_variant_is_shared_off_macos() -> Result<(), Error> {
     Ok(())
 }
 
+#[nativelink_test]
+async fn streamed_updates_preserve_bytes_across_write_boundaries() -> Result<(), Error> {
+    let store = FilesystemStore::<FileEntryImpl>::new(&FilesystemSpec {
+        content_path: make_temp_path("content_path"),
+        temp_path: make_temp_path("temp_path"),
+        ..Default::default()
+    })
+    .await?;
+    const MIB: usize = 1024 * 1024;
+    for (size, chunk_size) in [(4096, 127), (2 * MIB, 8191), (3 * MIB + 17, MIB + 13)] {
+        let data = Bytes::from(make_random_data(size));
+        let digest = DigestInfo::try_new(HASH1, size)?;
+        let (mut tx, rx) = make_buf_channel_pair();
+        let ((), written) = tokio::try_join!(
+            async {
+                for chunk in data.chunks(chunk_size) {
+                    tx.send(Bytes::copy_from_slice(chunk)).await?;
+                }
+                tx.send_eof()
+            },
+            store.update(digest, rx, UploadSizeInfo::ExactSize(size as u64))
+        )?;
+        assert_eq!(written, size as u64);
+        assert_eq!(store.get_part_unchunked(digest, 0, None).await?, data);
+    }
+    Ok(())
+}
+
 /// This test simulates a full disk without needing one. It writes past the `RLIMIT_FSIZE`
 /// cap, thus failing with `EFBIG`, which tokio defers exactly like `ENOSPC`. The
 /// [`SIGXFSZ`](`libc::SIGXFSZ`) signal must be ignored or the kernel will kill the process
@@ -3898,13 +3930,31 @@ async fn deferred_write_error_does_not_emplace_truncated_file() -> Result<(), Er
     let data = vec![0u8; 2 * 1024 * 1024]; // 2MiB
     let digest = DigestInfo::try_new(&"aa".repeat(32), data.len())?;
 
+    // The first piece fits, the second fails, and the third write must
+    // surface the deferred error before finalization.
+    let (mut tx, rx) = make_buf_channel_pair();
+    let size = 3 * 1024 * 1024;
+    let streamed_digest = DigestInfo::try_new(HASH2, size)?;
+    tx.send(Bytes::from(vec![0; size])).await?;
+    tx.send_eof()?;
+
     unsafe { libc::signal(libc::SIGXFSZ, libc::SIG_IGN) };
     let (old_soft, hard) = Resource::FSIZE.get()?;
     Resource::FSIZE.set(FILE_SIZE_LIMIT, hard)?;
 
     let result = store.update_oneshot(digest, data.into()).await;
+    let streamed = store
+        .update(streamed_digest, rx, UploadSizeInfo::ExactSize(size as u64))
+        .await;
     Resource::FSIZE.set(old_soft, hard)?;
 
+    let error = streamed.unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("Failed to write data into filesystem store"),
+        "{error}"
+    );
     assert!(result.is_err(), "deferred write error must surface");
 
     // No file may reach the content path.
