@@ -998,6 +998,9 @@ async fn spawn_action(
     #[cfg(target_os = "linux")] launcher: Option<(&Path, &Path, crate::action_cgroup::OomRank)>,
     spawn: impl FnOnce(ActionCommand) -> Result<StartedAction, Error> + Send + 'static,
 ) -> Result<StartedAction, Error> {
+    static SPAWNS: Semaphore = Semaphore::const_new(crate::constants::MAX_BLOCKING_SPAWNS);
+    // The blocking job keeps the permit even when its caller is cancelled.
+    let permit = SPAWNS.acquire().await.expect("spawn semaphore never closes");
     #[cfg(target_os = "linux")]
     if let Some((executable, leaf, rank)) = launcher {
         use crate::action_cgroup::launcher::Launch;
@@ -1010,6 +1013,7 @@ async fn spawn_action(
             // Only this future can send the release byte, so cancellation
             // cannot let an unfinished blocking job run the action.
             let mut started = spawn_blocking!("spawn_grouped_action", move || {
+                let _permit = permit;
                 spawn(ActionCommand::Grouped(command))
             })
             .await??;
@@ -1038,6 +1042,7 @@ async fn spawn_action(
     let _cancel = guard(cancelled.clone(), |flag| *flag.lock() = true);
     let command = DirectCommand { command, cancelled };
     spawn_blocking!("spawn_direct_action", move || {
+        let _permit = permit;
         spawn(ActionCommand::Direct(command))
     })
     .await?

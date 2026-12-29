@@ -30,6 +30,7 @@ use tokio::process::{ChildStderr, ChildStdout};
 
 #[derive(Debug)]
 pub enum PlacementError {
+    ExecTimeout,
     Reaper { source: io::Error },
     Open { leaf: PathBuf, source: io::Error },
     Clone { leaf: PathBuf, source: io::Error },
@@ -38,6 +39,7 @@ pub enum PlacementError {
 impl core::fmt::Display for PlacementError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
+            Self::ExecTimeout => write!(f, "timed out waiting for launcher exec"),
             Self::Reaper { source } => write!(f, "start launcher reaper: {source}"),
             Self::Open { leaf, source } => {
                 write!(f, "open action cgroup {}: {source}", leaf.display())
@@ -54,6 +56,7 @@ impl core::fmt::Display for PlacementError {
 impl core::error::Error for PlacementError {
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self {
+            Self::ExecTimeout => None,
             Self::Reaper { source } | Self::Open { source, .. } | Self::Clone { source, .. } => {
                 Some(source)
             }
@@ -368,13 +371,9 @@ impl Launcher {
         // during cancellation and failed registration.
         let ready = unsafe { AsyncFd::register(PidFd(pidfd)) }?;
         drop(report);
-        let mut errno = Vec::new();
-        errors.read_to_end(&mut errno)?;
-        if !errno.is_empty() {
-            return Err(io::Error::from_raw_os_error(i32::from_ne_bytes(
-                errno.try_into().map_err(|_| io::ErrorKind::InvalidData)?,
-            )));
-        }
+        // On timeout Process::drop sends SIGKILL and hands any pending
+        // wait to the pidfd reaper before the shutdown guard is released.
+        wait_for_exec(&mut errors, crate::constants::LAUNCHER_EXEC_TIMEOUT)?;
         Ok(Child {
             stdout: Some(ChildStdout::from_std(OwnedFd::from(stdout).into())?),
             stderr: Some(ChildStderr::from_std(OwnedFd::from(stderr).into())?),
@@ -382,6 +381,56 @@ impl Launcher {
             ready,
         })
     }
+}
+
+fn wait_for_exec(errors: &mut io::PipeReader, timeout: Duration) -> io::Result<()> {
+    let start = std::time::Instant::now();
+    let mut event = libc::pollfd {
+        fd: errors.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    loop {
+        let remaining = timeout.saturating_sub(start.elapsed());
+        if remaining.is_zero() {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, PlacementError::ExecTimeout));
+        }
+        let millis = i32::try_from(remaining.as_millis()).unwrap_or(i32::MAX).max(1);
+        // SAFETY: The sole reader owns this fd and event is writable.
+        let ready = unsafe { libc::poll(&raw mut event, 1, millis) };
+        if ready < 0 {
+            let error = io::Error::last_os_error();
+            if error.kind() != io::ErrorKind::Interrupted {
+                return Err(error);
+            }
+        } else if ready > 0 {
+            // The child writes one atomic errno or closes on exec. Never
+            // wait for inherited writers to close after an error.
+            let mut errno = [0; size_of::<i32>()];
+            match errors.read(&mut errno) {
+                Ok(0) => return Ok(()),
+                Ok(n) if n == errno.len() => {
+                    return Err(io::Error::from_raw_os_error(i32::from_ne_bytes(errno)));
+                }
+                Ok(_) => return Err(io::ErrorKind::InvalidData.into()),
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(error),
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn inherited_writer_cannot_hold_exec_wait_forever() -> io::Result<()> {
+    let (mut reader, _writer) = io::pipe()?;
+    let error = wait_for_exec(&mut reader, Duration::from_millis(10)).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+    assert!(matches!(
+        error.get_ref().and_then(|e| e.downcast_ref::<PlacementError>()),
+        Some(PlacementError::ExecTimeout)
+    ));
+    Ok(())
 }
 
 #[cfg(test)]

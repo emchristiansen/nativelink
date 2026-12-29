@@ -133,3 +133,13 @@ pub const MAX_IDLE_ACTION_GROUPS_PER_LEAF: usize = 3_000;
 /// OOM killer stall and wider host trouble. Waiting narrows the race but
 /// cannot prove that no scan remains.
 pub const REUSE_QUARANTINE: core::time::Duration = core::time::Duration::from_secs(60);
+
+/// Admit all 384 worker action slots while leaving 128 of Tokio's default
+/// 512 blocking threads available for input I/O and other work (n3456).
+pub const MAX_BLOCKING_SPAWNS: usize = 384;
+
+/// Allow slow namespace setup twice the 60-second starvation test gate,
+/// but prevent a stuck child or inherited pipe writer from holding the
+/// shutdown read lock and a blocking thread indefinitely (n3456).
+#[cfg(target_os = "linux")]
+pub const LAUNCHER_EXEC_TIMEOUT: core::time::Duration = core::time::Duration::from_secs(120);
