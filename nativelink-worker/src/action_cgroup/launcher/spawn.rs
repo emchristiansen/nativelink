@@ -266,8 +266,12 @@ impl Launcher {
         namespace: impl Fn() -> io::Result<()> + Send + 'static,
     ) -> io::Result<Child> {
         let cwd = cwd.to_owned();
-        let (errors, report) = io::pipe()?;
-        spawn_and_wait(errors, move || self.clone_with(&cwd, report, namespace)).await
+        spawn_and_wait(move || {
+            let (errors, report) = io::pipe()?;
+            self.clone_with(&cwd, report, namespace)
+                .map(|child| (child, errors))
+        })
+        .await
     }
 
     /// The namespace hook must be fork-safe, just like Command::pre_exec.
@@ -402,14 +406,13 @@ impl Launcher {
 /// Keep the kill-on-drop child and any registration alive across the
 /// CLOEXEC handshake, without occupying a blocking thread until exec.
 pub(crate) async fn spawn_and_wait<T, E>(
-    errors: io::PipeReader,
-    spawn: impl FnOnce() -> Result<T, E> + Send + 'static,
+    spawn: impl FnOnce() -> Result<(T, io::PipeReader), E> + Send + 'static,
 ) -> Result<T, E>
 where
     T: Send + 'static,
     E: From<io::Error> + Send + 'static,
 {
-    let started = nativelink_util::spawn_blocking!("spawn_grouped_action", spawn)
+    let (started, errors) = nativelink_util::spawn_blocking!("spawn_grouped_action", spawn)
         .await
         .map_err(io::Error::from)??;
     wait_for_exec(errors, crate::constants::LAUNCHER_EXEC_TIMEOUT).await?;
@@ -612,10 +615,10 @@ async fn delayed_exec_allows_input_io() -> io::Result<()> {
     for reader in readers {
         let ready = ready.clone();
         launches.spawn(async move {
-            spawn_and_wait(reader, move || {
+            spawn_and_wait(move || {
                 launch(&REAPER, start_reaper, || {
                     ready.send(()).unwrap();
-                    Ok::<_, io::Error>(())
+                    Ok::<_, io::Error>(((), reader))
                 })
             })
             .await

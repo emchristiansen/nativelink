@@ -799,6 +799,8 @@ impl ActionProcessGroup {
 #[derive(Debug, Default)]
 pub(crate) struct ActionProcesses {
     stopped: RwLock<bool>,
+    #[cfg(all(test, target_os = "linux"))]
+    scanned_descendants: AtomicBool,
     #[cfg(target_family = "unix")]
     groups: Mutex<HashMap<u32, Arc<ActionProcessGroup>>>,
 }
@@ -845,6 +847,8 @@ impl ActionProcesses {
             drop(watch);
         }
         let registration = ActionProcess {
+            #[cfg(target_os = "linux")]
+            awaiting_release: false,
             spawned_at,
             #[cfg(target_family = "unix")]
             processes: self.clone(),
@@ -873,6 +877,8 @@ impl ActionProcesses {
 /// Keeps a child group visible to shutdown until execution has ended or been dropped.
 #[derive(Debug)]
 pub(crate) struct ActionProcess {
+    #[cfg(target_os = "linux")]
+    awaiting_release: bool,
     spawned_at: Timestamp,
     #[cfg(target_family = "unix")]
     processes: Arc<ActionProcesses>,
@@ -938,12 +944,22 @@ impl ActionProcess {
         if let Some(pgid) = self.pgid.take() {
             let group = self.unregister(pgid);
             if let Some(group) = group {
+                // Before EXECUTE the launcher cannot have started the action.
+                // The child guard kills and reaps it even on a dropped exec wait.
+                #[cfg(target_os = "linux")]
+                if self.awaiting_release {
+                    return false;
+                }
                 let mut seeds = Vec::new();
                 group.add_seeds(pgid, &mut seeds);
                 #[cfg(target_os = "linux")]
                 if !needs_straggler_scan(end, &seeds) {
                     return false;
                 }
+                #[cfg(all(test, target_os = "linux"))]
+                self.processes
+                    .scanned_descendants
+                    .store(true, Ordering::Relaxed);
                 return signal_action_groups(&seeds, [pgid], libc::SIGKILL);
             }
         }
@@ -1072,12 +1088,13 @@ async fn spawn_action(
             // Register under the shutdown guard before returning from clone3.
             // Keep the permit through exec, even if cancelled during clone3.
             // Only this future can release the launcher to run the action.
-            let (errors, report) = std::io::pipe()?;
-            let (mut started, permit) =
-                crate::action_cgroup::launcher::spawn_and_wait(errors, move || {
-                    spawn(ActionCommand::Grouped(command, report)).map(|started| (started, permit))
-                })
-                .await?;
+            let (mut started, permit) = crate::action_cgroup::launcher::spawn_and_wait(move || {
+                let (errors, report) = std::io::pipe()?;
+                let mut started = spawn(ActionCommand::Grouped(command, report))?;
+                started.1.awaiting_release = true;
+                Ok::<_, Error>(((started, permit), errors))
+            })
+            .await?;
             drop(permit);
             if let Err(error) = launch.prepare_release(environment).await {
                 // Reap the unreleased launcher; the action never starts.
@@ -1092,9 +1109,13 @@ async fn spawn_action(
             state.lock().started = Some(started);
             let mut release = Box::pin(launch.release());
             core::future::poll_fn(|cx| {
-                let gate = state.lock();
+                let mut gate = state.lock();
                 gate.check()?;
-                release.as_mut().poll(cx).map_err(Error::from)
+                core::task::ready!(release.as_mut().poll(cx))?;
+                // Arm interruption cleanup before cancellation can take the child.
+                let (_, registration, _) = gate.started.as_mut().expect("launcher registered");
+                registration.awaiting_release = false;
+                core::task::Poll::Ready(Ok::<_, Error>(()))
             })
             .await?;
             drop(release);
@@ -8751,6 +8772,43 @@ mod tests {
             elapsed < Duration::from_secs(60),
             "timer starved for {elapsed:?}"
         );
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[nativelink_test]
+    async fn failed_launcher_exec_skips_descendant_scan() -> Result<(), Box<dyn core::error::Error>> {
+        use std::io::Write;
+
+        let processes = Arc::new(ActionProcesses::default());
+        let registry = processes.clone();
+        let missing = Path::new("/missing");
+        let result = spawn_action(
+            &ActionKill::new().0,
+            &SPAWNS,
+            missing,
+            &[missing.as_os_str()],
+            &BTreeMap::new(),
+            Some((missing, missing, crate::action_cgroup::OomRank::Landing)),
+            move |command| {
+                let ActionCommand::Grouped(_, mut report) = command else {
+                    panic!("unexpected fallback")
+                };
+                // Simulate the clone child's errno without requiring cgroup delegation.
+                let mut child = process::Command::new("/bin/true");
+                child.process_group(0).kill_on_drop(true);
+                let watch = Arc::new(ActionMemoryWatch::default());
+                let (child, registration) =
+                    registry.spawn(&mut child, ActionProcessGroup::Action(watch))?;
+                let owned = crate::reaper::OwnedChild::new(child.id());
+                report.write_all(&libc::ENOENT.to_ne_bytes())?;
+                Ok((child.into(), registration, owned))
+            },
+        )
+        .await;
+        assert_eq!(result.unwrap_err().code, Code::NotFound);
+        assert!(processes.groups.lock().is_empty());
+        assert!(!processes.scanned_descendants.load(Ordering::Relaxed));
         Ok(())
     }
 
