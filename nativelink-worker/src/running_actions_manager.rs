@@ -1085,10 +1085,13 @@ async fn spawn_action(
 
         let attempt = async {
             let (command, mut launch) = Launch::prepare(executable, leaf, rank, program, args)?;
-            // Register under the shutdown guard before returning from clone3.
+            // Register under the shutdown guard before waiting for exec.
             // Keep the permit through exec, even if cancelled during clone3.
             // Only this future can release the launcher to run the action.
+            let queued = state.clone();
             let (mut started, permit) = crate::action_cgroup::launcher::spawn_and_wait(move || {
+                // Scheduler cancellation leaves the placement receiver open.
+                queued.lock().check()?;
                 let (errors, report) = std::io::pipe()?;
                 let mut started = spawn(ActionCommand::Grouped(command, report))?;
                 started.1.awaiting_release = true;
@@ -1121,7 +1124,15 @@ async fn spawn_action(
             drop(release);
             Ok::<_, Error>(launch)
         };
-        let launch = attempt.await?;
+        // Dropping the attempt closes its placement receiver or kills the
+        // registered child, even during chdir, exec or the release handshake.
+        let mut cancelled = kill.token.subscribe();
+        let launch = tokio::select! {
+            result = attempt => result?,
+            _ = cancelled.wait_for(|killed| *killed) => {
+                return Err(make_err!(Code::Cancelled, "Action killed during launch"));
+            }
+        };
         // Once released, even a lost reply could mean the action ran.
         launch.exec_result().await?;
         return claim_spawn(cancel);
@@ -5503,9 +5514,13 @@ impl RunningActionImpl {
                 processes.spawn_with(ActionProcessGroup::Action(watch), || {
                     let child: ActionChild = match command {
                         #[cfg(target_os = "linux")]
-                        ActionCommand::Grouped(launcher, report) => ActionChild::Grouped(
-                            launcher.clone_with(Path::new(&cwd), report, namespace.map(|configure| move || configure()))?,
-                        ),
+                        ActionCommand::Grouped(launcher, report) => {
+                            ActionChild::Grouped(launcher.clone_with(
+                                Path::new(&cwd),
+                                report,
+                                namespace.map(|configure| move || configure()),
+                            )?)
+                        }
                         ActionCommand::Direct(mut direct) => {
                             let command_builder = &mut direct.command;
                             command_builder
@@ -8617,6 +8632,168 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[tokio::test]
+    async fn launcher_skips_dropped_and_scheduler_cancelled_placement() {
+        use crate::action_cgroup::{OomRank, PLACEMENT_THREADS, placement};
+
+        async fn queued(
+            kill: &ActionKill,
+            ran: oneshot::Sender<()>,
+        ) -> Result<StartedAction, Error> {
+            let path = Path::new("/bin/true");
+            spawn_action(
+                kill,
+                &SPAWNS,
+                path,
+                &[path.as_os_str()],
+                &BTreeMap::new(),
+                Some((path, path, OomRank::Landing)),
+                move |_| {
+                    let _ = ran.send(());
+                    Err(make_err!(Code::Internal, "cancelled placement ran"))
+                },
+            )
+            .await
+        }
+
+        // Occupy every worker so the initial poll queues both jobs.
+        let mut blockers = tokio::task::JoinSet::new();
+        let mut gates = Vec::new();
+        for _ in 0..PLACEMENT_THREADS {
+            let (release, gate) = std::sync::mpsc::channel::<()>();
+            gates.push(release);
+            let (ready, started) = oneshot::channel();
+            blockers.spawn(placement(move || {
+                ready.send(()).unwrap();
+                let _ = gate.recv_timeout(Duration::from_secs(30));
+            }));
+            started.await.unwrap();
+        }
+        let (second, _rx2) = ActionKill::new();
+        let (tx, dropped) = oneshot::channel();
+        let mut abandoned = Box::pin(placement(move || tx.send(())));
+        assert!(futures::poll!(&mut abandoned).is_pending());
+        drop(abandoned);
+        let (tx, killed) = oneshot::channel();
+        let mut pending = Box::pin(queued(&second, tx));
+        assert!(futures::poll!(&mut pending).is_pending());
+        second.kill_operation();
+        drop(gates);
+        // Do not poll pending until its closure is discarded. Its receiver
+        // remains open, so only the dequeue check can prevent the spawn.
+        assert!(dropped.await.is_err());
+        assert!(killed.await.is_err());
+        assert_eq!(pending.await.unwrap_err().code, Code::Cancelled);
+        while let Some(result) = blockers.join_next().await {
+            result.unwrap().unwrap();
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn launcher_shutdown_with_stalled_first_exec() -> Result<(), Box<dyn core::error::Error>>
+    {
+        use crate::action_cgroup::{OomRank, PLACEMENT_THREADS, launcher, placement};
+        use tokio::time::{sleep, timeout};
+
+        let Some(leaf) = launcher::scratch_leaf()? else {
+            return Ok(());
+        };
+        let registry = Arc::new(ActionProcesses::default());
+        let mut unrelated = process::Command::new("sleep");
+        unrelated.arg("60").process_group(0).kill_on_drop(true);
+        let (mut unrelated, registration) =
+            registry.spawn(&mut unrelated, ActionProcessGroup::PersistentWorker)?;
+        let mut launches = tokio::task::JoinSet::new();
+        let mut kills = Vec::new();
+        let mut pids = Vec::new();
+        // One extra launch exercises scheduler cancellation independently.
+        for _ in 0..=PLACEMENT_THREADS {
+            let processes = registry.clone();
+            let leaf = leaf.clone();
+            let (kill, _rx) = ActionKill::new();
+            let kill = Arc::new(kill);
+            kills.push(kill.clone());
+            let (tx, rx) = oneshot::channel();
+            pids.push(rx);
+            launches.spawn(async move {
+                let path = Path::new("/bin/true");
+                spawn_action(
+                    &kill,
+                    &SPAWNS,
+                    path,
+                    &[path.as_os_str()],
+                    &BTreeMap::new(),
+                    Some((path, &leaf, OomRank::Landing)),
+                    move |command| {
+                        let ActionCommand::Grouped(mut command, report) = command else {
+                            panic!("expected grouped launch")
+                        };
+                        command.stop_before_exec = true;
+                        let group = ActionProcessGroup::Action(Arc::default());
+                        let (child, registration) = processes.spawn_with(group, || {
+                            let child = command.clone_with(
+                                Path::new("/"),
+                                report,
+                                None::<fn() -> std::io::Result<()>>,
+                            )?;
+                            let pid = child.id();
+                            Ok((ActionChild::Grouped(child), pid))
+                        })?;
+                        let owned = crate::reaper::OwnedChild::new(child.id());
+                        tx.send(child.id().unwrap()).unwrap();
+                        Ok((child, registration, owned))
+                    },
+                )
+                .await
+            });
+        }
+        let mut stopped = Vec::new();
+        timeout(Duration::from_secs(30), async {
+            for rx in pids {
+                let pid = rx.await.unwrap();
+                let path = format!("/proc/{pid}/status");
+                while !std::fs::read_to_string(&path).unwrap().contains("State:	T") {
+                    sleep(Duration::from_millis(5)).await;
+                }
+                stopped.push(path);
+            }
+        })
+        .await?;
+
+        timeout(Duration::from_secs(5), async {
+            kills.pop().unwrap().kill_operation();
+            let cancelled = launches.join_next().await.unwrap().unwrap();
+            assert_eq!(cancelled.unwrap_err().code, Code::Cancelled);
+            // Checkout must still make progress even before shutdown.
+            placement(|| ()).await.unwrap();
+            let (done, finished) = oneshot::channel();
+            std::thread::spawn(move || {
+                drop(registration);
+                done.send(()).unwrap();
+            });
+            finished.await.unwrap();
+            assert!(!unrelated.wait().await.unwrap().success());
+            let (done, finished) = oneshot::channel();
+            std::thread::spawn(move || {
+                registry.kill_all_now();
+                done.send(()).unwrap();
+            });
+            finished.await.unwrap();
+            while let Some(result) = launches.join_next().await {
+                assert!(result.unwrap().is_err());
+            }
+            // A zombie still has a proc entry. Wait for the pidfd reaper.
+            while stopped.iter().any(|path| Path::new(path).exists()) {
+                sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await?;
+        std::fs::remove_dir(leaf)?;
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
     async fn scheduler_kill_while_queued_prevents_spawn() {
         static LIMIT: Semaphore = Semaphore::const_new(1);
         let permit = LIMIT.acquire().await.unwrap();
@@ -8756,7 +8933,7 @@ mod tests {
                         Ok(())
                     })
                     .await;
-                assert_eq!(result.unwrap_err().raw_os_error(), Some(libc::ENOENT));
+                assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::NotFound);
             });
         }
         while let Some(result) = launches.join_next().await {
@@ -8775,7 +8952,8 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[nativelink_test]
-    async fn failed_launcher_exec_skips_descendant_scan() -> Result<(), Box<dyn core::error::Error>> {
+    async fn failed_launcher_exec_skips_descendant_scan() -> Result<(), Box<dyn core::error::Error>>
+    {
         use std::io::Write;
 
         let processes = Arc::new(ActionProcesses::default());
@@ -8799,7 +8977,7 @@ mod tests {
                 let (child, registration) =
                     registry.spawn(&mut child, ActionProcessGroup::Action(watch))?;
                 let owned = crate::reaper::OwnedChild::new(child.id());
-                report.write_all(&libc::ENOENT.to_ne_bytes())?;
+                report.write_all(&[&[0][..], &libc::ENOENT.to_ne_bytes()].concat())?;
                 Ok((child.into(), registration, owned))
             },
         )

@@ -69,6 +69,8 @@ pub struct Launcher {
     pub(super) leaf: PathBuf,
     pub(super) argv: Vec<CString>,
     pub(super) stdin: UnixStream,
+    #[cfg(test)]
+    pub(crate) stop_before_exec: bool,
 }
 
 #[derive(Debug)]
@@ -254,112 +256,11 @@ impl Child {
     }
 }
 
-/// glibc can issue CLONE_INTO_CGROUP with its vfork-style spawn trampoline.
-/// Only use it when no child-side Rust hook needs to run. Older libcs
-/// retain the raw clone3 path. Never retry a failed placement.
-#[cfg(target_env = "gnu")]
-fn spawn_in_leaf(
-    leaf: i32,
-    cwd: &CString,
-    argv: &[*const libc::c_char],
-    fds: [i32; 3],
-) -> io::Result<Option<(i32, i32)>> {
-    use core::mem::MaybeUninit;
-    use libc::{posix_spawn_file_actions_t as Actions, posix_spawnattr_t as Attr};
-
-    type SetGroup = unsafe extern "C" fn(*mut Attr, i32) -> i32;
-    type Spawn = unsafe extern "C" fn(
-        *mut i32,
-        *const libc::c_char,
-        *const Actions,
-        *const Attr,
-        *const *mut libc::c_char,
-        *const *mut libc::c_char,
-    ) -> i32;
-    type GetPid = unsafe extern "C" fn(i32) -> i32;
-    const SETCGROUP: i32 = 0x100;
-    fn check(rc: i32) -> io::Result<()> {
-        if rc == 0 {
-            Ok(())
-        } else {
-            Err(io::Error::from_raw_os_error(rc))
-        }
-    }
-
-    // SAFETY: These are GNU libc entry points with the signatures in
-    // bits/spawn_ext.h and sys/pidfd.h. Resolve them before spawning.
-    unsafe {
-        let set = libc::dlsym(libc::RTLD_DEFAULT, c"posix_spawnattr_setcgroup_np".as_ptr());
-        let spawn = libc::dlsym(libc::RTLD_DEFAULT, c"pidfd_spawn".as_ptr());
-        let get = libc::dlsym(libc::RTLD_DEFAULT, c"pidfd_getpid".as_ptr());
-        if set.is_null() || spawn.is_null() || get.is_null() {
-            return Ok(None);
-        }
-        let set: SetGroup = core::mem::transmute(set);
-        let spawn: Spawn = core::mem::transmute(spawn);
-        let get: GetPid = core::mem::transmute(get);
-
-        // All C storage lives through spawn. Destroy initialized structs on
-        // every return path. File actions duplicate only the three stdio fds.
-        let mut attrs = MaybeUninit::<Attr>::uninit();
-        check(libc::posix_spawnattr_init(attrs.as_mut_ptr()))?;
-        let attrs = scopeguard::guard(attrs.as_mut_ptr(), |a| {
-            libc::posix_spawnattr_destroy(a);
-        });
-        let mut files = MaybeUninit::<Actions>::uninit();
-        check(libc::posix_spawn_file_actions_init(files.as_mut_ptr()))?;
-        let files = scopeguard::guard(files.as_mut_ptr(), |a| {
-            libc::posix_spawn_file_actions_destroy(a);
-        });
-        for (target, fd) in fds.into_iter().enumerate() {
-            check(libc::posix_spawn_file_actions_adddup2(
-                *files,
-                fd,
-                target as i32,
-            ))?;
-        }
-        check(libc::posix_spawn_file_actions_addchdir_np(
-            *files,
-            cwd.as_ptr(),
-        ))?;
-        let mut signals = MaybeUninit::uninit();
-        libc::sigemptyset(signals.as_mut_ptr());
-        libc::sigaddset(signals.as_mut_ptr(), libc::SIGPIPE);
-        check(libc::posix_spawnattr_setsigdefault(
-            *attrs,
-            signals.as_ptr(),
-        ))?;
-        check(libc::posix_spawnattr_setpgroup(*attrs, 0))?;
-        check(set(*attrs, leaf))?;
-        check(libc::posix_spawnattr_setflags(
-            *attrs,
-            (SETCGROUP | libc::POSIX_SPAWN_SETPGROUP | libc::POSIX_SPAWN_SETSIGDEF) as i16,
-        ))?;
-        let mut fd = -1;
-        check(spawn(
-            &raw mut fd,
-            argv[0],
-            *files,
-            *attrs,
-            argv.as_ptr().cast(),
-            [core::ptr::null_mut()].as_ptr(),
-        ))?;
-        let pid = get(fd);
-        if pid < 0 {
-            let error = io::Error::last_os_error();
-            libc::syscall(
-                libc::SYS_pidfd_send_signal,
-                fd,
-                libc::SIGKILL,
-                core::ptr::null::<libc::siginfo_t>(),
-                0,
-            );
-            hand_off(Arc::new(OwnedFd::from_raw_fd(fd)));
-            return Err(error);
-        }
-        Ok(Some((pid, fd)))
-    }
-}
+// The first exec must never suspend the placement thread. In particular,
+// pidfd_spawn uses vfork semantics and withholds the pidfd until exec.
+const SETUP: u8 = 0;
+const CHDIR: u8 = 1;
+const EXEC: u8 = 2;
 
 impl Launcher {
     /// Spawn a process group leader with empty environment and piped output.
@@ -426,22 +327,6 @@ impl Launcher {
                     },
                 )
             })?;
-        #[cfg(target_env = "gnu")]
-        if namespace.is_none()
-            && let Some((pid, pidfd)) =
-                spawn_in_leaf(leaf.as_raw_fd(), &cwd, &argv, fds).map_err(|source| {
-                    io::Error::new(
-                        source.kind(),
-                        PlacementError::Clone {
-                            leaf: self.leaf.clone(),
-                            source,
-                        },
-                    )
-                })?
-        {
-            // SAFETY: pidfd_spawn returned a fresh owned descriptor.
-            return Self::register(pid, unsafe { OwnedFd::from_raw_fd(pidfd) }, stdout, stderr);
-        }
         let mut pidfd: libc::c_int = -1;
         // Linux uapi/linux/sched.h, clone_args version 2. libc exposes
         // CLONE_INTO_CGROUP as a truncated c_int on some targets.
@@ -470,14 +355,19 @@ impl Launcher {
             // SAFETY: All strings, descriptor numbers and pointer vectors were
             // prepared in the parent. No allocation or Rust teardown here.
             unsafe {
+                let mut stage = SETUP;
                 let setup = || {
                     for (target, source) in fds.into_iter().enumerate() {
                         if libc::dup2(source, target as i32) < 0 {
                             return Err(io::Error::last_os_error());
                         }
                     }
-                    if libc::chdir(cwd.as_ptr()) < 0
-                        || libc::setpgid(0, 0) < 0
+                    stage = CHDIR;
+                    if libc::chdir(cwd.as_ptr()) < 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                    stage = SETUP;
+                    if libc::setpgid(0, 0) < 0
                         || libc::signal(libc::SIGPIPE, libc::SIG_DFL) == libc::SIG_ERR
                     {
                         return Err(io::Error::last_os_error());
@@ -485,6 +375,11 @@ impl Launcher {
                     if let Some(configure) = namespace {
                         configure()?;
                     }
+                    #[cfg(test)]
+                    if self.stop_before_exec {
+                        libc::kill(libc::getpid(), libc::SIGSTOP);
+                    }
+                    stage = EXEC;
                     libc::execve(executable, argv.as_ptr(), [core::ptr::null()].as_ptr());
                     Err::<(), _>(io::Error::last_os_error())
                 };
@@ -492,13 +387,11 @@ impl Launcher {
                     .err()
                     .and_then(|e| e.raw_os_error())
                     .unwrap_or(libc::EIO);
+                let [a, b, c, d] = errno.to_ne_bytes();
+                let failure = [stage, a, b, c, d];
                 // A blocking pipe write smaller than PIPE_BUF is atomic.
                 // EINTR before delivery must not look like exec's clean EOF.
-                while libc::write(
-                    report.as_raw_fd(),
-                    (&raw const errno).cast(),
-                    size_of_val(&errno),
-                ) < 0
+                while libc::write(report.as_raw_fd(), failure.as_ptr().cast(), failure.len()) < 0
                     && *libc::__errno_location() == libc::EINTR
                 {}
                 libc::_exit(127);
@@ -572,17 +465,29 @@ async fn wait_for_exec(errors: io::PipeReader, timeout: Duration) -> io::Result<
     // SAFETY: The owned reader stays open and is never replaced during registration.
     let mut errors = unsafe { AsyncFd::register(errors) }?;
     tokio::time::timeout(timeout, async {
-        // The child writes one atomic errno or closes on exec. Never
+        // The child writes one atomic stage and errno or closes on exec. Never
         // wait for inherited writers to close after an error.
-        let mut errno = [0; size_of::<i32>()];
+        let mut failure = [0; 5];
         loop {
             let read = errors
-                .async_io_mut(tokio::io::Interest::READABLE, |pipe| pipe.read(&mut errno))
+                .async_io_mut(tokio::io::Interest::READABLE, |pipe| {
+                    pipe.read(&mut failure)
+                })
                 .await;
             match read {
                 Ok(0) => return Ok(()),
-                Ok(n) if n == errno.len() => {
-                    return Err(io::Error::from_raw_os_error(i32::from_ne_bytes(errno)));
+                Ok(n) if n == failure.len() => {
+                    let [stage, a, b, c, d] = failure;
+                    let source = io::Error::from_raw_os_error(i32::from_ne_bytes([a, b, c, d]));
+                    let operation = match stage {
+                        CHDIR => "chdir before launcher exec",
+                        EXEC => "execve launcher",
+                        _ => return Err(source),
+                    };
+                    return Err(io::Error::new(
+                        source.kind(),
+                        format!("{operation}: {source}"),
+                    ));
                 }
                 Ok(_) => return Err(io::ErrorKind::InvalidData.into()),
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
@@ -600,11 +505,12 @@ async fn exec_error_does_not_wait_for_inherited_writer() -> io::Result<()> {
     use std::io::Write;
 
     let (reader, mut writer) = io::pipe()?;
-    writer.write_all(&libc::ENOENT.to_ne_bytes())?;
+    writer.write_all(&[&[EXEC][..], &libc::ENOENT.to_ne_bytes()].concat())?;
     let error = wait_for_exec(reader, Duration::from_secs(1))
         .await
         .unwrap_err();
-    assert_eq!(error.raw_os_error(), Some(libc::ENOENT));
+    assert_eq!(error.kind(), io::ErrorKind::NotFound);
+    assert!(error.to_string().contains("execve launcher"));
     Ok(())
 }
 

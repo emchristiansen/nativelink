@@ -80,6 +80,8 @@ impl<'a> Launch<'a> {
             leaf: leaf.to_owned(),
             argv,
             stdin: child,
+            #[cfg(test)]
+            stop_before_exec: false,
         };
         Ok((command, Self { leaf, status }))
     }
@@ -187,6 +189,28 @@ pub(crate) fn scratch_leaf() -> io::Result<Option<std::path::PathBuf>> {
             .tempdir_in(parent)?
             .keep(),
     ))
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn launcher_reports_chdir_and_exec_separately() -> io::Result<()> {
+    let Some(leaf) = scratch_leaf()? else {
+        return Ok(());
+    };
+    let missing = leaf.join("missing");
+    for (cwd, operation) in [(missing.as_path(), "chdir"), (Path::new("/"), "execve")] {
+        let (launcher, _status) = Launch::prepare(
+            &missing,
+            &leaf,
+            OomRank::Landing,
+            &missing,
+            &[OsStr::new("missing")],
+        )?;
+        let error = launcher.spawn(cwd).await.unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::NotFound);
+        assert!(error.to_string().starts_with(operation), "{error}");
+    }
+    std::fs::remove_dir(leaf)
 }
 
 #[cfg(test)]

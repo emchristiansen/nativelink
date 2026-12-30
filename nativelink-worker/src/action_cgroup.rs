@@ -59,6 +59,9 @@ use crate::constants::{
 #[cfg(target_os = "linux")]
 pub mod launcher;
 
+#[cfg(target_os = "linux")]
+pub(crate) const PLACEMENT_THREADS: usize = 16;
+
 /// Checkout and clone share kernel locks with thread creation. Tokio grows
 /// its blocking pool under the submission lock, so a burst of these jobs
 /// can stall workers submitting unrelated filesystem operations.
@@ -82,7 +85,7 @@ pub(crate) async fn placement<T: Send + 'static>(
             nativelink_util::spawn_blocking!("start_placement_pool", || {
                 let (tx, rx) = mpsc::channel::<Job>();
                 let rx = Arc::new(Mutex::new(rx));
-                for _ in 0..16 {
+                for _ in 0..PLACEMENT_THREADS {
                     let rx = rx.clone();
                     std::thread::Builder::new()
                         .name("action-placement".into())
