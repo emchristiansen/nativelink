@@ -70,7 +70,7 @@ pub struct Launcher {
     pub(super) argv: Vec<CString>,
     pub(super) stdin: UnixStream,
     #[cfg(test)]
-    pub(crate) stop_before_exec: bool,
+    pub(super) exec_gate: Option<(io::PipeWriter, io::PipeReader)>,
 }
 
 #[derive(Debug)]
@@ -263,6 +263,14 @@ const CHDIR: u8 = 1;
 const EXEC: u8 = 2;
 
 impl Launcher {
+    #[cfg(test)]
+    pub(crate) fn gate_exec(&mut self) -> io::Result<(ChildStdout, io::PipeWriter)> {
+        let (ready, signal) = io::pipe()?;
+        let (gate, release) = io::pipe()?;
+        self.exec_gate = Some((signal, gate));
+        Ok((ChildStdout::from_std(OwnedFd::from(ready).into())?, release))
+    }
+
     /// Spawn a process group leader with empty environment and piped output.
     pub async fn spawn(self, cwd: &Path) -> io::Result<Child> {
         let cwd = cwd.to_owned();
@@ -314,6 +322,24 @@ impl Launcher {
         let (stdout, out) = io::pipe()?;
         let (stderr, err) = io::pipe()?;
         let fds = [self.stdin.as_raw_fd(), out.as_raw_fd(), err.as_raw_fd()];
+        // A simultaneous clone can inherit another launcher's report writer.
+        // CLOEXEC alone leaves that launch waiting on us if our setup stalls.
+        // Sort in the parent so the child only needs raw close_range syscalls.
+        let mut keep = [
+            fds[0],
+            fds[1],
+            fds[2],
+            report.as_raw_fd(),
+            #[cfg(test)]
+            self.exec_gate
+                .as_ref()
+                .map_or(-1, |(ready, _)| ready.as_raw_fd()),
+            #[cfg(test)]
+            self.exec_gate
+                .as_ref()
+                .map_or(-1, |(_, gate)| gate.as_raw_fd()),
+        ];
+        keep.sort_unstable();
         let leaf = OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_DIRECTORY | libc::O_PATH)
@@ -357,9 +383,32 @@ impl Launcher {
             unsafe {
                 let mut stage = SETUP;
                 let setup = || {
+                    let mut first = 0;
+                    for fd in keep {
+                        if fd < first {
+                            continue;
+                        }
+                        if first < fd
+                            && libc::syscall(
+                                libc::SYS_close_range,
+                                first as u32,
+                                (fd - 1) as u32,
+                                0u32,
+                            ) < 0
+                        {
+                            return Err(io::Error::last_os_error());
+                        }
+                        first = fd + 1;
+                    }
+                    if libc::syscall(libc::SYS_close_range, first as u32, u32::MAX, 0u32) < 0 {
+                        return Err(io::Error::last_os_error());
+                    }
                     for (target, source) in fds.into_iter().enumerate() {
                         if libc::dup2(source, target as i32) < 0 {
                             return Err(io::Error::last_os_error());
+                        }
+                        if source > libc::STDERR_FILENO {
+                            libc::close(source);
                         }
                     }
                     stage = CHDIR;
@@ -376,8 +425,16 @@ impl Launcher {
                         configure()?;
                     }
                     #[cfg(test)]
-                    if self.stop_before_exec {
-                        libc::kill(libc::getpid(), libc::SIGSTOP);
+                    if let Some((ready, gate)) = &self.exec_gate {
+                        let mut byte = 1u8;
+                        if libc::write(ready.as_raw_fd(), (&raw const byte).cast(), 1) != 1 {
+                            return Err(io::Error::last_os_error());
+                        }
+                        while libc::read(gate.as_raw_fd(), (&raw mut byte).cast(), 1) < 0 {
+                            if *libc::__errno_location() != libc::EINTR {
+                                return Err(io::Error::last_os_error());
+                            }
+                        }
                     }
                     stage = EXEC;
                     libc::execve(executable, argv.as_ptr(), [core::ptr::null()].as_ptr());
@@ -497,6 +554,33 @@ async fn wait_for_exec(errors: io::PipeReader, timeout: Duration) -> io::Result<
     })
     .await
     .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, PlacementError::ExecTimeout))?
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn launcher_exec_completes_while_sibling_waits_before_exec() -> io::Result<()> {
+    use tokio::io::AsyncReadExt;
+
+    let Some(leaf) = super::scratch_leaf()? else {
+        return Ok(());
+    };
+    let path = which::which("true").expect("true on PATH");
+    let prepare = || super::Launch::prepare(&path, &leaf, super::OomRank::Landing, &path, &[]);
+    // Open A's report pipe first so B necessarily inherits its writer.
+    let (errors, report) = io::pipe()?;
+    let (mut b, _status_b) = prepare()?;
+    let (mut ready, _release) = b.gate_exec()?;
+    let (_errors_b, report_b) = io::pipe()?;
+    let mut blocked = b.clone_with(Path::new("/"), report_b, None::<fn() -> io::Result<()>>)?;
+    tokio::time::timeout(Duration::from_secs(10), ready.read_u8()).await??;
+
+    let (a, _status_a) = prepare()?;
+    let mut healthy = a.clone_with(Path::new("/"), report, None::<fn() -> io::Result<()>>)?;
+    wait_for_exec(errors, Duration::from_secs(5)).await?;
+    assert!(healthy.wait().await?.success());
+    assert!(blocked.try_wait()?.is_none());
+    blocked.kill().await?;
+    std::fs::remove_dir(leaf)
 }
 
 #[cfg(test)]

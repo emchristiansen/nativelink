@@ -81,7 +81,7 @@ impl<'a> Launch<'a> {
             argv,
             stdin: child,
             #[cfg(test)]
-            stop_before_exec: false,
+            exec_gate: None,
         };
         Ok((command, Self { leaf, status }))
     }

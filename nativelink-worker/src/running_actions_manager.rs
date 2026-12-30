@@ -8693,6 +8693,7 @@ mod tests {
     async fn launcher_shutdown_with_stalled_first_exec() -> Result<(), Box<dyn core::error::Error>>
     {
         use crate::action_cgroup::{OomRank, PLACEMENT_THREADS, launcher, placement};
+        use tokio::io::AsyncReadExt;
         use tokio::time::{sleep, timeout};
 
         let Some(leaf) = launcher::scratch_leaf()? else {
@@ -8728,7 +8729,7 @@ mod tests {
                         let ActionCommand::Grouped(mut command, report) = command else {
                             panic!("expected grouped launch")
                         };
-                        command.stop_before_exec = true;
+                        let gate = command.gate_exec()?;
                         let group = ActionProcessGroup::Action(Arc::default());
                         let (child, registration) = processes.spawn_with(group, || {
                             let child = command.clone_with(
@@ -8740,22 +8741,21 @@ mod tests {
                             Ok((ActionChild::Grouped(child), pid))
                         })?;
                         let owned = crate::reaper::OwnedChild::new(child.id());
-                        tx.send(child.id().unwrap()).unwrap();
+                        tx.send((child.id().unwrap(), gate)).unwrap();
                         Ok((child, registration, owned))
                     },
                 )
                 .await
             });
         }
-        let mut stopped = Vec::new();
+        let mut children = Vec::new();
+        let mut releases = Vec::new();
         timeout(Duration::from_secs(30), async {
             for rx in pids {
-                let pid = rx.await.unwrap();
-                let path = format!("/proc/{pid}/status");
-                while !std::fs::read_to_string(&path).unwrap().contains("State:	T") {
-                    sleep(Duration::from_millis(5)).await;
-                }
-                stopped.push(path);
+                let (pid, (mut ready, release)) = rx.await.unwrap();
+                releases.push(release);
+                assert_eq!(ready.read_u8().await.unwrap(), 1);
+                children.push(format!("/proc/{pid}/status"));
             }
         })
         .await?;
@@ -8783,7 +8783,7 @@ mod tests {
                 assert!(result.unwrap().is_err());
             }
             // A zombie still has a proc entry. Wait for the pidfd reaper.
-            while stopped.iter().any(|path| Path::new(path).exists()) {
+            while children.iter().any(|path| Path::new(path).exists()) {
                 sleep(Duration::from_millis(5)).await;
             }
         })
@@ -8867,9 +8867,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn launches_allow_timer_progress() -> std::io::Result<()> {
-        use std::os::fd::AsRawFd;
-
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::io::AsyncReadExt;
 
         let Some(leaf) = crate::action_cgroup::launcher::scratch_leaf()? else {
             eprintln!(
@@ -8878,31 +8876,21 @@ mod tests {
             return Ok(());
         };
         // Hold children before exec until an unrelated timer has ticked.
-        // poll without consuming the byte so one release opens every gate.
-        let (mut timer, gate) = tokio::net::UnixStream::pair()?;
-        let gate = Arc::new(gate);
+        let mut gates = Vec::new();
         let start = Instant::now();
-        let heartbeat = spawn!("launcher_heartbeat", async move {
-            // A failed launch can leave the gate open without sending a byte.
-            tokio::time::timeout(Duration::from_secs(60), timer.read_exact(&mut [0; 4]))
-                .await
-                .map_err(|_| std::io::ErrorKind::TimedOut)??;
-            let mut interval = tokio::time::interval(Duration::from_millis(10));
-            for _ in 0..10 {
-                interval.tick().await;
-            }
-            timer.write_all(&[1]).await?;
-            Ok::<_, std::io::Error>((start.elapsed(), timer))
-        });
         let mut launches = tokio::task::JoinSet::new();
         let limit = Arc::new(Semaphore::new(16));
         for index in 0..200 {
             let leaf = leaf.clone();
-            let gate = gate.clone();
             let limit = limit.clone();
+            let notify = (index < 4).then(|| {
+                let (tx, rx) = oneshot::channel();
+                gates.push(rx);
+                tx
+            });
             launches.spawn(async move {
                 let _permit = limit.acquire().await.unwrap();
-                let (command, _launch) = crate::action_cgroup::launcher::Launch::prepare(
+                let (mut command, _launch) = crate::action_cgroup::launcher::Launch::prepare(
                     Path::new("/nonexistent-launcher"),
                     &leaf,
                     crate::action_cgroup::OomRank::Landing,
@@ -8910,37 +8898,32 @@ mod tests {
                     &[OsStr::new("true")],
                 )
                 .unwrap();
-                let result = command
-                    .spawn_with(Path::new("/"), move || {
-                        let fd = gate.as_raw_fd();
-                        if index >= 4 {
-                            return Ok(());
-                        }
-                        let mut event = libc::pollfd {
-                            fd,
-                            events: libc::POLLIN,
-                            revents: 0,
-                        };
-                        // SAFETY: The socket stays open, both buffers are valid,
-                        // and only fork-safe syscalls run before exec.
-                        unsafe {
-                            if libc::write(fd, [1u8].as_ptr().cast(), 1) != 1
-                                || libc::poll(&raw mut event, 1, 60_000) < 0
-                            {
-                                return Err(std::io::Error::last_os_error());
-                            }
-                        }
-                        Ok(())
-                    })
-                    .await;
+                if let Some(tx) = notify {
+                    tx.send(command.gate_exec().unwrap()).unwrap();
+                }
+                let result = command.spawn(Path::new("/")).await;
                 assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::NotFound);
             });
         }
+        let mut releases = Vec::new();
+        tokio::time::timeout(Duration::from_secs(60), async {
+            for rx in gates {
+                let (mut ready, release) = rx.await.unwrap();
+                releases.push(release);
+                assert_eq!(ready.read_u8().await?, 1);
+            }
+            Ok::<_, std::io::Error>(())
+        })
+        .await??;
+        let mut interval = tokio::time::interval(Duration::from_millis(10));
+        for _ in 0..10 {
+            interval.tick().await;
+        }
+        let elapsed = start.elapsed();
+        drop(releases);
         while let Some(result) = launches.join_next().await {
             result.unwrap();
         }
-        let (elapsed, _timer) = heartbeat.await??;
-        drop(gate);
         std::fs::remove_dir(leaf)?;
         eprintln!("ten heartbeat ticks in {elapsed:?}");
         assert!(
