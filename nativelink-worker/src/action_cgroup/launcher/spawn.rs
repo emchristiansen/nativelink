@@ -254,12 +254,126 @@ impl Child {
     }
 }
 
+/// glibc can issue CLONE_INTO_CGROUP with its vfork-style spawn trampoline.
+/// Only use it when no child-side Rust hook needs to run. Older libcs
+/// retain the raw clone3 path. Never retry a failed placement.
+#[cfg(target_env = "gnu")]
+fn spawn_in_leaf(
+    leaf: i32,
+    cwd: &CString,
+    argv: &[*const libc::c_char],
+    fds: [i32; 3],
+) -> io::Result<Option<(i32, i32)>> {
+    use core::mem::MaybeUninit;
+    use libc::{posix_spawn_file_actions_t as Actions, posix_spawnattr_t as Attr};
+
+    type SetGroup = unsafe extern "C" fn(*mut Attr, i32) -> i32;
+    type Spawn = unsafe extern "C" fn(
+        *mut i32,
+        *const libc::c_char,
+        *const Actions,
+        *const Attr,
+        *const *mut libc::c_char,
+        *const *mut libc::c_char,
+    ) -> i32;
+    type GetPid = unsafe extern "C" fn(i32) -> i32;
+    const SETCGROUP: i32 = 0x100;
+    fn check(rc: i32) -> io::Result<()> {
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::from_raw_os_error(rc))
+        }
+    }
+
+    // SAFETY: These are GNU libc entry points with the signatures in
+    // bits/spawn_ext.h and sys/pidfd.h. Resolve them before spawning.
+    unsafe {
+        let set = libc::dlsym(libc::RTLD_DEFAULT, c"posix_spawnattr_setcgroup_np".as_ptr());
+        let spawn = libc::dlsym(libc::RTLD_DEFAULT, c"pidfd_spawn".as_ptr());
+        let get = libc::dlsym(libc::RTLD_DEFAULT, c"pidfd_getpid".as_ptr());
+        if set.is_null() || spawn.is_null() || get.is_null() {
+            return Ok(None);
+        }
+        let set: SetGroup = core::mem::transmute(set);
+        let spawn: Spawn = core::mem::transmute(spawn);
+        let get: GetPid = core::mem::transmute(get);
+
+        // All C storage lives through spawn. Destroy initialized structs on
+        // every return path. File actions duplicate only the three stdio fds.
+        let mut attrs = MaybeUninit::<Attr>::uninit();
+        check(libc::posix_spawnattr_init(attrs.as_mut_ptr()))?;
+        let attrs = scopeguard::guard(attrs.as_mut_ptr(), |a| {
+            libc::posix_spawnattr_destroy(a);
+        });
+        let mut files = MaybeUninit::<Actions>::uninit();
+        check(libc::posix_spawn_file_actions_init(files.as_mut_ptr()))?;
+        let files = scopeguard::guard(files.as_mut_ptr(), |a| {
+            libc::posix_spawn_file_actions_destroy(a);
+        });
+        for (target, fd) in fds.into_iter().enumerate() {
+            check(libc::posix_spawn_file_actions_adddup2(
+                *files,
+                fd,
+                target as i32,
+            ))?;
+        }
+        check(libc::posix_spawn_file_actions_addchdir_np(
+            *files,
+            cwd.as_ptr(),
+        ))?;
+        let mut signals = MaybeUninit::uninit();
+        libc::sigemptyset(signals.as_mut_ptr());
+        libc::sigaddset(signals.as_mut_ptr(), libc::SIGPIPE);
+        check(libc::posix_spawnattr_setsigdefault(
+            *attrs,
+            signals.as_ptr(),
+        ))?;
+        check(libc::posix_spawnattr_setpgroup(*attrs, 0))?;
+        check(set(*attrs, leaf))?;
+        check(libc::posix_spawnattr_setflags(
+            *attrs,
+            (SETCGROUP | libc::POSIX_SPAWN_SETPGROUP | libc::POSIX_SPAWN_SETSIGDEF) as i16,
+        ))?;
+        let mut fd = -1;
+        check(spawn(
+            &raw mut fd,
+            argv[0],
+            *files,
+            *attrs,
+            argv.as_ptr().cast(),
+            [core::ptr::null_mut()].as_ptr(),
+        ))?;
+        let pid = get(fd);
+        if pid < 0 {
+            let error = io::Error::last_os_error();
+            libc::syscall(
+                libc::SYS_pidfd_send_signal,
+                fd,
+                libc::SIGKILL,
+                core::ptr::null::<libc::siginfo_t>(),
+                0,
+            );
+            hand_off(Arc::new(OwnedFd::from_raw_fd(fd)));
+            return Err(error);
+        }
+        Ok(Some((pid, fd)))
+    }
+}
+
 impl Launcher {
     /// Spawn a process group leader with empty environment and piped output.
     pub async fn spawn(self, cwd: &Path) -> io::Result<Child> {
-        self.spawn_with(cwd, || Ok(())).await
+        let cwd = cwd.to_owned();
+        spawn_and_wait(move || {
+            let (errors, report) = io::pipe()?;
+            self.clone_with(&cwd, report, None::<fn() -> io::Result<()>>)
+                .map(|child| (child, errors))
+        })
+        .await
     }
 
+    #[cfg(test)]
     pub(crate) async fn spawn_with(
         self,
         cwd: &Path,
@@ -268,7 +382,7 @@ impl Launcher {
         let cwd = cwd.to_owned();
         spawn_and_wait(move || {
             let (errors, report) = io::pipe()?;
-            self.clone_with(&cwd, report, namespace)
+            self.clone_with(&cwd, report, Some(namespace))
                 .map(|child| (child, errors))
         })
         .await
@@ -279,7 +393,7 @@ impl Launcher {
         self,
         cwd: &Path,
         report: io::PipeWriter,
-        namespace: impl Fn() -> io::Result<()>,
+        namespace: Option<impl Fn() -> io::Result<()>>,
     ) -> io::Result<Child> {
         launch(&REAPER, start_reaper, || {
             self.clone_into_cgroup(cwd, report, namespace)
@@ -290,7 +404,7 @@ impl Launcher {
         self,
         cwd: &Path,
         report: io::PipeWriter,
-        namespace: impl Fn() -> io::Result<()>,
+        namespace: Option<impl Fn() -> io::Result<()>>,
     ) -> io::Result<Child> {
         let cwd = CString::new(cwd.as_os_str().as_encoded_bytes())?;
         let mut argv: Vec<_> = self.argv.iter().map(|s| s.as_ptr()).collect();
@@ -312,6 +426,22 @@ impl Launcher {
                     },
                 )
             })?;
+        #[cfg(target_env = "gnu")]
+        if namespace.is_none()
+            && let Some((pid, pidfd)) =
+                spawn_in_leaf(leaf.as_raw_fd(), &cwd, &argv, fds).map_err(|source| {
+                    io::Error::new(
+                        source.kind(),
+                        PlacementError::Clone {
+                            leaf: self.leaf.clone(),
+                            source,
+                        },
+                    )
+                })?
+        {
+            // SAFETY: pidfd_spawn returned a fresh owned descriptor.
+            return Self::register(pid, unsafe { OwnedFd::from_raw_fd(pidfd) }, stdout, stderr);
+        }
         let mut pidfd: libc::c_int = -1;
         // Linux uapi/linux/sched.h, clone_args version 2. libc exposes
         // CLONE_INTO_CGROUP as a truncated c_int on some targets.
@@ -352,7 +482,9 @@ impl Launcher {
                     {
                         return Err(io::Error::last_os_error());
                     }
-                    namespace()?;
+                    if let Some(configure) = namespace {
+                        configure()?;
+                    }
                     libc::execve(executable, argv.as_ptr(), [core::ptr::null()].as_ptr());
                     Err::<(), _>(io::Error::last_os_error())
                 };
@@ -373,10 +505,24 @@ impl Launcher {
             }
         }
         // SAFETY: CLONE_PIDFD returned a new descriptor owned by this parent.
-        let pidfd = Arc::new(unsafe { OwnedFd::from_raw_fd(pidfd) });
+        Self::register(
+            pid as i32,
+            unsafe { OwnedFd::from_raw_fd(pidfd) },
+            stdout,
+            stderr,
+        )
+    }
+
+    fn register(
+        pid: i32,
+        pidfd: OwnedFd,
+        stdout: io::PipeReader,
+        stderr: io::PipeReader,
+    ) -> io::Result<Child> {
+        let pidfd = Arc::new(pidfd);
         let process = Process {
             pidfd: pidfd.clone(),
-            pid: pid as libc::pid_t,
+            pid,
             status: None,
             #[cfg(test)]
             kill_signal: libc::SIGKILL,
@@ -412,9 +558,7 @@ where
     T: Send + 'static,
     E: From<io::Error> + Send + 'static,
 {
-    let (started, errors) = nativelink_util::spawn_blocking!("spawn_grouped_action", spawn)
-        .await
-        .map_err(io::Error::from)??;
+    let (started, errors) = crate::action_cgroup::placement(spawn).await??;
     wait_for_exec(errors, crate::constants::LAUNCHER_EXEC_TIMEOUT).await?;
     Ok(started)
 }

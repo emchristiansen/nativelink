@@ -5504,9 +5504,7 @@ impl RunningActionImpl {
                     let child: ActionChild = match command {
                         #[cfg(target_os = "linux")]
                         ActionCommand::Grouped(launcher, report) => ActionChild::Grouped(
-                            launcher.clone_with(Path::new(&cwd), report, || {
-                                namespace.as_ref().map_or(Ok(()), |configure| configure())
-                            })?,
+                            launcher.clone_with(Path::new(&cwd), report, namespace.map(|configure| move || configure()))?,
                         ),
                         ActionCommand::Direct(mut direct) => {
                             let command_builder = &mut direct.command;
@@ -5560,7 +5558,7 @@ impl RunningActionImpl {
         };
         // Declared first so it is dropped last: its cgroup is released only after the action's processes are collected.
         #[cfg(target_os = "linux")]
-        let mut action_group = spawn_blocking!("checkout_action_group", move || {
+        let mut action_group = crate::action_cgroup::placement(move || {
             crate::action_cgroup::action_group(priority).transpose()
         })
         .await?
@@ -8854,7 +8852,7 @@ mod tests {
                     };
                     let (child, registration) =
                         registry.spawn_with(ActionProcessGroup::Action(watch), || {
-                            let child = command.clone_with(&cwd, report, || Ok(()))?;
+                            let child = command.clone_with(&cwd, report, Some(|| Ok(())))?;
                             let pid = child.id();
                             Ok((ActionChild::Grouped(child), pid))
                         })?;
