@@ -34,10 +34,10 @@ use nativelink_proto::com::github::trace_machina::nativelink::remote_execution::
 use nativelink_util::action_messages::{ActionInfo, ActionState, OperationId, WorkerId};
 use nativelink_util::instant_wrapper::InstantWrapper;
 use nativelink_util::metrics::{
-    AgeBuckets, record_awaited_action_orphan, record_executing_ages, record_matching_dispatches,
-    record_matching_first_attempt, record_matching_pass, record_parked_dispatched,
-    record_queue_ages, record_queue_depth, record_sweep_failure, record_unsatisfiable_failed,
-    record_unsatisfiable_queued,
+    AgeBuckets, QueueAges, record_awaited_action_orphan, record_executing_ages,
+    record_matching_dispatches, record_matching_first_attempt, record_matching_pass,
+    record_parked_dispatched, record_queue_ages, record_queue_depth, record_sweep_failure,
+    record_unsatisfiable_failed, record_unsatisfiable_queued,
 };
 use nativelink_util::operation_state_manager::{
     ActionStateResult, ActionStateResultStream, ClientStateManager, MatchingEngineStateManager,
@@ -1260,7 +1260,7 @@ impl SimpleScheduler {
         // How long each action read has waited since its client submitted
         // it, requeues included: the pass already reads every queued action,
         // so the ages cost nothing more from the store.
-        let mut queued_ages = AgeBuckets::default();
+        let mut queued_ages = QueueAges::default();
         // How long until the first expiring requirement keeping an action
         // queued lapses.
         let mut requirement_lapses_in: Option<Duration> = None;
@@ -1300,6 +1300,7 @@ impl SimpleScheduler {
                 }
             };
             queued_ages.observe_since(
+                loaded.action_info.inner.priority,
                 loaded.action_info.inner.insert_timestamp,
                 unsatisfiable_pass.now,
             );
@@ -1582,7 +1583,8 @@ impl SimpleScheduler {
         }
         record_unsatisfiable_queued(unsatisfiable_queued);
         record_queue_depth(queued_seen);
-        record_queue_ages(&queued_ages);
+        record_queue_ages(queued_ages.aggregate());
+        queued_ages.record_by_priority();
         if full_worker_logging {
             let actions: Vec<_> = oldest_queued
                 .iter()
