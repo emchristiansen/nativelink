@@ -1572,6 +1572,18 @@ pub static SCHEDULER_METRICS: LazyLock<SchedulerOtlpMetrics> = LazyLock::new(|| 
             .with_unit("s")
             .build(),
 
+        queue_age_by_priority: meter
+            .u64_gauge("scheduler.queue.age_by_priority")
+            .with_description("Queued actions read in the last matching pass by effective priority and age bucket")
+            .with_unit("{action}")
+            .build(),
+
+        queue_oldest_by_priority: meter
+            .f64_gauge("scheduler.queue.oldest_by_priority")
+            .with_description("Oldest queued action age in seconds per effective priority in the last matching pass")
+            .with_unit("s")
+            .build(),
+
         executing_age: meter
             .u64_gauge("scheduler.executing.age")
             .with_description(
@@ -1727,6 +1739,10 @@ pub struct SchedulerOtlpMetrics {
     pub queue_age: metrics::Gauge<u64>,
     /// Age of the oldest action the last matching pass read, in seconds.
     pub queue_oldest_age: metrics::Gauge<f64>,
+    /// Queued actions by effective priority and age bucket.
+    pub queue_age_by_priority: metrics::Gauge<u64>,
+    /// Oldest queued action age in seconds by effective priority.
+    pub queue_oldest_by_priority: metrics::Gauge<f64>,
     /// Executing actions the last executing sweep read, by age bucket.
     pub executing_age: metrics::Gauge<u64>,
     /// How long the longest-executing action the last sweep read has been
@@ -1889,6 +1905,68 @@ impl AgeBuckets {
     #[must_use]
     pub const fn oldest(&self) -> core::time::Duration {
         self.oldest
+    }
+}
+
+/// Priorities sent by the Buck2 Funnel in Step 9, plus the REAPI default.
+/// Keep the label set finite even when another client supplies arbitrary i32 values.
+const QUEUE_PRIORITIES: [(i32, &str); 5] =
+    [(0, "0"), (50, "50"), (90, "90"), (100, "100"), (200, "200")];
+
+/// One matching pass, counting each shared action once at its effective priority.
+#[derive(Debug, Default)]
+pub struct QueueAges {
+    all: AgeBuckets,
+    known: [AgeBuckets; QUEUE_PRIORITIES.len()],
+    other: AgeBuckets,
+}
+
+impl QueueAges {
+    /// Measure both views of an action against the same pass timestamp.
+    pub fn observe_since(&mut self, priority: i32, since: SystemTime, now: SystemTime) {
+        let age = now.duration_since(since).unwrap_or_default();
+        self.all.observe(age);
+        let ages = match QUEUE_PRIORITIES
+            .iter()
+            .position(|(rank, _)| *rank == priority)
+        {
+            Some(index) => &mut self.known[index],
+            None => &mut self.other,
+        };
+        ages.observe(age);
+    }
+
+    /// All priorities together, for the existing queue gauges.
+    pub const fn aggregate(&self) -> &AgeBuckets {
+        &self.all
+    }
+
+    /// Include empty groups so a drained priority returns to zero.
+    pub fn by_priority(&self) -> impl Iterator<Item = (&'static str, &AgeBuckets)> {
+        QUEUE_PRIORITIES
+            .iter()
+            .zip(&self.known)
+            .map(|((_, label), ages)| (*label, ages))
+            .chain(core::iter::once(("other", &self.other)))
+    }
+
+    /// Publish the queue age distribution and maximum in each priority group.
+    pub fn record_by_priority(&self) {
+        for (label, ages) in self.by_priority() {
+            let priority = KeyValue::new(EXECUTION_PRIORITY, label);
+            for (bucket, count) in AGE_BUCKET_LABELS.iter().zip(ages.counts()) {
+                SCHEDULER_METRICS.queue_age_by_priority.record(
+                    count,
+                    &[
+                        priority.clone(),
+                        KeyValue::new(SCHEDULER_ACTION_AGE, *bucket),
+                    ],
+                );
+            }
+            SCHEDULER_METRICS
+                .queue_oldest_by_priority
+                .record(ages.oldest().as_secs_f64(), &[priority]);
+        }
     }
 }
 
