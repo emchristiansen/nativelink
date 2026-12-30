@@ -256,24 +256,36 @@ impl Child {
 
 impl Launcher {
     /// Spawn a process group leader with empty environment and piped output.
-    pub fn spawn(self, cwd: &Path) -> io::Result<Child> {
-        self.spawn_with(cwd, || Ok(()))
+    pub async fn spawn(self, cwd: &Path) -> io::Result<Child> {
+        self.spawn_with(cwd, || Ok(())).await
+    }
+
+    pub(crate) async fn spawn_with(
+        self,
+        cwd: &Path,
+        namespace: impl Fn() -> io::Result<()> + Send + 'static,
+    ) -> io::Result<Child> {
+        let cwd = cwd.to_owned();
+        let (errors, report) = io::pipe()?;
+        spawn_and_wait(errors, move || self.clone_with(&cwd, report, namespace)).await
     }
 
     /// The namespace hook must be fork-safe, just like Command::pre_exec.
-    pub(crate) fn spawn_with(
+    pub(crate) fn clone_with(
         self,
         cwd: &Path,
+        report: io::PipeWriter,
         namespace: impl Fn() -> io::Result<()>,
     ) -> io::Result<Child> {
         launch(&REAPER, start_reaper, || {
-            self.clone_into_cgroup(cwd, namespace)
+            self.clone_into_cgroup(cwd, report, namespace)
         })
     }
 
     fn clone_into_cgroup(
         self,
         cwd: &Path,
+        report: io::PipeWriter,
         namespace: impl Fn() -> io::Result<()>,
     ) -> io::Result<Child> {
         let cwd = CString::new(cwd.as_os_str().as_encoded_bytes())?;
@@ -282,8 +294,6 @@ impl Launcher {
         let executable = argv[0];
         let (stdout, out) = io::pipe()?;
         let (stderr, err) = io::pipe()?;
-        // CLOEXEC closes the writer when the launcher image loads.
-        let (mut errors, report) = io::pipe()?;
         let fds = [self.stdin.as_raw_fd(), out.as_raw_fd(), err.as_raw_fd()];
         let leaf = OpenOptions::new()
             .read(true)
@@ -370,10 +380,16 @@ impl Launcher {
         // SAFETY: Both owners keep the same descriptor stable, including
         // during cancellation and failed registration.
         let ready = unsafe { AsyncFd::register(PidFd(pidfd)) }?;
-        drop(report);
-        // On timeout Process::drop sends SIGKILL and hands any pending
-        // wait to the pidfd reaper before the shutdown guard is released.
-        wait_for_exec(&mut errors, crate::constants::LAUNCHER_EXEC_TIMEOUT)?;
+        // Registration and setpriority now precede the exec handshake.
+        // Establish the group from both sides of the fork so shutdown can
+        // signal it immediately. EACCES means the child already execed.
+        // SAFETY: process owns this unreaped child.
+        if unsafe { libc::setpgid(process.pid, process.pid) } < 0 {
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() != Some(libc::EACCES) {
+                return Err(error);
+            }
+        }
         Ok(Child {
             stdout: Some(ChildStdout::from_std(OwnedFd::from(stdout).into())?),
             stderr: Some(ChildStderr::from_std(OwnedFd::from(stderr).into())?),
@@ -383,31 +399,40 @@ impl Launcher {
     }
 }
 
-fn wait_for_exec(errors: &mut io::PipeReader, timeout: Duration) -> io::Result<()> {
-    let start = std::time::Instant::now();
-    let mut event = libc::pollfd {
-        fd: errors.as_raw_fd(),
-        events: libc::POLLIN,
-        revents: 0,
-    };
-    loop {
-        let remaining = timeout.saturating_sub(start.elapsed());
-        if remaining.is_zero() {
-            return Err(io::Error::new(io::ErrorKind::TimedOut, PlacementError::ExecTimeout));
-        }
-        let millis = i32::try_from(remaining.as_millis()).unwrap_or(i32::MAX).max(1);
-        // SAFETY: The sole reader owns this fd and event is writable.
-        let ready = unsafe { libc::poll(&raw mut event, 1, millis) };
-        if ready < 0 {
-            let error = io::Error::last_os_error();
-            if error.kind() != io::ErrorKind::Interrupted {
-                return Err(error);
-            }
-        } else if ready > 0 {
-            // The child writes one atomic errno or closes on exec. Never
-            // wait for inherited writers to close after an error.
-            let mut errno = [0; size_of::<i32>()];
-            match errors.read(&mut errno) {
+/// Keep the kill-on-drop child and any registration alive across the
+/// CLOEXEC handshake, without occupying a blocking thread until exec.
+pub(crate) async fn spawn_and_wait<T, E>(
+    errors: io::PipeReader,
+    spawn: impl FnOnce() -> Result<T, E> + Send + 'static,
+) -> Result<T, E>
+where
+    T: Send + 'static,
+    E: From<io::Error> + Send + 'static,
+{
+    let started = nativelink_util::spawn_blocking!("spawn_grouped_action", spawn)
+        .await
+        .map_err(io::Error::from)??;
+    wait_for_exec(errors, crate::constants::LAUNCHER_EXEC_TIMEOUT).await?;
+    Ok(started)
+}
+
+async fn wait_for_exec(errors: io::PipeReader, timeout: Duration) -> io::Result<()> {
+    // SAFETY: This is the owned read end of a fresh pipe. The child writes
+    // to a separate open file description, which must remain blocking.
+    if unsafe { libc::fcntl(errors.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: The owned reader stays open and is never replaced during registration.
+    let mut errors = unsafe { AsyncFd::register(errors) }?;
+    tokio::time::timeout(timeout, async {
+        // The child writes one atomic errno or closes on exec. Never
+        // wait for inherited writers to close after an error.
+        let mut errno = [0; size_of::<i32>()];
+        loop {
+            let read = errors
+                .async_io_mut(tokio::io::Interest::READABLE, |pipe| pipe.read(&mut errno))
+                .await;
+            match read {
                 Ok(0) => return Ok(()),
                 Ok(n) if n == errno.len() => {
                     return Err(io::Error::from_raw_os_error(i32::from_ne_bytes(errno)));
@@ -417,17 +442,37 @@ fn wait_for_exec(errors: &mut io::PipeReader, timeout: Duration) -> io::Result<(
                 Err(error) => return Err(error),
             }
         }
-    }
+    })
+    .await
+    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, PlacementError::ExecTimeout))?
 }
 
 #[cfg(test)]
-#[test]
-fn inherited_writer_cannot_hold_exec_wait_forever() -> io::Result<()> {
-    let (mut reader, _writer) = io::pipe()?;
-    let error = wait_for_exec(&mut reader, Duration::from_millis(10)).unwrap_err();
+#[tokio::test]
+async fn exec_error_does_not_wait_for_inherited_writer() -> io::Result<()> {
+    use std::io::Write;
+
+    let (reader, mut writer) = io::pipe()?;
+    writer.write_all(&libc::ENOENT.to_ne_bytes())?;
+    let error = wait_for_exec(reader, Duration::from_secs(1))
+        .await
+        .unwrap_err();
+    assert_eq!(error.raw_os_error(), Some(libc::ENOENT));
+    Ok(())
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn inherited_writer_cannot_hold_exec_wait_forever() -> io::Result<()> {
+    let (reader, _writer) = io::pipe()?;
+    let error = wait_for_exec(reader, Duration::from_millis(10))
+        .await
+        .unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::TimedOut);
     assert!(matches!(
-        error.get_ref().and_then(|e| e.downcast_ref::<PlacementError>()),
+        error
+            .get_ref()
+            .and_then(|e| e.downcast_ref::<PlacementError>()),
         Some(PlacementError::ExecTimeout)
     ));
     Ok(())
@@ -528,4 +573,89 @@ fn cancellation_reaps_out_of_order_across_runtime_shutdown() -> io::Result<()> {
     // The last handoff must be collected while all earlier children are stuck.
     release(pipes.pop().unwrap())?;
     pipes.into_iter().try_for_each(release)
+}
+
+#[cfg(test)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn delayed_exec_allows_input_io() -> io::Result<()> {
+    use std::process::Command;
+    use std::time::Instant;
+
+    use crate::constants::MAX_BLOCKING_SPAWNS;
+
+    async fn probe() -> Duration {
+        let start = Instant::now();
+        nativelink_util::fs::metadata(".").await.unwrap();
+        start.elapsed()
+    }
+
+    // Stand in for pre-exec children without requiring delegated cgroups.
+    // Each shell holds its error writer on stdout until the gate closes.
+    let (gate, release) = io::pipe()?;
+    let mut children = Vec::new();
+    let mut readers = Vec::new();
+    for _ in 0..MAX_BLOCKING_SPAWNS {
+        let (reader, writer) = io::pipe()?;
+        children.push(
+            Command::new("/bin/sh")
+                .args(["-c", "read -r gate; exec /bin/sh -c : >&-"])
+                .stdin(gate.try_clone()?)
+                .stdout(writer)
+                .spawn()?,
+        );
+        readers.push(reader);
+    }
+    let _ = probe().await;
+    let idle = probe().await;
+    let (ready, mut started) = tokio::sync::mpsc::unbounded_channel();
+    let mut launches = tokio::task::JoinSet::new();
+    for reader in readers {
+        let ready = ready.clone();
+        launches.spawn(async move {
+            spawn_and_wait(reader, move || {
+                launch(&REAPER, start_reaper, || {
+                    ready.send(()).unwrap();
+                    Ok::<_, io::Error>(())
+                })
+            })
+            .await
+        });
+    }
+    for _ in 0..MAX_BLOCKING_SPAWNS {
+        started.recv().await.unwrap();
+    }
+    let loaded = probe().await;
+
+    // Occupy the remaining slots in Tokio's default pool with unrelated work.
+    let mut background = Vec::new();
+    for _ in MAX_BLOCKING_SPAWNS..512 {
+        let (stop, done) = std::sync::mpsc::channel::<()>();
+        let ready = ready.clone();
+        let job = nativelink_util::spawn_blocking!("other_work", move || {
+            ready.send(()).unwrap();
+            let _ = done.recv_timeout(Duration::from_secs(30));
+        });
+        background.push((stop, job));
+    }
+    for _ in &background {
+        started.recv().await.unwrap();
+    }
+    let delay = Duration::from_secs(3);
+    let (contended, ()) = tokio::join!(probe(), async {
+        tokio::time::sleep(delay).await;
+        drop(release);
+    });
+    eprintln!("metadata idle={idle:?} launches={loaded:?} launches+background={contended:?}");
+    for (stop, job) in background {
+        drop(stop);
+        job.await?;
+    }
+    while let Some(result) = launches.join_next().await {
+        result??;
+    }
+    for mut child in children {
+        assert!(child.wait()?.success());
+    }
+    assert!(loaded < delay / 2 && contended < delay / 2);
+    Ok(())
 }

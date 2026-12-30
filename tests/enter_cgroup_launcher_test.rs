@@ -117,7 +117,7 @@ async fn enters_before_exec_and_preserves_the_action_process() -> io::Result<()>
         Path::new("/bin/sh"),
         &args,
     )?;
-    let child = command.spawn(&leaf)?;
+    let child = command.spawn(&leaf).await?;
     let pid = child.id().unwrap();
     unsafe extern "C" {
         fn setpriority(which: i32, who: u32, prio: i32) -> i32;
@@ -165,7 +165,7 @@ async fn successive_launches_use_one_shared_leaf() -> io::Result<()> {
             Path::new("/bin/sh"),
             &args,
         )?;
-        let mut child = command.spawn(&leaf)?;
+        let mut child = command.spawn(&leaf).await?;
         launch.finish(&BTreeMap::new()).await?;
         assert!(child.wait().await?.success());
         let after = std::fs::metadata(&*leaf)?;
@@ -188,7 +188,7 @@ async fn refused_clone_never_runs_the_action() -> io::Result<()> {
         Path::new("/bin/sh"),
         &args,
     )?;
-    let error = command.spawn(&leaf).unwrap_err();
+    let error = command.spawn(&leaf).await.unwrap_err();
     let Some(PlacementError::Clone { leaf: path, source }) =
         error.get_ref().and_then(|e| e.downcast_ref())
     else {
@@ -246,7 +246,7 @@ async fn missing_executable_is_a_spawn_error() -> io::Result<()> {
         Path::new("/no/such/action"),
         &[OsStr::new("action")],
     )?;
-    let mut child = command.spawn(&leaf)?;
+    let mut child = command.spawn(&leaf).await?;
     assert_eq!(
         launch.finish(&BTreeMap::new()).await.unwrap_err().kind(),
         io::ErrorKind::NotFound
@@ -269,7 +269,7 @@ async fn drop_kills_the_execed_action() -> io::Result<()> {
         Path::new("/bin/sh"),
         &args,
     )?;
-    let mut child = command.spawn(&leaf)?;
+    let mut child = command.spawn(&leaf).await?;
     launch
         .finish(&BTreeMap::from([(
             "PATH".into(),
@@ -332,7 +332,7 @@ __attribute__((constructor)) static void observe(void) {
         Path::new("/bin/sh"),
         &args,
     )?;
-    let child = command.spawn(&leaf)?;
+    let child = command.spawn(&leaf).await?;
     launch.finish(&environment).await?;
     let output = output(child).await?;
     assert!(output.status.success(), "{output:?}");
@@ -366,7 +366,7 @@ async fn ordinary_actions_rank_first_and_landing_last() -> io::Result<()> {
         ];
         let (command, launch) =
             Launch::prepare(Path::new(SERVER), &leaf, rank, Path::new("/bin/sh"), &args)?;
-        let child = command.spawn(&leaf)?;
+        let child = command.spawn(&leaf).await?;
         launch.finish(&BTreeMap::new()).await?;
         let output = output(child).await?;
         assert!(output.status.success(), "{output:?}");
@@ -411,7 +411,7 @@ async fn spawn_never_opens_cgroup_procs_for_writing() -> io::Result<()> {
         Path::new("/bin/sh"),
         &["sh", "-c", ":"].map(OsStr::new),
     )?;
-    let mut child = command.spawn(&leaf)?;
+    let mut child = command.spawn(&leaf).await?;
     launch.finish(&BTreeMap::new()).await?;
     assert!(child.wait().await?.success());
     let mut buf = [0; 256];

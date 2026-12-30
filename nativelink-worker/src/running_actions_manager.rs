@@ -1036,7 +1036,10 @@ impl DirectCommand<'_, '_> {
 enum ActionCommand<'a, 'b> {
     Direct(DirectCommand<'a, 'b>),
     #[cfg(target_os = "linux")]
-    Grouped(crate::action_cgroup::launcher::Launcher),
+    Grouped(
+        crate::action_cgroup::launcher::Launcher,
+        std::io::PipeWriter,
+    ),
 }
 
 type StartedAction = (ActionChild, ActionProcess, crate::reaper::OwnedChild);
@@ -1066,16 +1069,16 @@ async fn spawn_action(
 
         let attempt = async {
             let (command, mut launch) = Launch::prepare(executable, leaf, rank, program, args)?;
-            // Hold the shutdown guard and register the child in the same blocking
-            // job as clone3. The CLOEXEC pipe can wait on namespace setup or
-            // even another concurrent child that inherited its writer.
-            // Only this future can send the release byte, so cancellation
-            // cannot let an unfinished blocking job run the action.
-            let mut started = spawn_blocking!("spawn_grouped_action", move || {
-                let _permit = permit;
-                spawn(ActionCommand::Grouped(command))
-            })
-            .await??;
+            // Register under the shutdown guard before returning from clone3.
+            // Keep the permit through exec, even if cancelled during clone3.
+            // Only this future can release the launcher to run the action.
+            let (errors, report) = std::io::pipe()?;
+            let (mut started, permit) =
+                crate::action_cgroup::launcher::spawn_and_wait(errors, move || {
+                    spawn(ActionCommand::Grouped(command, report)).map(|started| (started, permit))
+                })
+                .await?;
+            drop(permit);
             if let Err(error) = launch.prepare_release(environment).await {
                 // Reap the unreleased launcher; the action never starts.
                 drop(launch);
@@ -5479,11 +5482,11 @@ impl RunningActionImpl {
                 processes.spawn_with(ActionProcessGroup::Action(watch), || {
                     let child: ActionChild = match command {
                         #[cfg(target_os = "linux")]
-                        ActionCommand::Grouped(launcher) => {
-                            ActionChild::Grouped(launcher.spawn_with(Path::new(&cwd), || {
+                        ActionCommand::Grouped(launcher, report) => ActionChild::Grouped(
+                            launcher.clone_with(Path::new(&cwd), report, || {
                                 namespace.as_ref().map_or(Ok(()), |configure| configure())
-                            })?)
-                        }
+                            })?,
+                        ),
                         ActionCommand::Direct(mut direct) => {
                             let command_builder = &mut direct.command;
                             command_builder
@@ -8703,51 +8706,38 @@ mod tests {
             let limit = limit.clone();
             launches.spawn(async move {
                 let _permit = limit.acquire().await.unwrap();
-                let result = spawn_action(
-                    &ActionKill::new().0,
-                    &SPAWNS,
+                let (command, _launch) = crate::action_cgroup::launcher::Launch::prepare(
+                    Path::new("/nonexistent-launcher"),
+                    &leaf,
+                    crate::action_cgroup::OomRank::Landing,
                     Path::new("/bin/true"),
                     &[OsStr::new("true")],
-                    &BTreeMap::new(),
-                    Some((
-                        Path::new("/nonexistent-launcher"),
-                        &leaf,
-                        crate::action_cgroup::OomRank::Landing,
-                    )),
-                    move |command| {
-                        let ActionCommand::Grouped(command) = command else {
-                            panic!("unexpected fallback")
-                        };
-                        let fd = gate.as_raw_fd();
-                        let error = command
-                            .spawn_with(Path::new("/"), || {
-                                if index >= 4 {
-                                    return Ok(());
-                                }
-                                let mut event = libc::pollfd {
-                                    fd,
-                                    events: libc::POLLIN,
-                                    revents: 0,
-                                };
-                                // SAFETY: The socket stays open, both buffers are valid,
-                                // and only fork-safe syscalls run before exec.
-                                unsafe {
-                                    if libc::write(fd, [1u8].as_ptr().cast(), 1) != 1
-                                        || libc::poll(&raw mut event, 1, 60_000) < 0
-                                    {
-                                        return Err(std::io::Error::last_os_error());
-                                    }
-                                }
-                                Ok(())
-                            })
-                            .err()
-                            .expect("missing launcher");
-                        assert_eq!(error.raw_os_error(), Some(libc::ENOENT));
-                        Err(error.into())
-                    },
                 )
-                .await;
-                assert!(result.is_err());
+                .unwrap();
+                let result = command
+                    .spawn_with(Path::new("/"), move || {
+                        let fd = gate.as_raw_fd();
+                        if index >= 4 {
+                            return Ok(());
+                        }
+                        let mut event = libc::pollfd {
+                            fd,
+                            events: libc::POLLIN,
+                            revents: 0,
+                        };
+                        // SAFETY: The socket stays open, both buffers are valid,
+                        // and only fork-safe syscalls run before exec.
+                        unsafe {
+                            if libc::write(fd, [1u8].as_ptr().cast(), 1) != 1
+                                || libc::poll(&raw mut event, 1, 60_000) < 0
+                            {
+                                return Err(std::io::Error::last_os_error());
+                            }
+                        }
+                        Ok(())
+                    })
+                    .await;
+                assert_eq!(result.unwrap_err().raw_os_error(), Some(libc::ENOENT));
             });
         }
         while let Some(result) = launches.join_next().await {
@@ -8801,12 +8791,12 @@ mod tests {
                 &environment,
                 Some((launcher, leaf, crate::action_cgroup::OomRank::Landing)),
                 move |command| {
-                    let ActionCommand::Grouped(command) = command else {
+                    let ActionCommand::Grouped(command, report) = command else {
                         panic!("unexpected fallback")
                     };
                     let (child, registration) =
                         registry.spawn_with(ActionProcessGroup::Action(watch), || {
-                            let child = command.spawn(&cwd)?;
+                            let child = command.clone_with(&cwd, report, || Ok(()))?;
                             let pid = child.id();
                             Ok((ActionChild::Grouped(child), pid))
                         })?;

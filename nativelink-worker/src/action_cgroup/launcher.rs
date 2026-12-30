@@ -15,6 +15,7 @@
 //! Enter an action cgroup before any action code can fork.
 
 mod spawn;
+pub(crate) use spawn::spawn_and_wait;
 pub use spawn::{Child, Launcher, PlacementError};
 use std::collections::BTreeMap;
 use std::ffi::{CString, OsStr, OsString};
@@ -204,24 +205,26 @@ async fn born_in_delegated_leaf_before_exec() -> io::Result<()> {
     )?;
     // The first child hook runs after dup2/chdir/setpgid and before any
     // namespace setup, launcher code, loader or action can change membership.
-    let mut child = launcher.spawn_with(Path::new("/"), || {
-        let mut buf = [0_u8; 4096];
-        // SAFETY: Only async-signal-safe calls on live, bounded storage.
-        unsafe {
-            let fd = libc::open(
-                c"/proc/self/cgroup".as_ptr(),
-                libc::O_RDONLY | libc::O_CLOEXEC,
-            );
-            if fd < 0 {
-                return Err(io::Error::last_os_error());
+    let mut child = launcher
+        .spawn_with(Path::new("/"), || {
+            let mut buf = [0_u8; 4096];
+            // SAFETY: Only async-signal-safe calls on live, bounded storage.
+            unsafe {
+                let fd = libc::open(
+                    c"/proc/self/cgroup".as_ptr(),
+                    libc::O_RDONLY | libc::O_CLOEXEC,
+                );
+                if fd < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                let n = libc::read(fd, buf.as_mut_ptr().cast(), buf.len());
+                if n < 0 || libc::write(1, buf.as_ptr().cast(), n as usize) != n {
+                    return Err(io::Error::last_os_error());
+                }
             }
-            let n = libc::read(fd, buf.as_mut_ptr().cast(), buf.len());
-            if n < 0 || libc::write(1, buf.as_ptr().cast(), n as usize) != n {
-                return Err(io::Error::last_os_error());
-            }
-        }
-        Ok(())
-    })?;
+            Ok(())
+        })
+        .await?;
     let mut membership = String::new();
     child
         .stdout
@@ -248,7 +251,7 @@ fn grouped_namespace_launches_during_allocation() -> io::Result<()> {
     use std::sync::mpsc;
     use std::thread;
 
-    // A runtime timer cannot interrupt a synchronous error-pipe read.
+    // Use an independent watchdog in case the runtime stalls.
     let (done, result) = mpsc::channel();
     thread::spawn(move || {
         let outcome = tokio::runtime::Builder::new_current_thread()
@@ -284,9 +287,11 @@ fn grouped_namespace_launches_during_allocation() -> io::Result<()> {
                         &executable,
                         &[OsStr::new("true")],
                     )?;
-                    let mut child = launcher.spawn_with(Path::new("/"), || {
-                        crate::namespace_utils::configure_namespace(false, None, c"/", c"/")
-                    })?;
+                    let mut child = launcher
+                        .spawn_with(Path::new("/"), || {
+                            crate::namespace_utils::configure_namespace(false, None, c"/", c"/")
+                        })
+                        .await?;
                     assert!(child.wait().await?.success());
                 }
                 std::fs::remove_dir(leaf)

@@ -140,6 +140,6 @@ pub const MAX_BLOCKING_SPAWNS: usize = 384;
 
 /// Allow slow namespace setup twice the 60-second starvation test gate,
 /// but prevent a stuck child or inherited pipe writer from holding the
-/// shutdown read lock and a blocking thread indefinitely (n3456).
+/// spawn permit indefinitely (n3456).
 #[cfg(target_os = "linux")]
 pub const LAUNCHER_EXEC_TIMEOUT: core::time::Duration = core::time::Duration::from_secs(120);
