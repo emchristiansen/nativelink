@@ -6763,6 +6763,7 @@ exit 0
         hang_on: DigestInfo,
         hang_reads: AtomicBool,
         hang_updates: AtomicBool,
+        update_blocked: tokio::sync::Notify,
     }
 
     #[cfg(target_family = "unix")]
@@ -6773,6 +6774,7 @@ exit 0
                 hang_on,
                 hang_reads: AtomicBool::new(true),
                 hang_updates: AtomicBool::new(false),
+                update_blocked: tokio::sync::Notify::new(),
             })
         }
     }
@@ -6811,6 +6813,7 @@ exit 0
             size_info: UploadSizeInfo,
         ) -> Result<u64, Error> {
             if self.hang_updates.load(Ordering::Acquire) {
+                self.update_blocked.notify_one();
                 future::pending::<()>().await;
             }
             self.inner
@@ -8043,15 +8046,13 @@ exit 0
             .await?;
         let action_directory = action.get_work_directory().clone();
         let started = std::time::Instant::now();
-        let killer = {
-            let manager = running_actions_manager.clone();
-            let operation_id = operation_id.clone();
-            async move {
-                tokio::time::sleep(Duration::from_millis(500)).await;
-                manager.kill_operation(&operation_id).await
-            }
+        // A kill during execution still allows the killed result to upload.
+        // Wait until the store has actually blocked an upload before killing it.
+        let killer = async {
+            store.update_blocked.notified().await;
+            running_actions_manager.kill_operation(&operation_id).await
         };
-        let (kill_res, upload_res) = tokio::join!(killer, async {
+        let upload = async {
             action
                 .clone()
                 .prepare_action()
@@ -8060,7 +8061,11 @@ exit 0
                 .await?
                 .upload_results()
                 .await
-        });
+        };
+        let (kill_res, upload_res) = tokio::time::timeout(Duration::from_secs(30), async {
+            tokio::join!(killer, upload)
+        })
+        .await?;
         kill_res?;
         let err = upload_res.expect_err("a killed upload must not complete");
         assert_eq!(err.code, Code::Aborted, "{err:?}");
