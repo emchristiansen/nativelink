@@ -14,7 +14,7 @@
 
 //! Linux x86-64 clone3 with a private child stack and shared address space.
 //! No libc, TLS, allocator, unwinding or parent stack writes in the child.
-use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 
 use super::{CHDIR, EXEC, SETUP};
 
@@ -24,6 +24,7 @@ pub(super) struct Setup<'a> {
     pub report: i32,
     pub cwd: *const libc::c_char,
     pub argv: *const *const libc::c_char,
+    pub before_exec: &'a AtomicBool,
     pub published: &'a AtomicI32,
     #[cfg(test)]
     pub gate: Option<(i32, i32)>,
@@ -149,6 +150,7 @@ unsafe extern "C" fn child(setup: &Setup<'_>, pidfd: i32) -> ! {
             }
         }
         let empty = [0usize];
+        setup.before_exec.store(false, Ordering::Release);
         check!(
             EXEC,
             call!(libc::SYS_execve, *setup.argv, setup.argv, empty.as_ptr())

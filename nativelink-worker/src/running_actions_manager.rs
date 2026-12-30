@@ -8740,7 +8740,7 @@ mod tests {
     #[tokio::test]
     async fn launcher_shutdown_during_vfork_saturation() -> Result<(), Box<dyn core::error::Error>>
     {
-        use crate::action_cgroup::{OomRank, PLACEMENT_THREADS, launcher, placement};
+        use crate::action_cgroup::{OomRank, VFORK_SLOTS, launcher, placement};
         use tokio::io::AsyncReadExt;
         use tokio::time::timeout;
 
@@ -8750,8 +8750,9 @@ mod tests {
         let registry = Arc::new(ActionProcesses::default());
         let mut launches = Vec::new();
         let mut releases = Vec::new();
-        let path = Path::new("/bin/true");
-        for _ in 0..PLACEMENT_THREADS {
+        let executable = which::which("true")?;
+        let path = executable.as_path();
+        for _ in 0..VFORK_SLOTS {
             let (mut command, status) =
                 launcher::Launch::prepare(path, &leaf, OomRank::Landing, path, &[])?;
             let (mut ready, release) = command.gate_exec()?;
@@ -8769,9 +8770,31 @@ mod tests {
             )));
             assert_eq!(timeout(Duration::from_secs(10), ready.read_u8()).await??, 1);
         }
-        assert_eq!(registry.pending.lock().len(), PLACEMENT_THREADS);
+        assert_eq!(registry.pending.lock().len(), VFORK_SLOTS);
+        // Keep every gate closed through a fresh checkout and launch.
+        // Use an ordinary directory for the checkout's memory.oom.group
+        // write, since this test scope need not delegate memory controllers.
+        let root = tempfile::tempdir()?;
+        let dir = root.path().join("action");
+        let (healthy, _status) =
+            launcher::Launch::prepare(path, &leaf, OomRank::Landing, path, &[])?;
+        timeout(Duration::from_secs(5), async {
+            let _checkout =
+                placement(move || crate::action_cgroup::ActionGroup::make(dir, OomRank::Landing))
+                    .await??;
+            let mut child = healthy.spawn(Path::new("/")).await?;
+            assert!(child.wait().await?.success());
+            Ok::<_, std::io::Error>(())
+        })
+        .await??;
+        assert_eq!(registry.pending.lock().len(), VFORK_SLOTS);
         launches.pop().unwrap().abort();
-        timeout(Duration::from_secs(5), placement(|| ())).await??;
+        timeout(Duration::from_secs(5), async {
+            while registry.pending.lock().len() == VFORK_SLOTS {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await?;
         let shutdown = registry.clone();
         let (done, finished) = oneshot::channel();
         std::thread::spawn(move || {

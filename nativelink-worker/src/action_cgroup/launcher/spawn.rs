@@ -21,7 +21,7 @@ use std::os::unix::net::UnixStream;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::ExitStatus;
-use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Arc, Mutex, Once};
 use std::thread;
 use std::time::Duration;
@@ -37,6 +37,8 @@ mod vfork;
 #[derive(Debug)]
 pub(crate) struct Pending {
     published: AtomicI32,
+    before_exec: AtomicBool,
+    start: parking_lot::Mutex<Option<tokio::sync::oneshot::Sender<tokio::time::Instant>>>,
     owner: parking_lot::Mutex<Option<Arc<OwnedFd>>>,
 }
 
@@ -44,12 +46,20 @@ impl Default for Pending {
     fn default() -> Self {
         Self {
             published: AtomicI32::new(-1),
+            before_exec: AtomicBool::new(false),
+            start: Default::default(),
             owner: Default::default(),
         }
     }
 }
 
 impl Pending {
+    fn starting_clone(&self) {
+        if let Some(start) = self.start.lock().take() {
+            let _ = start.send(tokio::time::Instant::now());
+        }
+    }
+
     pub(crate) fn cancel(&self) {
         let _owner = self.owner.lock();
         let fd = self.published.swap(-2, Ordering::AcqRel);
@@ -404,13 +414,24 @@ impl Launcher {
         args.pidfd = (&raw mut pidfd) as u64;
         args.exit_signal = libc::SIGCHLD as u64;
         #[cfg(target_arch = "x86_64")]
-        let fast = namespace.is_none();
+        let permit = {
+            static VFORK: tokio::sync::Semaphore =
+                tokio::sync::Semaphore::const_new(crate::action_cgroup::VFORK_SLOTS);
+            namespace
+                .is_none()
+                .then(|| VFORK.try_acquire().ok())
+                .flatten()
+        };
+        #[cfg(target_arch = "x86_64")]
+        let fast = permit.is_some();
         #[cfg(not(target_arch = "x86_64"))]
         let fast = false;
         let pid = if fast {
             #[cfg(target_arch = "x86_64")]
             {
+                self.pending.before_exec.store(true, Ordering::Relaxed);
                 let setup = vfork::Setup {
+                    before_exec: &self.pending.before_exec,
                     keep: &keep,
                     stdio: fds,
                     report: report.as_raw_fd(),
@@ -423,13 +444,17 @@ impl Launcher {
                         .as_ref()
                         .map(|(w, r)| (w.as_raw_fd(), r.as_raw_fd())),
                 };
+                self.pending.starting_clone();
                 // SAFETY: setup, its borrowed storage and pidfd outlive vfork.
                 unsafe { vfork::spawn(&mut args, &setup) }
             }
             #[cfg(not(target_arch = "x86_64"))]
             unreachable!()
         } else {
-            // SAFETY: namespace callbacks require a private address space.
+            // Never wait for a vfork permit on a placement thread. Overflow
+            // uses the same private address space as namespace callbacks.
+            self.pending.starting_clone();
+            // SAFETY: all child setup below is fork-safe.
             let result =
                 unsafe { libc::syscall(libc::SYS_clone3, &raw const args, size_of_val(&args)) };
             if result < 0 {
@@ -572,7 +597,7 @@ impl Launcher {
 }
 
 /// Keep the kill-on-drop child and any registration alive across the
-/// CLOEXEC handshake. Include placement and vfork in the exec deadline.
+/// CLOEXEC handshake. A vfork can suspend the placement thread itself.
 pub(crate) async fn spawn_and_wait<T, E>(
     pending: Arc<Pending>,
     spawn: impl FnOnce() -> Result<(T, io::PipeReader), E> + Send + 'static,
@@ -581,24 +606,45 @@ where
     T: Send + 'static,
     E: From<io::Error> + Send + 'static,
 {
-    let cancel = scopeguard::guard(pending, |pending| pending.cancel());
-    let deadline = tokio::time::Instant::now() + crate::constants::LAUNCHER_EXEC_TIMEOUT;
-    let (started, errors) =
-        tokio::time::timeout_at(deadline, crate::action_cgroup::placement(spawn))
-            .await
-            .map_err(|_| {
-                io::Error::new(io::ErrorKind::TimedOut, PlacementError::ExecTimeout)
-            })???;
-    wait_for_exec(
-        errors,
-        deadline.saturating_duration_since(tokio::time::Instant::now()),
-    )
-    .await?;
-    drop(scopeguard::ScopeGuard::into_inner(cancel));
-    Ok(started)
+    spawn_with_timeout(pending, spawn, crate::constants::LAUNCHER_EXEC_TIMEOUT).await
 }
 
-async fn wait_for_exec(errors: io::PipeReader, timeout: Duration) -> io::Result<()> {
+async fn spawn_with_timeout<T, E>(
+    pending: Arc<Pending>,
+    spawn: impl FnOnce() -> Result<(T, io::PipeReader), E> + Send + 'static,
+    timeout: Duration,
+) -> Result<T, E>
+where
+    T: Send + 'static,
+    E: From<io::Error> + Send + 'static,
+{
+    let cancel = scopeguard::guard(pending, |pending| pending.cancel());
+    // Start the clock on the placement thread immediately before clone3.
+    // Queue admission, checkout and parent preparation consume no exec time.
+    let (start, started) = tokio::sync::oneshot::channel();
+    *cancel.start.lock() = Some(start);
+    let launch = async {
+        let (child, errors) = crate::action_cgroup::placement(spawn).await??;
+        read_exec_report(errors).await?;
+        Ok::<_, E>(child)
+    };
+    let child = tokio::select! {
+        result = launch => result?,
+        () = async {
+            let at = started.await.expect("pending owns the sender until clone");
+            tokio::time::sleep_until(at + timeout).await;
+        } => return Err(io::Error::new(io::ErrorKind::TimedOut, PlacementError::ExecTimeout).into()),
+    };
+    // A fatal fault also closes the report pipe. Check after decoding any
+    // explicit setup error so it retains its stage and errno.
+    if cancel.before_exec.load(Ordering::Acquire) {
+        return Err(io::Error::other("launcher died before execve").into());
+    }
+    drop(scopeguard::ScopeGuard::into_inner(cancel));
+    Ok(child)
+}
+
+async fn read_exec_report(errors: io::PipeReader) -> io::Result<()> {
     // SAFETY: This is the owned read end of a fresh pipe. The child writes
     // to a separate open file description, which must remain blocking.
     if unsafe { libc::fcntl(errors.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) } < 0 {
@@ -606,39 +652,118 @@ async fn wait_for_exec(errors: io::PipeReader, timeout: Duration) -> io::Result<
     }
     // SAFETY: The owned reader stays open and is never replaced during registration.
     let mut errors = unsafe { AsyncFd::register(errors) }?;
-    tokio::time::timeout(timeout, async {
-        // The child writes one atomic stage and errno or closes on exec. Never
-        // wait for inherited writers to close after an error.
-        let mut failure = [0; 5];
-        loop {
-            let read = errors
-                .async_io_mut(tokio::io::Interest::READABLE, |pipe| {
-                    pipe.read(&mut failure)
-                })
-                .await;
-            match read {
-                Ok(0) => return Ok(()),
-                Ok(n) if n == failure.len() => {
-                    let [stage, a, b, c, d] = failure;
-                    let source = io::Error::from_raw_os_error(i32::from_ne_bytes([a, b, c, d]));
-                    let operation = match stage {
-                        CHDIR => "chdir before launcher exec",
-                        EXEC => "execve launcher",
-                        _ => return Err(source),
-                    };
-                    return Err(io::Error::new(
-                        source.kind(),
-                        format!("{operation}: {source}"),
-                    ));
-                }
-                Ok(_) => return Err(io::ErrorKind::InvalidData.into()),
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                Err(error) => return Err(error),
+    // The child writes one atomic stage and errno or closes on exec. Never
+    // wait for inherited writers to close after an error.
+    let mut failure = [0; 5];
+    loop {
+        let read = errors
+            .async_io_mut(tokio::io::Interest::READABLE, |pipe| {
+                pipe.read(&mut failure)
+            })
+            .await;
+        match read {
+            Ok(0) => return Ok(()),
+            Ok(n) if n == failure.len() => {
+                let [stage, a, b, c, d] = failure;
+                let source = io::Error::from_raw_os_error(i32::from_ne_bytes([a, b, c, d]));
+                let operation = match stage {
+                    CHDIR => "chdir before launcher exec",
+                    EXEC => "execve launcher",
+                    _ => return Err(source),
+                };
+                return Err(io::Error::new(
+                    source.kind(),
+                    format!("{operation}: {source}"),
+                ));
             }
+            Ok(_) => return Err(io::ErrorKind::InvalidData.into()),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
         }
+    }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn launcher_rejects_eof_before_vfork_child_reaches_exec() {
+    let pending = Arc::new(Pending::default());
+    let error = spawn_and_wait(pending.clone(), move || {
+        let (errors, _report) = io::pipe()?;
+        pending.before_exec.store(true, Ordering::Relaxed);
+        pending.starting_clone();
+        Ok::<_, io::Error>(((), errors))
     })
     .await
-    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, PlacementError::ExecTimeout))?
+    .unwrap_err();
+    assert_eq!(error.to_string(), "launcher died before execve");
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn launcher_exec_budget_excludes_full_placement_backlog() -> io::Result<()> {
+    use crate::constants::MAX_BLOCKING_SPAWNS;
+    use tokio::time::{sleep, timeout};
+
+    let Some(leaf) = super::scratch_leaf()? else {
+        return Ok(());
+    };
+    let path = which::which("true").expect("true on PATH");
+    let budget = Duration::from_secs(2);
+    let (release, gate) = std::sync::mpsc::channel::<()>();
+    let gate = Arc::new(Mutex::new(gate));
+    let mut jobs = Vec::new();
+    // Delay the whole queue before clone. The last two jobs exercise a
+    // healthy exec and a child stalled before exec respectively.
+    let mut ready = None;
+    let mut writer = None;
+    for index in 0..MAX_BLOCKING_SPAWNS {
+        let gate = gate.clone();
+        let (mut command, _status) =
+            super::Launch::prepare(&path, &leaf, super::OomRank::Landing, &path, &[])?;
+        if index == MAX_BLOCKING_SPAWNS - 1 {
+            let (reader, release) = command.gate_exec()?;
+            ready = Some(reader);
+            writer = Some(release);
+        }
+        let launch = spawn_with_timeout(
+            command.pending.clone(),
+            move || {
+                let _ = gate.lock().unwrap().recv_timeout(Duration::from_secs(30));
+                let (errors, report) = io::pipe()?;
+                let child =
+                    command.clone_with(Path::new("/"), report, None::<fn() -> io::Result<()>>)?;
+                Ok::<_, io::Error>((child, errors))
+            },
+            budget,
+        );
+        let mut launch = Box::pin(launch);
+        assert!(futures::poll!(tokio::task::unconstrained(&mut launch)).is_pending());
+        jobs.push(tokio::spawn(launch));
+    }
+    sleep(budget + Duration::from_millis(100)).await;
+    assert!(jobs.iter().all(|job| !job.is_finished()));
+    drop(release);
+    let stalled = jobs.pop().unwrap();
+    timeout(Duration::from_secs(60), async {
+        use tokio::io::AsyncReadExt;
+        for job in jobs {
+            let mut child = job.await??;
+            assert!(child.wait().await?.success());
+        }
+        assert_eq!(ready.unwrap().read_u8().await?, 1);
+        let error = timeout(Duration::from_secs(5), stalled)
+            .await??
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        // Cancellation must empty the leaf even with the gate still held.
+        while crate::action_cgroup::populated(&leaf) == Some(true) {
+            sleep(Duration::from_millis(5)).await;
+        }
+        Ok::<_, io::Error>(())
+    })
+    .await??;
+    drop(writer);
+    std::fs::remove_dir(leaf)
 }
 
 #[cfg(test)]
@@ -670,7 +795,7 @@ async fn launcher_exec_completes_while_sibling_waits_before_exec() -> io::Result
         a.clone_with(Path::new("/"), report, None::<fn() -> io::Result<()>>)
     })
     .await??;
-    wait_for_exec(errors, Duration::from_secs(5)).await?;
+    tokio::time::timeout(Duration::from_secs(5), read_exec_report(errors)).await??;
     assert!(healthy.wait().await?.success());
     #[cfg(target_arch = "x86_64")]
     assert!(!blocked.is_finished());
@@ -687,8 +812,8 @@ async fn exec_error_does_not_wait_for_inherited_writer() -> io::Result<()> {
 
     let (reader, mut writer) = io::pipe()?;
     writer.write_all(&[&[EXEC][..], &libc::ENOENT.to_ne_bytes()].concat())?;
-    let error = wait_for_exec(reader, Duration::from_secs(1))
-        .await
+    let error = tokio::time::timeout(Duration::from_secs(1), read_exec_report(reader))
+        .await?
         .unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::NotFound);
     assert!(error.to_string().contains("execve launcher"));
@@ -699,9 +824,17 @@ async fn exec_error_does_not_wait_for_inherited_writer() -> io::Result<()> {
 #[tokio::test]
 async fn inherited_writer_cannot_hold_exec_wait_forever() -> io::Result<()> {
     let (reader, _writer) = io::pipe()?;
-    let error = wait_for_exec(reader, Duration::from_millis(10))
-        .await
-        .unwrap_err();
+    let pending = Arc::new(Pending::default());
+    let error = spawn_with_timeout(
+        pending.clone(),
+        move || {
+            pending.starting_clone();
+            Ok::<_, io::Error>(((), reader))
+        },
+        Duration::from_millis(10),
+    )
+    .await
+    .unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::TimedOut);
     assert!(matches!(
         error
