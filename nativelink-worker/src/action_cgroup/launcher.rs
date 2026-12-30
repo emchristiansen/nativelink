@@ -302,3 +302,104 @@ fn grouped_namespace_launches_during_allocation() -> io::Result<()> {
         .recv_timeout(core::time::Duration::from_secs(120))
         .expect("grouped namespace launch stalled or panicked")
 }
+
+#[cfg(test)]
+#[test]
+#[ignore = "subprocess for unreleased_launcher_does_not_delay_exec_eof"]
+fn release_waiter() -> io::Result<()> {
+    // Run the real launcher protocol in a fresh image of this test binary.
+    // Ordinary test runs have no control socket on stdin.
+    if std::env::args_os().next().as_deref() == Some(OsStr::new("/proc/self/exe")) {
+        enter(
+            [INHERIT_OOM_SCORE, "/bin/sh", "sh", "-c", ":"]
+                .into_iter()
+                .map(OsString::from),
+        )?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn unreleased_launcher_does_not_delay_exec_eof() -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    use std::time::{Duration, Instant};
+
+    use futures::future::try_join_all;
+
+    async fn release(
+        (mut child, mut launch, _): (Child, Launch<'_>, Duration),
+    ) -> io::Result<Duration> {
+        let start = Instant::now();
+        launch.release().await?;
+        launch.exec_result().await?;
+        let elapsed = start.elapsed();
+        assert!(child.wait().await?.success());
+        Ok(elapsed)
+    }
+
+    let Some(leaf) = scratch_leaf()? else {
+        return Ok(());
+    };
+    for count in [64, 384] {
+        // Force the overlap that normally depends on blocking-pool scheduling.
+        // The first clone inherits every later launch's error writer.
+        let mut pending = Vec::new();
+        for _ in 0..count {
+            let (mut command, mut launch) = Launch::prepare(
+                Path::new("/proc/self/exe"),
+                &leaf,
+                OomRank::Landing,
+                Path::new("/bin/sh"),
+                &[],
+            )?;
+            command.argv.truncate(1);
+            command.argv.push(CString::new("--exact")?);
+            command.argv.push(CString::new("--ignored")?);
+            command.argv.push(CString::new("--test-threads=1")?);
+            command
+                .argv
+                .push(CString::new("action_cgroup::launcher::release_waiter")?);
+            let (errors, report) = io::pipe()?;
+            for fd in [
+                errors.as_raw_fd(),
+                report.as_raw_fd(),
+                command.stdin.as_raw_fd(),
+            ] {
+                // SAFETY: These owned descriptors remain live through the query.
+                let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+                assert!(flags >= 0 && flags & libc::FD_CLOEXEC != 0);
+            }
+            pending.push(async move {
+                let start = Instant::now();
+                let child = spawn_and_wait(move || {
+                    let child = command.clone_with(Path::new("/"), report, || Ok(()))?;
+                    Ok::<_, io::Error>((child, errors))
+                })
+                .await?;
+                let elapsed = start.elapsed();
+                launch.prepare_release(&BTreeMap::new()).await?;
+                Ok::<_, io::Error>((child, launch, elapsed))
+            });
+        }
+
+        let run = async {
+            let (mut held, gate, first) = pending.pop().unwrap().await?;
+            let ready = try_join_all(pending).await?;
+            let spawn_max = ready.iter().map(|item| item.2).max().unwrap().max(first);
+            assert!(held.try_wait()?.is_none());
+            let mut times = try_join_all(ready.into_iter().map(release)).await?;
+            assert!(held.try_wait()?.is_none());
+            times.push(release((held, gate, first)).await?);
+            times.sort_unstable();
+            eprintln!(
+                "n={count} spawn-to-EOF max={spawn_max:?} release-to-EOF p50={:?} max={:?}",
+                times[count / 2],
+                times[count - 1],
+            );
+            Ok::<_, io::Error>(())
+        };
+        tokio::time::timeout(crate::constants::LAUNCHER_EXEC_TIMEOUT, run).await??;
+    }
+    std::fs::remove_dir(leaf)
+}
