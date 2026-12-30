@@ -60,7 +60,7 @@ if candidate:
         spawn = 'nativelink_util::spawn_blocking!("spawn_grouped_action", '
         code = replace(code, spawn + "spawn)", f"{trace}::submission(13, || {spawn}{job}))")
     # Record only in the parent. The raw clone child must stay fork-safe.
-    for marker in ["let pid = unsafe { libc::syscall(libc::SYS_clone3", "let mut fd = -1;"]:
+    for marker in ["let pid = if fast {", "let pid = unsafe { libc::syscall(libc::SYS_clone3", "let mut fd = -1;"]:
         if marker in code:
             code = replace(code, marker, "let stamp = std::time::Instant::now(); " + marker)
     code = code.replace("if pid < 0 {", f"if pid > 0 {{ {trace}::record_clone(stamp); }} if pid < 0 {{")

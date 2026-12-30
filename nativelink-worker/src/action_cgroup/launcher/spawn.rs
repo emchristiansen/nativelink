@@ -21,12 +21,53 @@ use std::os::unix::net::UnixStream;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::ExitStatus;
+use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::{Arc, Mutex, Once};
 use std::thread;
 use std::time::Duration;
 
 use tokio::io::unix::AsyncFd;
 use tokio::process::{ChildStderr, ChildStdout};
+
+#[cfg(target_arch = "x86_64")]
+mod vfork;
+
+// -1 before publication, -2 if cancellation has won. Once clone returns,
+// retain ownership through registration so cancellation cannot race fd reuse.
+#[derive(Debug)]
+pub(crate) struct Pending {
+    published: AtomicI32,
+    owner: parking_lot::Mutex<Option<Arc<OwnedFd>>>,
+}
+
+impl Default for Pending {
+    fn default() -> Self {
+        Self {
+            published: AtomicI32::new(-1),
+            owner: Default::default(),
+        }
+    }
+}
+
+impl Pending {
+    pub(crate) fn cancel(&self) {
+        let _owner = self.owner.lock();
+        let fd = self.published.swap(-2, Ordering::AcqRel);
+        if fd >= 0 {
+            // SAFETY: either the parent is still in clone3 or owner holds
+            // the original pidfd. No PID lookup or descriptor reuse window.
+            if unsafe {
+                libc::syscall(libc::SYS_pidfd_send_signal, fd, libc::SIGKILL, 0usize, 0u32)
+            } < 0
+            {
+                let error = io::Error::last_os_error();
+                if error.raw_os_error() != Some(libc::ESRCH) {
+                    tracing::warn!(%error, "Could not kill pending launcher");
+                }
+            }
+        }
+    }
+}
 
 #[derive(Debug)]
 pub enum PlacementError {
@@ -66,6 +107,7 @@ impl core::error::Error for PlacementError {
 
 #[derive(Debug)]
 pub struct Launcher {
+    pub(crate) pending: Arc<Pending>,
     pub(super) leaf: PathBuf,
     pub(super) argv: Vec<CString>,
     pub(super) stdin: UnixStream,
@@ -256,8 +298,6 @@ impl Child {
     }
 }
 
-// The first exec must never suspend the placement thread. In particular,
-// pidfd_spawn uses vfork semantics and withholds the pidfd until exec.
 const SETUP: u8 = 0;
 const CHDIR: u8 = 1;
 const EXEC: u8 = 2;
@@ -274,7 +314,7 @@ impl Launcher {
     /// Spawn a process group leader with empty environment and piped output.
     pub async fn spawn(self, cwd: &Path) -> io::Result<Child> {
         let cwd = cwd.to_owned();
-        spawn_and_wait(move || {
+        spawn_and_wait(self.pending.clone(), move || {
             let (errors, report) = io::pipe()?;
             self.clone_with(&cwd, report, None::<fn() -> io::Result<()>>)
                 .map(|child| (child, errors))
@@ -289,7 +329,7 @@ impl Launcher {
         namespace: impl Fn() -> io::Result<()> + Send + 'static,
     ) -> io::Result<Child> {
         let cwd = cwd.to_owned();
-        spawn_and_wait(move || {
+        spawn_and_wait(self.pending.clone(), move || {
             let (errors, report) = io::pipe()?;
             self.clone_with(&cwd, report, Some(namespace))
                 .map(|child| (child, errors))
@@ -363,12 +403,48 @@ impl Launcher {
         args.cgroup = leaf.as_raw_fd() as u64;
         args.pidfd = (&raw mut pidfd) as u64;
         args.exit_signal = libc::SIGCHLD as u64;
-        // SAFETY: fork semantics (no shared VM or stack), live directory fd
-        // and writable pidfd. Only fork-safe operations until exec or _exit.
-        let pid = unsafe { libc::syscall(libc::SYS_clone3, &raw const args, size_of_val(&args)) };
+        #[cfg(target_arch = "x86_64")]
+        let fast = namespace.is_none();
+        #[cfg(not(target_arch = "x86_64"))]
+        let fast = false;
+        let pid = if fast {
+            #[cfg(target_arch = "x86_64")]
+            {
+                let setup = vfork::Setup {
+                    keep: &keep,
+                    stdio: fds,
+                    report: report.as_raw_fd(),
+                    cwd: cwd.as_ptr(),
+                    argv: argv.as_ptr(),
+                    published: &self.pending.published,
+                    #[cfg(test)]
+                    gate: self
+                        .exec_gate
+                        .as_ref()
+                        .map(|(w, r)| (w.as_raw_fd(), r.as_raw_fd())),
+                };
+                // SAFETY: setup, its borrowed storage and pidfd outlive vfork.
+                unsafe { vfork::spawn(&mut args, &setup) }
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            unreachable!()
+        } else {
+            // SAFETY: namespace callbacks require a private address space.
+            let result =
+                unsafe { libc::syscall(libc::SYS_clone3, &raw const args, size_of_val(&args)) };
+            if result < 0 {
+                -i64::from(
+                    io::Error::last_os_error()
+                        .raw_os_error()
+                        .unwrap_or(libc::EIO),
+                )
+            } else {
+                i64::from(result)
+            }
+        };
         if pid < 0 {
             // An action outside its group would escape the actions group's memory limit.
-            let source = io::Error::last_os_error();
+            let source = io::Error::from_raw_os_error((-pid) as i32);
             return Err(io::Error::new(
                 source.kind(),
                 PlacementError::Clone {
@@ -455,21 +531,17 @@ impl Launcher {
             }
         }
         // SAFETY: CLONE_PIDFD returned a new descriptor owned by this parent.
-        Self::register(
-            pid as i32,
-            unsafe { OwnedFd::from_raw_fd(pidfd) },
-            stdout,
-            stderr,
-        )
+        let pidfd = Arc::new(unsafe { OwnedFd::from_raw_fd(pidfd) });
+        *self.pending.owner.lock() = Some(pidfd.clone());
+        Self::register(pid as i32, pidfd, stdout, stderr)
     }
 
     fn register(
         pid: i32,
-        pidfd: OwnedFd,
+        pidfd: Arc<OwnedFd>,
         stdout: io::PipeReader,
         stderr: io::PipeReader,
     ) -> io::Result<Child> {
-        let pidfd = Arc::new(pidfd);
         let process = Process {
             pidfd: pidfd.clone(),
             pid,
@@ -480,7 +552,7 @@ impl Launcher {
         // SAFETY: Both owners keep the same descriptor stable, including
         // during cancellation and failed registration.
         let ready = unsafe { AsyncFd::register(PidFd(pidfd)) }?;
-        // Registration and setpriority now precede the exec handshake.
+        // The namespace path can return before the exec handshake.
         // Establish the group from both sides of the fork so shutdown can
         // signal it immediately. EACCES means the child already execed.
         // SAFETY: process owns this unreaped child.
@@ -500,16 +572,29 @@ impl Launcher {
 }
 
 /// Keep the kill-on-drop child and any registration alive across the
-/// CLOEXEC handshake, without occupying a blocking thread until exec.
+/// CLOEXEC handshake. Include placement and vfork in the exec deadline.
 pub(crate) async fn spawn_and_wait<T, E>(
+    pending: Arc<Pending>,
     spawn: impl FnOnce() -> Result<(T, io::PipeReader), E> + Send + 'static,
 ) -> Result<T, E>
 where
     T: Send + 'static,
     E: From<io::Error> + Send + 'static,
 {
-    let (started, errors) = crate::action_cgroup::placement(spawn).await??;
-    wait_for_exec(errors, crate::constants::LAUNCHER_EXEC_TIMEOUT).await?;
+    let cancel = scopeguard::guard(pending, |pending| pending.cancel());
+    let deadline = tokio::time::Instant::now() + crate::constants::LAUNCHER_EXEC_TIMEOUT;
+    let (started, errors) =
+        tokio::time::timeout_at(deadline, crate::action_cgroup::placement(spawn))
+            .await
+            .map_err(|_| {
+                io::Error::new(io::ErrorKind::TimedOut, PlacementError::ExecTimeout)
+            })???;
+    wait_for_exec(
+        errors,
+        deadline.saturating_duration_since(tokio::time::Instant::now()),
+    )
+    .await?;
+    drop(scopeguard::ScopeGuard::into_inner(cancel));
     Ok(started)
 }
 
@@ -571,15 +656,27 @@ async fn launcher_exec_completes_while_sibling_waits_before_exec() -> io::Result
     let (mut b, _status_b) = prepare()?;
     let (mut ready, _release) = b.gate_exec()?;
     let (_errors_b, report_b) = io::pipe()?;
-    let mut blocked = b.clone_with(Path::new("/"), report_b, None::<fn() -> io::Result<()>>)?;
+    let pending = b.pending.clone();
+    let blocked = tokio::spawn(async move {
+        crate::action_cgroup::placement(move || {
+            b.clone_with(Path::new("/"), report_b, None::<fn() -> io::Result<()>>)
+        })
+        .await?
+    });
     tokio::time::timeout(Duration::from_secs(10), ready.read_u8()).await??;
 
     let (a, _status_a) = prepare()?;
-    let mut healthy = a.clone_with(Path::new("/"), report, None::<fn() -> io::Result<()>>)?;
+    let mut healthy = crate::action_cgroup::placement(move || {
+        a.clone_with(Path::new("/"), report, None::<fn() -> io::Result<()>>)
+    })
+    .await??;
     wait_for_exec(errors, Duration::from_secs(5)).await?;
     assert!(healthy.wait().await?.success());
-    assert!(blocked.try_wait()?.is_none());
-    blocked.kill().await?;
+    #[cfg(target_arch = "x86_64")]
+    assert!(!blocked.is_finished());
+    pending.cancel();
+    let mut child = tokio::time::timeout(Duration::from_secs(5), blocked).await???;
+    child.kill().await?;
     std::fs::remove_dir(leaf)
 }
 
@@ -749,7 +846,7 @@ async fn delayed_exec_allows_input_io() -> io::Result<()> {
     for reader in readers {
         let ready = ready.clone();
         launches.spawn(async move {
-            spawn_and_wait(move || {
+            spawn_and_wait(Default::default(), move || {
                 launch(&REAPER, start_reaper, || {
                     ready.send(()).unwrap();
                     Ok::<_, io::Error>(((), reader))

@@ -799,6 +799,8 @@ impl ActionProcessGroup {
 #[derive(Debug, Default)]
 pub(crate) struct ActionProcesses {
     stopped: RwLock<bool>,
+    #[cfg(target_os = "linux")]
+    pending: Mutex<Vec<Arc<crate::action_cgroup::launcher::Pending>>>,
     #[cfg(all(test, target_os = "linux"))]
     scanned_descendants: AtomicBool,
     #[cfg(target_family = "unix")]
@@ -860,8 +862,45 @@ impl ActionProcesses {
         Ok((child, registration))
     }
 
+    #[cfg(target_os = "linux")]
+    fn spawn_grouped(
+        self: &Arc<Self>,
+        group: ActionProcessGroup,
+        command: crate::action_cgroup::launcher::Launcher,
+        cwd: &Path,
+        report: std::io::PipeWriter,
+    ) -> Result<(ActionChild, ActionProcess), Error> {
+        let pending = command.pending.clone();
+        {
+            let stopped = self.stopped.read();
+            if *stopped {
+                return Err(WorkerShuttingDown.into());
+            }
+            self.pending.lock().push(pending.clone());
+        }
+        // Shutdown sees the pending pidfd until the process group is visible.
+        // Never hold either lock across clone3 or the first exec.
+        let _remove = guard(pending, |entry| {
+            self.pending.lock().retain(|p| !Arc::ptr_eq(p, &entry));
+        });
+        let spawned_at = Timestamp::now();
+        let child = command.clone_with(cwd, report, None::<fn() -> std::io::Result<()>>)?;
+        let pid = child.id();
+        let (child, mut registration) =
+            self.spawn_with(group, || Ok((ActionChild::Grouped(child), pid)))?;
+        registration.spawned_at = spawned_at;
+        Ok((child, registration))
+    }
+
     fn kill_all_now(&self) {
         *self.stopped.write() = true;
+        #[cfg(target_os = "linux")]
+        {
+            let pending = core::mem::take(&mut *self.pending.lock());
+            for entry in pending {
+                entry.cancel();
+            }
+        }
         #[cfg(target_family = "unix")]
         {
             let registered = core::mem::take(&mut *self.groups.lock());
@@ -1085,18 +1124,21 @@ async fn spawn_action(
 
         let attempt = async {
             let (command, mut launch) = Launch::prepare(executable, leaf, rank, program, args)?;
-            // Register under the shutdown guard before waiting for exec.
+            // Track pending vfork children or register fork children before waiting for exec.
             // Keep the permit through exec, even if cancelled during clone3.
             // Only this future can release the launcher to run the action.
             let queued = state.clone();
-            let (mut started, permit) = crate::action_cgroup::launcher::spawn_and_wait(move || {
-                // Scheduler cancellation leaves the placement receiver open.
-                queued.lock().check()?;
-                let (errors, report) = std::io::pipe()?;
-                let mut started = spawn(ActionCommand::Grouped(command, report))?;
-                started.1.awaiting_release = true;
-                Ok::<_, Error>(((started, permit), errors))
-            })
+            let (mut started, permit) = crate::action_cgroup::launcher::spawn_and_wait(
+                command.pending.clone(),
+                move || {
+                    // Scheduler cancellation leaves the placement receiver open.
+                    queued.lock().check()?;
+                    let (errors, report) = std::io::pipe()?;
+                    let mut started = spawn(ActionCommand::Grouped(command, report))?;
+                    started.1.awaiting_release = true;
+                    Ok::<_, Error>(((started, permit), errors))
+                },
+            )
             .await?;
             drop(permit);
             if let Err(error) = launch.prepare_release(environment).await {
@@ -5510,8 +5552,13 @@ impl RunningActionImpl {
         #[cfg(target_os = "linux")]
         let priority = self.action_info.priority;
         let spawn = move |command: ActionCommand| {
-            let (child_process, process_group) =
-                processes.spawn_with(ActionProcessGroup::Action(watch), || {
+            let group = ActionProcessGroup::Action(watch);
+            let (child_process, process_group) = match command {
+                #[cfg(target_os = "linux")]
+                ActionCommand::Grouped(launcher, report) if namespace.is_none() => {
+                    processes.spawn_grouped(group, launcher, Path::new(&cwd), report)?
+                }
+                command => processes.spawn_with(group, || {
                     let child: ActionChild = match command {
                         #[cfg(target_os = "linux")]
                         ActionCommand::Grouped(launcher, report) => {
@@ -5548,7 +5595,8 @@ impl RunningActionImpl {
                     };
                     let pid = child.id();
                     Ok((child, pid))
-                })?;
+                })?,
+            };
             // Ours until the wait below collects it; the reaper leaves it alone.
             let owned_child = crate::reaper::OwnedChild::new(child_process.id());
             #[cfg(target_os = "linux")]
@@ -8688,6 +8736,60 @@ mod tests {
         }
     }
 
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[tokio::test]
+    async fn launcher_shutdown_during_vfork_saturation() -> Result<(), Box<dyn core::error::Error>>
+    {
+        use crate::action_cgroup::{OomRank, PLACEMENT_THREADS, launcher, placement};
+        use tokio::io::AsyncReadExt;
+        use tokio::time::timeout;
+
+        let Some(leaf) = launcher::scratch_leaf()? else {
+            return Ok(());
+        };
+        let registry = Arc::new(ActionProcesses::default());
+        let mut launches = Vec::new();
+        let mut releases = Vec::new();
+        let path = Path::new("/bin/true");
+        for _ in 0..PLACEMENT_THREADS {
+            let (mut command, status) =
+                launcher::Launch::prepare(path, &leaf, OomRank::Landing, path, &[])?;
+            let (mut ready, release) = command.gate_exec()?;
+            releases.push((release, status));
+            let processes = registry.clone();
+            launches.push(tokio::spawn(launcher::spawn_and_wait(
+                command.pending.clone(),
+                move || {
+                    let (errors, report) = std::io::pipe()?;
+                    let group = ActionProcessGroup::Action(Arc::default());
+                    let started =
+                        processes.spawn_grouped(group, command, Path::new("/"), report)?;
+                    Ok::<_, Error>((started, errors))
+                },
+            )));
+            assert_eq!(timeout(Duration::from_secs(10), ready.read_u8()).await??, 1);
+        }
+        assert_eq!(registry.pending.lock().len(), PLACEMENT_THREADS);
+        launches.pop().unwrap().abort();
+        timeout(Duration::from_secs(5), placement(|| ())).await??;
+        let shutdown = registry.clone();
+        let (done, finished) = oneshot::channel();
+        std::thread::spawn(move || {
+            shutdown.kill_all_now();
+            let _ = done.send(());
+        });
+        timeout(Duration::from_secs(5), async {
+            finished.await.unwrap();
+            for launch in launches {
+                assert!(launch.await.unwrap().is_err());
+            }
+        })
+        .await?;
+        assert!(registry.pending.lock().is_empty());
+        std::fs::remove_dir(leaf)?;
+        Ok(())
+    }
+
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn launcher_shutdown_with_stalled_first_exec() -> Result<(), Box<dyn core::error::Error>>
@@ -8732,11 +8834,8 @@ mod tests {
                         let gate = command.gate_exec()?;
                         let group = ActionProcessGroup::Action(Arc::default());
                         let (child, registration) = processes.spawn_with(group, || {
-                            let child = command.clone_with(
-                                Path::new("/"),
-                                report,
-                                None::<fn() -> std::io::Result<()>>,
-                            )?;
+                            let child =
+                                command.clone_with(Path::new("/"), report, Some(|| Ok(())))?;
                             let pid = child.id();
                             Ok((ActionChild::Grouped(child), pid))
                         })?;

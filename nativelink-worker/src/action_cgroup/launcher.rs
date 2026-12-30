@@ -15,8 +15,8 @@
 //! Enter an action cgroup before any action code can fork.
 
 mod spawn;
-pub(crate) use spawn::spawn_and_wait;
 pub use spawn::{Child, Launcher, PlacementError};
+pub(crate) use spawn::{Pending, spawn_and_wait};
 use std::collections::BTreeMap;
 use std::ffi::{CString, OsStr, OsString};
 use std::io::{self, BufReader, Read, Write};
@@ -77,6 +77,7 @@ impl<'a> Launch<'a> {
         .map(|arg| CString::new(arg.as_encoded_bytes()))
         .collect::<Result<_, _>>()?;
         let command = Launcher {
+            pending: Default::default(),
             leaf: leaf.to_owned(),
             argv,
             stdin: child,

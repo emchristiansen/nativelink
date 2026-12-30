@@ -13,6 +13,7 @@ rust_library(
         "src/action_cgroup.rs",
         "src/action_cgroup/launcher.rs",
         "src/action_cgroup/launcher/spawn.rs",
+        "src/action_cgroup/launcher/spawn/vfork.rs",
         "src/action_slots.rs",
         "src/action_usage.rs",
         "src/buck2_file_capture.rs",
