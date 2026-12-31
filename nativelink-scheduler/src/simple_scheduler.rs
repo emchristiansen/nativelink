@@ -2133,9 +2133,9 @@ impl SimpleScheduler {
         let schedule = Arc::new(crate::remote_schedule::Observer::default());
         let credit_local_queue =
             local_snapshot && spec.memory_admission.is_some() && spec.reservation_hold.is_none();
-        // Unit tests inject their own schedule and clock.
+        // Mock schedulers inject their own schedule and clock.
         // A watcher on the host runtime could overwrite them during a pass.
-        let schedule_reader = if credit_local_queue && !cfg!(test) {
+        let schedule_reader = if credit_local_queue && I::HOST_TIMELINE {
             schedule.start()
         } else {
             None
@@ -2585,6 +2585,7 @@ async fn ranked_live_jobs_determine_the_matchers_first_action() -> Result<(), Er
         MockInstantWrapped::default,
         None,
     );
+    assert!(scheduler._schedule_reader.is_none());
     let mut active = vec![];
     for (byte, priority, id) in [(1, 50, "ordinary"), (2, 90, "unknown"), (3, 100, "landing")] {
         let digest = DigestInfo::new([byte; 32], 1);
