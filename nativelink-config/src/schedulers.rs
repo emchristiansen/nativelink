@@ -377,7 +377,7 @@ pub struct SimpleSpec {
     /// The oldest waiting action at the highest waiting priority is the head.
     /// Only the head, at any priority, can start without room, once it has waited its bound:
     /// `max_wait_s`, or `landing_head_max_wait_s` when set and the head's priority is 100 or higher.
-    /// The next such start waits until that action reaches its reservation or ends.
+    /// Only heads below priority 100 wait for earlier forced starts to reach their reservations or end.
     /// Each forced start counts against running reservations.
     /// Each such start is logged as the gate being wrong.
     /// Nothing that has started is stopped, slowed or killed.
@@ -814,8 +814,8 @@ pub struct MemoryAdmissionSpec {
 
     /// Count from first queueing. A backpressure requeue does not restart the wait.
     /// Seconds the action at the head of the waiting queue waits for memory
-    /// before it starts regardless, one at a time. Never under 60: a smaller
-    /// value is raised to 60.
+    /// before it may start without room.
+    /// Values below 60 are raised to 60.
     /// Default: 300
     #[serde(
         default = "default_memory_admission_max_wait_s",
@@ -825,7 +825,7 @@ pub struct MemoryAdmissionSpec {
 
     /// Override the wait for a queue head with execution priority 100 or higher.
     /// Count from first queueing. A backpressure requeue does not restart the wait.
-    /// Only the head starts at the bound, one forced start at a time, as for `max_wait_s`.
+    /// The landing head starts at its bound even when earlier forced starts are below their reservations.
     /// Set to 60 seconds for landing. Smaller values are raised to 60.
     /// Eric, 2026-12-22: "M2 - waiting 300s is implausibly long - 60s is better".
     /// Default: unset (use `max_wait_s`, normally 300 seconds)

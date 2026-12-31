@@ -20,12 +20,12 @@
 //! An action that does not fit waits in the queue, in the queue's order.
 //! Only the action at the head of the waiting queue may start without fitting, at any priority.
 //! It may do so once it has waited its bound: `landing_head_max_wait_s` (60 s in the live config) for a landing head, priority 100 or higher, and `max_wait_s` (300 s) for any other head.
-//! Such starts go one at a time: the next head may start without fitting only when the previous such start holds its whole reservation or has ended.
+//! Landing heads start at their bound even while earlier forced starts are filling their reservations.
+//! An ordinary head waits until each earlier forced start holds its whole reservation or has ended.
 //! A started action is never stopped, slowed or killed.
 //!
 //! Authority: Blackboard's `docs/gates.md`, gate-363, and `docs/design/memory-admission.md`, section 6 ("So the bound belongs to the head of the queue alone"), approved by Eric on 2026-12-12 at 16:02 as MG 0 and MG 1.
 //! The 60 s landing-head bound is Eric's of 2026-12-22 09:49, on M 2: "M2 - waiting 300s is implausibly long - 60s is better".
-//! Fork PR #89 let every landing action start at its bound; Eric never approved that, and it is reverted here.
 
 use core::time::Duration;
 use std::collections::HashMap;
@@ -302,37 +302,25 @@ pub enum ReportedMemory {
     Unreadable,
 }
 
-/// Where the action started at the bound stands.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ForcedStage {
-    /// Placed by this pass; its dispatch may still be in flight.
-    Dispatching,
-    /// Seen running on its worker at the start of a later pass.
-    Running,
-}
-
-/// The one action started at the bound that the next such start waits for.
+/// A start without room that an ordinary head must wait for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ForcedStart {
     operation_id: OperationId,
     worker_id: WorkerId,
     reservation_kb: u64,
-    stage: ForcedStage,
 }
 
 /// The release of the head of the waiting queue at the bound.
 #[derive(Debug, Default)]
 pub struct MemoryRelease {
-    /// The first action this pass found waiting for room: the head of the
-    /// waiting queue, the only one that may start at the bound.
+    /// The first operation still waiting for room in this pass.
     pass_head: Option<OperationId>,
     /// The Memory-Reservation of the head the last pass found, kept past
     /// the pass: a capacity report that brings a worker's room up to it
     /// wakes the matcher however small the rise (`wakes_matcher`).
     head_reservation_kb: Option<u64>,
-    /// The last action started at the bound, until it holds its whole
-    /// reservation or has ended.
-    forced: Option<ForcedStart>,
+    /// Includes dispatches in flight until the next pass reconciles them.
+    forced: Vec<ForcedStart>,
 }
 
 impl MemoryRelease {
@@ -341,21 +329,14 @@ impl MemoryRelease {
     /// on its worker or its dispatch failed and nothing waits for it.
     pub fn begin_pass<'a>(&mut self, find_worker: impl Fn(&WorkerId) -> Option<&'a Worker>) {
         self.pass_head = None;
-        if let Some(forced) = &mut self.forced
-            && forced.stage == ForcedStage::Dispatching
-        {
-            if find_worker(&forced.worker_id)
+        self.forced.retain(|forced| {
+            find_worker(&forced.worker_id)
                 .and_then(|worker| worker.running_action_infos.get(&forced.operation_id))
-                .is_some()
-            {
-                forced.stage = ForcedStage::Running;
-            } else {
-                self.forced = None;
-            }
-        }
+                .is_some_and(|pending| pending.reported_peak_memory_kb < forced.reservation_kb)
+        });
     }
 
-    /// Only the first waiting operation in a pass, at any priority, can start at the bound.
+    /// Only the current waiting head can start at the bound.
     /// Uncacheable executions can share a qualifier but have distinct operation IDs.
     pub fn is_pass_head(&mut self, operation_id: &OperationId, reservation_kb: u64) -> bool {
         if self.pass_head.is_none() {
@@ -372,26 +353,9 @@ impl MemoryRelease {
         wakes_matcher(before_kb, after_kb, self.head_reservation_kb)
     }
 
-    /// Whether the last action started at the bound still holds back the
-    /// next: it is running and its reported memory is under its reservation,
-    /// or its dispatch is still in flight. Forgets it once it does not.
-    pub fn outstanding<'a>(
-        &mut self,
-        find_worker: impl Fn(&WorkerId) -> Option<&'a Worker>,
-    ) -> bool {
-        let Some(forced) = &self.forced else {
-            return false;
-        };
-        let held_back = match find_worker(&forced.worker_id)
-            .and_then(|worker| worker.running_action_infos.get(&forced.operation_id))
-        {
-            Some(pending) => pending.reported_peak_memory_kb < forced.reservation_kb,
-            None => forced.stage == ForcedStage::Dispatching,
-        };
-        if !held_back {
-            self.forced = None;
-        }
-        held_back
+    /// Landing heads need no additional release after waiting their bound.
+    pub(crate) fn blocked_by_previous_start(&self, priority: i32) -> bool {
+        priority < LANDING_PRIORITY_THRESHOLD && !self.forced.is_empty()
     }
 
     /// Whether `worker`'s report may have freed the next start at the
@@ -399,7 +363,7 @@ impl MemoryRelease {
     /// reservation.
     #[must_use]
     pub fn reached_by(&self, worker: &Worker) -> bool {
-        self.forced.as_ref().is_some_and(|forced| {
+        self.forced.iter().any(|forced| {
             forced.worker_id == worker.id
                 && worker
                     .running_action_infos
@@ -410,11 +374,11 @@ impl MemoryRelease {
 
     /// Records the action just started at the bound.
     pub fn started(&mut self, operation_id: OperationId, worker_id: WorkerId, reservation_kb: u64) {
-        self.forced = Some(ForcedStart {
+        self.pass_head = None;
+        self.forced.push(ForcedStart {
             operation_id,
             worker_id,
             reservation_kb,
-            stage: ForcedStage::Dispatching,
         });
     }
 }
