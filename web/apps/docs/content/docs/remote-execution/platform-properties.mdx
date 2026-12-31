@@ -125,6 +125,10 @@ Only actions with known jobs exchange positions within each group.
 Unknown jobs keep their credit positions, and equal job ranks retain credit order.
 A missing schedule leaves the credit order intact.
 Job ranking changes neither worker eligibility nor the memory checks.
+The new order can change which action first fails to fit and becomes the head of the pass.
+An ordinary head keeps its own 300-second bound even if a landing action behind it has reached its 60-second bound.
+That landing can still start if it fits, or claim its bound once it becomes the head.
+A waiting action of higher execution priority still blocks lower-priority backfill in that pass, even when the lower-priority job leads in the schedule.
 
 With memory admission enabled, once an action waits for capacity, only actions at its execution priority or higher can start for the rest of that pass.
 The wait can be for memory, a free worker slot, enough CPUs, or a trusted peer census.
