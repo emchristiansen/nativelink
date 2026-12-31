@@ -249,6 +249,7 @@ pub struct SimpleScheduler {
     /// Workers keep reporting capacity even when admission is disabled.
     memory_admission: Option<MemoryAdmission>,
     admission_settings: Option<AdmissionSettings>,
+    credit_local_queue: bool,
 
     /// When the earliest action the last pass left waiting reaches the
     /// Memory-Admission's bound, if that is still to come: the matching task
@@ -396,6 +397,46 @@ fn lapse_wake(now: SystemTime, left: Duration) -> Option<SystemTime> {
     UNIX_EPOCH.checked_add(Duration::from_secs(secs))
 }
 
+struct ListedAction {
+    operation: Box<dyn ActionStateResult>,
+    info: Result<(Arc<ActionInfo>, Option<OriginMetadata>), Error>,
+}
+
+impl ListedAction {
+    fn credit(&self, now: SystemTime) -> Option<u128> {
+        let info = &self.info.as_ref().ok()?.0;
+        action_credit(
+            info.priority,
+            now.duration_since(info.insert_timestamp)
+                .unwrap_or_default(),
+        )
+    }
+}
+
+// Step 9 maps the three build classes to four remote ranks.
+// Use the action's original insertion until the job schedule reaches the matcher.
+// These are Funnel.lean's rates and numerator at c04ce53c47, with one shared forecast.
+// The 15,204 remote executions sampled on 29 December had a median of 2.163 seconds.
+// Round up to whole seconds as for the Funnel's first-run estimates.
+fn action_credit(priority: i32, waited: Duration) -> Option<u128> {
+    const ACTION_SECONDS: u128 = 3;
+    const AGE_WEIGHT: u128 = 3;
+    const AGE_SCALE_SECONDS: u128 = 1800;
+    const MILLIS_PER_SECOND: u128 = 1000;
+    let rate: u128 = match priority {
+        50 => 10,
+        90 | 100 => 100,
+        200 => 10_000,
+        _ => return None,
+    };
+    let ms = waited.as_millis();
+    let linear = rate * ms * MILLIS_PER_SECOND * AGE_SCALE_SECONDS.pow(2);
+    let age = ms
+        .saturating_mul(ms)
+        .saturating_mul(AGE_WEIGHT * ACTION_SECONDS);
+    Some(linear.saturating_add(age))
+}
+
 impl SimpleScheduler {
     fn origin_event_id(event: &Event) -> String {
         Uuid::now_v6(&get_node_id(Some(event)))
@@ -458,16 +499,42 @@ impl SimpleScheduler {
 
     async fn get_queued_operations(
         &self,
-    ) -> Result<(ActionStateResultStream<'_>, ListingCompleteness), Error> {
+        now: SystemTime,
+    ) -> Result<
+        (
+            impl futures::Stream<Item = ListedAction> + Send + '_,
+            ListingCompleteness,
+        ),
+        Error,
+    > {
         let filter = OperationFilter {
             stages: OperationStageFlags::Queued,
             order_by_priority_direction: Some(OrderDirection::Desc),
             ..Default::default()
         };
-        self.matching_engine_state_manager
+        let (stream, completeness) = self
+            .matching_engine_state_manager
             .filter_operations_tracked(filter)
             .await
-            .err_tip(|| "In SimpleScheduler::get_queued_operations getting filter result")
+            .err_tip(|| "In SimpleScheduler::get_queued_operations getting filter result")?;
+        // The memory database already snapshots this list for each pass.
+        // Share the metadata read with placement, including any error.
+        let listed = stream.then(|operation| async move {
+            let info = operation.as_action_info().await;
+            ListedAction { operation, info }
+        });
+        let ordered = if self.credit_local_queue {
+            let mut rows: Vec<_> = listed.collect().await;
+            // Preserve the existing position of unclassified priorities and errors.
+            // A stable sort keeps the database tie order at equal credit.
+            for band in rows.split_mut(|row| row.credit(now).is_none()) {
+                band.sort_by_cached_key(|row| std::cmp::Reverse(row.credit(now)));
+            }
+            future::Either::Left(futures::stream::iter(rows))
+        } else {
+            future::Either::Right(listed)
+        };
+        Ok((ordered, completeness))
     }
 
     /// An action's properties with every expiring pair left out, and why no
@@ -747,7 +814,7 @@ impl SimpleScheduler {
         /// error, since an error here made the pass rerun at once and log
         /// ten times a second until the entry went away.
         async fn load_action(
-            action_state_result: Box<dyn ActionStateResult>,
+            listed: ListedAction,
             platform_property_manager: &PlatformPropertyManager,
             typed_properties: &Mutex<HashMap<u64, PlatformProperties>>,
             memory_admission: Option<&MemoryAdmission>,
@@ -756,32 +823,31 @@ impl SimpleScheduler {
             now: SystemTime,
             worker_affinity: bool,
         ) -> Result<Option<Loaded>, Error> {
-            let (action_info, maybe_origin_metadata) =
-                match action_state_result.as_action_info().await {
-                    Ok(found) => found,
-                    Err(err) if is_lost_record(&err) => {
-                        if err.code == Code::NotFound {
-                            debug!(
-                                ?err,
-                                "Queued operation listed but its record is gone; skipping"
-                            );
-                        } else {
-                            warn!(
-                                ?err,
-                                "Queued operation listed but its record cannot be read; skipping"
-                            );
-                        }
-                        record_awaited_action_orphan("matching");
-                        return Ok(None);
-                    }
-                    // The store itself failed, so the pass is incomplete:
-                    // an error here reruns it at once, as before.
-                    Err(err) => {
-                        return Err(err).err_tip(
-                            || "Failed to get action info in SimpleScheduler::do_try_match",
+            let action_state_result = listed.operation;
+            let (action_info, maybe_origin_metadata) = match listed.info {
+                Ok(found) => found,
+                Err(err) if is_lost_record(&err) => {
+                    if err.code == Code::NotFound {
+                        debug!(
+                            ?err,
+                            "Queued operation listed but its record is gone; skipping"
+                        );
+                    } else {
+                        warn!(
+                            ?err,
+                            "Queued operation listed but its record cannot be read; skipping"
                         );
                     }
-                };
+                    record_awaited_action_orphan("matching");
+                    return Ok(None);
+                }
+                // The store itself failed, so the pass is incomplete:
+                // an error here reruns it at once, as before.
+                Err(err) => {
+                    return Err(err)
+                        .err_tip(|| "Failed to get action info in SimpleScheduler::do_try_match");
+                }
+            };
 
             let (in_force, requirement_lapses_in) = properties_in_force(
                 &action_info.platform_properties,
@@ -942,8 +1008,8 @@ impl SimpleScheduler {
                 .await
         }
 
-        /// Parked actions in queue order, highest priority first and
-        /// earliest enqueue time first within a priority. That is
+        /// Parked actions retain the matching pass’s order.
+        /// That is
         /// the order room is offered to them in, before the action the
         /// pass is reading, whenever the fleet's capacity changes. Parking
         /// is a push; a replay walks the list once and asks the fleet once
@@ -1220,11 +1286,12 @@ impl SimpleScheduler {
         };
         let no_workers_reason = UnsatisfiableReason::no_workers();
 
-        let (mut stream, listing_completeness) = self
-            .get_queued_operations()
+        let (stream, listing_completeness) = self
+            .get_queued_operations(unsatisfiable_pass.now)
             .await
             .err_tip(|| "Failed to get queued operations in do_try_match")?;
 
+        tokio::pin!(stream);
         let query_elapsed = start.elapsed();
         if query_elapsed > Duration::from_secs(1) {
             warn!(
@@ -1773,6 +1840,7 @@ impl SimpleScheduler {
         let record_ttl = fleet_exchange_interval * FLEET_RECORD_TTL_INTERVALS;
 
         let has_peers = awaited_action_db.shares_state();
+        let local_snapshot = awaited_action_db.has_local_queue_snapshot();
         let retry_limits = RetryLimits {
             max_job_retries,
             max_timeout_retries: spec
@@ -2206,6 +2274,9 @@ impl SimpleScheduler {
                     .as_ref()
                     .map(MemoryAdmission::from_spec),
                 admission_settings,
+                credit_local_queue: local_snapshot
+                    && spec.memory_admission.is_some()
+                    && spec.reservation_hold.is_none(),
                 memory_release_due: Mutex::new(None),
                 last_unsatisfiable_backlog: AtomicUsize::new(0),
                 now_fn: scheduler_now_fn,

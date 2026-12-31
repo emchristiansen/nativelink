@@ -1520,3 +1520,36 @@ async fn priority_wins_normal_fit_while_a_forced_start_is_outstanding() -> Resul
     assert_eq!(landing.as_state().await?.0.stage, ActionStage::Executing);
     Ok(())
 }
+
+/// Give exactly one action room after both requests have accumulated credit.
+async fn winner_after(older: i32, newer: i32, age: u64, later_age: u64) -> Result<i32, Error> {
+    let (scheduler, _settings) = admission_on().await?;
+    let (mut rx, _) = add_worker(&scheduler, REGISTERED_KB).await?;
+    report(&scheduler, capacity(0)).await?;
+    let first = add_at_priority(&scheduler, 1, 1_000, older).await?;
+    MockClock::advance(Duration::from_secs(age - later_age));
+    let second = add_at_priority(&scheduler, 2, 1_000, newer).await?;
+    pass_after(&scheduler, later_age).await?;
+    assert!(started(&mut rx).is_empty());
+    report(&scheduler, capacity(1_000)).await?;
+    pass_after(&scheduler, 0).await?;
+    assert_eq!(started(&mut rx).len(), 1);
+    let a = first.as_state().await?.0;
+    let b = second.as_state().await?.0;
+    match (&a.stage, &b.stage) {
+        (ActionStage::Executing, ActionStage::Queued) => Ok(older),
+        (ActionStage::Queued, ActionStage::Executing) => Ok(newer),
+        stages => panic!("expected one running action, got {stages:?}"),
+    }
+}
+
+#[nativelink_test]
+async fn a_waiting_build_can_outscore_a_new_landing() -> Result<(), Error> {
+    // At equal linear credit the older action wins on the age term.
+    assert_eq!(winner_after(50, 100, 60, 6).await?, 50);
+    assert_eq!(winner_after(50, 100, 60, 7).await?, 100);
+    assert_eq!(winner_after(50, 90, 60, 7).await?, 90);
+    assert_eq!(winner_after(90, 100, 60, 7).await?, 90);
+    assert_eq!(winner_after(100, 200, 60, 1).await?, 200);
+    Ok(())
+}

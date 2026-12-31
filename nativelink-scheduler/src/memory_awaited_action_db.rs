@@ -1031,6 +1031,10 @@ impl<I: InstantWrapper, NowFn: Fn() -> I + Clone + Send + Sync + 'static> Awaite
 {
     type Subscriber = MemoryAwaitedActionSubscriber<I, NowFn>;
 
+    fn has_local_queue_snapshot(&self) -> bool {
+        true
+    }
+
     async fn get_awaited_action_by_id(
         &self,
         client_operation_id: &OperationId,

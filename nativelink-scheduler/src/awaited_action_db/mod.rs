@@ -201,6 +201,11 @@ impl Default for ActionListingOptions {
 pub trait AwaitedActionDb: Send + Sync + MetricsComponent + Unpin + 'static {
     type Subscriber: AwaitedActionSubscriber;
 
+    /// The matcher may read the whole queue before dispatch only when it is a local snapshot.
+    fn has_local_queue_snapshot(&self) -> bool {
+        false
+    }
+
     /// Get the `AwaitedAction` by the client operation id.
     fn get_awaited_action_by_id(
         &self,
