@@ -2434,3 +2434,67 @@ pub fn record_origin_events_dropped(reason: &'static str, kind: &'static str, ev
         ],
     );
 }
+
+/// Gauges for the server runtime, independent of which services it hosts.
+pub static RUNTIME_METRICS: LazyLock<RuntimeMetrics> = LazyLock::new(|| {
+    let meter = global::meter_with_scope(InstrumentationScope::builder("nativelink").build());
+    RuntimeMetrics {
+        busy_workers: meter
+            .f64_gauge("runtime.workers.busy")
+            .with_description("Mean number of async workers busy over the last sample interval")
+            .with_unit("{worker}")
+            .build(),
+        global_queue_depth: meter
+            .u64_gauge("runtime.global_queue.depth")
+            .with_description("Tasks ready in the main runtime global queue")
+            .with_unit("{task}")
+            .build(),
+        alive_tasks: meter
+            .u64_gauge("runtime.tasks.alive")
+            .with_description("Live tasks on the main runtime")
+            .with_unit("{task}")
+            .build(),
+    }
+});
+
+pub struct RuntimeMetrics {
+    pub busy_workers: metrics::Gauge<f64>,
+    pub global_queue_depth: metrics::Gauge<u64>,
+    pub alive_tasks: metrics::Gauge<u64>,
+}
+
+/// Sum the per-worker counters before differencing because the worker set is fixed.
+fn busy_time(runtime: &tokio::runtime::RuntimeMetrics) -> core::time::Duration {
+    (0..runtime.num_workers())
+        .map(|worker| runtime.worker_total_busy_duration(worker))
+        .sum()
+}
+
+/// Use actual elapsed time so a delayed tick does not exaggerate utilization.
+pub async fn sample_runtime(runtime: tokio::runtime::RuntimeMetrics) {
+    let period = crate::constants::RUNTIME_SAMPLE_INTERVAL;
+    let mut previous = tokio::time::Instant::now();
+    let mut busy = busy_time(&runtime);
+    let mut ticks = tokio::time::interval_at(previous + period, period);
+    ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        ticks.tick().await;
+        let now = tokio::time::Instant::now();
+        let current = busy_time(&runtime);
+        let elapsed = now.duration_since(previous);
+        if !elapsed.is_zero() {
+            RUNTIME_METRICS.busy_workers.record(
+                current.saturating_sub(busy).as_secs_f64() / elapsed.as_secs_f64(),
+                &[],
+            );
+        }
+        RUNTIME_METRICS
+            .global_queue_depth
+            .record(runtime.global_queue_depth() as u64, &[]);
+        RUNTIME_METRICS
+            .alive_tasks
+            .record(runtime.num_alive_tasks() as u64, &[]);
+        previous = now;
+        busy = current;
+    }
+}

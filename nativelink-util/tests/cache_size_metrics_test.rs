@@ -298,7 +298,11 @@ async fn cache_size_metrics_follow_inserts_replacements_evictions_and_removals()
     // An explicit removal is a delete, not an eviction.
     assert!(evicting_map.remove(&key3).await); // 8 bytes, 2 entries
     // A correction of key2's counted size moves `cache.size` with the sum.
-    assert!(evicting_map.correct_size(&key2, &replacement, 12).is_empty()); // 13 bytes, 2 entries
+    assert!(
+        evicting_map
+            .correct_size(&key2, &replacement, 12)
+            .is_empty()
+    ); // 13 bytes, 2 entries
 
     // A second map, whose entry outlives its `max_seconds` and is reaped by
     // the read that finds it expired.
@@ -316,9 +320,28 @@ async fn cache_size_metrics_follow_inserts_replacements_evictions_and_removals()
     MockClock::advance(Duration::from_secs(15));
     assert!(ttl_map.get(&key1).await.is_none());
 
+    // Poll the production sampler through its first interval before flushing OTLP.
+    let runtime = tokio::runtime::Handle::current().metrics();
+    tokio::select! {
+        biased;
+        () = nativelink_util::metrics::sample_runtime(runtime) => panic!("runtime sampler exited"),
+        () = tokio::time::sleep(nativelink_util::constants::RUNTIME_SAMPLE_INTERVAL * 2) => {}
+    }
     meter_provider.force_flush()?;
     let requests = received.lock().unwrap().split_off(0);
     meter_provider.shutdown()?;
+    for name in [
+        "runtime.workers.busy",
+        "runtime.global_queue.depth",
+        "runtime.tasks.alive",
+    ] {
+        let exported = requests.iter()
+            .flat_map(|request| &request.resource_metrics)
+            .flat_map(|resource| &resource.scope_metrics)
+            .flat_map(|scope| &scope.metrics)
+            .any(|m| m.name == name && matches!(&m.data, Some(metric::Data::Gauge(gauge)) if !gauge.data_points.is_empty()));
+        assert!(exported, "missing OTLP gauge {name}");
+    }
 
     assert_eq!(
         last_sum_value(&requests, "cache.size", "test_cache"),

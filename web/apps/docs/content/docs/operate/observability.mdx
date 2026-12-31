@@ -311,11 +311,13 @@ every declared instrument, its type and unit, its histogram buckets, and (the
 part no hand-written table stays honest about) **whether anything in the
 binary ever emits it**.
 
-As of v1.6.5 the 30 declared instruments fall into eight families. Which process emits
-each one decides where you have to point the collector:
+The main runtime samples its global queue depth, live task count and busy async workers every second.
+The busy gauge divides the increase in total worker busy time by elapsed time, so a value of 2.5 means an average of two and a half workers were busy.
+Compare this with the available worker count when investigating delays before a task runs.
 
 | Family | Series prefix | Emitted by | What it tells you |
 | --- | --- | --- | --- |
+| Runtime | `nativelink_runtime_*` | Every server | Async worker utilization, runnable backlog and live tasks |
 | Cache | `nativelink_cache_*` | Any process with a store wrapped in `cache_metrics` | Hit rate, operation latency, bytes in and out, per cache type |
 | Execution | `nativelink_execution_*` | The scheduler | Queue time, stage durations, active and completed counts, retries, and per-action CPU time and peak memory as reported by the worker that ran it |
 | Worker fleet | `nativelink_worker_*` | The scheduler | Workers connected, joins and departures by reason, keepalives, and how many are paused or draining |

@@ -66,3 +66,15 @@ pub const FILE_READ_PIECE_BYTES: usize = 1024 * 1024;
 /// when each chunk was its own `tokio::fs` read. Check it against tokio's
 /// value when tokio is upgraded.
 pub const TOKIO_FS_MAX_READ_BYTES: usize = 2 * 1024 * 1024;
+
+/// The main runtime creates blocking threads on demand up to this ceiling.
+/// On 2026-12-30 all 512 were occupied and slow input walks averaged 30 s queued.
+/// Budget one blocking call per executing action and four concurrent filesystem
+/// calls per fetching action, with 640 slots for other work and uneven fan-out.
+/// Recheck blocking queue wait, thread counts and memory under real fetch bursts
+/// before changing the assumed fan-out or the worker's 384 + 768 stage sizes.
+pub const MAX_BLOCKING_THREADS: usize = 384 + 4 * 768 + 640;
+
+/// Sample once per second to resolve stalls within the 30 s waits seen on 2026-12-30.
+/// Revisit the cadence if shorter stalls matter or reading worker counters becomes costly.
+pub const RUNTIME_SAMPLE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);

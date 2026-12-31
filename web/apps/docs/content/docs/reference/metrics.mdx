@@ -8,7 +8,7 @@ full: true
    Source: nativelink-util/src/metrics.rs @ main
    Regenerate from web/: pnpm run --filter @nativelink/docs gen:metrics-reference */}
 
-NativeLink **main** declares 91 OpenTelemetry instruments. This page is
+NativeLink **main** declares 94 OpenTelemetry instruments. This page is
 generated from the declarations in
 [`nativelink-util/src/metrics.rs`](https://github.com/TraceMachina/nativelink/blob/main/nativelink-util/src/metrics.rs)
 and from every `.add()` and `.record()` call site across the workspace, so the
@@ -115,6 +115,9 @@ wrong.
 | [`connection.reconnects`](#connectionreconnects) | `nativelink_connection_reconnects` (unreferenced) | Counter | Yes | whenever the code path runs |
 | [`retry.outcomes`](#retryoutcomes) | `nativelink_retry_outcomes` (unreferenced) | Counter | Yes | whenever the code path runs |
 | [`telemetry.origin_events.dropped`](#telemetryorigin_eventsdropped) | `nativelink_telemetry_origin_events_dropped` (unreferenced) | Counter | Yes | whenever the code path runs |
+| [`runtime.workers.busy`](#runtimeworkersbusy) | `nativelink_runtime_workers_busy` (unreferenced) | Gauge | Yes | whenever the code path runs |
+| [`runtime.global_queue.depth`](#runtimeglobal_queuedepth) | `nativelink_runtime_global_queue_depth` (unreferenced) | Gauge | Yes | whenever the code path runs |
+| [`runtime.tasks.alive`](#runtimetasksalive) | `nativelink_runtime_tasks_alive` (unreferenced) | Gauge | Yes | whenever the code path runs |
 
 ## How an instrument becomes a Prometheus series
 
@@ -957,7 +960,7 @@ while the queue is non-empty means matching is the bottleneck.
 | Prometheus series | `nativelink_scheduler_matching_duration` (not referenced by any shipped rule or dashboard) |
 | Emitted | Conditionally. scheduler process only |
 | Declared at | [`nativelink-util/src/metrics.rs:1511`](https://github.com/TraceMachina/nativelink/blob/main/nativelink-util/src/metrics.rs#L1511) |
-| Emitted from | [`nativelink-scheduler/src/simple_scheduler.rs:615`](https://github.com/TraceMachina/nativelink/blob/main/nativelink-scheduler/src/simple_scheduler.rs#L615) |
+| Emitted from | [`nativelink-scheduler/src/simple_scheduler.rs:682`](https://github.com/TraceMachina/nativelink/blob/main/nativelink-scheduler/src/simple_scheduler.rs#L682) |
 
 **Histogram buckets:** 13 explicit boundaries, from
 `0.0001` to `10.0` `s`. Anything past the last boundary lands in the
@@ -976,7 +979,7 @@ Matching passes, by result.
 | Prometheus series | `nativelink_scheduler_matching_passes` (not referenced by any shipped rule or dashboard) |
 | Emitted | Conditionally. scheduler process only |
 | Declared at | [`nativelink-util/src/metrics.rs:1520`](https://github.com/TraceMachina/nativelink/blob/main/nativelink-util/src/metrics.rs#L1520) |
-| Emitted from | [`nativelink-scheduler/src/simple_scheduler.rs:615`](https://github.com/TraceMachina/nativelink/blob/main/nativelink-scheduler/src/simple_scheduler.rs#L615) |
+| Emitted from | [`nativelink-scheduler/src/simple_scheduler.rs:682`](https://github.com/TraceMachina/nativelink/blob/main/nativelink-scheduler/src/simple_scheduler.rs#L682) |
 
 ### `scheduler.matching.dispatched`
 
@@ -991,7 +994,7 @@ Successful sends counted once at the end of each pass. Dividing by
 | Prometheus series | `nativelink_scheduler_matching_dispatched` (not referenced by any shipped rule or dashboard) |
 | Emitted | Conditionally. scheduler process only |
 | Declared at | [`nativelink-util/src/metrics.rs:1526`](https://github.com/TraceMachina/nativelink/blob/main/nativelink-util/src/metrics.rs#L1526) |
-| Emitted from | [`nativelink-scheduler/src/simple_scheduler.rs:1561`](https://github.com/TraceMachina/nativelink/blob/main/nativelink-scheduler/src/simple_scheduler.rs#L1561) |
+| Emitted from | [`nativelink-scheduler/src/simple_scheduler.rs:1628`](https://github.com/TraceMachina/nativelink/blob/main/nativelink-scheduler/src/simple_scheduler.rs#L1628) |
 
 ### `scheduler.matching.first_attempt`
 
@@ -1005,7 +1008,7 @@ Time until a nonempty pass first attempts to place an action.
 | Prometheus series | `nativelink_scheduler_matching_first_attempt` (not referenced by any shipped rule or dashboard) |
 | Emitted | Conditionally. scheduler process only |
 | Declared at | [`nativelink-util/src/metrics.rs:1532`](https://github.com/TraceMachina/nativelink/blob/main/nativelink-util/src/metrics.rs#L1532) |
-| Emitted from | [`nativelink-scheduler/src/simple_scheduler.rs:1315`](https://github.com/TraceMachina/nativelink/blob/main/nativelink-scheduler/src/simple_scheduler.rs#L1315) |
+| Emitted from | [`nativelink-scheduler/src/simple_scheduler.rs:1382`](https://github.com/TraceMachina/nativelink/blob/main/nativelink-scheduler/src/simple_scheduler.rs#L1382) |
 
 **Histogram buckets:** 16 explicit boundaries, from
 `0.0001` to `120.0` `s`. Anything past the last boundary lands in the
@@ -1026,7 +1029,7 @@ instance, judged against that instance's own workers.
 | Prometheus series | `nativelink_scheduler_unsatisfiable_queued` (not referenced by any shipped rule or dashboard) |
 | Emitted | Conditionally. scheduler process only |
 | Declared at | [`nativelink-util/src/metrics.rs:1539`](https://github.com/TraceMachina/nativelink/blob/main/nativelink-util/src/metrics.rs#L1539) |
-| Emitted from | [`nativelink-scheduler/src/simple_scheduler.rs:1584`](https://github.com/TraceMachina/nativelink/blob/main/nativelink-scheduler/src/simple_scheduler.rs#L1584) |
+| Emitted from | [`nativelink-scheduler/src/simple_scheduler.rs:1651`](https://github.com/TraceMachina/nativelink/blob/main/nativelink-scheduler/src/simple_scheduler.rs#L1651) |
 
 ### `scheduler.unsatisfiable.failed`
 
@@ -1041,7 +1044,7 @@ the properties that could not be satisfied.
 | Prometheus series | `nativelink_scheduler_unsatisfiable_failed` (not referenced by any shipped rule or dashboard) |
 | Emitted | Conditionally. scheduler process only |
 | Declared at | [`nativelink-util/src/metrics.rs:1547`](https://github.com/TraceMachina/nativelink/blob/main/nativelink-util/src/metrics.rs#L1547) |
-| Emitted from | [`nativelink-scheduler/src/simple_scheduler.rs:717`](https://github.com/TraceMachina/nativelink/blob/main/nativelink-scheduler/src/simple_scheduler.rs#L717) |
+| Emitted from | [`nativelink-scheduler/src/simple_scheduler.rs:784`](https://github.com/TraceMachina/nativelink/blob/main/nativelink-scheduler/src/simple_scheduler.rs#L784) |
 
 ### `scheduler.queue.depth`
 
@@ -1055,7 +1058,7 @@ Queued actions the last matching pass read.
 | Prometheus series | `nativelink_scheduler_queue_depth` (not referenced by any shipped rule or dashboard) |
 | Emitted | Conditionally. scheduler process only |
 | Declared at | [`nativelink-util/src/metrics.rs:1553`](https://github.com/TraceMachina/nativelink/blob/main/nativelink-util/src/metrics.rs#L1553) |
-| Emitted from | [`nativelink-scheduler/src/simple_scheduler.rs:1585`](https://github.com/TraceMachina/nativelink/blob/main/nativelink-scheduler/src/simple_scheduler.rs#L1585) |
+| Emitted from | [`nativelink-scheduler/src/simple_scheduler.rs:1652`](https://github.com/TraceMachina/nativelink/blob/main/nativelink-scheduler/src/simple_scheduler.rs#L1652) |
 
 ### `scheduler.queue.age`
 
@@ -1069,7 +1072,7 @@ Queued actions the last matching pass read, by age bucket.
 | Prometheus series | `nativelink_scheduler_queue_age` (not referenced by any shipped rule or dashboard) |
 | Emitted | Conditionally. scheduler process only |
 | Declared at | [`nativelink-util/src/metrics.rs:1559`](https://github.com/TraceMachina/nativelink/blob/main/nativelink-util/src/metrics.rs#L1559) |
-| Emitted from | [`nativelink-scheduler/src/simple_scheduler.rs:1586`](https://github.com/TraceMachina/nativelink/blob/main/nativelink-scheduler/src/simple_scheduler.rs#L1586) |
+| Emitted from | [`nativelink-scheduler/src/simple_scheduler.rs:1653`](https://github.com/TraceMachina/nativelink/blob/main/nativelink-scheduler/src/simple_scheduler.rs#L1653) |
 
 ### `scheduler.queue.oldest_age`
 
@@ -1083,7 +1086,7 @@ Age of the oldest action the last matching pass read, in seconds.
 | Prometheus series | `nativelink_scheduler_queue_oldest_age` (not referenced by any shipped rule or dashboard) |
 | Emitted | Conditionally. scheduler process only |
 | Declared at | [`nativelink-util/src/metrics.rs:1567`](https://github.com/TraceMachina/nativelink/blob/main/nativelink-util/src/metrics.rs#L1567) |
-| Emitted from | [`nativelink-scheduler/src/simple_scheduler.rs:1586`](https://github.com/TraceMachina/nativelink/blob/main/nativelink-scheduler/src/simple_scheduler.rs#L1586) |
+| Emitted from | [`nativelink-scheduler/src/simple_scheduler.rs:1653`](https://github.com/TraceMachina/nativelink/blob/main/nativelink-scheduler/src/simple_scheduler.rs#L1653) |
 
 ### `scheduler.queue.age_by_priority`
 
@@ -1097,7 +1100,7 @@ Queued actions by effective priority and age bucket.
 | Prometheus series | `nativelink_scheduler_queue_age_by_priority` (not referenced by any shipped rule or dashboard) |
 | Emitted | Conditionally. scheduler process only |
 | Declared at | [`nativelink-util/src/metrics.rs:1575`](https://github.com/TraceMachina/nativelink/blob/main/nativelink-util/src/metrics.rs#L1575) |
-| Emitted from | [`nativelink-scheduler/src/simple_scheduler.rs:1587`](https://github.com/TraceMachina/nativelink/blob/main/nativelink-scheduler/src/simple_scheduler.rs#L1587) |
+| Emitted from | [`nativelink-scheduler/src/simple_scheduler.rs:1654`](https://github.com/TraceMachina/nativelink/blob/main/nativelink-scheduler/src/simple_scheduler.rs#L1654) |
 
 ### `scheduler.queue.oldest_by_priority`
 
@@ -1111,7 +1114,7 @@ Oldest queued action age in seconds by effective priority.
 | Prometheus series | `nativelink_scheduler_queue_oldest_by_priority` (not referenced by any shipped rule or dashboard) |
 | Emitted | Conditionally. scheduler process only |
 | Declared at | [`nativelink-util/src/metrics.rs:1581`](https://github.com/TraceMachina/nativelink/blob/main/nativelink-util/src/metrics.rs#L1581) |
-| Emitted from | [`nativelink-scheduler/src/simple_scheduler.rs:1587`](https://github.com/TraceMachina/nativelink/blob/main/nativelink-scheduler/src/simple_scheduler.rs#L1587) |
+| Emitted from | [`nativelink-scheduler/src/simple_scheduler.rs:1654`](https://github.com/TraceMachina/nativelink/blob/main/nativelink-scheduler/src/simple_scheduler.rs#L1654) |
 
 ### `scheduler.executing.age`
 
@@ -1125,7 +1128,7 @@ Executing actions the last executing sweep read, by age bucket.
 | Prometheus series | `nativelink_scheduler_executing_age` (not referenced by any shipped rule or dashboard) |
 | Emitted | Conditionally. scheduler process only |
 | Declared at | [`nativelink-util/src/metrics.rs:1587`](https://github.com/TraceMachina/nativelink/blob/main/nativelink-util/src/metrics.rs#L1587) |
-| Emitted from | [`nativelink-scheduler/src/simple_scheduler.rs:1913`](https://github.com/TraceMachina/nativelink/blob/main/nativelink-scheduler/src/simple_scheduler.rs#L1913) |
+| Emitted from | [`nativelink-scheduler/src/simple_scheduler.rs:1981`](https://github.com/TraceMachina/nativelink/blob/main/nativelink-scheduler/src/simple_scheduler.rs#L1981) |
 
 ### `scheduler.executing.oldest_age`
 
@@ -1140,7 +1143,7 @@ executing, in seconds.
 | Prometheus series | `nativelink_scheduler_executing_oldest_age` (not referenced by any shipped rule or dashboard) |
 | Emitted | Conditionally. scheduler process only |
 | Declared at | [`nativelink-util/src/metrics.rs:1595`](https://github.com/TraceMachina/nativelink/blob/main/nativelink-util/src/metrics.rs#L1595) |
-| Emitted from | [`nativelink-scheduler/src/simple_scheduler.rs:1913`](https://github.com/TraceMachina/nativelink/blob/main/nativelink-scheduler/src/simple_scheduler.rs#L1913) |
+| Emitted from | [`nativelink-scheduler/src/simple_scheduler.rs:1981`](https://github.com/TraceMachina/nativelink/blob/main/nativelink-scheduler/src/simple_scheduler.rs#L1981) |
 
 ### `scheduler.queue.retired`
 
@@ -1183,7 +1186,7 @@ opened before the pass ended, ahead of the newer actions it was reading.
 | Prometheus series | `nativelink_scheduler_matching_parked_dispatched` (not referenced by any shipped rule or dashboard) |
 | Emitted | Conditionally. scheduler process only |
 | Declared at | [`nativelink-util/src/metrics.rs:1617`](https://github.com/TraceMachina/nativelink/blob/main/nativelink-util/src/metrics.rs#L1617) |
-| Emitted from | [`nativelink-scheduler/src/simple_scheduler.rs:1560`](https://github.com/TraceMachina/nativelink/blob/main/nativelink-scheduler/src/simple_scheduler.rs#L1560) |
+| Emitted from | [`nativelink-scheduler/src/simple_scheduler.rs:1627`](https://github.com/TraceMachina/nativelink/blob/main/nativelink-scheduler/src/simple_scheduler.rs#L1627) |
 
 ### `scheduler.worker.holds`
 
@@ -1241,7 +1244,7 @@ Listed operations whose record was gone on read, by site.
 | Prometheus series | `nativelink_scheduler_awaited_action_orphans` (not referenced by any shipped rule or dashboard) |
 | Emitted | Conditionally. scheduler process only |
 | Declared at | [`nativelink-util/src/metrics.rs:1647`](https://github.com/TraceMachina/nativelink/blob/main/nativelink-util/src/metrics.rs#L1647) |
-| Emitted from | [`nativelink-scheduler/src/admin.rs:107`](https://github.com/TraceMachina/nativelink/blob/main/nativelink-scheduler/src/admin.rs#L107), [`nativelink-scheduler/src/simple_scheduler.rs:774`](https://github.com/TraceMachina/nativelink/blob/main/nativelink-scheduler/src/simple_scheduler.rs#L774), [`nativelink-scheduler/src/simple_scheduler_state_manager.rs:803`](https://github.com/TraceMachina/nativelink/blob/main/nativelink-scheduler/src/simple_scheduler_state_manager.rs#L803), [`nativelink-scheduler/src/simple_scheduler_state_manager.rs:1000`](https://github.com/TraceMachina/nativelink/blob/main/nativelink-scheduler/src/simple_scheduler_state_manager.rs#L1000), [`nativelink-scheduler/src/simple_scheduler_state_manager.rs:1010`](https://github.com/TraceMachina/nativelink/blob/main/nativelink-scheduler/src/simple_scheduler_state_manager.rs#L1010), [`nativelink-scheduler/src/simple_scheduler_state_manager.rs:1039`](https://github.com/TraceMachina/nativelink/blob/main/nativelink-scheduler/src/simple_scheduler_state_manager.rs#L1039), [`nativelink-scheduler/src/simple_scheduler_state_manager.rs:2250`](https://github.com/TraceMachina/nativelink/blob/main/nativelink-scheduler/src/simple_scheduler_state_manager.rs#L2250), [`nativelink-scheduler/src/simple_scheduler_state_manager.rs:2275`](https://github.com/TraceMachina/nativelink/blob/main/nativelink-scheduler/src/simple_scheduler_state_manager.rs#L2275) |
+| Emitted from | [`nativelink-scheduler/src/admin.rs:107`](https://github.com/TraceMachina/nativelink/blob/main/nativelink-scheduler/src/admin.rs#L107), [`nativelink-scheduler/src/simple_scheduler.rs:841`](https://github.com/TraceMachina/nativelink/blob/main/nativelink-scheduler/src/simple_scheduler.rs#L841), [`nativelink-scheduler/src/simple_scheduler_state_manager.rs:803`](https://github.com/TraceMachina/nativelink/blob/main/nativelink-scheduler/src/simple_scheduler_state_manager.rs#L803), [`nativelink-scheduler/src/simple_scheduler_state_manager.rs:1000`](https://github.com/TraceMachina/nativelink/blob/main/nativelink-scheduler/src/simple_scheduler_state_manager.rs#L1000), [`nativelink-scheduler/src/simple_scheduler_state_manager.rs:1010`](https://github.com/TraceMachina/nativelink/blob/main/nativelink-scheduler/src/simple_scheduler_state_manager.rs#L1010), [`nativelink-scheduler/src/simple_scheduler_state_manager.rs:1039`](https://github.com/TraceMachina/nativelink/blob/main/nativelink-scheduler/src/simple_scheduler_state_manager.rs#L1039), [`nativelink-scheduler/src/simple_scheduler_state_manager.rs:2250`](https://github.com/TraceMachina/nativelink/blob/main/nativelink-scheduler/src/simple_scheduler_state_manager.rs#L2250), [`nativelink-scheduler/src/simple_scheduler_state_manager.rs:2275`](https://github.com/TraceMachina/nativelink/blob/main/nativelink-scheduler/src/simple_scheduler_state_manager.rs#L2275) |
 
 ### `scheduler.sweep.failures`
 
@@ -1255,7 +1258,7 @@ Abandoned-queue sweeps that failed before finishing.
 | Prometheus series | `nativelink_scheduler_sweep_failures` (not referenced by any shipped rule or dashboard) |
 | Emitted | Conditionally. scheduler process only |
 | Declared at | [`nativelink-util/src/metrics.rs:1655`](https://github.com/TraceMachina/nativelink/blob/main/nativelink-util/src/metrics.rs#L1655) |
-| Emitted from | [`nativelink-scheduler/src/simple_scheduler.rs:1865`](https://github.com/TraceMachina/nativelink/blob/main/nativelink-scheduler/src/simple_scheduler.rs#L1865), [`nativelink-scheduler/src/simple_scheduler.rs:1950`](https://github.com/TraceMachina/nativelink/blob/main/nativelink-scheduler/src/simple_scheduler.rs#L1950) |
+| Emitted from | [`nativelink-scheduler/src/simple_scheduler.rs:1933`](https://github.com/TraceMachina/nativelink/blob/main/nativelink-scheduler/src/simple_scheduler.rs#L1933), [`nativelink-scheduler/src/simple_scheduler.rs:2018`](https://github.com/TraceMachina/nativelink/blob/main/nativelink-scheduler/src/simple_scheduler.rs#L2018) |
 
 ### `scheduler.hints.resolutions`
 
@@ -1583,6 +1586,54 @@ Origin events that were not published, by reason and kind.
 | Emitted | Yes. whenever the code path runs |
 | Declared at | [`nativelink-util/src/metrics.rs:2410`](https://github.com/TraceMachina/nativelink/blob/main/nativelink-util/src/metrics.rs#L2410) |
 | Emitted from | [`nativelink-util/src/origin_event.rs:156`](https://github.com/TraceMachina/nativelink/blob/main/nativelink-util/src/origin_event.rs#L156) |
+
+## RUNTIME_METRICS
+
+Gauges for the server runtime, independent of which services it hosts.
+
+Declared as `RUNTIME_METRICS` in [`nativelink-util/src/metrics.rs:2439`](https://github.com/TraceMachina/nativelink/blob/main/nativelink-util/src/metrics.rs#L2439), backed by the `RuntimeMetrics` struct.
+
+### `runtime.workers.busy`
+
+Mean number of async workers busy over the last sample interval
+
+| Property | Value |
+| --- | --- |
+| Instrument type | `Gauge<f64>` |
+| Field | `busy_workers` |
+| Unit | `{worker}` |
+| Prometheus series | `nativelink_runtime_workers_busy` (not referenced by any shipped rule or dashboard) |
+| Emitted | Yes. whenever the code path runs |
+| Declared at | [`nativelink-util/src/metrics.rs:2442`](https://github.com/TraceMachina/nativelink/blob/main/nativelink-util/src/metrics.rs#L2442) |
+| Emitted from | [`src/bin/nativelink.rs:172`](https://github.com/TraceMachina/nativelink/blob/main/src/bin/nativelink.rs#L172) |
+
+### `runtime.global_queue.depth`
+
+Tasks ready in the main runtime global queue
+
+| Property | Value |
+| --- | --- |
+| Instrument type | `Gauge<u64>` |
+| Field | `global_queue_depth` |
+| Unit | `{task}` |
+| Prometheus series | `nativelink_runtime_global_queue_depth` (not referenced by any shipped rule or dashboard) |
+| Emitted | Yes. whenever the code path runs |
+| Declared at | [`nativelink-util/src/metrics.rs:2447`](https://github.com/TraceMachina/nativelink/blob/main/nativelink-util/src/metrics.rs#L2447) |
+| Emitted from | [`src/bin/nativelink.rs:172`](https://github.com/TraceMachina/nativelink/blob/main/src/bin/nativelink.rs#L172) |
+
+### `runtime.tasks.alive`
+
+Live tasks on the main runtime
+
+| Property | Value |
+| --- | --- |
+| Instrument type | `Gauge<u64>` |
+| Field | `alive_tasks` |
+| Unit | `{task}` |
+| Prometheus series | `nativelink_runtime_tasks_alive` (not referenced by any shipped rule or dashboard) |
+| Emitted | Yes. whenever the code path runs |
+| Declared at | [`nativelink-util/src/metrics.rs:2452`](https://github.com/TraceMachina/nativelink/blob/main/nativelink-util/src/metrics.rs#L2452) |
+| Emitted from | [`src/bin/nativelink.rs:172`](https://github.com/TraceMachina/nativelink/blob/main/src/bin/nativelink.rs#L172) |
 
 ## Attributes
 

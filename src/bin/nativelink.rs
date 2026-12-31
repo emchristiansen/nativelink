@@ -144,6 +144,7 @@ fn main() -> Result<(), Box<dyn core::error::Error>> {
         builder.thread_stack_size(8 * 1024 * 1024);
     }
     let runtime = builder
+        .max_blocking_threads(nativelink_util::constants::MAX_BLOCKING_THREADS)
         .on_thread_start(|| {
             let _ = nativelink_worker::qos::set_user_initiated();
         })
@@ -159,8 +160,16 @@ fn main() -> Result<(), Box<dyn core::error::Error>> {
     // before any worker starts or action runs. Falls back cleanly with one log line
     // if the service cgroup is not delegated.
     nativelink_worker::action_cgroup::setup_delegated_cgroups();
-    #[expect(clippy::disallowed_methods, reason = "cgroup reporting on main runtime")]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "cgroup reporting on main runtime"
+    )]
     runtime.spawn(nativelink_worker::action_cgroup::log_group_churn());
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "sample the main runtime after OTLP initialization"
+    )]
+    runtime.spawn(nativelink_util::metrics::sample_runtime(runtime.metrics()));
 
     // Parse after tracing is up, so the parser's warnings are logged.
     let mut cfg = CasConfig::try_from_json5_file(&args.config_file)?;
