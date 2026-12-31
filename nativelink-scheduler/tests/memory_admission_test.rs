@@ -400,7 +400,8 @@ async fn landing_subscriber_uses_the_original_enqueue_time_for_its_bound() -> Re
 }
 
 #[nativelink_test]
-async fn landing_heads_start_together_at_the_bound_while_ordinary_heads_wait() -> Result<(), Error> {
+async fn landing_heads_start_together_at_the_bound_while_ordinary_heads_wait() -> Result<(), Error>
+{
     let path = tempfile::NamedTempFile::new().unwrap().into_temp_path();
     tokio::fs::write(&path, ENABLED).await.unwrap();
     let admission = serde_json::from_value(serde_json::json!({

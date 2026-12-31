@@ -2420,7 +2420,10 @@ impl ApiWorkerSchedulerImpl {
         {
             return None;
         }
-        if self.memory_release.blocked_by_previous_start(action.priority) {
+        if self
+            .memory_release
+            .blocked_by_previous_start(action.priority)
+        {
             return None;
         }
         let without_memory = admission.without_reservation(platform_properties);
