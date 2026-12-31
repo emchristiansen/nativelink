@@ -119,6 +119,13 @@ Higher scores come first, with the original listing breaking ties.
 An unclassified rank or unreadable row retains its place and separates the groups sorted this way.
 Other configurations keep the listing order.
 
+A valid local schedule puts each known action at the rank of the first live job that needs it.
+The matcher replays the published changes up to the start of a pass.
+Only actions with known jobs exchange positions within each group.
+Unknown jobs keep their credit positions, and equal job ranks retain credit order.
+A missing schedule leaves the credit order intact.
+Job ranking changes neither worker eligibility nor the memory checks.
+
 With memory admission enabled, once an action waits for capacity, only actions at its execution priority or higher can start for the rest of that pass.
 The wait can be for memory, a free worker slot, enough CPUs, or a trusted peer census.
 The barrier applies even when the list of parked actions is full and when the matcher retries parked actions after capacity opens up.

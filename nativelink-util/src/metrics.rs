@@ -1565,7 +1565,7 @@ pub static SCHEDULER_METRICS: LazyLock<SchedulerOtlpMetrics> = LazyLock::new(|| 
             .build(),
         schedule_moved: meter
             .u64_gauge("scheduler.schedule.moved")
-            .with_description("Queued actions whose proposed position differs from action credit in the last matching pass")
+            .with_description("Queued actions whose position differs from action credit in the last matching pass")
             .with_unit("{action}")
             .build(),
         queue_depth: meter

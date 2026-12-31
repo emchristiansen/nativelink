@@ -117,7 +117,7 @@ const fn tick() -> Option<u64> {
     None
 }
 
-/// Observe published order without changing worker grants.
+/// Retain the last complete order between matching passes.
 #[derive(Default)]
 pub(crate) struct Observer {
     current: Mutex<(u64, Option<Arc<Schedule>>)>,
@@ -368,10 +368,9 @@ fn a_shared_dice_parent_changes_only_its_own_execution() {
     assert_eq!(plan.best(&[call("left")]), None);
 }
 
-/// Exercise the future matcher without changing the live grant path.
+/// Swap whole listed rows, retaining each action with its own placement metadata.
 /// Every source and destination belongs to the same set of known positions.
-#[cfg(test)]
-fn apply_proposals<T>(rows: &mut [T], plan: &[(usize, usize)]) {
+pub(crate) fn apply_proposals<T>(rows: &mut [T], plan: &[(usize, usize)]) {
     let mut at: Vec<_> = (0..rows.len()).collect();
     let mut position = at.clone();
     for &(destination, original) in plan {
@@ -436,5 +435,12 @@ fn replay_twelve_requests_at_each_published_crossing() {
         check(at - 1, &expected);
         expected.swap(index, index + 1);
         check(at, &expected);
+    }
+}
+
+#[cfg(test)]
+impl Observer {
+    pub(crate) fn load_for_test(&self, bytes: &[u8]) {
+        assert!(self.accept(bytes).is_some());
     }
 }
