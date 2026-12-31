@@ -123,8 +123,7 @@ pub(crate) struct Observer {
     current: Mutex<(u64, Option<Arc<Schedule>>)>,
     #[cfg(test)]
     cleared: tokio::sync::Notify,
-    #[cfg(test)]
-    updated: tokio::sync::Notify,
+    pub(crate) updated: tokio::sync::Notify,
 }
 
 impl Observer {
@@ -149,7 +148,6 @@ impl Observer {
         if plan.version > current.0 {
             *current = (plan.version, Some(Arc::new(plan)));
             nativelink_util::metrics::record_schedule_loaded(true);
-            #[cfg(test)]
             self.updated.notify_one();
         }
         current.1.clone()

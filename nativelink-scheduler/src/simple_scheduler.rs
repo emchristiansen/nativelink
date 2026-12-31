@@ -2635,3 +2635,21 @@ async fn ranked_live_jobs_determine_the_matchers_first_action() -> Result<(), Er
     assert_eq!(order().await, [100, 90, 50]);
     Ok(())
 }
+
+// Disposable test probe in the isolated schedule trial only.
+impl SimpleScheduler {
+    pub async fn trial_rank(&self, source: &str, attempt: &str, wanted: usize) -> u64 {
+        let id = nativelink_util::operation_state_manager::Invocation {
+            source: source.into(),
+            attempt: attempt.into(),
+        };
+        loop {
+            if let Some(plan) = self.schedule.snapshot()
+                && plan.best(std::slice::from_ref(&id)) == Some(wanted)
+            {
+                return plan.version;
+            }
+            self.schedule.updated.notified().await;
+        }
+    }
+}
