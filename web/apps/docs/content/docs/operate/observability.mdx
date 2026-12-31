@@ -425,6 +425,17 @@ placement cost from a full fleet.
 <SourceLink file="nativelink-util/src/metrics.rs" symbol="SchedulerOtlpMetrics" />
 The release pinned by this link predates these two metrics.
 
+To see which actions are still waiting, compare `scheduler.queue.age_by_priority` and `scheduler.queue.oldest_by_priority` with the aggregate queue gauges.
+The first counts actions per age bucket and effective priority in the last matching pass.
+The second gives the oldest age in seconds per priority.
+Age starts at the original client submission and includes time before a retry.
+A shared action counts once at its current priority.
+The `execution.priority` label distinguishes the default (0), the build service's four priorities (50, 90, 100 and 200) and `other`.
+Both gauges return to zero when a group drains.
+An action waiting for memory or a compatible worker can also grow old, so age alone cannot identify the cause.
+<SourceLink file="nativelink-scheduler/src/simple_scheduler.rs" />
+The per-priority gauges are specific to this fork and postdate the linked release.
+
 Low worker CPU during a backlog needs two checks. First, compare executing
 actions and their reserved cores with eligible worker capacity: empty slots
 alongside queued, compatible work point toward dispatch or placement delays.

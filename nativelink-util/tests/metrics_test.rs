@@ -18,7 +18,7 @@ use nativelink_util::action_messages::{
 use nativelink_util::common::DigestInfo;
 use nativelink_util::metrics::{
     AGE_BUCKET_LABELS, AgeBuckets, CACHE_METRICS, CacheMetricAttrs, EXECUTION_METRICS,
-    ExecutionMetricAttrs, ExecutionStage, WORKER_METRICS, WorkerDisconnectReason,
+    ExecutionMetricAttrs, ExecutionStage, QueueAges, WORKER_METRICS, WorkerDisconnectReason,
     execution_output_bytes, make_execution_attributes, peak_memory_sample, pool_available_sample,
     record_cache_entries_delta, record_completed_execution_metrics, record_connection_acquired,
     record_connection_reconnect, record_executing_ages, record_execution_cpu_time,
@@ -450,8 +450,55 @@ fn test_age_buckets_future_start_counts_as_zero() {
 /// Recording with no meter provider installed is a no-op, not a panic.
 #[test]
 fn test_record_ages_without_provider() {
+    QueueAges::default().record_by_priority();
     let mut ages = AgeBuckets::default();
     ages.observe(core::time::Duration::from_secs(10));
     record_queue_ages(&ages);
     record_executing_ages(&AgeBuckets::default());
+}
+
+#[test]
+fn queue_ages_separate_priorities_and_clear_drained_groups() {
+    use core::time::Duration;
+    use std::time::SystemTime;
+
+    let now = SystemTime::UNIX_EPOCH + Duration::from_hours(4);
+    let mut pass = QueueAges::default();
+    for (priority, seconds) in [
+        (50, 3600),
+        (50, 3599),
+        (100, 60),
+        (90, 300),
+        (200, 0),
+        (0, 900),
+        (i32::MIN, 1),
+        (i32::MAX, 2),
+    ] {
+        pass.observe_since(priority, now - Duration::from_secs(seconds), now);
+    }
+    pass.observe_since(100, now + Duration::from_secs(1), now);
+    let groups = pass
+        .by_priority()
+        .map(|(label, ages)| (label, ages.counts(), ages.oldest().as_secs()))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        groups,
+        [
+            ("0", [0, 0, 0, 1, 0, 0], 900),
+            ("50", [0, 0, 0, 0, 1, 1], 3600),
+            ("90", [0, 0, 1, 0, 0, 0], 300),
+            ("100", [1, 1, 0, 0, 0, 0], 60),
+            ("200", [1, 0, 0, 0, 0, 0], 0),
+            ("other", [2, 0, 0, 0, 0, 0], 2),
+        ]
+    );
+    assert_eq!(pass.aggregate().counts(), [4, 1, 1, 1, 1, 1]);
+    assert_eq!(pass.aggregate().oldest(), Duration::from_hours(1));
+    pass.record_by_priority();
+    let next = QueueAges::default();
+    assert_eq!(next.by_priority().count(), groups.len());
+    for (_, ages) in next.by_priority() {
+        assert_eq!(*ages, AgeBuckets::default());
+    }
+    next.record_by_priority();
 }
