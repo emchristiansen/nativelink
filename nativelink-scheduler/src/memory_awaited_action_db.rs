@@ -14,7 +14,6 @@
 
 use core::ops::{Bound, RangeBounds};
 use core::time::Duration;
-use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
@@ -29,8 +28,10 @@ use nativelink_util::action_messages::{
 use nativelink_util::evicting_map::{EvictingMap, LenEntry, Residence, UnlinkReport};
 use nativelink_util::instant_wrapper::InstantWrapper;
 use nativelink_util::metrics::{EXECUTION_METRICS, ExecutionStage, make_execution_attributes};
+use nativelink_util::origin_event::{BAZEL_METADATA_KEY, request_metadata_from_baggage};
 use nativelink_util::spawn;
 use nativelink_util::task::JoinHandleDropGuard;
+use opentelemetry::{baggage::BaggageExt, context::Context};
 use tokio::sync::{Notify, mpsc, watch};
 use tracing::{debug, error, warn};
 
@@ -42,6 +43,33 @@ use crate::awaited_action_db::{
 /// Number of events to process per cycle.
 const MAX_ACTION_EVENTS_RX_PER_CYCLE: usize = 1024;
 
+/// One Execute subscription, including retries that reuse the same client id.
+/// Its Arc is also the attempt token, so a delayed drop identifies this exact subscription.
+#[derive(Debug)]
+pub(crate) struct Subscription {
+    priority: i32,
+    client_id: OperationId,
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "Retained for the pending schedule lookup")
+    )]
+    invocation: Option<String>,
+}
+
+#[derive(Debug, Default)]
+struct ConnectedClients(Vec<Arc<Subscription>>);
+
+// Publish the same per-operation count as before, without subscriber identities.
+impl MetricsComponent for ConnectedClients {
+    fn publish(
+        &self,
+        kind: nativelink_metric::MetricKind,
+        field: nativelink_metric::MetricFieldData,
+    ) -> Result<nativelink_metric::MetricPublishKnownKindData, nativelink_metric::Error> {
+        self.0.len().publish(kind, field)
+    }
+}
+
 /// Represents a client that is currently listening to an action.
 /// When the client is dropped, it will send the `AwaitedAction` to the
 /// `event_tx` if there are other cleanups needed.
@@ -50,25 +78,40 @@ pub(crate) struct ClientAwaitedAction {
     /// The `OperationId` that the client is listening to.
     operation_id: OperationId,
 
+    subscription: Arc<Subscription>,
+
     /// The sender to notify of this struct being dropped.
     event_tx: mpsc::UnboundedSender<ActionEvent>,
 
-    /// Its cell in the client map. It holds nothing outside memory, so
+    /// Its cell in the client map.
+    /// It holds nothing outside memory, so
     /// dropping it after it is retired is its unlink.
     residence: Residence,
 }
 
 impl ClientAwaitedAction {
-    pub(crate) const fn new(
+    fn new(
         operation_id: OperationId,
+        client_id: OperationId,
+        invocation: Option<String>,
+        priority: i32,
         event_tx: mpsc::UnboundedSender<ActionEvent>,
     ) -> Self {
         Self {
             operation_id,
+            subscription: Arc::new(Subscription {
+                priority,
+                client_id,
+                invocation,
+            }),
             event_tx,
             // Its length is 0: the map bounds it by time only.
             residence: Residence::new(UnlinkReport::AtDrop, 0),
         }
+    }
+
+    fn client_id(&self) -> &OperationId {
+        &self.subscription.client_id
     }
 
     pub(crate) const fn operation_id(&self) -> &OperationId {
@@ -81,6 +124,7 @@ impl Drop for ClientAwaitedAction {
         // If we failed to send it means noone is listening.
         drop(self.event_tx.send(ActionEvent::ClientDroppedOperation(
             self.operation_id.clone(),
+            self.subscription.clone(),
         )));
     }
 }
@@ -107,20 +151,19 @@ impl LenEntry for ClientAwaitedAction {
 /// Actions the `AwaitedActionsDb` needs to process.
 #[derive(Debug)]
 pub(crate) enum ActionEvent {
-    /// A client has sent a keep alive message. It carries the client's entry,
+    /// A client has sent a keep alive message.
+    /// It carries the client's entry,
     /// which the subscriber holds, so an entry the map evicted while its
     /// client was still listening is put back rather than lost.
-    ClientKeepAlive(OperationId, Arc<ClientAwaitedAction>),
-    /// A client has dropped and pointed to `OperationId`.
-    ClientDroppedOperation(OperationId),
+    ClientKeepAlive(Arc<ClientAwaitedAction>),
+    /// The client entry and all listeners have released this attempt.
+    ClientDroppedOperation(OperationId, Arc<Subscription>),
 }
 
 /// Information required to track an individual client
 /// keep alive config and state.
 #[derive(Debug)]
 struct ClientInfo<I: InstantWrapper, NowFn: Fn() -> I> {
-    /// The client operation id.
-    client_operation_id: OperationId,
     /// The client's entry in `client_operation_to_awaited_action`. Held
     /// here so the map's time-based eviction cannot drop it, and with it
     /// the operation, while this client is listening.
@@ -154,7 +197,6 @@ impl<I: InstantWrapper, NowFn: Fn() -> I> MemoryAwaitedActionSubscriber<I, NowFn
 
     fn new_with_client(
         mut awaited_action_rx: watch::Receiver<AwaitedAction>,
-        client_operation_id: OperationId,
         client_awaited_action: Arc<ClientAwaitedAction>,
         event_tx: mpsc::UnboundedSender<ActionEvent>,
         now_fn: NowFn,
@@ -166,7 +208,6 @@ impl<I: InstantWrapper, NowFn: Fn() -> I> MemoryAwaitedActionSubscriber<I, NowFn
         Self {
             awaited_action_rx,
             client_info: Some(ClientInfo {
-                client_operation_id,
                 client_awaited_action,
                 last_keep_alive: I::from_secs(0),
                 now_fn,
@@ -199,7 +240,6 @@ where
                     client_info.last_keep_alive = (client_info.now_fn)();
                     // Failing to send just means our receiver dropped.
                     drop(client_info.event_tx.send(ActionEvent::ClientKeepAlive(
-                        client_info.client_operation_id.clone(),
                         client_info.client_awaited_action.clone(),
                     )));
                 }
@@ -216,7 +256,7 @@ where
                     }
                 }
             }
-            client_info.client_operation_id.clone()
+            client_info.client_awaited_action.client_id().clone()
         };
         // At this stage we know that this event is a client request, so we need
         // to populate the client_operation_id.
@@ -228,7 +268,8 @@ where
     fn borrow(&self) -> impl Future<Output = Result<AwaitedAction, Error>> + Send {
         let mut awaited_action = self.awaited_action_rx.borrow().clone();
         if let Some(client_info) = self.client_info.as_ref() {
-            awaited_action.set_client_operation_id(client_info.client_operation_id.clone());
+            awaited_action
+                .set_client_operation_id(client_info.client_awaited_action.client_id().clone());
         }
         std::future::ready(Ok(awaited_action))
     }
@@ -236,7 +277,9 @@ where
 
 /// A struct that is used to keep the developer from trying to
 /// return early from a function.
-struct NoEarlyReturn;
+struct NoEarlyReturn {
+    reordered: bool,
+}
 
 #[derive(Debug, Default, MetricsComponent)]
 struct SortedAwaitedActions {
@@ -339,9 +382,9 @@ pub struct AwaitedActionDbImpl<I: InstantWrapper, NowFn: Fn() -> I> {
     #[metric(group = "sorted_action_infos")]
     sorted_action_info_hash_keys: SortedAwaitedActions,
 
-    /// The number of connected clients for each operation id.
+    /// Live attempts by operation, separate from the evictable client entries.
     #[metric(group = "connected_clients_for_operation_id")]
-    connected_clients_for_operation_id: HashMap<OperationId, usize>,
+    connected_clients_for_operation_id: HashMap<OperationId, ConnectedClients>,
 
     /// Where to send notifications about important events related to actions.
     action_event_tx: mpsc::UnboundedSender<ActionEvent>,
@@ -393,7 +436,6 @@ impl<I: InstantWrapper, NowFn: Fn() -> I + Clone + Send + Sync> AwaitedActionDbI
             .map(|tx| {
                 Some(MemoryAwaitedActionSubscriber::new_with_client(
                     tx.subscribe(),
-                    client_operation_id.clone(),
                     client_awaited_action.clone(),
                     self.action_event_tx.clone(),
                     self.now_fn.clone(),
@@ -412,49 +454,45 @@ impl<I: InstantWrapper, NowFn: Fn() -> I + Clone + Send + Sync> AwaitedActionDbI
         &mut self,
         action_events: impl IntoIterator<Item = ActionEvent>,
     ) -> NoEarlyReturn {
+        let mut reordered = false;
         for action in action_events {
             debug!(?action, "Handling action");
             match action {
-                ActionEvent::ClientDroppedOperation(operation_id) => {
-                    // Cleanup operation_id_to_awaited_action.
-                    let Some(tx) = self.operation_id_to_awaited_action.remove(&operation_id) else {
-                        error!(
-                            %operation_id,
-                            "operation_id_to_awaited_action does not have operation_id"
-                        );
+                ActionEvent::ClientDroppedOperation(operation_id, subscription) => {
+                    let Some(clients) = self
+                        .connected_clients_for_operation_id
+                        .get_mut(&operation_id)
+                    else {
                         continue;
                     };
-
-                    let connected_clients = match self
-                        .connected_clients_for_operation_id
-                        .entry(operation_id.clone())
-                    {
-                        Entry::Occupied(entry) => {
-                            let value = *entry.get();
-                            entry.remove();
-                            value - 1
-                        }
-                        Entry::Vacant(_) => {
-                            error!(
-                                %operation_id,
-                                "connected_clients_for_operation_id does not have operation_id"
-                            );
-                            0
-                        }
+                    let Some(index) = clients.0.iter().position(|s| Arc::ptr_eq(s, &subscription))
+                    else {
+                        continue;
                     };
-
-                    // Note: It is rare to have more than one client listening
-                    // to the same action, so we assume that we are the last
-                    // client and insert it back into the map if we detect that
-                    // there are still clients listening (ie: the happy path
-                    // is operation.connected_clients == 0).
-                    if connected_clients != 0 {
-                        self.operation_id_to_awaited_action
-                            .insert(operation_id.clone(), tx);
-                        self.connected_clients_for_operation_id
-                            .insert(operation_id, connected_clients);
+                    clients.0.swap_remove(index);
+                    if let Some(priority) = clients.0.iter().map(|s| s.priority).max() {
+                        let Some(tx) = self.operation_id_to_awaited_action.get(&operation_id)
+                        else {
+                            error!(%operation_id,"Missing action for active subscribers");
+                            continue;
+                        };
+                        let mut action = tx.borrow().clone();
+                        if action.set_queued_priority(priority).is_some() {
+                            match self.update_awaited_action(action) {
+                                Ok(()) => reordered = true,
+                                Err(error) => {
+                                    error!(%operation_id, %error, "Failed to reindex subscription change")
+                                }
+                            }
+                        }
                         continue;
                     }
+                    self.connected_clients_for_operation_id
+                        .remove(&operation_id);
+                    let Some(tx) = self.operation_id_to_awaited_action.remove(&operation_id) else {
+                        error!(%operation_id, "Missing action for last subscriber");
+                        continue;
+                    };
                     debug!(%operation_id, "Clearing operation from state manager");
                     let awaited_action = tx.borrow().clone();
                     // A removed operation has no later stage transition to
@@ -514,14 +552,15 @@ impl<I: InstantWrapper, NowFn: Fn() -> I + Clone + Send + Sync> AwaitedActionDbI
                         );
                     }
                 }
-                ActionEvent::ClientKeepAlive(client_id, client_awaited_action) => {
+                ActionEvent::ClientKeepAlive(client_awaited_action) => {
+                    let client_id = client_awaited_action.client_id();
                     // The map evicts by age, so an entry can be gone while its
                     // client still listens (after a clock step, or past the
                     // retain window). The subscriber holds the entry, which
                     // kept the operation alive; put it back.
                     if self
                         .client_operation_to_awaited_action
-                        .get(&client_id)
+                        .get(client_id)
                         .await
                         .is_none()
                     {
@@ -545,7 +584,7 @@ impl<I: InstantWrapper, NowFn: Fn() -> I + Clone + Send + Sync> AwaitedActionDbI
                 }
             }
         }
-        NoEarlyReturn
+        NoEarlyReturn { reordered }
     }
 
     fn get_awaited_actions_range(
@@ -771,17 +810,28 @@ impl<I: InstantWrapper, NowFn: Fn() -> I + Clone + Send + Sync> AwaitedActionDbI
     fn make_client_awaited_action(
         &mut self,
         operation_id: &OperationId,
+        client_id: OperationId,
         awaited_action: AwaitedAction,
     ) -> (Arc<ClientAwaitedAction>, watch::Receiver<AwaitedAction>) {
+        let invocation = awaited_action
+            .maybe_origin_metadata()
+            .and_then(|origin| origin.bazel_metadata.as_ref())
+            .map(|metadata| metadata.tool_invocation_id.clone());
+        let priority = awaited_action.action_info().priority;
         let (tx, rx) = watch::channel(awaited_action);
         let client_awaited_action = Arc::new(ClientAwaitedAction::new(
             operation_id.clone(),
+            client_id,
+            invocation,
+            priority,
             self.action_event_tx.clone(),
         ));
         self.operation_id_to_awaited_action
             .insert(operation_id.clone(), tx);
-        self.connected_clients_for_operation_id
-            .insert(operation_id.clone(), 1);
+        self.connected_clients_for_operation_id.insert(
+            operation_id.clone(),
+            ConnectedClients(vec![client_awaited_action.subscription.clone()]),
+        );
         (client_awaited_action, rx)
     }
 
@@ -817,8 +867,11 @@ impl<I: InstantWrapper, NowFn: Fn() -> I + Clone + Send + Sync> AwaitedActionDbI
         );
         let sort_key = awaited_action.sort_key();
 
-        let (client_awaited_action, rx) =
-            self.make_client_awaited_action(&operation_id.clone(), awaited_action);
+        let (client_awaited_action, rx) = self.make_client_awaited_action(
+            &operation_id,
+            client_operation_id.clone(),
+            awaited_action,
+        );
 
         debug!(
             %client_operation_id,
@@ -866,7 +919,6 @@ impl<I: InstantWrapper, NowFn: Fn() -> I + Clone + Send + Sync> AwaitedActionDbI
 
         Ok(MemoryAwaitedActionSubscriber::new_with_client(
             rx,
-            client_operation_id,
             client_awaited_action,
             self.action_event_tx.clone(),
             self.now_fn.clone(),
@@ -929,7 +981,6 @@ impl<I: InstantWrapper, NowFn: Fn() -> I + Clone + Send + Sync> AwaitedActionDbI
                 "connected_clients_for_operation_id and operation_id_to_awaited_action are out of sync for {unique_key:?} - {operation_id}"
             ));
         };
-        *connected_clients += 1;
 
         // Immediately mark the keep alive, we don't need to wake anyone
         // so we always fake that it was not actually changed.
@@ -941,10 +992,21 @@ impl<I: InstantWrapper, NowFn: Fn() -> I + Clone + Send + Sync> AwaitedActionDbI
             false
         });
         let subscription = tx.subscribe();
+        let invocation = Context::current()
+            .baggage()
+            .get(BAZEL_METADATA_KEY)
+            .and_then(|value| request_metadata_from_baggage(value.as_str()).ok())
+            .map(|metadata| metadata.tool_invocation_id);
         let client_awaited_action = Arc::new(ClientAwaitedAction::new(
             operation_id,
+            client_operation_id.clone(),
+            invocation,
+            action_info.priority,
             self.action_event_tx.clone(),
         ));
+        connected_clients
+            .0
+            .push(client_awaited_action.subscription.clone());
 
         self.client_operation_to_awaited_action
             .insert(client_operation_id.clone(), client_awaited_action.clone())
@@ -952,7 +1014,6 @@ impl<I: InstantWrapper, NowFn: Fn() -> I + Clone + Send + Sync> AwaitedActionDbI
 
         Ok(Some(MemoryAwaitedActionSubscriber::new_with_client(
             subscription,
-            client_operation_id.clone(),
             client_awaited_action,
             self.action_event_tx.clone(),
             self.now_fn.clone(),
@@ -1003,6 +1064,7 @@ impl<I: InstantWrapper, NowFn: Fn() -> I + Clone + Send + Sync + 'static>
             operation_id_fn,
         }));
         let weak_inner = Arc::downgrade(&inner);
+        let changed = tasks_change_notify.clone();
         Self {
             inner,
             tasks_change_notify,
@@ -1017,9 +1079,12 @@ impl<I: InstantWrapper, NowFn: Fn() -> I + Clone + Send + Sync + 'static>
                         return; // Nothing to cleanup, our struct is dropped.
                     };
                     let mut inner = inner.lock().await;
-                    inner
+                    let update = inner
                         .handle_action_events(dropped_operation_ids.drain(..))
                         .await;
+                    if update.reordered {
+                        changed.notify_one();
+                    }
                 }
             }),
         }
@@ -1102,11 +1167,21 @@ impl<I: InstantWrapper, NowFn: Fn() -> I + Clone + Send + Sync + 'static> Awaite
         Ok(stream::iter(listed))
     }
 
-    async fn update_awaited_action(&self, new_awaited_action: AwaitedAction) -> Result<(), Error> {
-        self.inner
-            .lock()
-            .await
-            .update_awaited_action(new_awaited_action)?;
+    async fn update_awaited_action(
+        &self,
+        mut new_awaited_action: AwaitedAction,
+    ) -> Result<(), Error> {
+        let mut inner = self.inner.lock().await;
+        // A join or departure during execution takes effect if this action requeues.
+        if let Some(priority) = inner
+            .connected_clients_for_operation_id
+            .get(new_awaited_action.operation_id())
+            .and_then(|members| members.0.iter().map(|s| s.priority).max())
+        {
+            new_awaited_action.set_queued_priority(priority);
+        }
+        inner.update_awaited_action(new_awaited_action)?;
+        drop(inner);
         self.tasks_change_notify.notify_one();
         Ok(())
     }
@@ -1125,5 +1200,154 @@ impl<I: InstantWrapper, NowFn: Fn() -> I + Clone + Send + Sync + 'static> Awaite
             .await?;
         self.tasks_change_notify.notify_one();
         Ok(subscriber)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nativelink_proto::build::bazel::remote::execution::v2::RequestMetadata;
+    use nativelink_util::common::DigestInfo;
+    use nativelink_util::digest_hasher::DigestHasherFunc;
+    use nativelink_util::instant_wrapper::MockInstantWrapped;
+    use nativelink_util::origin_event::request_metadata_to_baggage;
+    use opentelemetry::context::FutureExt as _;
+    use std::time::UNIX_EPOCH;
+
+    fn context(invocation: &str) -> Context {
+        let request = RequestMetadata {
+            tool_invocation_id: invocation.to_owned(),
+            ..Default::default()
+        };
+        Context::new().with_baggage([opentelemetry::KeyValue::new(
+            BAZEL_METADATA_KEY,
+            request_metadata_to_baggage(&request),
+        )])
+    }
+
+    #[nativelink_macro::nativelink_test]
+    async fn shared_action_releases_only_the_departing_attempt() -> Result<(), Error> {
+        let db = MemoryAwaitedActionDb::new(
+            &EvictionPolicy::default(),
+            Arc::new(Notify::new()),
+            MockInstantWrapped::default,
+        );
+        let mut inner = db.inner.lock().await;
+        // Deliver actual drops in a deterministic order under the database lock.
+        let (tx, mut drops) = mpsc::unbounded_channel();
+        let _original = std::mem::replace(&mut inner.action_event_tx, tx);
+        let client = OperationId::default();
+        let other = OperationId::default();
+        let digest = DigestInfo::new([1; 32], 1);
+        let action = Arc::new(ActionInfo {
+            action_kind: nativelink_util::action_kind::ActionKind::Other,
+            target: None,
+            program: None,
+            command_digest: digest,
+            input_root_digest: digest,
+            timeout: Duration::from_mins(1),
+            platform_properties: HashMap::new(),
+            priority: 50,
+            load_timestamp: UNIX_EPOCH,
+            insert_timestamp: UNIX_EPOCH,
+            unique_qualifier: ActionUniqueQualifier::Cacheable(ActionUniqueKey {
+                execution_scope: None,
+                instance_name: String::new(),
+                digest_function: DigestHasherFunc::Sha256,
+                digest,
+            }),
+        });
+        let first = inner
+            .add_action(client.clone(), action.clone())
+            .with_context(context("build"))
+            .await?;
+        let id = first.borrow().await?.operation_id().clone();
+        let mut landing = action.clone();
+        Arc::make_mut(&mut landing).priority = 100;
+        let joined = inner
+            .add_action(other.clone(), landing)
+            .with_context(context("test"))
+            .await?;
+        assert_eq!(joined.borrow().await?.operation_id(), &id);
+        assert_eq!(joined.borrow().await?.action_info().priority, 100);
+        let members = &inner.connected_clients_for_operation_id[&id].0;
+        assert_eq!(members.len(), 2);
+        assert_eq!(members[0].invocation.as_deref(), Some("build"));
+        assert_eq!(members[1].invocation.as_deref(), Some("test"));
+
+        // Eviction cannot end the attempt while a listener still owns it.
+        assert!(
+            inner
+                .client_operation_to_awaited_action
+                .remove(&client)
+                .await
+        );
+        assert!(drops.try_recv().is_err());
+        let stale_keep_alive = ActionEvent::ClientKeepAlive(
+            first
+                .client_info
+                .as_ref()
+                .unwrap()
+                .client_awaited_action
+                .clone(),
+        );
+        drop(first);
+        let retry = inner
+            .add_action(client.clone(), action)
+            .with_context(context("build"))
+            .await?;
+        let retry_token = &retry
+            .client_info
+            .as_ref()
+            .unwrap()
+            .client_awaited_action
+            .subscription;
+        assert_eq!(inner.connected_clients_for_operation_id[&id].0.len(), 3);
+        inner.handle_action_events([stale_keep_alive]).await;
+        let current = inner
+            .client_operation_to_awaited_action
+            .get(&client)
+            .await
+            .unwrap();
+        assert!(Arc::ptr_eq(&current.subscription, retry_token));
+        drop(current);
+        // Processing the old keep-alive released its last owner, queuing the old drop.
+        inner
+            .handle_action_events([drops.try_recv().unwrap()])
+            .await;
+        let members = &inner.connected_clients_for_operation_id[&id].0;
+        assert_eq!(members.len(), 2);
+        assert!(members.iter().any(|m| Arc::ptr_eq(m, retry_token)));
+
+        drop(joined);
+        assert!(
+            inner
+                .client_operation_to_awaited_action
+                .remove(&other)
+                .await
+        );
+        inner
+            .handle_action_events([drops.try_recv().unwrap()])
+            .await;
+        let members = &inner.connected_clients_for_operation_id[&id].0;
+        assert_eq!(members.len(), 1);
+        assert!(Arc::ptr_eq(&members[0], retry_token));
+        assert_eq!(retry.borrow().await?.operation_id(), &id);
+        assert_eq!(retry.borrow().await?.action_info().priority, 50);
+
+        drop(retry);
+        assert!(
+            inner
+                .client_operation_to_awaited_action
+                .remove(&client)
+                .await
+        );
+        inner
+            .handle_action_events([drops.try_recv().unwrap()])
+            .await;
+        assert!(!inner.connected_clients_for_operation_id.contains_key(&id));
+        assert!(!inner.operation_id_to_awaited_action.contains_key(&id));
+        assert!(inner.action_info_hash_key_to_awaited_action.is_empty());
+        Ok(())
     }
 }

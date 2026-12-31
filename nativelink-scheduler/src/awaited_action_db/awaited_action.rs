@@ -226,7 +226,15 @@ impl AwaitedAction {
     /// Return the previous priority only if this subscriber promotes queued work.
     pub(crate) fn raise_queued_priority(&mut self, priority: i32) -> Option<i32> {
         let old_priority = self.action_info.priority;
-        if priority <= old_priority
+        if priority <= old_priority {
+            return None;
+        }
+        self.set_queued_priority(priority)
+    }
+
+    pub(crate) fn set_queued_priority(&mut self, priority: i32) -> Option<i32> {
+        let old_priority = self.action_info.priority;
+        if priority == old_priority
             || self.state.stage != ActionStage::Queued
             || self.worker_id.is_some()
         {

@@ -1553,3 +1553,47 @@ async fn a_waiting_build_can_outscore_a_new_landing() -> Result<(), Error> {
     assert_eq!(winner_after(100, 200, 60, 1).await?, 200);
     Ok(())
 }
+
+#[nativelink_test]
+async fn the_wait_bound_belongs_only_to_the_credit_head() -> Result<(), Error> {
+    let path = tempfile::NamedTempFile::new().unwrap().into_temp_path();
+    tokio::fs::write(&path, ENABLED).await.unwrap();
+    let mut config = configured(&path);
+    let bounds = config.memory_admission.as_mut().unwrap();
+    // Hold the ordinary head short of its own bound while the landing hits its bound.
+    bounds.max_wait_s = 700;
+    bounds.landing_head_max_wait_s = Some(60);
+    let scheduler = make_scheduler(&config);
+    let (mut rx, _) = add_worker(&scheduler, REGISTERED_KB).await?;
+    report(&scheduler, capacity(0)).await?;
+    let ordinary = add_at_priority(&scheduler, 1, 1_000, 50).await?;
+    MockClock::advance(Duration::from_secs(550));
+    let landing = add_at_priority(&scheduler, 2, 1_000, 100).await?;
+    pass_after(&scheduler, 60).await?;
+    assert!(started(&mut rx).is_empty());
+    assert_eq!(ordinary.as_state().await?.0.stage, ActionStage::Queued);
+    assert_eq!(landing.as_state().await?.0.stage, ActionStage::Queued);
+    // Two seconds later the landing wins credit and can claim its own bound.
+    pass_after(&scheduler, 2).await?;
+    assert_eq!(started(&mut rx).len(), 1);
+    assert_eq!(landing.as_state().await?.0.stage, ActionStage::Executing);
+    Ok(())
+}
+
+#[nativelink_test]
+async fn an_unclassified_priority_keeps_its_place_between_bands() -> Result<(), Error> {
+    let (scheduler, _settings) = admission_on().await?;
+    let (mut rx, _) = add_worker(&scheduler, REGISTERED_KB).await?;
+    report(&scheduler, capacity(0)).await?;
+    let older = add_at_priority(&scheduler, 1, 1_000, 50).await?;
+    MockClock::advance(Duration::from_secs(60));
+    let separator = add_at_priority(&scheduler, 2, 1_000, 75).await?;
+    let landing = add_at_priority(&scheduler, 3, 1_000, 100).await?;
+    report(&scheduler, capacity(1_000)).await?;
+    pass_after(&scheduler, 1).await?;
+    assert_eq!(started(&mut rx).len(), 1);
+    assert_eq!(landing.as_state().await?.0.stage, ActionStage::Executing);
+    assert_eq!(older.as_state().await?.0.stage, ActionStage::Queued);
+    assert_eq!(separator.as_state().await?.0.stage, ActionStage::Queued);
+    Ok(())
+}
