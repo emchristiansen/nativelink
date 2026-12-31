@@ -103,30 +103,38 @@ const fn tick() -> Option<u64> {
 /// Observe published order without changing worker grants.
 #[derive(Default)]
 pub(crate) struct Observer {
-    current: Mutex<Option<Arc<Schedule>>>,
+    current: Mutex<(u64, Option<Arc<Schedule>>)>,
+    #[cfg(test)]
+    cleared: tokio::sync::Notify,
     #[cfg(test)]
     updated: tokio::sync::Notify,
 }
 
 impl Observer {
-    fn accept(&self, bytes: &[u8]) -> Option<Arc<Schedule>> {
-        let plan: Schedule = serde_json::from_slice(bytes).ok()?;
-        if !plan.valid() {
-            return None;
+    fn invalidate(&self) {
+        if self.current.lock().1.take().is_some() {
+            #[cfg(test)]
+            self.cleared.notify_one();
         }
+    }
+    fn accept(&self, bytes: &[u8]) -> Option<Arc<Schedule>> {
+        let Some(plan) = serde_json::from_slice::<Schedule>(bytes)
+            .ok()
+            .filter(Schedule::valid)
+        else {
+            self.invalidate();
+            return None;
+        };
         let mut current = self.current.lock();
-        if current
-            .as_ref()
-            .is_none_or(|prior| prior.version < plan.version)
-        {
-            *current = Some(Arc::new(plan));
+        if plan.version > current.0 {
+            *current = (plan.version, Some(Arc::new(plan)));
             #[cfg(test)]
             self.updated.notify_one();
         }
-        current.clone()
+        current.1.clone()
     }
     pub(crate) fn snapshot(&self) -> Option<Positions> {
-        let plan = self.current.lock().clone()?;
+        let plan = self.current.lock().1.clone()?;
         plan.at(tick()?)
     }
 }
@@ -149,7 +157,9 @@ mod tests {
         assert_eq!(observer.accept(older).unwrap().version, 2);
         let invalid = br#"{"version":3,"tick":60,"initial":[10],"swaps":[[90,0]],"members":{}}"#;
         assert!(observer.accept(invalid).is_none());
-        assert_eq!(observer.accept(older).unwrap().version, 2);
+        assert!(observer.snapshot().is_none());
+        assert!(observer.accept(older).is_none());
+        assert!(observer.accept(raw).is_none());
     }
 }
 
@@ -164,6 +174,7 @@ impl Observer {
 
         // Linux inotify ABI.
         const FLAGS: i32 = 0x80000 | 0x800; // CLOEXEC and NONBLOCK
+        const DEPARTED: u32 = 0x40 | 0x200; // MOVED_FROM and DELETE
         const MOVED_TO: u32 = 0x80;
         const CREATE: u32 = 0x100;
         const OVERFLOW: u32 = 0x4000;
@@ -191,22 +202,25 @@ impl Observer {
         };
         // Watch the parent first so replacement of the Lander's runtime directory
         // cannot lose the first publication of a restarted process.
-        install(&root, CREATE | MOVED_TO)?;
+        install(&root, CREATE | MOVED_TO | DEPARTED)?;
         let mut changed = true;
         let mut buffer = [0u8; 4096];
         loop {
             if changed {
-                match install(&dir, MOVED_TO) {
+                match install(&dir, MOVED_TO | DEPARTED) {
                     Ok(()) => match tokio::fs::read(&path).await {
                         Ok(bytes) => {
                             if self.accept(&bytes).is_none() {
                                 tracing::warn!("Invalid remote schedule");
                             }
                         }
-                        Err(e) if e.kind() == ErrorKind::NotFound => {}
-                        Err(e) => tracing::warn!(%e,"Cannot read remote schedule"),
+                        Err(e) if e.kind() == ErrorKind::NotFound => self.invalidate(),
+                        Err(e) => {
+                            self.invalidate();
+                            tracing::warn!(%e,"Cannot read remote schedule")
+                        }
                     },
-                    Err(e) if e.kind() == ErrorKind::NotFound => {}
+                    Err(e) if e.kind() == ErrorKind::NotFound => self.invalidate(),
                     Err(e) => return Err(e),
                 }
                 changed = false;
@@ -243,7 +257,8 @@ impl Observer {
             let root = PathBuf::from(std::env::var_os(RUNTIME)?);
             let observer = self.clone();
             Some(nativelink_util::spawn!("remote_schedule", async move {
-                if let Err(e) = observer.observe(root).await {
+                if let Err(e) = observer.clone().observe(root).await {
+                    observer.invalidate();
                     tracing::warn!(%e,"Remote schedule observer ended");
                 }
             }))
@@ -275,6 +290,8 @@ async fn parent_watch_survives_runtime_replacement() {
             observer.updated.notified().await;
             assert_eq!(observer.snapshot().unwrap().version, v);
             std::fs::remove_dir_all(&dir).unwrap();
+            observer.cleared.notified().await;
+            assert!(observer.snapshot().is_none());
         }
     };
     tokio::time::timeout(std::time::Duration::from_mins(1), check)
@@ -282,4 +299,28 @@ async fn parent_watch_survives_runtime_replacement() {
         .unwrap();
     watch.abort();
     assert!(watch.await.unwrap_err().is_cancelled());
+}
+
+// A mixed pairwise comparator could make a cycle through an unknown job.
+// Keep unknown actions in their credited positions and sort only the known positions.
+// Each pair is (destination, source) within one uninterrupted band of classified rows.
+pub(crate) fn proposals(ranks: impl Iterator<Item = Option<usize>>) -> Vec<(usize, usize)> {
+    let mut candidates: Vec<_> = ranks
+        .enumerate()
+        .filter_map(|(i, r)| r.map(|rank| (rank, i)))
+        .collect();
+    let destinations: Vec<_> = candidates.iter().map(|&(_, i)| i).collect();
+    candidates.sort_unstable();
+    destinations
+        .into_iter()
+        .zip(candidates.into_iter().map(|(_, i)| i))
+        .collect()
+}
+
+#[test]
+fn missing_jobs_do_not_move_or_break_ties() {
+    assert_eq!(
+        proposals([Some(2), None, Some(1), Some(1), None].into_iter()),
+        vec![(0, 2), (2, 3), (3, 0)]
+    );
 }

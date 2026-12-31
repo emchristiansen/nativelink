@@ -536,21 +536,21 @@ impl SimpleScheduler {
                 && let Some(plan) = self.schedule.snapshot()
             {
                 let mut mapped = 0usize;
-                let mut candidate = None;
-                for (index, row) in rows.iter().enumerate() {
-                    if let Some(rank) = plan.best(row.operation.matching_invocations()) {
-                        mapped += 1;
-                        if candidate.is_none_or(|(best, _)| rank < best) {
-                            candidate = Some((rank, index));
-                        }
-                    }
+                let mut moved = 0usize;
+                for band in rows.split(|row| row.credit(now).is_none()) {
+                    let proposed = crate::remote_schedule::proposals(
+                        band.iter()
+                            .map(|row| plan.best(row.operation.matching_invocations())),
+                    );
+                    mapped += proposed.len();
+                    moved += proposed.iter().filter(|(dst, src)| dst != src).count();
                 }
                 debug!(
                     version = plan.version,
                     tick = plan.tick,
                     mapped,
+                    moved,
                     total = rows.len(),
-                    ?candidate,
                     "Remote schedule comparison"
                 );
             }
