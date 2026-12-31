@@ -88,6 +88,9 @@ pub struct AwaitedAction {
 
     /// The origin metadata of the action.
     maybe_origin_metadata: Option<OriginMetadata>,
+    /// Live Execute invocations in the in-memory matcher snapshot.
+    #[serde(skip)]
+    pub(crate) invocations: Arc<[String]>,
 
     /// Number of attempts the job has been tried.
     #[metric(help = "The number of attempts the AwaitedAction has been tried")]
@@ -194,6 +197,7 @@ impl AwaitedAction {
             last_worker_updated_timestamp: now,
             last_client_keepalive_timestamp: now,
             maybe_origin_metadata,
+            invocations: Arc::default(),
             worker_id: None,
             state: action_state,
         }

@@ -250,6 +250,7 @@ pub struct SimpleScheduler {
     memory_admission: Option<MemoryAdmission>,
     admission_settings: Option<AdmissionSettings>,
     credit_local_queue: bool,
+    schedule: crate::remote_schedule::Observer,
 
     /// When the earliest action the last pass left waiting reaches the
     /// Memory-Admission's bound, if that is still to come: the matching task
@@ -529,6 +530,28 @@ impl SimpleScheduler {
             // A stable sort keeps the database tie order at equal credit.
             for band in rows.split_mut(|row| row.credit(now).is_none()) {
                 band.sort_by_cached_key(|row| std::cmp::Reverse(row.credit(now)));
+            }
+            if !rows.is_empty()
+                && let Some(plan) = self.schedule.snapshot().await
+            {
+                let mut mapped = 0usize;
+                let mut candidate = None;
+                for (index, row) in rows.iter().enumerate() {
+                    if let Some(rank) = plan.best(row.operation.matching_invocations()) {
+                        mapped += 1;
+                        if candidate.is_none_or(|(best, _)| rank < best) {
+                            candidate = Some((rank, index));
+                        }
+                    }
+                }
+                debug!(
+                    version = plan.version,
+                    tick = plan.tick,
+                    mapped,
+                    total = rows.len(),
+                    ?candidate,
+                    "Remote schedule comparison"
+                );
             }
             future::Either::Left(futures::stream::iter(rows))
         } else {
@@ -2274,6 +2297,7 @@ impl SimpleScheduler {
                     .as_ref()
                     .map(MemoryAdmission::from_spec),
                 admission_settings,
+                schedule: crate::remote_schedule::Observer::default(),
                 credit_local_queue: local_snapshot
                     && spec.memory_admission.is_some()
                     && spec.reservation_hold.is_none(),

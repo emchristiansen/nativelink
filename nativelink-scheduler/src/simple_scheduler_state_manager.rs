@@ -398,6 +398,11 @@ where
         Ok(Some(awaited_action.last_client_keepalive_timestamp()))
     }
 
+    fn matching_invocations(&self) -> &[String] {
+        self.listed
+            .as_ref()
+            .map_or(&[], |action| &action.invocations)
+    }
     async fn dispatch_facts(&self) -> Result<DispatchFacts, Error> {
         let awaited_action = self
             .borrow()

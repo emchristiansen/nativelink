@@ -48,6 +48,8 @@ impl Default for OperationStageFlags {
 
 #[async_trait]
 pub trait ActionStateResult: Send + Sync + 'static {
+    /// Execute invocations present when the matching snapshot was taken.
+    fn matching_invocations(&self) -> &[String] { &[] }
     /// Provides the current state of the action.
     async fn as_state(&self) -> Result<(Arc<ActionState>, Option<OriginMetadata>), Error>;
     /// Waits for the state of the action to change.

@@ -49,15 +49,16 @@ const MAX_ACTION_EVENTS_RX_PER_CYCLE: usize = 1024;
 pub(crate) struct Subscription {
     priority: i32,
     client_id: OperationId,
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "Retained for the pending schedule lookup")
-    )]
     invocation: Option<String>,
 }
 
 #[derive(Debug, Default)]
 struct ConnectedClients(Vec<Arc<Subscription>>);
+impl ConnectedClients {
+    fn invocations(&self) -> Arc<[String]> {
+        self.0.iter().filter_map(|s| s.invocation.clone()).collect()
+    }
+}
 
 // Publish the same per-operation count as before, without subscriber identities.
 impl MetricsComponent for ConnectedClients {
@@ -477,7 +478,9 @@ impl<I: InstantWrapper, NowFn: Fn() -> I + Clone + Send + Sync> AwaitedActionDbI
                             continue;
                         };
                         let mut action = tx.borrow().clone();
-                        if action.set_queued_priority(priority).is_some() {
+                        if action.state().stage == ActionStage::Queued {
+                            action.invocations = clients.invocations();
+                            action.set_queued_priority(priority);
                             match self.update_awaited_action(action) {
                                 Ok(()) => reordered = true,
                                 Err(error) => {
@@ -818,6 +821,8 @@ impl<I: InstantWrapper, NowFn: Fn() -> I + Clone + Send + Sync> AwaitedActionDbI
             .and_then(|origin| origin.bazel_metadata.as_ref())
             .map(|metadata| metadata.tool_invocation_id.clone());
         let priority = awaited_action.action_info().priority;
+        let mut awaited_action = awaited_action;
+        awaited_action.invocations = invocation.iter().cloned().collect();
         let (tx, rx) = watch::channel(awaited_action);
         let client_awaited_action = Arc::new(ClientAwaitedAction::new(
             operation_id.clone(),
@@ -1007,6 +1012,13 @@ impl<I: InstantWrapper, NowFn: Fn() -> I + Clone + Send + Sync> AwaitedActionDbI
         connected_clients
             .0
             .push(client_awaited_action.subscription.clone());
+        tx.send_if_modified(|current| {
+            if current.state().stage == ActionStage::Queued {
+                current.invocations = connected_clients.invocations();
+                current.increment_version();
+            }
+            false
+        });
 
         self.client_operation_to_awaited_action
             .insert(client_operation_id.clone(), client_awaited_action.clone())
@@ -1173,12 +1185,15 @@ impl<I: InstantWrapper, NowFn: Fn() -> I + Clone + Send + Sync + 'static> Awaite
     ) -> Result<(), Error> {
         let mut inner = self.inner.lock().await;
         // A join or departure during execution takes effect if this action requeues.
-        if let Some(priority) = inner
-            .connected_clients_for_operation_id
-            .get(new_awaited_action.operation_id())
-            .and_then(|members| members.0.iter().map(|s| s.priority).max())
+        if new_awaited_action.state().stage == ActionStage::Queued
+            && let Some(members) = inner
+                .connected_clients_for_operation_id
+                .get(new_awaited_action.operation_id())
         {
-            new_awaited_action.set_queued_priority(priority);
+            new_awaited_action.invocations = members.invocations();
+            if let Some(priority) = members.0.iter().map(|s| s.priority).max() {
+                new_awaited_action.set_queued_priority(priority);
+            }
         }
         inner.update_awaited_action(new_awaited_action)?;
         drop(inner);
@@ -1270,6 +1285,10 @@ mod tests {
             .await?;
         assert_eq!(joined.borrow().await?.operation_id(), &id);
         assert_eq!(joined.borrow().await?.action_info().priority, 100);
+        assert_eq!(
+            joined.borrow().await?.invocations.as_ref(),
+            ["build", "test"]
+        );
         let members = &inner.connected_clients_for_operation_id[&id].0;
         assert_eq!(members.len(), 2);
         assert_eq!(members[0].invocation.as_deref(), Some("build"));
@@ -1334,6 +1353,7 @@ mod tests {
         assert!(Arc::ptr_eq(&members[0], retry_token));
         assert_eq!(retry.borrow().await?.operation_id(), &id);
         assert_eq!(retry.borrow().await?.action_info().priority, 50);
+        assert_eq!(retry.borrow().await?.invocations.as_ref(), ["build"]);
 
         drop(retry);
         assert!(
