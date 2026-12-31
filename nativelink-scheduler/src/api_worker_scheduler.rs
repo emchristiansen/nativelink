@@ -2397,12 +2397,8 @@ impl ApiWorkerSchedulerImpl {
         outcome
     }
 
-    /// The Memory-Admission's bound: `action` found no room and is waiting.
-    /// If it is the head of the waiting queue (at any priority), carries a
-    /// Memory-Reservation, has waited its bound (`max_wait_for`), and no earlier
-    /// start at the bound still holds back the next, it starts on a worker that
-    /// fits everything it asks but memory. Each such start is logged as the
-    /// gate being wrong. Nothing while the Memory-Admission is off.
+    /// At its memory bound the waiting head still needs a worker that fits all other requirements.
+    /// Only ordinary heads wait for earlier forced starts to reach their reservations or end.
     fn release_at_memory_bound(
         &mut self,
         platform_properties: &PlatformProperties,
@@ -2424,10 +2420,9 @@ impl ApiWorkerSchedulerImpl {
         {
             return None;
         }
-        let workers = &self.workers;
         if self
             .memory_release
-            .outstanding(|worker_id| workers.peek(worker_id))
+            .blocked_by_previous_start(action.priority)
         {
             return None;
         }

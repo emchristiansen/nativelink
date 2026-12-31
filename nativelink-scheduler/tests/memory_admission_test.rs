@@ -12,10 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! The Memory-Admission (gate-363): a worker's reported memory capacity
-//! replaces the capacity its ledger subtracts reservations from, and the
-//! head of the waiting queue, at any priority, starts regardless once it has
-//! waited its bound, one at a time. Off, the scheduler behaves as without it.
+//! Memory admission uses reported capacity and releases waiting heads at their priority's bound.
+//! Only ordinary heads wait for earlier forced starts to fill their reservations or end.
 
 use core::time::Duration;
 use std::collections::HashMap;
@@ -401,12 +399,9 @@ async fn landing_subscriber_uses_the_original_enqueue_time_for_its_bound() -> Re
     Ok(())
 }
 
-/// Only the head of the waiting queue starts at its bound (gate-363), at any
-/// priority: several landing actions overdue in one pass start one at a
-/// time, each only once the previous forced start holds its reservation or
-/// has ended, and none starts while an ordinary forced start is outstanding.
 #[nativelink_test]
-async fn overdue_landing_actions_start_one_head_at_a_time() -> Result<(), Error> {
+async fn landing_heads_start_together_at_the_bound_while_ordinary_heads_wait() -> Result<(), Error>
+{
     let path = tempfile::NamedTempFile::new().unwrap().into_temp_path();
     tokio::fs::write(&path, ENABLED).await.unwrap();
     let admission = serde_json::from_value(serde_json::json!({
@@ -424,58 +419,26 @@ async fn overdue_landing_actions_start_one_head_at_a_time() -> Result<(), Error>
     let ordinary = started(&mut rx);
     assert_eq!(ordinary.len(), 1);
 
-    let mut landing = Vec::new();
-    for seed in 2..=4 {
-        landing.push(add_at_priority(&scheduler, seed, 1_000, 100).await?);
-        MockClock::advance(Duration::from_millis(1));
-    }
-    pass_after(&scheduler, LANDING_HEAD_MAX_WAIT_S + 10).await?;
-    assert!(
-        started(&mut rx).is_empty(),
-        "the landing head waits for the outstanding ordinary forced start"
-    );
+    let first = add_at_priority(&scheduler, 2, 1_000, 101).await?;
+    let second = add_at_priority(&scheduler, 3, 1_000, 100).await?;
+    let next = add_at_priority(&scheduler, 4, 1_000, 99).await?;
+    pass_after(&scheduler, LANDING_HEAD_MAX_WAIT_S - 1).await?;
+    assert!(started(&mut rx).is_empty());
+    pass_after(&scheduler, 1).await?;
+    let landing = started(&mut rx);
+    assert_eq!(landing.len(), 2);
+    assert_eq!(first.as_state().await?.0.stage, ActionStage::Executing);
+    assert_eq!(second.as_state().await?.0.stage, ActionStage::Executing);
 
+    pass_after(&scheduler, MAX_WAIT_S - LANDING_HEAD_MAX_WAIT_S).await?;
+    assert!(started(&mut rx).is_empty());
+    complete(&scheduler, &landing[1]).await?;
+    complete(&scheduler, &landing[0]).await?;
+    pass_after(&scheduler, 0).await?;
+    assert_eq!(next.as_state().await?.0.stage, ActionStage::Queued);
     complete(&scheduler, &ordinary[0]).await?;
     pass_after(&scheduler, 0).await?;
-    let first = started(&mut rx);
-    assert_eq!(
-        first.len(),
-        1,
-        "only the head starts, though all three are overdue"
-    );
-    assert_eq!(landing[0].as_state().await?.0.stage, ActionStage::Executing);
-    assert_eq!(landing[1].as_state().await?.0.stage, ActionStage::Queued);
-    assert_eq!(landing[2].as_state().await?.0.stage, ActionStage::Queued);
-
-    pass_after(&scheduler, 1).await?;
-    assert!(
-        started(&mut rx).is_empty(),
-        "the next head waits until the first holds its reservation"
-    );
-
-    scheduler
-        .worker_operation_memory_reported(
-            &worker_id(),
-            vec![(OperationId::from(first[0].clone()), 1_000)],
-        )
-        .await?;
-    for _ in 0..4 {
-        tokio::task::yield_now().await;
-    }
-    pass_after(&scheduler, 0).await?;
-    let second = started(&mut rx);
-    assert_eq!(second.len(), 1);
-    assert_eq!(landing[1].as_state().await?.0.stage, ActionStage::Executing);
-    assert_eq!(landing[2].as_state().await?.0.stage, ActionStage::Queued);
-
-    complete(&scheduler, &second[0]).await?;
-    pass_after(&scheduler, 0).await?;
-    assert_eq!(
-        started(&mut rx).len(),
-        1,
-        "an ended forced start frees the next head"
-    );
-    assert_eq!(landing[2].as_state().await?.0.stage, ActionStage::Executing);
+    assert_eq!(next.as_state().await?.0.stage, ActionStage::Executing);
     Ok(())
 }
 
