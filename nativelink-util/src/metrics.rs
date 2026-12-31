@@ -1550,6 +1550,24 @@ pub static SCHEDULER_METRICS: LazyLock<SchedulerOtlpMetrics> = LazyLock::new(|| 
             .with_unit("{action}")
             .build(),
 
+        schedule_observer: meter
+            .u64_gauge("scheduler.schedule.observer")
+            .with_description("One while the local schedule watcher is running, zero after it exits")
+            .build(),
+        schedule_loaded: meter
+            .u64_gauge("scheduler.schedule.loaded")
+            .with_description("One when the watcher holds a valid published order, zero while using only action credit")
+            .build(),
+        schedule_mapped: meter
+            .u64_gauge("scheduler.schedule.mapped")
+            .with_description("Queued actions with a live published job in the last matching pass")
+            .with_unit("{action}")
+            .build(),
+        schedule_moved: meter
+            .u64_gauge("scheduler.schedule.moved")
+            .with_description("Queued actions whose proposed position differs from action credit in the last matching pass")
+            .with_unit("{action}")
+            .build(),
         queue_depth: meter
             .u64_gauge("scheduler.queue.depth")
             .with_description("Queued actions the last matching pass read")
@@ -1735,6 +1753,14 @@ pub struct SchedulerOtlpMetrics {
     pub unsatisfiable_failed: metrics::Counter<u64>,
     /// Queued actions the last matching pass read.
     pub queue_depth: metrics::Gauge<u64>,
+    /// Whether the remote schedule observer runs.
+    pub schedule_observer: metrics::Gauge<u64>,
+    /// Whether the observer has a valid schedule.
+    pub schedule_loaded: metrics::Gauge<u64>,
+    /// Number of mapped actions.
+    pub schedule_mapped: metrics::Gauge<u64>,
+    /// Number of actions with a proposed change of position.
+    pub schedule_moved: metrics::Gauge<u64>,
     /// Queued actions the last matching pass read, by age bucket.
     pub queue_age: metrics::Gauge<u64>,
     /// Age of the oldest action the last matching pass read, in seconds.
@@ -1848,6 +1874,24 @@ pub fn record_matching_first_attempt(duration_secs: f64) {
 /// Records how many unsatisfiable queued actions a matching pass saw.
 pub fn record_unsatisfiable_queued(count: u64) {
     SCHEDULER_METRICS.unsatisfiable_queued.record(count, &[]);
+}
+
+/// Records the lifetime of the local schedule watcher.
+pub fn record_schedule_observer(running: bool) {
+    SCHEDULER_METRICS
+        .schedule_observer
+        .record(u64::from(running), &[]);
+}
+/// Records whether the local schedule is usable.
+pub fn record_schedule_loaded(loaded: bool) {
+    SCHEDULER_METRICS
+        .schedule_loaded
+        .record(u64::from(loaded), &[]);
+}
+/// Records the effect of the proposed schedule on the current queue.
+pub fn record_schedule_comparison(mapped: u64, moved: u64) {
+    SCHEDULER_METRICS.schedule_mapped.record(mapped, &[]);
+    SCHEDULER_METRICS.schedule_moved.record(moved, &[]);
 }
 
 /// Records how many queued actions a matching pass read.

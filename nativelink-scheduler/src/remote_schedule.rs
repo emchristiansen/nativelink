@@ -112,6 +112,9 @@ pub(crate) struct Observer {
 
 impl Observer {
     fn invalidate(&self) {
+        // A dropped plan keeps its version high-water mark.
+        // Only a strictly newer publication can restore it.
+        nativelink_util::metrics::record_schedule_loaded(false);
         if self.current.lock().1.take().is_some() {
             #[cfg(test)]
             self.cleared.notify_one();
@@ -128,6 +131,7 @@ impl Observer {
         let mut current = self.current.lock();
         if plan.version > current.0 {
             *current = (plan.version, Some(Arc::new(plan)));
+            nativelink_util::metrics::record_schedule_loaded(true);
             #[cfg(test)]
             self.updated.notify_one();
         }
@@ -257,8 +261,12 @@ impl Observer {
             let root = PathBuf::from(std::env::var_os(RUNTIME)?);
             let observer = self.clone();
             Some(nativelink_util::spawn!("remote_schedule", async move {
-                if let Err(e) = observer.clone().observe(root).await {
+                nativelink_util::metrics::record_schedule_observer(true);
+                let _on_exit = scopeguard::guard((), |()| {
                     observer.invalidate();
+                    nativelink_util::metrics::record_schedule_observer(false);
+                });
+                if let Err(e) = observer.clone().observe(root).await {
                     tracing::warn!(%e,"Remote schedule observer ended");
                 }
             }))

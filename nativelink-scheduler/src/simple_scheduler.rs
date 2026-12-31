@@ -553,6 +553,9 @@ impl SimpleScheduler {
                     total = rows.len(),
                     "Remote schedule comparison"
                 );
+                nativelink_util::metrics::record_schedule_comparison(mapped as u64, moved as u64);
+            } else {
+                nativelink_util::metrics::record_schedule_comparison(0, 0);
             }
             future::Either::Left(futures::stream::iter(rows))
         } else {
