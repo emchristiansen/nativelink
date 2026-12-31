@@ -1021,15 +1021,16 @@ static SPAWNS: Semaphore = Semaphore::const_new(crate::constants::MAX_BLOCKING_S
 
 #[derive(Debug, Default)]
 struct SpawnState {
-    cancelled: bool,
+    // Preserve the first stop reason across the spawn gate and the async release wait.
+    cancelled: Option<Code>,
     // Until claimed, cancellation owns the kill-on-drop child and its registration.
     started: Option<StartedAction>,
 }
 
 impl SpawnState {
     fn check(&self) -> Result<(), Error> {
-        if self.cancelled {
-            return Err(make_err!(Code::Cancelled, "Action cancelled during launch"));
+        if let Some(code) = self.cancelled {
+            return Err(make_err!(code, "Action cancelled during launch"));
         }
         Ok(())
     }
@@ -1056,7 +1057,7 @@ impl ActionKill {
     }
 
     fn kill_operation(&self) {
-        cancel_spawn(&self.spawn);
+        cancel_spawn(&self.spawn, Code::Aborted);
         self.token.send_replace(true);
         if let Some(tx) = self.channel.lock().take() {
             let _ = tx.send(());
@@ -1064,9 +1065,9 @@ impl ActionKill {
     }
 }
 
-fn cancel_spawn(spawn: &Mutex<SpawnState>) {
+fn cancel_spawn(spawn: &Mutex<SpawnState>, code: Code) {
     let mut state = spawn.lock();
-    state.cancelled = true;
+    state.cancelled.get_or_insert(code);
     let started = state.started.take();
     drop(state);
     drop(started);
@@ -1111,7 +1112,7 @@ async fn spawn_action(
     spawn: impl FnOnce(ActionCommand) -> Result<StartedAction, Error> + Send + 'static,
 ) -> Result<StartedAction, Error> {
     let state = kill.spawn.clone();
-    let cancel = guard(state.clone(), |state| cancel_spawn(&state));
+    let cancel = guard(state.clone(), |state| cancel_spawn(&state, Code::Cancelled));
     // The blocking job keeps the permit even when its caller is cancelled.
     let permit = spawns
         .acquire()
@@ -1172,7 +1173,7 @@ async fn spawn_action(
         let launch = tokio::select! {
             result = attempt => result?,
             _ = cancelled.wait_for(|killed| *killed) => {
-                return Err(make_err!(Code::Cancelled, "Action killed during launch"));
+                return Err(state.lock().check().expect_err("kill token follows spawn cancellation"));
             }
         };
         // Once released, even a lost reply could mean the action ran.
@@ -8486,7 +8487,7 @@ impl RunningActionsManager for RunningActionsManagerImpl {
             .filter_map(Weak::upgrade)
             .collect();
         for action in actions {
-            cancel_spawn(&action.kill.spawn);
+            cancel_spawn(&action.kill.spawn, Code::Cancelled);
             action.kill.token.send_replace(true);
         }
     }
@@ -8730,7 +8731,7 @@ mod tests {
         // remains open, so only the dequeue check can prevent the spawn.
         assert!(dropped.await.is_err());
         assert!(killed.await.is_err());
-        assert_eq!(pending.await.unwrap_err().code, Code::Cancelled);
+        assert_eq!(pending.await.unwrap_err().code, Code::Aborted);
         while let Some(result) = blockers.join_next().await {
             result.unwrap().unwrap();
         }
@@ -8885,7 +8886,7 @@ mod tests {
         timeout(Duration::from_secs(5), async {
             kills.pop().unwrap().kill_operation();
             let cancelled = launches.join_next().await.unwrap().unwrap();
-            assert_eq!(cancelled.unwrap_err().code, Code::Cancelled);
+            assert_eq!(cancelled.unwrap_err().code, Code::Aborted);
             // Checkout must still make progress even before shutdown.
             placement(|| ()).await.unwrap();
             let (done, finished) = oneshot::channel();
@@ -8912,6 +8913,18 @@ mod tests {
         .await?;
         std::fs::remove_dir(leaf)?;
         Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn scheduler_kill_before_claim_survives_launch_cleanup() {
+        let (kill, _rx) = ActionKill::new();
+        let pending = guard(kill.spawn.clone(), |state| {
+            cancel_spawn(&state, Code::Cancelled)
+        });
+        kill.kill_operation();
+        drop(pending);
+        assert_eq!(kill.spawn.lock().check().unwrap_err().code, Code::Aborted);
     }
 
     #[cfg(target_os = "linux")]
@@ -8944,7 +8957,7 @@ mod tests {
         killed.await.unwrap();
         assert!(*kill.token.borrow());
         drop(permit);
-        assert_eq!(start.await.unwrap_err().code, Code::Cancelled);
+        assert_eq!(start.await.unwrap_err().code, Code::Aborted);
         assert!(!marker.exists());
     }
 
