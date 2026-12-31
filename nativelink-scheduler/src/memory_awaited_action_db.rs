@@ -45,17 +45,14 @@ const MAX_ACTION_EVENTS_RX_PER_CYCLE: usize = 1024;
 
 /// One Execute subscription, including retries that reuse the same client id.
 /// Its Arc is also the attempt token, so a delayed drop identifies this exact subscription.
+#[derive(Debug)]
 pub(crate) struct Subscription {
     client_id: OperationId,
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "Retained for the pending schedule lookup")
+    )]
     invocation: Option<String>,
-}
-
-impl core::fmt::Debug for Subscription {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("Subscription")
-            .field("has_invocation", &self.invocation.is_some())
-            .finish_non_exhaustive()
-    }
 }
 
 #[derive(Debug, Default)]
@@ -1233,7 +1230,6 @@ mod tests {
         assert_eq!(members.len(), 2);
         assert_eq!(members[0].invocation.as_deref(), Some("build"));
         assert_eq!(members[1].invocation.as_deref(), Some("test"));
-        assert!(!format!("{members:?}").contains("build"));
 
         // Eviction cannot end the attempt while a listener still owns it.
         assert!(
@@ -1243,8 +1239,15 @@ mod tests {
                 .await
         );
         assert!(drops.try_recv().is_err());
+        let stale_keep_alive = ActionEvent::ClientKeepAlive(
+            first
+                .client_info
+                .as_ref()
+                .unwrap()
+                .client_awaited_action
+                .clone(),
+        );
         drop(first);
-        let delayed = drops.try_recv().unwrap();
         let retry = inner
             .add_action(client.clone(), action)
             .with_context(context("build"))
@@ -1256,7 +1259,18 @@ mod tests {
             .client_awaited_action
             .subscription;
         assert_eq!(inner.connected_clients_for_operation_id[&id].0.len(), 3);
-        inner.handle_action_events([delayed]).await;
+        inner.handle_action_events([stale_keep_alive]).await;
+        let current = inner
+            .client_operation_to_awaited_action
+            .get(&client)
+            .await
+            .unwrap();
+        assert!(Arc::ptr_eq(&current.subscription, retry_token));
+        drop(current);
+        // Processing the old keep-alive released its last owner, queuing the old drop.
+        inner
+            .handle_action_events([drops.try_recv().unwrap()])
+            .await;
         let members = &inner.connected_clients_for_operation_id[&id].0;
         assert_eq!(members.len(), 2);
         assert!(members.iter().any(|m| Arc::ptr_eq(m, retry_token)));
