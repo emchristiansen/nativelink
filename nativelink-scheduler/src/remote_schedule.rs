@@ -367,3 +367,74 @@ fn a_shared_dice_parent_changes_only_its_own_execution() {
     assert_eq!(plan.best(&[call("different")]), Some(1));
     assert_eq!(plan.best(&[call("left")]), None);
 }
+
+/// Exercise the future matcher without changing the live grant path.
+/// Every source and destination belongs to the same set of known positions.
+#[cfg(test)]
+fn apply_proposals<T>(rows: &mut [T], plan: &[(usize, usize)]) {
+    let mut at: Vec<_> = (0..rows.len()).collect();
+    let mut position = at.clone();
+    for &(destination, original) in plan {
+        let source = position[original];
+        rows.swap(destination, source);
+        at.swap(destination, source);
+        position[at[destination]] = destination;
+        position[at[source]] = source;
+    }
+}
+
+#[test]
+fn replay_known_positions_and_credit_vacancies() {
+    // All bands up to six rows with three distinct ranks and unknowns.
+    // Six covers both three-way exchanges and interleaved vacancies.
+    for n in 0..=6 {
+        for code in 0..4usize.pow(n) {
+            let ranks: Vec<_> = (0..n)
+                .map(|i| (code / 4usize.pow(i) % 4).checked_sub(1))
+                .collect();
+            let mut expected: Vec<_> = (0..ranks.len()).collect();
+            let mut known: Vec<_> = expected
+                .iter()
+                .copied()
+                .filter(|&i| ranks[i].is_some())
+                .collect();
+            known.sort_by_key(|&i| ranks[i]);
+            let mut known = known.into_iter();
+            for (i, row) in expected.iter_mut().enumerate() {
+                if ranks[i].is_some() {
+                    *row = known.next().unwrap();
+                }
+            }
+            let mut actual: Vec<_> = (0..ranks.len()).collect();
+            apply_proposals(&mut actual, &proposals(ranks.iter().copied()));
+            assert_eq!(actual, expected, "credit rows {ranks:?}");
+        }
+    }
+}
+
+#[test]
+fn replay_twelve_requests_at_each_published_crossing() {
+    // Same trace as the publisher test, from the 30 December Funnel record.
+    // The first request is time zero and all twelve stay live for this replay.
+    let bytes = br#"{"version":1,"tick":19209,"members":{"536076":536076,"536077":536077,"536078":536078,"536081":536081,"536084":536084,"536087":536087,"536088":536088,"536091":536091,"536093":536093,"536094":536094,"536095":536095,"536096":536096},"demands":{},"initial":[536084,536093,536077,536088,536078,536081,536094,536091,536076,536095,536087,536096],"swaps":[[20061,8],[20294,10],[21157,5],[22552,9],[23046,7],[23565,4],[32927,2],[57726,8],[69769,6],[98396,5]]}"#;
+    let schedule = Observer::default().accept(bytes).unwrap();
+    let mut expected = schedule.initial.clone();
+    let check = |at, order: &Vec<u64>| {
+        let plan = schedule.at(at).unwrap();
+        let mut jobs = order.clone();
+        jobs.reverse();
+        let map = proposals(jobs.iter().map(|ticket| {
+            plan.best(&[Invocation {
+                source: ticket.to_string(),
+                attempt: String::new(),
+            }])
+        }));
+        apply_proposals(&mut jobs, &map);
+        assert_eq!(jobs, *order);
+    };
+    for &(at, index) in &schedule.swaps {
+        check(at - 1, &expected);
+        expected.swap(index, index + 1);
+        check(at, &expected);
+    }
+}
