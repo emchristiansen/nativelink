@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use nativelink_util::operation_state_manager::Invocation;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -90,7 +91,7 @@ pub struct AwaitedAction {
     maybe_origin_metadata: Option<OriginMetadata>,
     /// Live Execute invocations in the in-memory matcher snapshot.
     #[serde(skip)]
-    pub(crate) invocations: Arc<[String]>,
+    pub(crate) invocations: Arc<[Invocation]>,
 
     /// Number of attempts the job has been tried.
     #[metric(help = "The number of attempts the AwaitedAction has been tried")]

@@ -14,6 +14,7 @@
 
 use core::ops::Bound;
 use core::time::Duration;
+use nativelink_util::operation_state_manager::Invocation;
 use std::collections::HashMap;
 use std::string::ToString;
 use std::sync::{Arc, Weak};
@@ -398,7 +399,7 @@ where
         Ok(Some(awaited_action.last_client_keepalive_timestamp()))
     }
 
-    fn matching_invocations(&self) -> &[String] {
+    fn matching_invocations(&self) -> &[Invocation] {
         self.listed
             .as_ref()
             .map_or(&[], |action| &action.invocations)

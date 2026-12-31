@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use nativelink_util::operation_state_manager::Invocation;
 use parking_lot::Mutex;
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
@@ -30,6 +31,8 @@ struct Schedule {
     initial: Vec<u64>,
     swaps: Vec<(u64, usize)>,
     members: HashMap<String, u64>,
+    #[serde(default)]
+    demands: HashMap<String, Vec<u64>>,
 }
 
 pub(crate) struct Positions {
@@ -40,9 +43,19 @@ pub(crate) struct Positions {
 }
 
 impl Positions {
-    pub(crate) fn best(&self, ids: &[String]) -> Option<usize> {
+    pub(crate) fn best(&self, ids: &[Invocation]) -> Option<usize> {
         ids.iter()
-            .filter_map(|id| self.members.members.get(id))
+            .flat_map(|id| {
+                self.members.demands.get(&id.attempt).map_or_else(
+                    || {
+                        self.members
+                            .members
+                            .get(&id.source)
+                            .map_or(&[][..], std::slice::from_ref)
+                    },
+                    Vec::as_slice,
+                )
+            })
             .filter_map(|job| self.ranks.get(job))
             .copied()
             .min()
@@ -54,6 +67,10 @@ impl Schedule {
         let jobs: HashSet<_> = self.initial.iter().copied().collect();
         jobs.len() == self.initial.len()
             && self.members.values().all(|job| jobs.contains(job))
+            && self
+                .demands
+                .iter()
+                .all(|(id, values)| !id.is_empty() && values.iter().all(|job| jobs.contains(job)))
             && self
                 .swaps
                 .iter()
@@ -148,15 +165,19 @@ mod tests {
     use super::*;
     #[test]
     fn versioned_schedule_tracks_crossings_and_shared_work() {
+        let call = |id: &str| Invocation {
+            source: id.to_owned(),
+            attempt: String::new(),
+        };
         let observer = Observer::default();
         let raw=br#"{"version":2,"tick":60,"initial":[10,20,30],"swaps":[[83,0],[83,1]],"members":{"a":10,"b":20,"c":30}}"#;
         let plan = observer.accept(raw).unwrap();
-        assert_eq!(plan.at(82).unwrap().best(&["a".into()]), Some(0));
+        assert_eq!(plan.at(82).unwrap().best(&[call("a")]), Some(0));
         let now = plan.at(83).unwrap();
-        assert_eq!(now.best(&["a".into()]), Some(2));
-        assert_eq!(now.best(&["a".into(), "b".into()]), Some(0));
-        assert_eq!(now.best(&["a".into(), "c".into()]), Some(1));
-        assert_eq!(now.best(&["unknown".into()]), None);
+        assert_eq!(now.best(&[call("a")]), Some(2));
+        assert_eq!(now.best(&[call("a"), call("b")]), Some(0));
+        assert_eq!(now.best(&[call("a"), call("c")]), Some(1));
+        assert_eq!(now.best(&[call("unknown")]), None);
         let older = br#"{"version":1,"tick":60,"initial":[],"swaps":[],"members":{}}"#;
         assert_eq!(observer.accept(older).unwrap().version, 2);
         let invalid = br#"{"version":3,"tick":60,"initial":[10],"swaps":[[90,0]],"members":{}}"#;
@@ -331,4 +352,18 @@ fn missing_jobs_do_not_move_or_break_ties() {
         proposals([Some(2), None, Some(1), Some(1), None].into_iter()),
         vec![(0, 2), (2, 3), (3, 0)]
     );
+}
+
+#[test]
+fn a_shared_dice_parent_changes_only_its_own_execution() {
+    let state = Observer::default();
+    let raw=br#"{"version":7,"tick":1,"initial":[2,1],"swaps":[],"members":{"first":1,"other":2},"demands":{"joined":[1,2],"left":[]}}"#;
+    let plan = state.accept(raw).unwrap().at(1).unwrap();
+    let call = |attempt: &str| Invocation {
+        source: "first".into(),
+        attempt: attempt.into(),
+    };
+    assert_eq!(plan.best(&[call("joined")]), Some(0));
+    assert_eq!(plan.best(&[call("different")]), Some(1));
+    assert_eq!(plan.best(&[call("left")]), None);
 }

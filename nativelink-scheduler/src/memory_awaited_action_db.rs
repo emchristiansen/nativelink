@@ -14,6 +14,7 @@
 
 use core::ops::{Bound, RangeBounds};
 use core::time::Duration;
+use nativelink_util::operation_state_manager::Invocation;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
@@ -49,13 +50,13 @@ const MAX_ACTION_EVENTS_RX_PER_CYCLE: usize = 1024;
 pub(crate) struct Subscription {
     priority: i32,
     client_id: OperationId,
-    invocation: Option<String>,
+    invocation: Option<Invocation>,
 }
 
 #[derive(Debug, Default)]
 struct ConnectedClients(Vec<Arc<Subscription>>);
 impl ConnectedClients {
-    fn invocations(&self) -> Arc<[String]> {
+    fn invocations(&self) -> Arc<[Invocation]> {
         self.0.iter().filter_map(|s| s.invocation.clone()).collect()
     }
 }
@@ -94,7 +95,7 @@ impl ClientAwaitedAction {
     fn new(
         operation_id: OperationId,
         client_id: OperationId,
-        invocation: Option<String>,
+        invocation: Option<Invocation>,
         priority: i32,
         event_tx: mpsc::UnboundedSender<ActionEvent>,
     ) -> Self {
@@ -819,7 +820,10 @@ impl<I: InstantWrapper, NowFn: Fn() -> I + Clone + Send + Sync> AwaitedActionDbI
         let invocation = awaited_action
             .maybe_origin_metadata()
             .and_then(|origin| origin.bazel_metadata.as_ref())
-            .map(|metadata| metadata.tool_invocation_id.clone());
+            .map(|metadata| Invocation {
+                source: metadata.tool_invocation_id.clone(),
+                attempt: metadata.action_id.clone(),
+            });
         let priority = awaited_action.action_info().priority;
         let mut awaited_action = awaited_action;
         awaited_action.invocations = invocation.iter().cloned().collect();
@@ -1001,7 +1005,10 @@ impl<I: InstantWrapper, NowFn: Fn() -> I + Clone + Send + Sync> AwaitedActionDbI
             .baggage()
             .get(BAZEL_METADATA_KEY)
             .and_then(|value| request_metadata_from_baggage(value.as_str()).ok())
-            .map(|metadata| metadata.tool_invocation_id);
+            .map(|metadata| Invocation {
+                source: metadata.tool_invocation_id,
+                attempt: metadata.action_id,
+            });
         let client_awaited_action = Arc::new(ClientAwaitedAction::new(
             operation_id,
             client_operation_id.clone(),
@@ -1232,6 +1239,7 @@ mod tests {
     fn context(invocation: &str) -> Context {
         let request = RequestMetadata {
             tool_invocation_id: invocation.to_owned(),
+            action_id: format!("attempt-{invocation}"),
             ..Default::default()
         };
         Context::new().with_baggage([opentelemetry::KeyValue::new(
@@ -1286,13 +1294,25 @@ mod tests {
         assert_eq!(joined.borrow().await?.operation_id(), &id);
         assert_eq!(joined.borrow().await?.action_info().priority, 100);
         assert_eq!(
-            joined.borrow().await?.invocations.as_ref(),
+            joined
+                .borrow()
+                .await?
+                .invocations
+                .iter()
+                .map(|i| i.source.clone())
+                .collect::<Vec<_>>(),
             ["build", "test"]
         );
         let members = &inner.connected_clients_for_operation_id[&id].0;
         assert_eq!(members.len(), 2);
-        assert_eq!(members[0].invocation.as_deref(), Some("build"));
-        assert_eq!(members[1].invocation.as_deref(), Some("test"));
+        assert_eq!(
+            members[0].invocation.as_ref().map(|i| i.source.as_str()),
+            Some("build")
+        );
+        assert_eq!(
+            members[1].invocation.as_ref().map(|i| i.source.as_str()),
+            Some("test")
+        );
 
         // Eviction cannot end the attempt while a listener still owns it.
         assert!(
@@ -1353,7 +1373,16 @@ mod tests {
         assert!(Arc::ptr_eq(&members[0], retry_token));
         assert_eq!(retry.borrow().await?.operation_id(), &id);
         assert_eq!(retry.borrow().await?.action_info().priority, 50);
-        assert_eq!(retry.borrow().await?.invocations.as_ref(), ["build"]);
+        assert_eq!(
+            retry
+                .borrow()
+                .await?
+                .invocations
+                .iter()
+                .map(|i| i.source.clone())
+                .collect::<Vec<_>>(),
+            ["build"]
+        );
 
         drop(retry);
         assert!(
