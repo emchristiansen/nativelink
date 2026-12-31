@@ -849,7 +849,6 @@ impl ActionProcesses {
             drop(watch);
         }
         let registration = ActionProcess {
-            #[cfg(target_os = "linux")]
             awaiting_release: false,
             spawned_at,
             #[cfg(target_family = "unix")]
@@ -916,7 +915,6 @@ impl ActionProcesses {
 /// Keeps a child group visible to shutdown until execution has ended or been dropped.
 #[derive(Debug)]
 pub(crate) struct ActionProcess {
-    #[cfg(target_os = "linux")]
     awaiting_release: bool,
     spawned_at: Timestamp,
     #[cfg(target_family = "unix")]
@@ -1067,6 +1065,15 @@ impl ActionKill {
 
 fn cancel_spawn(spawn: &Mutex<SpawnState>, code: Code) {
     let mut state = spawn.lock();
+    // Once the command can run, the execution loop must collect its result.
+    // The scheduler kill also signals that loop, even before it claims the child.
+    // Dropping the launch future or shutting down must still take the child here.
+    if code == Code::Aborted
+        && let Some((_, registration, _)) = &state.started
+        && !registration.awaiting_release
+    {
+        return;
+    }
     state.cancelled.get_or_insert(code);
     let started = state.started.take();
     drop(state);
@@ -1165,19 +1172,17 @@ async fn spawn_action(
             })
             .await?;
             drop(release);
-            Ok::<_, Error>(launch)
+            launch.exec_result().await?;
+            Ok::<_, Error>(())
         };
         // Dropping the attempt closes its placement receiver or kills the
         // registered child, even during chdir, exec or the release handshake.
         let mut cancelled = kill.token.subscribe();
-        let launch = tokio::select! {
+        tokio::select! {
             result = attempt => result?,
-            _ = cancelled.wait_for(|killed| *killed) => {
-                return Err(state.lock().check().expect_err("kill token follows spawn cancellation"));
-            }
-        };
-        // Once released, even a lost reply could mean the action ran.
-        launch.exec_result().await?;
+            _ = cancelled.wait_for(|killed| *killed) => {}
+        }
+        // The gate distinguishes a stopped launch from a released command.
         return claim_spawn(cancel);
     }
 
@@ -8925,6 +8930,27 @@ mod tests {
         kill.kill_operation();
         drop(pending);
         assert_eq!(kill.spawn.lock().check().unwrap_err().code, Code::Aborted);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn scheduler_kill_after_release_leaves_the_child_for_collection() {
+        let (kill, killed) = ActionKill::new();
+        let pending = guard(kill.spawn.clone(), |state| {
+            cancel_spawn(&state, Code::Cancelled)
+        });
+        let registry = Arc::new(ActionProcesses::default());
+        let mut command = process::Command::new("sleep");
+        command.arg("60").process_group(0).kill_on_drop(true);
+        let (child, registration) = registry
+            .spawn(&mut command, ActionProcessGroup::Action(Arc::default()))
+            .unwrap();
+        let owned = crate::reaper::OwnedChild::new(child.id());
+        kill.spawn.lock().started = Some((child.into(), registration, owned));
+        kill.kill_operation();
+        killed.await.unwrap();
+        let (mut child, _registration, _owned) = claim_spawn(pending).unwrap();
+        child.kill().await.unwrap();
     }
 
     #[cfg(target_os = "linux")]
