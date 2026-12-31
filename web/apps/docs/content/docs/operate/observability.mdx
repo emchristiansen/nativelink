@@ -425,6 +425,14 @@ placement cost from a full fleet.
 <SourceLink file="nativelink-util/src/metrics.rs" symbol="SchedulerOtlpMetrics" />
 The release pinned by this link predates these two metrics.
 
+Compare `scheduler.schedule.observer` and `scheduler.schedule.loaded` to distinguish a failed watcher from a missing schedule.
+The watcher discards a withdrawn, unreadable or malformed file and waits for a version higher than any it accepted, even after losing the file.
+A zero observer reading after startup means the watcher has exited.
+With no valid schedule the matcher uses action credit alone.
+The `scheduler.schedule.mapped` gauge counts queued actions that also have a known job.
+The `scheduler.schedule.moved` gauge counts the actions that moved under the published order.
+Unknown jobs keep their positions, and known jobs fill the remaining positions in schedule order within each classified group.
+
 To see which actions are still waiting, compare `scheduler.queue.age_by_priority` and `scheduler.queue.oldest_by_priority` with the aggregate queue gauges.
 The first counts actions per age bucket and effective priority in the last matching pass.
 The second gives the oldest age in seconds per priority.

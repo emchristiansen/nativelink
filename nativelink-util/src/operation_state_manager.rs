@@ -47,7 +47,12 @@ impl Default for OperationStageFlags {
 }
 
 #[async_trait]
+
 pub trait ActionStateResult: Send + Sync + 'static {
+    /// Execute invocations present when the matching snapshot was taken.
+    fn matching_invocations(&self) -> &[Invocation] {
+        &[]
+    }
     /// Provides the current state of the action.
     async fn as_state(&self) -> Result<(Arc<ActionState>, Option<OriginMetadata>), Error>;
     /// Waits for the state of the action to change.
@@ -134,6 +139,13 @@ pub struct OperationFilter {
 
     /// If the results should be ordered by priority and in which direction.
     pub order_by_priority_direction: Option<OrderDirection>,
+}
+
+/// The initiating command and its remote execution attempt.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Invocation {
+    pub source: String,
+    pub attempt: String,
 }
 
 pub type ActionStateResultStream<'a> =
