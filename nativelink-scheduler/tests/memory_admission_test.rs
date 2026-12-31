@@ -41,7 +41,6 @@ use nativelink_scheduler::worker_scheduler::WorkerScheduler;
 use nativelink_util::action_kind::{ActionKind, ProgramName, TargetKey, classify};
 use nativelink_util::action_messages::{ActionResult, ActionStage, OperationId, WorkerId};
 use nativelink_util::common::DigestInfo;
-use nativelink_util::instant_wrapper::MockInstantWrapped;
 use nativelink_util::operation_state_manager::{
     ActionStateResult, ClientStateManager, UpdateOperationType,
 };
@@ -119,17 +118,21 @@ fn make_scheduler(spec: &SimpleSpec) -> Arc<SimpleScheduler> {
 }
 
 fn make_scheduler_with_notice(spec: &SimpleSpec, matched: Arc<Notify>) -> Arc<SimpleScheduler> {
-    MockClock::set_time(Duration::from_secs(NOW_TIME));
+    MockClock::set_time(
+        std::time::SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap(),
+    );
     let task_change_notify = Arc::new(Notify::new());
     let (scheduler, _worker_scheduler) = SimpleScheduler::new_with_callback(
         spec,
-        memory_awaited_action_db_factory(0, &task_change_notify, MockInstantWrapped::default),
+        memory_awaited_action_db_factory(0, &task_change_notify, std::time::SystemTime::now),
         move || {
             matched.notify_one();
             async {}
         },
         task_change_notify,
-        MockInstantWrapped::default,
+        std::time::SystemTime::now,
         None,
     );
     scheduler
@@ -160,7 +163,7 @@ async fn add_worker_with_slots(
             PlatformPropertyValue::Minimum(registered_kb),
         )])),
         tx,
-        NOW_TIME,
+        MockClock::time().as_secs(),
         slots,
     );
     scheduler
@@ -1339,7 +1342,11 @@ async fn gated_admission() -> (
     Arc<tokio::sync::Semaphore>,
     Arc<Notify>,
 ) {
-    MockClock::set_time(Duration::from_secs(NOW_TIME));
+    MockClock::set_time(
+        std::time::SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap(),
+    );
     let path = tempfile::NamedTempFile::new().unwrap().into_temp_path();
     tokio::fs::write(&path, ENABLED).await.unwrap();
     let notify = Arc::new(Notify::new());
@@ -1350,7 +1357,7 @@ async fn gated_admission() -> (
     let (scheduler, _) = SimpleScheduler::new_with_callback(
         &configured(&path),
         GatedQueueDb {
-            inner: memory_awaited_action_db_factory(0, &notify, MockInstantWrapped::default),
+            inner: memory_awaited_action_db_factory(0, &notify, std::time::SystemTime::now),
             gate: rows.clone(),
             listing_gate: Some(listing.clone()),
         },
@@ -1359,7 +1366,7 @@ async fn gated_admission() -> (
             async {}
         },
         notify,
-        MockInstantWrapped::default,
+        std::time::SystemTime::now,
         None,
     );
     (scheduler, path, listing, rows, done)
@@ -1595,5 +1602,110 @@ async fn an_unclassified_priority_keeps_its_place_between_bands() -> Result<(), 
     assert_eq!(landing.as_state().await?.0.stage, ActionStage::Executing);
     assert_eq!(older.as_state().await?.0.stage, ActionStage::Queued);
     assert_eq!(separator.as_state().await?.0.stage, ActionStage::Queued);
+    Ok(())
+}
+
+#[nativelink_test]
+async fn external_two_client_trial() -> Result<(), Error> {
+    use nativelink_proto::build::bazel::remote::execution::v2::RequestMetadata;
+    use nativelink_util::origin_event::{BAZEL_METADATA_KEY, request_metadata_to_baggage};
+    use opentelemetry::{
+        baggage::BaggageExt,
+        context::{Context, FutureExt as _},
+    };
+    use std::fs;
+    let origin = "1985e4cb-5edb-4f87-ae6c-d279fe959243";
+    let attempt = "e4c03a79-4a3f-445e-aa7a-8ac46beabbb1";
+    let root = std::path::PathBuf::from(std::env::var_os("TRIAL_ROOT").unwrap());
+    assert_eq!(
+        Some(root.as_os_str()),
+        std::env::var_os("XDG_RUNTIME_DIR").as_deref()
+    );
+    let data = std::path::PathBuf::from(std::env::var_os("TRIAL_CAPTURE").unwrap());
+    let state = root.join("state/landing-queue");
+    let runtime = root.join("landing-queue");
+    let queue = root.join("state/buck2-funnel");
+    fs::create_dir_all(&state).unwrap();
+    fs::create_dir(&runtime).unwrap();
+    fs::create_dir(&queue).unwrap();
+    let mut leases = Vec::new();
+    for (name, file) in [("536248", "A.reg"), ("536250", "B.reg")] {
+        let lease = fs::File::create_new(queue.join(format!("{name}.command"))).unwrap();
+        lease.try_lock().unwrap();
+        leases.push(lease);
+        fs::copy(data.join(file), queue.join(format!("{name}.invocation"))).unwrap();
+    }
+    // The middle command is synthetic, registered at a time between the two real calls.
+    let middle = fs::File::create_new(queue.join("536249.command")).unwrap();
+    middle.try_lock().unwrap();
+    fs::write(queue.join("536249.invocation"),br#"funnel-invocation-v1 ("middle",(ticket:536249,requested:(secs:47550,nanos:0),rate:10000,seconds:33))"#).unwrap();
+    let demand = |event: &str| {
+        let mut file = tempfile::NamedTempFile::new_in(&queue).unwrap();
+        use std::io::Write;
+        file.write_all(&fs::read(data.join(event)).unwrap())
+            .unwrap();
+        file.as_file().try_lock().unwrap();
+        file.persist(queue.join(format!("demand-v2.{attempt}.demand")))
+            .unwrap()
+    };
+    let original = demand("notice-1");
+    let mut writer = std::process::Command::new(std::env::var_os("TRIAL_PUBLISHER").unwrap())
+        .args(["serve", "--config", "/proc/self/fd/0"])
+        .env("STATE_DIRECTORY", &state)
+        .env("RUNTIME_DIRECTORY", &runtime)
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut states = Vec::new();
+    for i in 0..2 {
+        let (scheduler, settings) = admission_on().await?;
+        let (rx, _) = add_worker_with_slots(&scheduler, REGISTERED_KB, 1).await?;
+        report(&scheduler, capacity(0)).await?;
+        let mut actions = vec![];
+        for (byte, source, action) in [(1, origin, attempt), (2, "middle", "other")] {
+            let request = RequestMetadata {
+                tool_invocation_id: source.into(),
+                action_id: action.into(),
+                ..Default::default()
+            };
+            let context = Context::new().with_baggage([opentelemetry::KeyValue::new(
+                BAZEL_METADATA_KEY,
+                request_metadata_to_baggage(&request),
+            )]);
+            actions.push(
+                add_at_priority(&scheduler, byte, 1000, 200)
+                    .with_context(context)
+                    .await?,
+            );
+        }
+        let version = scheduler.trial_rank(origin, attempt, 0).await;
+        eprintln!("scheduler {i} two-client version {version}");
+        states.push((scheduler, settings, rx, actions));
+    }
+    fs::copy(runtime.join("dispatch-v1"), root.join("before")).unwrap();
+    let mut next = None;
+    for (i, (scheduler, _settings, mut rx, actions)) in states.into_iter().enumerate() {
+        if i == 1 {
+            next = Some(demand("notice-2"));
+            let version = scheduler.trial_rank(origin, attempt, 2).await;
+            fs::copy(runtime.join("dispatch-v1"), root.join("after")).unwrap();
+            eprintln!("scheduler {i} survivor version {version}");
+        }
+        report(&scheduler, capacity(1000)).await?;
+        pass_after(&scheduler, 1).await?;
+        let starts = started(&mut rx);
+        assert_eq!(starts.len(), 1);
+        let shared = actions[0].as_state().await?.0.stage.clone();
+        let synthetic = actions[1].as_state().await?.0.stage.clone();
+        eprintln!("worker {i}: {starts:?}, shared={shared:?}, middle={synthetic:?}");
+        assert_eq!(actions[i].as_state().await?.0.stage, ActionStage::Executing);
+        assert_eq!(
+            actions[1 - i].as_state().await?.0.stage,
+            ActionStage::Queued
+        );
+    }
+    drop((original, next, leases, middle));
+    drop(writer.stdin.take());
+    assert!(!writer.wait().unwrap().success());
     Ok(())
 }
