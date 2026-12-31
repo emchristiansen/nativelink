@@ -19,7 +19,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 const RUNTIME: &str = "XDG_RUNTIME_DIR";
-const SCHEDULE: &str = "landing-queue/dispatch-v1";
+const DIRECTORY: &str = "landing-queue";
+const SCHEDULE: &str = "dispatch-v1";
 
 /// The publisher writes a complete, atomic version including all subsequent exchanges.
 #[derive(Deserialize)]
@@ -103,6 +104,8 @@ const fn tick() -> Option<u64> {
 #[derive(Default)]
 pub(crate) struct Observer {
     current: Mutex<Option<Arc<Schedule>>>,
+    #[cfg(test)]
+    updated: tokio::sync::Notify,
 }
 
 impl Observer {
@@ -117,13 +120,14 @@ impl Observer {
             .is_none_or(|prior| prior.version < plan.version)
         {
             *current = Some(Arc::new(plan));
+            #[cfg(test)]
+            self.updated.notify_one();
         }
         current.clone()
     }
-    pub(crate) async fn snapshot(&self) -> Option<Positions> {
-        let path = PathBuf::from(std::env::var_os(RUNTIME)?).join(SCHEDULE);
-        let bytes = tokio::fs::read(path).await.ok()?;
-        self.accept(&bytes)?.at(tick()?)
+    pub(crate) fn snapshot(&self) -> Option<Positions> {
+        let plan = self.current.lock().clone()?;
+        plan.at(tick()?)
     }
 }
 
@@ -147,4 +151,135 @@ mod tests {
         assert!(observer.accept(invalid).is_none());
         assert_eq!(observer.accept(older).unwrap().version, 2);
     }
+}
+
+#[cfg(target_os = "linux")]
+impl Observer {
+    pub(crate) async fn observe(self: Arc<Self>, root: PathBuf) -> std::io::Result<()> {
+        use std::ffi::CString;
+        use std::io::{Error, ErrorKind, Read};
+        use std::os::fd::{AsRawFd, FromRawFd};
+        use std::os::unix::ffi::OsStrExt;
+        use tokio::io::unix::AsyncFd;
+
+        // Linux inotify ABI.
+        const FLAGS: i32 = 0x80000 | 0x800; // CLOEXEC and NONBLOCK
+        const MOVED_TO: u32 = 0x80;
+        const CREATE: u32 = 0x100;
+        const OVERFLOW: u32 = 0x4000;
+        const HEADER: usize = 16;
+        unsafe extern "C" {
+            fn inotify_init1(flags: i32) -> i32;
+            fn inotify_add_watch(fd: i32, path: *const std::ffi::c_char, mask: u32) -> i32;
+        }
+        let dir = root.join(DIRECTORY);
+        let path = dir.join(SCHEDULE);
+        // SAFETY: success returns a new owned file descriptor.
+        let fd = unsafe { inotify_init1(FLAGS) };
+        if fd < 0 {
+            return Err(Error::last_os_error());
+        }
+        // SAFETY: AsyncFd owns this nonblocking descriptor through deregistration.
+        let watch = unsafe { AsyncFd::register(std::fs::File::from_raw_fd(fd)) }?;
+        let install = |path: &std::path::Path, mask| -> std::io::Result<()> {
+            let name = CString::new(path.as_os_str().as_bytes())?;
+            // SAFETY: watch owns the descriptor and the string outlives the call.
+            if unsafe { inotify_add_watch(watch.as_raw_fd(), name.as_ptr(), mask) } < 0 {
+                return Err(Error::last_os_error());
+            }
+            Ok(())
+        };
+        // Watch the parent first so replacement of the Lander's runtime directory
+        // cannot lose the first publication of a restarted process.
+        install(&root, CREATE | MOVED_TO)?;
+        let mut changed = true;
+        let mut buffer = [0u8; 4096];
+        loop {
+            if changed {
+                match install(&dir, MOVED_TO) {
+                    Ok(()) => match tokio::fs::read(&path).await {
+                        Ok(bytes) => {
+                            if self.accept(&bytes).is_none() {
+                                tracing::warn!("Invalid remote schedule");
+                            }
+                        }
+                        Err(e) if e.kind() == ErrorKind::NotFound => {}
+                        Err(e) => tracing::warn!(%e,"Cannot read remote schedule"),
+                    },
+                    Err(e) if e.kind() == ErrorKind::NotFound => {}
+                    Err(e) => return Err(e),
+                }
+                changed = false;
+            }
+            let mut ready = watch.readable().await?;
+            let Ok(result) = ready.try_io(|fd| fd.get_ref().read(&mut buffer)) else {
+                continue;
+            };
+            drop(ready);
+            let mut events = &buffer[..result?];
+            while events.len() >= HEADER {
+                let mask = u32::from_ne_bytes(events[4..8].try_into().expect("inotify mask"));
+                let size =
+                    u32::from_ne_bytes(events[12..16].try_into().expect("inotify size")) as usize;
+                let name = events[HEADER..HEADER + size]
+                    .split(|c| *c == 0)
+                    .next()
+                    .unwrap_or_default();
+                changed |= mask & OVERFLOW != 0
+                    || name == DIRECTORY.as_bytes()
+                    || name == SCHEDULE.as_bytes();
+                events = &events[HEADER + size..];
+            }
+        }
+    }
+}
+
+impl Observer {
+    pub(crate) fn start(
+        self: &Arc<Self>,
+    ) -> Option<nativelink_util::task::JoinHandleDropGuard<()>> {
+        #[cfg(target_os = "linux")]
+        {
+            let root = PathBuf::from(std::env::var_os(RUNTIME)?);
+            let observer = self.clone();
+            Some(nativelink_util::spawn!("remote_schedule", async move {
+                if let Err(e) = observer.observe(root).await {
+                    tracing::warn!(%e,"Remote schedule observer ended");
+                }
+            }))
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            None
+        }
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[tokio::test]
+async fn parent_watch_survives_runtime_replacement() {
+    let observer = Arc::new(Observer::default());
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join(DIRECTORY);
+    let publish = |v: u64| {
+        let bytes=serde_json::to_vec(&serde_json::json!({"version":v,"tick":0,"initial":[7],"swaps":[],"members":{"first":7}})).unwrap();
+        let tmp = root.path().join("pending");
+        std::fs::write(&tmp, bytes).unwrap();
+        std::fs::rename(tmp, dir.join(SCHEDULE)).unwrap();
+    };
+    let watch = tokio::spawn(observer.clone().observe(root.path().to_path_buf()));
+    let check = async {
+        for v in [1, 2] {
+            std::fs::create_dir(&dir).unwrap();
+            publish(v);
+            observer.updated.notified().await;
+            assert_eq!(observer.snapshot().unwrap().version, v);
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+    };
+    tokio::time::timeout(std::time::Duration::from_mins(1), check)
+        .await
+        .unwrap();
+    watch.abort();
+    assert!(watch.await.unwrap_err().is_cancelled());
 }

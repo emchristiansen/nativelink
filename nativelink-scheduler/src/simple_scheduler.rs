@@ -250,7 +250,8 @@ pub struct SimpleScheduler {
     memory_admission: Option<MemoryAdmission>,
     admission_settings: Option<AdmissionSettings>,
     credit_local_queue: bool,
-    schedule: crate::remote_schedule::Observer,
+    schedule: Arc<crate::remote_schedule::Observer>,
+    _schedule_reader: Option<JoinHandleDropGuard<()>>,
 
     /// When the earliest action the last pass left waiting reaches the
     /// Memory-Admission's bound, if that is still to come: the matching task
@@ -532,7 +533,7 @@ impl SimpleScheduler {
                 band.sort_by_cached_key(|row| std::cmp::Reverse(row.credit(now)));
             }
             if !rows.is_empty()
-                && let Some(plan) = self.schedule.snapshot().await
+                && let Some(plan) = self.schedule.snapshot()
             {
                 let mut mapped = 0usize;
                 let mut candidate = None;
@@ -2123,6 +2124,14 @@ impl SimpleScheduler {
             .as_ref()
             .map(|spec| spec.settings_path.clone())
             .map(|path| AdmissionSettings::new(path, worker_change_notify.clone()));
+        let schedule = Arc::new(crate::remote_schedule::Observer::default());
+        let credit_local_queue =
+            local_snapshot && spec.memory_admission.is_some() && spec.reservation_hold.is_none();
+        let schedule_reader = if credit_local_queue {
+            schedule.start()
+        } else {
+            None
+        };
         let action_scheduler = Arc::new_cyclic(move |weak_self| -> Self {
             let weak_inner = weak_self.clone();
             let task_worker_matching_spawn =
@@ -2297,10 +2306,9 @@ impl SimpleScheduler {
                     .as_ref()
                     .map(MemoryAdmission::from_spec),
                 admission_settings,
-                schedule: crate::remote_schedule::Observer::default(),
-                credit_local_queue: local_snapshot
-                    && spec.memory_admission.is_some()
-                    && spec.reservation_hold.is_none(),
+                schedule,
+                _schedule_reader: schedule_reader,
+                credit_local_queue,
                 memory_release_due: Mutex::new(None),
                 last_unsatisfiable_backlog: AtomicUsize::new(0),
                 now_fn: scheduler_now_fn,
