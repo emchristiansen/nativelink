@@ -14,10 +14,13 @@
 
 //! Enter an action cgroup before any action code can fork.
 
+mod spawn;
+pub use spawn::{Child, Launcher, PlacementError};
+pub(crate) use spawn::{Pending, spawn_and_wait};
 use std::collections::BTreeMap;
-use std::ffi::{OsStr, OsString};
+use std::ffi::{CString, OsStr, OsString};
 use std::io::{self, BufReader, Read, Write};
-use std::os::fd::{AsFd, OwnedFd};
+use std::os::fd::AsFd;
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
@@ -58,32 +61,42 @@ impl<'a> Launch<'a> {
         rank: OomRank,
         program: &Path,
         args: &[&OsStr],
-    ) -> io::Result<(tokio::process::Command, Self)> {
+    ) -> io::Result<(Launcher, Self)> {
         let (worker, child) = UnixStream::pair()?;
         worker.set_nonblocking(true)?;
         let status = tokio::net::UnixStream::from_std(worker)?;
-        let mut command = tokio::process::Command::new(executable);
-        command
-            // Even the dynamic loader must run without action-controlled variables.
-            .env_clear()
-            .arg(SUBCOMMAND)
-            .arg(leaf.join("cgroup.procs"))
-            .arg(rank_argument(rank))
-            .arg(program)
-            .args(args)
-            .stdin(OwnedFd::from(child));
+        let rank = rank_argument(rank);
+        let argv = [
+            executable.as_os_str(),
+            OsStr::new(SUBCOMMAND),
+            &rank,
+            program.as_os_str(),
+        ]
+        .into_iter()
+        .chain(args.iter().copied())
+        .map(|arg| CString::new(arg.as_encoded_bytes()))
+        .collect::<Result<_, _>>()?;
+        let command = Launcher {
+            pending: Default::default(),
+            leaf: leaf.to_owned(),
+            argv,
+            stdin: child,
+            #[cfg(test)]
+            exec_gate: None,
+        };
         Ok((command, Self { leaf, status }))
     }
 
     /// Release the launcher after setting the process group's nice value.
     /// The close-on-exec socket distinguishes an exec error from an action exit.
     pub async fn finish(mut self, environment: &BTreeMap<String, String>) -> io::Result<()> {
-        self.release(environment).await?;
+        self.prepare_release(environment).await?;
+        self.release().await?;
         self.exec_result().await
     }
 
     // The launcher cannot exec until it receives the single release byte.
-    pub(crate) async fn release(
+    pub(crate) async fn prepare_release(
         &mut self,
         environment: &BTreeMap<String, String>,
     ) -> io::Result<()> {
@@ -93,11 +106,14 @@ impl<'a> Launch<'a> {
         if errno != 0 {
             // Never released: an action outside its group would escape the actions group's memory limit (J 23, n3355).
             let error = io::Error::from_raw_os_error(errno);
-            warn!(%error, path = %self.leaf.display(), "Could not enter action cgroup or set its out-of-memory score");
+            warn!(%error, path = %self.leaf.display(), "Could not set action out-of-memory score");
             return Err(error);
         }
-        self.status.write_u8(EXECUTE).await?;
         Ok(())
+    }
+
+    pub(crate) async fn release(&mut self) -> io::Result<()> {
+        self.status.write_u8(EXECUTE).await
     }
 
     // After release, neither a protocol error nor an actual exec error permits a retry.
@@ -116,8 +132,7 @@ impl<'a> Launch<'a> {
 /// Called by the server binary before runtime initialization.
 /// The canonical executable and the requested argv[0] can differ.
 pub fn enter(mut args: impl Iterator<Item = OsString>) -> io::Result<()> {
-    let (Some(procs), Some(oom_score), Some(program), Some(argv0)) =
-        (args.next(), args.next(), args.next(), args.next())
+    let (Some(oom_score), Some(program), Some(argv0)) = (args.next(), args.next(), args.next())
     else {
         return Err(io::ErrorKind::InvalidInput.into());
     };
@@ -128,20 +143,14 @@ pub fn enter(mut args: impl Iterator<Item = OsString>) -> io::Result<()> {
     let environment = BTreeMap::<String, String>::deserialize(
         &mut serde_json::Deserializer::from_reader(&mut input),
     )?;
-    let result = std::fs::OpenOptions::new()
-        .write(true)
-        .open(procs)
-        .and_then(|mut file| file.write_all(b"0\n"))
-        // The score is set after the move and before exec, so every process of the action inherits it.
-        .and_then(|()| {
-            if oom_score == INHERIT_OOM_SCORE {
-                return Ok(());
-            }
-            std::fs::OpenOptions::new()
-                .write(true)
-                .open("/proc/self/oom_score_adj")
-                .and_then(|mut file| file.write_all(oom_score.as_encoded_bytes()))
-        });
+    let result = if oom_score == INHERIT_OOM_SCORE {
+        Ok(())
+    } else {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open("/proc/self/oom_score_adj")
+            .and_then(|mut file| file.write_all(oom_score.as_encoded_bytes()))
+    };
     let errno = result
         .err()
         .map_or(0, |e| e.raw_os_error().unwrap_or(libc::EIO));
@@ -161,4 +170,160 @@ pub fn enter(mut args: impl Iterator<Item = OsString>) -> io::Result<()> {
         .exec();
     status.write_all(&error.raw_os_error().unwrap_or(libc::EIO).to_be_bytes())?;
     Err(error)
+}
+
+#[cfg(test)]
+pub(crate) fn scratch_leaf() -> io::Result<Option<std::path::PathBuf>> {
+    // Explicit opt-in makes a missing delegation a hard failure on test hosts.
+    if std::env::var_os("NATIVELINK_TEST_DELEGATED_CGROUP").is_none() {
+        return Ok(None);
+    }
+    let membership = std::fs::read_to_string("/proc/self/cgroup")?;
+    let relative = membership
+        .lines()
+        .find_map(|line| line.strip_prefix("0::/"))
+        .ok_or(io::ErrorKind::Unsupported)?;
+    let parent = Path::new("/sys/fs/cgroup").join(relative);
+    Ok(Some(
+        tempfile::Builder::new()
+            .prefix("nl-action-")
+            .tempdir_in(parent)?
+            .keep(),
+    ))
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn launcher_reports_chdir_and_exec_separately() -> io::Result<()> {
+    let Some(leaf) = scratch_leaf()? else {
+        return Ok(());
+    };
+    let missing = leaf.join("missing");
+    for (cwd, operation) in [(missing.as_path(), "chdir"), (Path::new("/"), "execve")] {
+        let (launcher, _status) = Launch::prepare(
+            &missing,
+            &leaf,
+            OomRank::Landing,
+            &missing,
+            &[OsStr::new("missing")],
+        )?;
+        let error = launcher.spawn(cwd).await.unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::NotFound);
+        assert!(error.to_string().starts_with(operation), "{error}");
+    }
+    std::fs::remove_dir(leaf)
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn born_in_delegated_leaf_before_exec() -> io::Result<()> {
+    let Some(leaf) = scratch_leaf()? else {
+        return Ok(());
+    };
+    let executable = which::which("true").expect("true on PATH");
+    let (launcher, _status) = Launch::prepare(
+        &executable,
+        &leaf,
+        OomRank::Landing,
+        &executable,
+        &[OsStr::new("true")],
+    )?;
+    // The first child hook runs after dup2/chdir/setpgid and before any
+    // namespace setup, launcher code, loader or action can change membership.
+    let mut child = launcher
+        .spawn_with(Path::new("/"), || {
+            let mut buf = [0_u8; 4096];
+            // SAFETY: Only async-signal-safe calls on live, bounded storage.
+            unsafe {
+                let fd = libc::open(
+                    c"/proc/self/cgroup".as_ptr(),
+                    libc::O_RDONLY | libc::O_CLOEXEC,
+                );
+                if fd < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                let n = libc::read(fd, buf.as_mut_ptr().cast(), buf.len());
+                if n < 0 || libc::write(1, buf.as_ptr().cast(), n as usize) != n {
+                    return Err(io::Error::last_os_error());
+                }
+            }
+            Ok(())
+        })
+        .await?;
+    let mut membership = String::new();
+    child
+        .stdout
+        .take()
+        .unwrap()
+        .read_to_string(&mut membership)
+        .await?;
+    let status = child.wait().await?;
+    std::fs::remove_dir(&leaf)?;
+    assert!(status.success());
+    let relative = leaf.strip_prefix("/sys/fs/cgroup").unwrap();
+    assert!(
+        membership
+            .lines()
+            .any(|line| line == format!("0::/{}", relative.display())),
+        "{membership}"
+    );
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn grouped_namespace_launches_during_allocation() -> io::Result<()> {
+    use std::sync::mpsc;
+    use std::thread;
+
+    // Use an independent watchdog in case the runtime stalls.
+    let (done, result) = mpsc::channel();
+    thread::spawn(move || {
+        let outcome = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let Some(leaf) = scratch_leaf()? else {
+                    return Ok(());
+                };
+                let executable = which::which("true").expect("true on PATH");
+                let mut stops = Vec::new();
+                for _ in 0..2 {
+                    let (stop, running) = mpsc::channel::<()>();
+                    let (started, ready) = mpsc::channel();
+                    thread::spawn(move || {
+                        let mut blocks = Vec::new();
+                        started.send(()).unwrap();
+                        while running.try_recv() == Err(mpsc::TryRecvError::Empty) {
+                            blocks.extend((1..128).map(|n| vec![0u8; n * 32]));
+                            core::hint::black_box(&blocks);
+                            blocks.clear();
+                        }
+                    });
+                    ready.recv().unwrap();
+                    stops.push(stop);
+                }
+                for _ in 0..16 {
+                    let (launcher, _status) = Launch::prepare(
+                        &executable,
+                        &leaf,
+                        OomRank::Landing,
+                        &executable,
+                        &[OsStr::new("true")],
+                    )?;
+                    let mut child = launcher
+                        .spawn_with(Path::new("/"), || {
+                            crate::namespace_utils::configure_namespace(false, None, c"/", c"/")
+                        })
+                        .await?;
+                    assert!(child.wait().await?.success());
+                }
+                std::fs::remove_dir(leaf)
+            });
+        done.send(outcome).unwrap();
+    });
+    result
+        .recv_timeout(core::time::Duration::from_secs(120))
+        .expect("grouped namespace launch stalled or panicked")
 }

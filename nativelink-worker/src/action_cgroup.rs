@@ -59,6 +59,97 @@ use crate::constants::{
 #[cfg(target_os = "linux")]
 pub mod launcher;
 
+#[cfg(target_os = "linux")]
+pub(crate) const VFORK_SLOTS: usize = 16;
+
+// A vfork suspends its calling thread until exec or exit. Keep capacity
+// for checkout and ordinary clone3 even if every vfork stalls indefinitely.
+#[cfg(target_os = "linux")]
+pub(crate) const PLACEMENT_THREADS: usize = VFORK_SLOTS + 2;
+
+/// Checkout and clone share kernel locks with thread creation. Tokio grows
+/// its blocking pool under the submission lock, so a burst of these jobs
+/// can stall workers submitting unrelated filesystem operations.
+#[cfg(target_os = "linux")]
+pub(crate) async fn placement<T: Send + 'static>(
+    job: impl FnOnce() -> T + Send + 'static,
+) -> std::io::Result<T> {
+    use std::io;
+    use std::sync::{Arc, mpsc};
+    use tokio::sync::{OnceCell, oneshot};
+
+    type Job = Box<dyn FnOnce() + Send>;
+    static QUEUE: OnceCell<mpsc::Sender<Job>> = OnceCell::const_new();
+
+    // Bound queued work even if the submitting future is cancelled.
+    static SLOTS: tokio::sync::Semaphore =
+        tokio::sync::Semaphore::const_new(crate::constants::MAX_BLOCKING_SPAWNS);
+    let slot = SLOTS.acquire().await.expect("placement stays open");
+    let queue = QUEUE
+        .get_or_try_init(|| async {
+            nativelink_util::spawn_blocking!("start_placement_pool", || {
+                let (tx, rx) = mpsc::channel::<Job>();
+                let rx = Arc::new(Mutex::new(rx));
+                for _ in 0..PLACEMENT_THREADS {
+                    let rx = rx.clone();
+                    std::thread::Builder::new()
+                        .name("action-placement".into())
+                        .spawn(move || {
+                            loop {
+                                let next = rx.lock().recv();
+                                let Ok(job) = next else { break };
+                                // A panicking job closes its reply channel.
+                                drop(std::panic::catch_unwind(std::panic::AssertUnwindSafe(job)));
+                            }
+                        })?;
+                }
+                Ok::<_, io::Error>(tx)
+            })
+            .await?
+        })
+        .await?;
+
+    // Register the child's descriptors on the submitting runtime and
+    // discard cancelled jobs before they create a process.
+    let runtime = tokio::runtime::Handle::current();
+    let (tx, rx) = oneshot::channel();
+    queue
+        .send(Box::new(move || {
+            let _slot = slot;
+            if !tx.is_closed() {
+                let _entered = runtime.enter();
+                drop(tx.send(job()));
+            }
+        }))
+        .map_err(|_| io::Error::other("placement pool stopped"))?;
+    rx.await
+        .map_err(|_| io::Error::other("placement job failed"))
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn launcher_placement_does_not_need_an_idle_blocking_thread() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        placement(|| ()).await.unwrap();
+        let (ready, started) = tokio::sync::oneshot::channel();
+        let (release, gate) = std::sync::mpsc::channel::<()>();
+        let occupied = nativelink_util::spawn_blocking!("occupy_pool", move || {
+            ready.send(()).unwrap();
+            let _ = gate.recv_timeout(Duration::from_secs(30));
+        });
+        started.await.unwrap();
+        let result = tokio::time::timeout(Duration::from_secs(10), placement(|| 42)).await;
+        drop(release);
+        occupied.await.unwrap();
+        assert_eq!(result.unwrap().unwrap(), 42);
+    });
+}
+
 /// Default cgroup v2 mount root on Linux.
 #[cfg(target_os = "linux")]
 const CGROUP_MOUNT_ROOT: &str = "/sys/fs/cgroup";
@@ -866,13 +957,13 @@ impl ActionGroup {
         }
     }
 
-    /// Until the launcher confirms entry, cancellation could leave a
-    /// launcher about to join an apparently empty group. Retire that path.
+    /// Until the launcher confirms exec, cancellation can leave a
+    /// partially initialized launcher. Retire that path.
     pub(crate) fn launched(&mut self) {
         self.reusable = true;
     }
 
-    /// The directory whose `cgroup.procs` the launcher joins.
+    /// The directory in which clone3 creates the launcher.
     pub fn dir(&self) -> &Path {
         &self.dir
     }
