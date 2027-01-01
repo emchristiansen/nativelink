@@ -105,6 +105,8 @@ The simple scheduler lists actions by execution priority, highest first.
 Within a priority it considers earlier enqueue timestamps first, then larger operation IDs for exact ties.
 When a client joins a queued operation with a higher execution priority, the scheduler raises the operation's priority and keeps its original enqueue time.
 Joining clients cannot lower the priority or change it after a worker takes the operation.
+In memory, removing a client restores the highest rank among the remaining subscriptions while the action is queued.
+A retry uses the ranks still present when the action requeues.
 Execution priority is independent of the platform property type named `priority`.
 
 The matcher uses waiting credit when the queue is in memory, memory admission is configured and reservation holds are absent.
@@ -112,10 +114,21 @@ It scores each action at a common time per pass using elapsed seconds since firs
 For a wait of `t` seconds the score is `rate × t / 3 + 3 × (t / 1800)²`.
 Rank 50 earns 10 per second, ranks 90 and 100 earn 100, and rank 200 earns 10,000.
 The common three-second forecast is the median remote execution time rounded up.
-A shared action uses its highest recorded rank and original insertion time, even if the client that raised its rank has left.
+A shared action retains its original insertion time when its effective rank changes.
 Higher scores come first, with the original listing breaking ties.
 An unclassified rank or unreadable row retains its place and separates the groups sorted this way.
 Other configurations keep the listing order.
+
+A valid local schedule puts each known action at the rank of the first live job that needs it.
+The matcher replays the published changes up to the start of a pass.
+Only actions with known jobs exchange positions within each group.
+Unknown jobs keep their credit positions, and equal job ranks retain credit order.
+A missing schedule leaves the credit order intact.
+Job ranking changes neither worker eligibility nor the memory checks.
+The new order can change which action first fails to fit and becomes the head of the pass.
+An ordinary head keeps its own 300-second bound even if a landing action behind it has reached its 60-second bound.
+That landing can still start if it fits, or claim its bound once it becomes the head.
+A waiting action of higher execution priority still blocks lower-priority backfill in that pass, even when the lower-priority job leads in the schedule.
 
 With memory admission enabled, once an action waits for capacity, only actions at its execution priority or higher can start for the rest of that pass.
 The wait can be for memory, a free worker slot, enough CPUs, or a trusted peer census.

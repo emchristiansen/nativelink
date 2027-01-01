@@ -250,6 +250,8 @@ pub struct SimpleScheduler {
     memory_admission: Option<MemoryAdmission>,
     admission_settings: Option<AdmissionSettings>,
     credit_local_queue: bool,
+    schedule: Arc<crate::remote_schedule::Observer>,
+    _schedule_reader: Option<JoinHandleDropGuard<()>>,
 
     /// When the earliest action the last pass left waiting reaches the
     /// Memory-Admission's bound, if that is still to come: the matching task
@@ -529,6 +531,34 @@ impl SimpleScheduler {
             // A stable sort keeps the database tie order at equal credit.
             for band in rows.split_mut(|row| row.credit(now).is_none()) {
                 band.sort_by_cached_key(|row| std::cmp::Reverse(row.credit(now)));
+            }
+            if !rows.is_empty()
+                && let Some(plan) = self.schedule.snapshot()
+            {
+                let mut mapped = 0usize;
+                let mut moved = 0usize;
+                for band in rows.split_mut(|row| row.credit(now).is_none()) {
+                    let proposed = crate::remote_schedule::proposals(
+                        band.iter()
+                            .map(|row| plan.best(row.operation.matching_invocations())),
+                    );
+                    mapped += proposed.len();
+                    moved += proposed.iter().filter(|(dst, src)| dst != src).count();
+                    if proposed.iter().any(|(dst, src)| dst != src) {
+                        crate::remote_schedule::apply_proposals(band, &proposed);
+                    }
+                }
+                debug!(
+                    version = plan.version,
+                    tick = plan.tick,
+                    mapped,
+                    moved,
+                    total = rows.len(),
+                    "Remote schedule applied"
+                );
+                nativelink_util::metrics::record_schedule_comparison(mapped as u64, moved as u64);
+            } else {
+                nativelink_util::metrics::record_schedule_comparison(0, 0);
             }
             future::Either::Left(futures::stream::iter(rows))
         } else {
@@ -2100,6 +2130,16 @@ impl SimpleScheduler {
             .as_ref()
             .map(|spec| spec.settings_path.clone())
             .map(|path| AdmissionSettings::new(path, worker_change_notify.clone()));
+        let schedule = Arc::new(crate::remote_schedule::Observer::default());
+        let credit_local_queue =
+            local_snapshot && spec.memory_admission.is_some() && spec.reservation_hold.is_none();
+        // Mock schedulers inject their own schedule and clock.
+        // A watcher on the host runtime could overwrite them during a pass.
+        let schedule_reader = if credit_local_queue && I::HOST_TIMELINE {
+            schedule.start()
+        } else {
+            None
+        };
         let action_scheduler = Arc::new_cyclic(move |weak_self| -> Self {
             let weak_inner = weak_self.clone();
             let task_worker_matching_spawn =
@@ -2274,9 +2314,9 @@ impl SimpleScheduler {
                     .as_ref()
                     .map(MemoryAdmission::from_spec),
                 admission_settings,
-                credit_local_queue: local_snapshot
-                    && spec.memory_admission.is_some()
-                    && spec.reservation_hold.is_none(),
+                schedule,
+                _schedule_reader: schedule_reader,
+                credit_local_queue,
                 memory_release_due: Mutex::new(None),
                 last_unsatisfiable_backlog: AtomicUsize::new(0),
                 now_fn: scheduler_now_fn,
@@ -2513,4 +2553,253 @@ mod unsatisfiable_fail_cap_tests {
             + UNSATISFIABLE_FAIL_BACKLOG_DIVISOR;
         assert!(unsatisfiable_fail_cap(over) > MAX_UNSATISFIABLE_FAILS_PER_PASS);
     }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[nativelink_macro::nativelink_test]
+async fn ranked_live_jobs_determine_the_matchers_first_action() -> Result<(), Error> {
+    use crate::default_scheduler_factory::memory_awaited_action_db_factory;
+    use nativelink_config::schedulers::{MemoryAdmissionSpec, SimpleSpec};
+    use nativelink_proto::build::bazel::remote::execution::v2::RequestMetadata;
+    use nativelink_util::action_messages::{ActionUniqueKey, ActionUniqueQualifier};
+    use nativelink_util::common::DigestInfo;
+    use nativelink_util::digest_hasher::DigestHasherFunc;
+    use nativelink_util::instant_wrapper::MockInstantWrapped;
+    use nativelink_util::origin_event::{BAZEL_METADATA_KEY, request_metadata_to_baggage};
+    let notify = Arc::new(Notify::new());
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let spec = SimpleSpec {
+        memory_admission: Some(MemoryAdmissionSpec {
+            settings_path: file.path().to_string_lossy().into_owned(),
+            property: "memory_kb".into(),
+            max_wait_s: 300,
+            landing_head_max_wait_s: None,
+        }),
+        ..Default::default()
+    };
+    let (scheduler, _workers) = SimpleScheduler::new_with_callback(
+        &spec,
+        memory_awaited_action_db_factory(0, &notify, MockInstantWrapped::default),
+        || async {},
+        notify,
+        MockInstantWrapped::default,
+        None,
+    );
+    assert!(scheduler._schedule_reader.is_none());
+    let mut active = vec![];
+    for (byte, priority, id) in [(1, 50, "ordinary"), (2, 90, "unknown"), (3, 100, "landing")] {
+        let digest = DigestInfo::new([byte; 32], 1);
+        let request = RequestMetadata {
+            tool_invocation_id: id.into(),
+            ..Default::default()
+        };
+        let context = Context::new().with_baggage([KeyValue::new(
+            BAZEL_METADATA_KEY,
+            request_metadata_to_baggage(&request),
+        )]);
+        let info = Arc::new(ActionInfo {
+            action_kind: nativelink_util::action_kind::ActionKind::Other,
+            target: None,
+            program: None,
+            command_digest: digest,
+            input_root_digest: digest,
+            timeout: Duration::from_mins(1),
+            platform_properties: Default::default(),
+            priority,
+            load_timestamp: UNIX_EPOCH,
+            insert_timestamp: UNIX_EPOCH,
+            unique_qualifier: ActionUniqueQualifier::Cacheable(ActionUniqueKey {
+                execution_scope: None,
+                instance_name: String::new(),
+                digest_function: DigestHasherFunc::Sha256,
+                digest,
+            }),
+        });
+        active.push(
+            scheduler
+                .add_action(OperationId::default(), info)
+                .with_context(context)
+                .await?,
+        );
+    }
+    let order = || async {
+        let (rows, _) = scheduler
+            .get_queued_operations(UNIX_EPOCH + Duration::from_secs(1))
+            .await
+            .unwrap();
+        rows.map(|r| r.info.unwrap().0.priority)
+            .collect::<Vec<_>>()
+            .await
+    };
+    assert_eq!(order().await, [100, 90, 50]);
+    scheduler.schedule.load_for_test(br#"{"version":18446744073709551614,"tick":0,"initial":[1,2],"swaps":[],"members":{"ordinary":1,"landing":2}}"#);
+    assert_eq!(order().await, [50, 90, 100]);
+    scheduler.schedule.load_for_test(br#"{"version":18446744073709551615,"tick":0,"initial":[2],"swaps":[],"members":{"landing":2}}"#);
+    assert_eq!(order().await, [100, 90, 50]);
+    Ok(())
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[nativelink_macro::nativelink_test]
+async fn scheduled_head_retains_its_own_memory_bound() -> Result<(), Error> {
+    use crate::default_scheduler_factory::memory_awaited_action_db_factory;
+    use mock_instant::thread_local::MockClock;
+    use nativelink_config::schedulers::PropertyType;
+    use nativelink_config::schedulers::{MemoryAdmissionSpec, SimpleSpec};
+    use nativelink_proto::build::bazel::remote::execution::v2::RequestMetadata;
+    use nativelink_util::action_messages::ActionStage;
+    use nativelink_util::action_messages::{ActionUniqueKey, ActionUniqueQualifier};
+    use nativelink_util::common::DigestInfo;
+    use nativelink_util::digest_hasher::DigestHasherFunc;
+    use nativelink_util::instant_wrapper::MockInstantWrapped;
+    use nativelink_util::origin_event::{BAZEL_METADATA_KEY, request_metadata_to_baggage};
+    use nativelink_util::platform_properties::PlatformPropertyValue;
+    #[derive(Clone, Copy)]
+    enum Case {
+        Bound,
+        Leave,
+        Fits,
+        Barrier,
+    }
+    const NOW: u64 = 10_000;
+    let capacity = |capacity_kb| ReportedMemory::Capacity {
+        capacity_kb,
+        arc_reclaimable_kb: 0,
+    };
+    for case in [Case::Bound, Case::Leave, Case::Fits, Case::Barrier] {
+        MockClock::set_time(Duration::from_secs(NOW));
+        let notify = Arc::new(Notify::new());
+        let file = tempfile::NamedTempFile::new().unwrap();
+        tokio::fs::write(file.path(),"enabled = true\nfloor_kb = 0\n[reservations_kb]\nrust_compile = 926545\nlink = 749362\ntest = 580392\nother = 146768\n").await.unwrap();
+        let spec = SimpleSpec {
+            supported_platform_properties: Some(HashMap::from([(
+                "memory_kb".into(),
+                PropertyType::Minimum,
+            )])),
+            fallback_match_interval_s: 0,
+            client_action_timeout_s: 1_000_000,
+            memory_admission: Some(MemoryAdmissionSpec {
+                settings_path: file.path().to_string_lossy().into_owned(),
+                property: "memory_kb".into(),
+                max_wait_s: 300,
+                landing_head_max_wait_s: Some(60),
+            }),
+            ..Default::default()
+        };
+        let (scheduler, _workers) = SimpleScheduler::new_with_callback(
+            &spec,
+            memory_awaited_action_db_factory(0, &notify, MockInstantWrapped::default),
+            || async {},
+            notify,
+            MockInstantWrapped::default,
+            None,
+        );
+        let (tx, mut rx) = mpsc::channel(8);
+        let worker_id = WorkerId("test".to_string());
+        let worker = Worker::new(
+            worker_id.clone(),
+            PlatformProperties::new(HashMap::from([(
+                "memory_kb".to_string(),
+                PlatformPropertyValue::Minimum(100_000_000),
+            )])),
+            tx,
+            NOW,
+            1,
+        );
+        scheduler.add_worker(worker).await?;
+        rx.recv().await.unwrap();
+        scheduler
+            .worker_memory_capacity_reported(&worker_id, capacity(0))
+            .await?;
+        scheduler.schedule.load_for_test(br#"{"version":18446744073709551614,"tick":0,"initial":[1,2],"swaps":[],"members":{"ordinary":1,"landing":2}}"#);
+        let mut active = vec![];
+        let (ordinary, landing) = match case {
+            Case::Fits => (2000, 1000),
+            Case::Barrier => (1000, 2000),
+            _ => (2000, 2000),
+        };
+        let mut commands = vec![(1, 50, "ordinary", ordinary), (2, 100, "landing", landing)];
+        if matches!(case, Case::Barrier) {
+            commands.insert(0, (3, 200, "unmapped", 2000));
+        }
+        for (byte, priority, id, kb) in commands {
+            let digest = DigestInfo::new([byte; 32], 1);
+            let request = RequestMetadata {
+                tool_invocation_id: id.into(),
+                ..Default::default()
+            };
+            let context = Context::new().with_baggage([KeyValue::new(
+                BAZEL_METADATA_KEY,
+                request_metadata_to_baggage(&request),
+            )]);
+            let info = Arc::new(ActionInfo {
+                action_kind: nativelink_util::action_kind::ActionKind::Other,
+                target: None,
+                program: None,
+                command_digest: digest,
+                input_root_digest: digest,
+                timeout: Duration::from_mins(1),
+                platform_properties: HashMap::from([("memory_kb".to_owned(), kb.to_string())]),
+                priority,
+                load_timestamp: UNIX_EPOCH + MockClock::time(),
+                insert_timestamp: UNIX_EPOCH + MockClock::time(),
+                unique_qualifier: ActionUniqueQualifier::Cacheable(ActionUniqueKey {
+                    execution_scope: None,
+                    instance_name: String::new(),
+                    digest_function: DigestHasherFunc::Sha256,
+                    digest,
+                }),
+            });
+            active.push(
+                scheduler
+                    .add_action(OperationId::default(), info)
+                    .with_context(context)
+                    .await?,
+            );
+        }
+
+        MockClock::advance(Duration::from_secs(1));
+        scheduler
+            .worker_memory_capacity_reported(&worker_id, capacity(1000))
+            .await?;
+        scheduler.do_try_match_for_test().await?;
+        match case {
+            Case::Barrier => {
+                // The leading unmapped repair blocks lower-priority backfill even after promotion.
+                for action in &active {
+                    assert_eq!(action.as_state().await?.0.stage, ActionStage::Queued);
+                }
+                continue;
+            }
+            Case::Fits => {
+                assert_eq!(active[1].as_state().await?.0.stage, ActionStage::Executing);
+                assert_eq!(active[0].as_state().await?.0.stage, ActionStage::Queued);
+                continue;
+            }
+            _ => {}
+        }
+        MockClock::advance(Duration::from_secs(59));
+        scheduler.do_try_match_for_test().await?;
+        for action in &active {
+            assert_eq!(action.as_state().await?.0.stage, ActionStage::Queued);
+        }
+        if matches!(case, Case::Leave) {
+            // Leaving changes the head but preserves the landing action's original enqueue time.
+            scheduler.schedule.load_for_test(br#"{"version":18446744073709551615,"tick":0,"initial":[2],"swaps":[],"members":{"landing":2}}"#);
+            scheduler.do_try_match_for_test().await?;
+            assert_eq!(active[1].as_state().await?.0.stage, ActionStage::Executing);
+            assert_eq!(active[0].as_state().await?.0.stage, ActionStage::Queued);
+        } else {
+            MockClock::advance(Duration::from_secs(239));
+            scheduler.do_try_match_for_test().await?;
+            for action in &active {
+                assert_eq!(action.as_state().await?.0.stage, ActionStage::Queued);
+            }
+            MockClock::advance(Duration::from_secs(1));
+            scheduler.do_try_match_for_test().await?;
+            assert_eq!(active[0].as_state().await?.0.stage, ActionStage::Executing);
+            assert_eq!(active[1].as_state().await?.0.stage, ActionStage::Queued);
+        }
+    }
+    Ok(())
 }

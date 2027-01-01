@@ -22,6 +22,9 @@ use mock_instant::thread_local::MockClock;
 /// Wrapper used to abstract away which underlying Instant impl we are using.
 /// This is needed for testing.
 pub trait InstantWrapper: Send + Sync + Unpin + Debug + 'static {
+    /// Only a clock sharing the host timeline can follow the local job schedule.
+    const HOST_TIMELINE: bool = false;
+
     fn from_secs(secs: u64) -> Self;
     fn unix_timestamp(&self) -> u64;
     fn now(&self) -> SystemTime;
@@ -30,6 +33,8 @@ pub trait InstantWrapper: Send + Sync + Unpin + Debug + 'static {
 }
 
 impl InstantWrapper for SystemTime {
+    const HOST_TIMELINE: bool = true;
+
     fn from_secs(secs: u64) -> Self {
         Self::UNIX_EPOCH
             .checked_add(Duration::from_secs(secs))
