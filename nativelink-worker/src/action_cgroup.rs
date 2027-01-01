@@ -65,7 +65,7 @@ pub(crate) const VFORK_SLOTS: usize = 16;
 // A vfork suspends its calling thread until exec or exit. Keep capacity
 // for checkout and ordinary clone3 even if every vfork stalls indefinitely.
 #[cfg(target_os = "linux")]
-pub(crate) const PLACEMENT_THREADS: usize = VFORK_SLOTS + 2;
+pub const PLACEMENT_THREADS: usize = VFORK_SLOTS + 2;
 
 /// Checkout and clone share kernel locks with thread creation. Tokio grows
 /// its blocking pool under the submission lock, so a burst of these jobs

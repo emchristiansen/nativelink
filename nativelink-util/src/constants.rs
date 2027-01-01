@@ -67,13 +67,12 @@ pub const FILE_READ_PIECE_BYTES: usize = 1024 * 1024;
 /// value when tokio is upgraded.
 pub const TOKIO_FS_MAX_READ_BYTES: usize = 2 * 1024 * 1024;
 
-/// The main runtime creates blocking threads on demand up to this ceiling.
-/// On 2026-12-30 all 512 were occupied and slow input walks averaged 30 s queued.
-/// Budget one blocking call per executing action and four concurrent filesystem
-/// calls per fetching action, with 640 slots for other work and uneven fan-out.
-/// Recheck blocking queue wait, thread counts and memory under real fetch bursts
-/// before changing the assumed fan-out or the worker's 384 + 768 stage sizes.
-pub const MAX_BLOCKING_THREADS: usize = 384 + 4 * 768 + 640;
+/// The main runtime grows its blocking pool on demand up to this ceiling.
+/// At 16:04:11 PST on 2026-12-31 a 4,096-thread pool plus workers overflowed the tracing registry's 4,096 sharded-slab slots.
+/// Leave 256 slots for async workers and 256 for other threads and headroom.
+/// Startup lowers the ceiling further on larger hosts.
+/// Recheck peak thread counts, blocking queue wait and memory during input fetch bursts before changing it.
+pub const MAX_BLOCKING_THREADS: usize = 3_584;
 
 /// Sample once per second to resolve stalls within the 30 s waits seen on 2026-12-30.
 /// Revisit the cadence if shorter stalls matter or reading worker counters becomes costly.

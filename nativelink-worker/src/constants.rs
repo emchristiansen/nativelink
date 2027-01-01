@@ -134,8 +134,8 @@ pub const MAX_IDLE_ACTION_GROUPS_PER_LEAF: usize = 3_000;
 /// cannot prove that no scan remains.
 pub const REUSE_QUARANTINE: core::time::Duration = core::time::Duration::from_secs(60);
 
-/// Admit all 384 worker action slots while leaving 128 of Tokio's default
-/// 512 blocking threads available for input I/O and other work (n3456).
+/// Admit all 384 worker action slots (n3456).
+/// On the 256-worker host this leaves 3,200 of 3,584 blocking threads for input I/O and other work.
 pub const MAX_BLOCKING_SPAWNS: usize = 384;
 
 /// Allow slow namespace setup twice the 60-second starvation test gate,
