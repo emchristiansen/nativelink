@@ -424,7 +424,9 @@ fn action_credit(priority: i32, waited: Duration) -> Option<u128> {
     const AGE_SCALE_SECONDS: u128 = 1800;
     const MILLIS_PER_SECOND: u128 = 1000;
     let rate: u128 = match priority {
-        50 => 10,
+        // REAPI reports zero when the caller omits the priority.
+        // Use ordinary credit until the caller supplies a class, retaining the wire rank for admission.
+        0 | 50 => 10,
         90 | 100 => 100,
         200 => 10_000,
         _ => return None,
