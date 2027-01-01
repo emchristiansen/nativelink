@@ -223,9 +223,10 @@ async fn uncacheable_executions_with_the_same_digest_have_distinct_waits() -> Re
     };
     let ordinary = enqueue(0).await?;
     MockClock::advance(Duration::from_secs(MAX_WAIT_S - 1));
-    let high = enqueue(100).await?;
+    let high = enqueue(200).await?;
 
-    // At 301 seconds the high-priority head has waited only two seconds.
+    // Two seconds of repair credit beat 301 seconds of ordinary credit.
+    // The repair still has to wait for its own deadline.
     pass_after(&scheduler, 2).await?;
     assert!(started(&mut rx).is_empty());
     assert_eq!(ordinary.as_state().await?.0.stage, ActionStage::Queued);
@@ -546,7 +547,7 @@ async fn priority_barrier_preserves_the_head_start_at_the_bound() -> Result<(), 
 }
 
 #[nativelink_test]
-async fn higher_priority_wins_before_the_bound() -> Result<(), Error> {
+async fn waiting_credit_wins_before_the_bound() -> Result<(), Error> {
     let (scheduler, _settings) = admission_on().await?;
     let (mut rx, _) = add_worker(&scheduler, REGISTERED_KB).await?;
     report(&scheduler, capacity(0)).await?;
@@ -558,8 +559,8 @@ async fn higher_priority_wins_before_the_bound() -> Result<(), Error> {
     report(&scheduler, capacity(1_000)).await?;
     pass_after(&scheduler, 0).await?;
     assert_eq!(started(&mut rx).len(), 1);
-    assert_eq!(first.as_state().await?.0.stage, ActionStage::Executing);
-    assert_eq!(ordinary.as_state().await?.0.stage, ActionStage::Queued);
+    assert_eq!(ordinary.as_state().await?.0.stage, ActionStage::Executing);
+    assert_eq!(first.as_state().await?.0.stage, ActionStage::Queued);
     assert_eq!(second.as_state().await?.0.stage, ActionStage::Queued);
     Ok(())
 }
@@ -590,7 +591,7 @@ async fn continuous_priority_arrivals_keep_winning_reopened_capacity() -> Result
 }
 
 #[nativelink_test]
-async fn only_the_highest_priority_head_can_force_a_start() -> Result<(), Error> {
+async fn only_the_highest_credit_head_can_force_a_start() -> Result<(), Error> {
     let (scheduler, _settings) = admission_on().await?;
     let (mut rx, _) = add_worker(&scheduler, REGISTERED_KB).await?;
     report(&scheduler, capacity(1_000)).await?;
@@ -604,22 +605,23 @@ async fn only_the_highest_priority_head_can_force_a_start() -> Result<(), Error>
         assert_eq!(running.len(), 1);
         complete(&scheduler, &running[0]).await?;
     }
-    MockClock::advance(Duration::from_secs(6));
+    // The next landing cannot displace the ordinary head at its deadline.
     let high = add_at_priority(&scheduler, 7, 2_000, 100).await?;
-    // The ordinary action is overdue, but the new head must wait its own bound.
-    pass_after(&scheduler, MAX_WAIT_S - 1).await?;
+    pass_after(&scheduler, 4).await?;
     assert!(started(&mut rx).is_empty());
     pass_after(&scheduler, 1).await?;
     let forced = started(&mut rx);
     assert_eq!(forced.len(), 1);
-    assert_eq!(high.as_state().await?.0.stage, ActionStage::Executing);
-    assert_eq!(ordinary.as_state().await?.0.stage, ActionStage::Queued);
-
-    // Becoming head does not reset the ordinary action's elapsed wait.
-    complete(&scheduler, &forced[0]).await?;
-    pass_after(&scheduler, 0).await?;
-    assert_eq!(started(&mut rx).len(), 1);
     assert_eq!(ordinary.as_state().await?.0.stage, ActionStage::Executing);
+    assert_eq!(high.as_state().await?.0.stage, ActionStage::Queued);
+
+    // The landing has waited five seconds and keeps that credit.
+    complete(&scheduler, &forced[0]).await?;
+    pass_after(&scheduler, MAX_WAIT_S - 6).await?;
+    assert!(started(&mut rx).is_empty());
+    pass_after(&scheduler, 1).await?;
+    assert_eq!(started(&mut rx).len(), 1);
+    assert_eq!(high.as_state().await?.0.stage, ActionStage::Executing);
     Ok(())
 }
 
@@ -1499,7 +1501,7 @@ async fn check_reopened_slot(previously_listed: bool) -> Result<(), Error> {
 }
 
 #[nativelink_test]
-async fn priority_wins_normal_fit_while_a_forced_start_is_outstanding() -> Result<(), Error> {
+async fn credit_orders_normal_fit_while_a_forced_start_is_outstanding() -> Result<(), Error> {
     let (scheduler, _settings) = admission_on().await?;
     let (mut rx, _) = add_worker(&scheduler, REGISTERED_KB).await?;
     report(&scheduler, capacity(0)).await?;
@@ -1515,9 +1517,9 @@ async fn priority_wins_normal_fit_while_a_forced_start_is_outstanding() -> Resul
     report(&scheduler, capacity(3_000)).await?;
     pass_after(&scheduler, 0).await?;
     assert_eq!(started(&mut rx).len(), 1);
-    assert_eq!(fits.as_state().await?.0.stage, ActionStage::Queued);
+    assert_eq!(fits.as_state().await?.0.stage, ActionStage::Executing);
     assert_eq!(blocked.as_state().await?.0.stage, ActionStage::Queued);
-    assert_eq!(landing.as_state().await?.0.stage, ActionStage::Executing);
+    assert_eq!(landing.as_state().await?.0.stage, ActionStage::Queued);
     Ok(())
 }
 
@@ -1551,5 +1553,36 @@ async fn a_waiting_build_can_outscore_a_new_landing() -> Result<(), Error> {
     assert_eq!(winner_after(50, 90, 60, 7).await?, 90);
     assert_eq!(winner_after(90, 100, 60, 7).await?, 90);
     assert_eq!(winner_after(100, 200, 60, 1).await?, 200);
+    Ok(())
+}
+
+#[nativelink_test]
+async fn unspecified_priority_earns_ordinary_credit_from_insertion() -> Result<(), Error> {
+    assert_eq!(winner_after(0, 50, 60, 21).await?, 0);
+    assert_eq!(winner_after(0, 100, 60, 6).await?, 0);
+    assert_eq!(winner_after(0, 100, 60, 7).await?, 100);
+    // Equal credit still uses the original queue order.
+    assert_eq!(winner_after(0, 50, 60, 60).await?, 50);
+    Ok(())
+}
+
+#[nativelink_test]
+async fn an_unspecified_action_waiting_six_hours_gets_the_next_slot() -> Result<(), Error> {
+    let (scheduler, _settings) = admission_on().await?;
+    let (mut rx, _) = add_worker_with_slots(&scheduler, REGISTERED_KB, 1).await?;
+    report(&scheduler, capacity(1_000)).await?;
+    let _busy = add_at_priority(&scheduler, 1, 1_000, 50).await?;
+    pass_after(&scheduler, 0).await?;
+    let [busy]: [String; 1] = started(&mut rx).try_into().unwrap();
+    let older = add_at_priority(&scheduler, 2, 1_000, 0).await?;
+    MockClock::advance(Duration::from_secs(22_380 - 21));
+    let newer = add_at_priority(&scheduler, 3, 1_000, 50).await?;
+    pass_after(&scheduler, 21).await?;
+    assert!(started(&mut rx).is_empty());
+    complete(&scheduler, &busy).await?;
+    pass_after(&scheduler, 0).await?;
+    assert_eq!(started(&mut rx).len(), 1);
+    assert_eq!(older.as_state().await?.0.stage, ActionStage::Executing);
+    assert_eq!(newer.as_state().await?.0.stage, ActionStage::Queued);
     Ok(())
 }

@@ -111,6 +111,9 @@ The matcher uses waiting credit when the queue is in memory, memory admission is
 It scores each action at a common time per pass using elapsed seconds since first insertion, measured to the millisecond.
 For a wait of `t` seconds the score is `rate × t / 3 + 3 × (t / 1800)²`.
 Rank 50 earns 10 per second, ranks 90 and 100 earn 100, and rank 200 earns 10,000.
+The protocol represents an omitted priority as zero and cannot distinguish it from an explicit zero.
+Until a client supplies a class, the matcher gives that action ordinary credit from its original insertion time.
+The recorded priority and the memory admission rules stay unchanged.
 The common three-second forecast is the median remote execution time rounded up.
 A shared action uses its highest recorded rank and original insertion time, even if the client that raised its rank has left.
 Higher scores come first, with the original listing breaking ties.
