@@ -30,6 +30,7 @@ use futures::{Future, FutureExt, StreamExt, TryFutureExt, select};
 use nativelink_config::cas_server::{EnvironmentSource, LocalWorkerConfig};
 use nativelink_error::{Code, Error, ErrorContext, ResultExt, make_err, make_input_err};
 use nativelink_metric::{MetricsComponent, RootMetricsComponent};
+use nativelink_proto::build::bazel::remote::execution::v2::ExecuteResponse;
 use nativelink_proto::com::github::trace_machina::nativelink::remote_execution::update_for_worker::Update;
 use nativelink_proto::com::github::trace_machina::nativelink::remote_execution::worker_api_client::WorkerApiClient;
 use nativelink_proto::com::github::trace_machina::nativelink::remote_execution::{
@@ -40,6 +41,7 @@ use nativelink_proto::com::github::trace_machina::nativelink::remote_execution::
 };
 use nativelink_store::fast_slow_store::FastSlowStore;
 use nativelink_util::action_messages::{ActionResult, ActionStage, OperationId};
+use nativelink_util::capacity_channel::{FinalCategory, Pause};
 use nativelink_util::common::{DigestInfo, fs};
 use nativelink_util::digest_hasher::DigestHasherFunc;
 use nativelink_util::health_utils::{HealthStatus, HealthStatusIndicator};
@@ -50,6 +52,7 @@ use nativelink_util::task::JoinHandleDropGuard;
 use nativelink_util::{background_spawn, spawn, spawn_blocking, tls_utils};
 use opentelemetry::context::Context;
 use parking_lot::Mutex;
+use prost::Message as _;
 use tokio::sync::{Semaphore, broadcast, mpsc};
 use tokio::{process, time};
 use tokio_stream::wrappers::UnboundedReceiverStream;
@@ -57,6 +60,7 @@ use tonic::{Streaming, async_trait};
 use tracing::{Instrument, Level, debug, error, event, info, info_span, instrument, trace, warn};
 
 use crate::action_slots::{self, ActionSlots};
+use crate::capacity_pool::CapacityPool;
 use crate::running_actions_manager::{
     ExecutionConfiguration, MISSING_INPUT_ERROR_TIP, Metrics as RunningActionManagerMetrics,
     ResourceEnforcement, RunningAction, RunningActionsManager, RunningActionsManagerArgs,
@@ -207,6 +211,9 @@ struct LocalWorkerImpl<'a, T: WorkerApiClientTrait + 'static, U: RunningActionsM
     metrics: Arc<Metrics>,
     /// Action Cache saves still going; a completion waits for a slot.
     ac_saves: Arc<Semaphore>,
+    /// PROTOTYPE (O 20): the pool at the process's lifetime. `None` is
+    /// the path every release has had: slots and counts per connection.
+    pool: Option<Arc<CapacityPool>>,
 }
 
 /// What local admission needs to refuse an action for load.
@@ -387,6 +394,7 @@ impl<'a, T: WorkerApiClientTrait + 'static, U: RunningActionsManager> LocalWorke
         running_actions_manager: Arc<U>,
         metrics: Arc<Metrics>,
         ac_saves: Arc<Semaphore>,
+        pool: Option<Arc<CapacityPool>>,
     ) -> Self {
         Self {
             config,
@@ -401,9 +409,12 @@ impl<'a, T: WorkerApiClientTrait + 'static, U: RunningActionsManager> LocalWorke
             // on by the scheduler.
             actions_in_transit: Arc::new(AtomicU64::new(0)),
             accepted_action: Arc::new(AtomicBool::new(false)),
-            slots: ActionSlots::new(config),
+            slots: pool
+                .as_ref()
+                .map_or_else(|| ActionSlots::new(config), |pool| pool.slots()),
             metrics,
             ac_saves,
+            pool,
         }
     }
 
@@ -652,7 +663,10 @@ impl<'a, T: WorkerApiClientTrait + 'static, U: RunningActionsManager> LocalWorke
         let mut futures = FuturesUnordered::new();
         // What this worker is running, from the dispatch until the result is
         // published, reported on every keepalive.
-        let running_operations = Arc::new(Mutex::new(HashSet::new()));
+        let running_operations = self.pool.as_ref().map_or_else(
+            || Arc::new(Mutex::new(HashSet::new())),
+            |pool| pool.running_operations(),
+        );
         futures.push(self.start_keep_alive(running_operations.clone()).boxed());
         if let Some(reports) = self.memory.capacity_reports.clone() {
             futures.push(self.start_memory_capacity_reports(reports).boxed());
@@ -664,7 +678,10 @@ impl<'a, T: WorkerApiClientTrait + 'static, U: RunningActionsManager> LocalWorke
         let mut update_for_worker_stream = update_for_worker_stream.fuse();
         // A counter of actions that are in-flight, this is similar to actions_in_transit but
         // includes the AC upload and notification to the scheduler.
-        let actions_in_flight = Arc::new(AtomicU64::new(0));
+        let actions_in_flight = self.pool.as_ref().map_or_else(
+            || Arc::new(AtomicU64::new(0)),
+            |pool| pool.in_flight_counter(),
+        );
 
         loop {
             if self.config.single_use
@@ -707,6 +724,9 @@ impl<'a, T: WorkerApiClientTrait + 'static, U: RunningActionsManager> LocalWorke
                         // does not send this; it has nothing to forget.
                         Update::ExecuteResultAccepted(_) => {}
                         Update::KillOperationRequest(kill_operation_request) => {
+                            if let Some(pool) = &self.pool {
+                                pool.note_kill_requested(&kill_operation_request.operation_id);
+                            }
                             let operation_id = OperationId::from(kill_operation_request.operation_id);
                             if let Err(err) = self.running_actions_manager.kill_operation(&operation_id).await {
                                 error!(
@@ -779,6 +799,23 @@ impl<'a, T: WorkerApiClientTrait + 'static, U: RunningActionsManager> LocalWorke
                             // has gone out, so the scheduler hears the
                             // acknowledgement before anything the run sends,
                             // and one that fails leaves the action unstarted.
+                            // PROTOTYPE (O 20): with a pool, nothing starts
+                            // without an open grant in the door's committed
+                            // view; the grant is the attempt's identity in
+                            // its final.
+                            let grant_key = match &self.pool {
+                                Some(pool) => {
+                                    let Some(key) = pool.grant_for(&start_execute.operation_id) else {
+                                        warn!(
+                                            operation_id = %start_execute.operation_id,
+                                            "No open grant for this dispatch in the door's committed view; nothing starts"
+                                        );
+                                        continue;
+                                    };
+                                    Some(key)
+                                }
+                                None => None,
+                            };
                             let acknowledgement = if self.dispatch_ack {
                                 if let Some(refusal) = self.admission(
                                     &start_execute,
@@ -858,6 +895,18 @@ impl<'a, T: WorkerApiClientTrait + 'static, U: RunningActionsManager> LocalWorke
                                 }
                             }
 
+                            // PROTOTYPE (O 20): the attempt's place in the
+                            // pool, retired once on every path before its
+                            // final is published.
+                            let attempt_final = match (&self.pool, grant_key) {
+                                (Some(pool), Some(key)) => {
+                                    Some(Arc::new(pool.begin(operation_id.clone(), key)))
+                                }
+                                _ => None,
+                            };
+                            let execution_began = attempt_final
+                                .as_ref()
+                                .map(|attempt_final| attempt_final.execution_began());
                             let start_action_fut = {
                                 let precondition_script_cfg = self.config.experimental_precondition_script.clone();
                                 let precondition_timeout = if self.config.precondition_timeout_ms == 0 {
@@ -928,6 +977,9 @@ impl<'a, T: WorkerApiClientTrait + 'static, U: RunningActionsManager> LocalWorke
                                                 // execution slot, giving up the fetch
                                                 // slot, and hold it only to execute.
                                                 let execution_slot = slots.execute(fetch_slot).await?;
+                                                if let Some(execution_began) = &execution_began {
+                                                    execution_began.store(true, Ordering::Release);
+                                                }
                                                 // The command starts now, and with it this
                                                 // worker's clock for `Action.timeout`: tell
                                                 // the scheduler, which counts its own
@@ -993,6 +1045,7 @@ impl<'a, T: WorkerApiClientTrait + 'static, U: RunningActionsManager> LocalWorke
                                 let running_actions_manager = self.running_actions_manager.clone();
                                 let ac_saves = Arc::clone(&self.ac_saves);
                                 let worker_id = self.worker_id.clone();
+                                let publish_final = attempt_final.clone();
                                 move |res: Result<FinishedActionResult, Error>| async move {
                                     let instance_name = maybe_instance_name
                                         .err_tip(|| "`instance_name` could not be resolved; this is likely an internal error in local_worker.")?;
@@ -1013,14 +1066,25 @@ impl<'a, T: WorkerApiClientTrait + 'static, U: RunningActionsManager> LocalWorke
                                                 resource_usage
                                             });
                                             let action_stage = ActionStage::Completed(action_result);
-                                            grpc_client.execution_response(
-                                                ExecuteResult{
-                                                    instance_name,
-                                                    operation_id,
-                                                    result: Some(execute_result::Result::ExecuteResponse(action_stage.into())),
-                                                    resource_usage,
-                                                }
-                                            )
+                                            let execute_response: ExecuteResponse = action_stage.into();
+                                            // PROTOTYPE (O 20): uploaded and cached; retire the
+                                            // place, then publish the final with the very result
+                                            // the message carries, bound to the attempt's identity.
+                                            // The message below is a notification.
+                                            let execute_result = ExecuteResult{
+                                                instance_name,
+                                                operation_id,
+                                                result: Some(execute_result::Result::ExecuteResponse(execute_response)),
+                                                resource_usage,
+                                            };
+                                            if let Some(attempt_final) = &publish_final {
+                                                attempt_final.finish(
+                                                    FinalCategory::Completed,
+                                                    None,
+                                                    Some(&execute_result.encode_to_vec()),
+                                                );
+                                            }
+                                            grpc_client.execution_response(execute_result)
                                             .instrument(info_span!("worker.report_result"))
                                             .await
                                             .err_tip(|| "Error while calling execution_response")?;
@@ -1031,6 +1095,20 @@ impl<'a, T: WorkerApiClientTrait + 'static, U: RunningActionsManager> LocalWorke
                                             let is_cas_blob_missing = e.code == Code::NotFound
                                                 && matches!(e.context, ErrorContext::MissingDigest { .. })
                                                 && e.messages.iter().any(|m| m == MISSING_INPUT_ERROR_TIP);
+                                            // PROTOTYPE (O 20): the final carries the outcome
+                                            // and any pause together, before the message.
+                                            let final_outcome = publish_final.as_ref().map(|attempt_final| {
+                                                let (category, pause) = if attempt_final.was_kill_requested() {
+                                                    (FinalCategory::Killed, None)
+                                                } else if is_cas_blob_missing {
+                                                    (FinalCategory::FailedPrecondition, None)
+                                                } else if e.code == Code::ResourceExhausted {
+                                                    (FinalCategory::Backpressure, Some(Pause { needs_kb: None }))
+                                                } else {
+                                                    (FinalCategory::InternalError, None)
+                                                };
+                                                (attempt_final, category, pause)
+                                            });
                                             if is_cas_blob_missing {
                                                 warn!(
                                                     ?e,
@@ -1068,22 +1146,30 @@ impl<'a, T: WorkerApiClientTrait + 'static, U: RunningActionsManager> LocalWorke
                                                     ..ActionResult::default()
                                                 };
                                                 let action_stage = ActionStage::Completed(action_result);
-                                                grpc_client.execution_response(ExecuteResult{
+                                                let execute_result = ExecuteResult{
                                                     instance_name,
                                                     operation_id,
                                                     result: Some(execute_result::Result::ExecuteResponse(action_stage.into())),
                                                     resource_usage: None,
-                                                })
+                                                };
+                                                if let Some((attempt_final, category, pause)) = final_outcome {
+                                                    attempt_final.finish(category, pause, Some(&execute_result.encode_to_vec()));
+                                                }
+                                                grpc_client.execution_response(execute_result)
                                                 .instrument(info_span!("worker.report_result"))
                                                 .await
                                                 .err_tip(|| "Error calling execution_response with missing inputs")?;
                                             } else {
-                                                grpc_client.execution_response(ExecuteResult{
+                                                let execute_result = ExecuteResult{
                                                     instance_name,
                                                     operation_id,
                                                     result: Some(execute_result::Result::InternalError(e.into())),
                                                     resource_usage: None,
-                                                })
+                                                };
+                                                if let Some((attempt_final, category, pause)) = final_outcome {
+                                                    attempt_final.finish(category, pause, Some(&execute_result.encode_to_vec()));
+                                                }
+                                                grpc_client.execution_response(execute_result)
                                                 .instrument(info_span!("worker.report_result"))
                                                 .await
                                                 .err_tip(|| "Error calling execution_response with error")?;
@@ -1117,6 +1203,46 @@ impl<'a, T: WorkerApiClientTrait + 'static, U: RunningActionsManager> LocalWorke
                                 }
                             };
 
+                            // PROTOTYPE (O 20): with a pool the attempt runs to
+                            // its final on a task of the process, not of this
+                            // connection, so a reconnect neither ends it nor
+                            // counts its place twice.
+                            if let Some(attempt_final) = attempt_final {
+                                let log_span = action_span.clone();
+                                let completion = async move {
+                                    let _attempt_final = attempt_final;
+                                    let res = launch().await.err_tip(|| "Failed to launch spawn")?;
+                                    if let Err(err) = &res {
+                                        log_span.in_scope(|| {
+                                            error!(?err, "Error executing action");
+                                        });
+                                    }
+                                    make_publish_future(res).await
+                                };
+                                futures.push(
+                                    async move {
+                                        if let Some(acknowledgement) = acknowledgement {
+                                            acknowledgement
+                                                .instrument(info_span!(
+                                                    parent: &action_span,
+                                                    "worker.execute_accepted"
+                                                ))
+                                                .await?;
+                                        }
+                                        if let Some(accepted_action) = spent_mark {
+                                            accepted_action.store(true, Ordering::Release);
+                                        }
+                                        drop(background_spawn!("pool_attempt", async move {
+                                            if let Err(err) = completion.await {
+                                                warn!(?err, "A pool attempt's notification failed; its final is on the host");
+                                            }
+                                        }));
+                                        Ok(())
+                                    }
+                                    .boxed(),
+                                );
+                                continue;
+                            }
                             let actions_in_flight = actions_in_flight.clone();
                             let actions_in_flight_fail = actions_in_flight.clone();
                             let running_operations_done = running_operations.clone();
@@ -1276,6 +1402,8 @@ pub struct LocalWorker<T: WorkerApiClientTrait + 'static, U: RunningActionsManag
     metrics: Arc<Metrics>,
     registration: Arc<WorkerRegistration>,
     ac_saves: Arc<Semaphore>,
+    /// PROTOTYPE (O 20): see [`LocalWorker::with_capacity_pool`].
+    capacity_pool: Option<Arc<CapacityPool>>,
 }
 
 /// Whether the worker currently holds a registration with its scheduler.
@@ -1777,7 +1905,20 @@ impl<T: WorkerApiClientTrait + 'static, U: RunningActionsManager> LocalWorker<T,
             metrics,
             registration,
             ac_saves: Arc::new(Semaphore::new(AC_SAVES_IN_FLIGHT)),
+            capacity_pool: None,
         }
+    }
+
+    /// PROTOTYPE (O 20), not for deployment: gives the worker one pool for
+    /// the life of the process. Its slots, in-flight count and running
+    /// operations then survive a reconnect, its attempts run to their
+    /// finals across one, each attempt needs an open grant in the door's
+    /// committed view, and each publishes a durable final. Without this
+    /// the worker behaves as it always has.
+    #[must_use]
+    pub fn with_capacity_pool(mut self, pool: Arc<CapacityPool>) -> Self {
+        self.capacity_pool = Some(pool);
+        self
     }
 
     /// Takes the reconnect jitter from `jitter_fn` instead of the wall
@@ -1850,7 +1991,7 @@ impl<T: WorkerApiClientTrait + 'static, U: RunningActionsManager> LocalWorker<T,
         // Decided once, so what admission does and what the scheduler is
         // told always agree.
         let admits_when_idle = crate::capacity::memory_is_limited();
-        let connect_worker_request = make_connect_worker_request(
+        let mut connect_worker_request = make_connect_worker_request(
             self.config.name.clone(),
             &platform_properties,
             &extra_envs,
@@ -1861,6 +2002,12 @@ impl<T: WorkerApiClientTrait + 'static, U: RunningActionsManager> LocalWorker<T,
             admits_when_idle,
         )
         .await?;
+        // PROTOTYPE (O 20): the pool's identity is the id the worker keeps
+        // across reconnects, so a reconnect is not a second pool. It is a
+        // label for finding the door's verified record, never a capacity.
+        if let Some(pool) = &self.capacity_pool {
+            connect_worker_request.worker_id = pool.pool_instance().to_string();
+        }
         let mut update_for_worker_stream = client
             .connect_worker(connect_worker_request)
             .await
@@ -1997,6 +2144,7 @@ impl<T: WorkerApiClientTrait + 'static, U: RunningActionsManager> LocalWorker<T,
                 self.running_actions_manager.clone(),
                 self.metrics.clone(),
                 self.ac_saves.clone(),
+                self.capacity_pool.clone(),
             );
             info!(
                 worker_id = %inner.worker_id,
@@ -2048,7 +2196,11 @@ impl<T: WorkerApiClientTrait + 'static, U: RunningActionsManager> LocalWorker<T,
 
                     // Kill off any existing actions because if we re-connect, we'll
                     // get some more and it might resource lock us.
-                    self.running_actions_manager.kill_all().await;
+                    // PROTOTYPE (O 20): a pool's attempts hold grants and
+                    // run on to their finals; a lost connection ends none.
+                    if self.capacity_pool.is_none() {
+                        self.running_actions_manager.kill_all().await;
+                    }
                 };
                 tokio::pin!(cleanup);
                 // The shutdown broadcast and scheduler eviction can arrive in either order.

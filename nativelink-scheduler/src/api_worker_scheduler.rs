@@ -18,7 +18,7 @@ use core::ops::{Deref, DerefMut};
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use core::time::Duration;
 use std::collections::hash_map::DefaultHasher;
-use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -38,12 +38,14 @@ use nativelink_proto::com::github::trace_machina::nativelink::events::{
     Event, OriginEvent, ResponseEvent, event, response_event,
 };
 use nativelink_proto::com::github::trace_machina::nativelink::remote_execution::{
-    ActionAttemptEnded, ActionResourceUsage, AttemptEndReason, ResourceOutcome, WorkerLoad,
+    ActionAttemptEnded, ActionResourceUsage, AttemptEndReason, ExecuteResult, ResourceOutcome,
+    WorkerLoad, execute_result,
 };
 use nativelink_util::action_messages::{
     ActionStage, ActionUniqueQualifier, MISSING_INPUT_ERROR_TIP, OperationId,
     STORE_UNREACHABLE_ERROR_TIP, WorkerId,
 };
+use nativelink_util::capacity_channel::{DispatchKey, DoorView, GrantState, WorkerFacts};
 use nativelink_util::metrics::{
     AgeBuckets, WorkerDisconnectReason, record_dispatch_requeue, record_execution_cpu_time,
     record_execution_peak_memory, record_held_workers, record_hold_waiting_turn,
@@ -57,6 +59,7 @@ use nativelink_util::operation_state_manager::{
 use nativelink_util::origin_event::{get_node_id, publish_origin_event};
 use nativelink_util::platform_properties::{PlatformProperties, PlatformPropertyValue};
 use nativelink_util::shutdown_guard::ShutdownGuard;
+use prost::Message as _;
 use tokio::sync::{Notify, Semaphore, mpsc};
 use tonic::async_trait;
 use tracing::{debug, error, info, trace, warn};
@@ -1053,6 +1056,11 @@ struct ApiWorkerSchedulerImpl {
     /// avoidance and no hold of its own would wait too, so it is answered
     /// without looking at the workers again. Emptied with `full_shapes`.
     deferred_keys: HashSet<(SketchKey, PropertyShape)>,
+    /// PROTOTYPE (O 20): what evicted grant-charged workers were running,
+    /// by worker, with the worker generation it was running under. An
+    /// eviction does not prove that the pool is gone, so these are neither
+    /// requeued nor forgotten until the door's record says which it is.
+    grant_orphans: HashMap<WorkerId, (u64, HashMap<OperationId, PendingActionInfoData>)>,
 }
 
 /// Whether peer-absence can be trusted to fail an action, given the census
@@ -1192,7 +1200,10 @@ impl ApiWorkerSchedulerImpl {
         if idle_decline_lifted {
             worker.idle_declined_kb = None;
         }
-        let resumed = worker.is_paused && load_fits;
+        // PROTOTYPE (O 20): on the grant path a pause is the door's, set
+        // with the release that carried it and lifted in the door's order;
+        // a keepalive lifts none.
+        let resumed = worker.is_paused && load_fits && worker.grant_accounting.is_none();
         if resumed {
             worker.is_paused = false;
             worker.pause_needs_kb = None;
@@ -1225,6 +1236,20 @@ impl ApiWorkerSchedulerImpl {
             .memory_admission
             .as_ref()
             .map(|admission| admission.property.clone());
+        // PROTOTYPE (O 20): the same pool, back under the same generation,
+        // is still running what it ran before its connection ended.
+        if let Some(generation) = worker
+            .grant_accounting
+            .as_ref()
+            .map(|accounting| accounting.generation)
+            && self
+                .grant_orphans
+                .get(&worker.id)
+                .is_some_and(|(orphaned_under, _)| *orphaned_under == generation)
+            && let Some((_, running)) = self.grant_orphans.remove(&worker.id)
+        {
+            worker.running_action_infos.extend(running);
+        }
         let worker_id = worker.id.clone();
         let platform_properties = worker.platform_properties.clone();
         // A replacement is one out and one in, so the gauge only moves for a
@@ -3030,6 +3055,21 @@ impl ApiWorkerSchedulerImpl {
             ));
         }
 
+        // PROTOTYPE (O 20): on the grant path the worker's message names only
+        // an operation, so it cannot say which attempt its result is of.
+        // It is a prompt to reread and nothing else: the result is taken
+        // from the durable final, which names the whole attempt
+        // (`sync_capacity_projection`).
+        if worker.grant_accounting.is_some()
+            && match &update {
+                UpdateOperationType::UpdateWithActionStage(stage) => stage.is_finished(),
+                UpdateOperationType::UpdateWithError(_) => true,
+                _ => false,
+            }
+        {
+            return Ok(None);
+        }
+
         // How the attempt ended, for the outcome tripwire: a failure the
         // worker is answerable for (its command or input fetch timed out,
         // or it errored), a success (a result, whatever the exit code), or
@@ -3104,8 +3144,15 @@ impl ApiWorkerSchedulerImpl {
             // Physical completion returns the slot before the store write.
             // Eviction now sees only actions still resident on this worker.
             let was_paused = worker.is_paused;
+            // PROTOTYPE (O 20): on the grant path this message is the
+            // result's transport and a prompt to reread. It returns no
+            // capacity and sets no pause: both arrive together from the
+            // door's record (`sync_capacity_projection`).
+            let charged_by_grant = worker.grant_accounting.is_some();
             let result = worker.complete_action(operation_id);
-            if due_to_backpressure || (!worker.can_accept_work() && worker.has_actions()) {
+            if !charged_by_grant
+                && (due_to_backpressure || (!worker.can_accept_work() && worker.has_actions()))
+            {
                 worker.is_paused = true;
             }
             if was_paused != worker.is_paused {
@@ -3212,6 +3259,17 @@ impl ApiWorkerSchedulerImpl {
         // A dispatch starts a new attempt. A result still held for this
         // operation is an earlier attempt's, and must not complete this one.
         let operation_id = &order.operation_id;
+        // PROTOTYPE (O 20): a grant-charged worker is sent nothing without
+        // the operation's committed grant. Refused here, before the send,
+        // so the refusal costs the worker nothing.
+        if self.workers.peek(&worker_id).is_some_and(|worker| {
+            worker.grant_accounting.is_some() && worker.projected_grant_for(operation_id).is_none()
+        }) {
+            return Err(make_err!(
+                Code::FailedPrecondition,
+                "Operation {operation_id} has no committed grant on worker {worker_id}"
+            ));
+        }
         self.lost_results.forget(operation_id);
         if let Some(worker) = self.workers.get_mut(&worker_id) {
             let notify_worker_result = worker
@@ -3570,6 +3628,248 @@ impl ApiWorkerSchedulerImpl {
         Ok(())
     }
 
+    /// PROTOTYPE (O 20): makes every grant-charged worker's projection the
+    /// open grants of its generation in the door's committed view. It is a
+    /// function of the view, so reading the same view again, a repeated
+    /// notice, and a rebuild after this scheduler restarts are one
+    /// operation, and no grant is counted twice or returned twice.
+    async fn sync_capacity_projection(
+        &mut self,
+        view: &DoorView,
+        finals: &WorkerFacts,
+    ) -> ProjectionSync {
+        let mut sync = ProjectionSync {
+            view_version: view.version,
+            ..ProjectionSync::default()
+        };
+        let worker_ids: Vec<WorkerId> = self
+            .workers
+            .iter()
+            .filter(|(_, worker)| worker.grant_accounting.is_some())
+            .map(|(worker_id, _)| worker_id.clone())
+            .collect();
+        for worker_id in worker_ids {
+            let Some(worker) = self.workers.peek_mut(&worker_id) else {
+                continue;
+            };
+            let Some(generation) = worker
+                .grant_accounting
+                .as_ref()
+                .map(|accounting| accounting.generation)
+            else {
+                continue;
+            };
+            let was_paused = worker.is_paused;
+            let current = view
+                .current_generation(&worker_id.0)
+                .filter(|current| current.generation == generation);
+            let Some(current) = current else {
+                // Unverified, retired or replaced: the entries named a
+                // generation that is not this worker's now. Invalidating
+                // them closes no attempt and returns nothing.
+                sync.invalidated.extend(worker.invalidate_projection());
+                if let Some(accounting) = &mut worker.grant_accounting {
+                    accounting.verified = false;
+                }
+                continue;
+            };
+            if let Some(accounting) = &mut worker.grant_accounting {
+                accounting.verified = true;
+            }
+            // The capacity is the one the door derived, not one stated here.
+            worker.max_inflight_tasks = current.capacity;
+            let open: BTreeMap<u64, _> = view
+                .open_grants(generation)
+                .map(|grant| (grant.key.grant, grant))
+                .collect();
+            let projected: Vec<DispatchKey> = worker
+                .grant_accounting
+                .iter()
+                .flat_map(|accounting| accounting.projection.values())
+                .map(|entry| entry.key.clone())
+                .collect();
+            for key in projected {
+                let still_open = open.get(&key.grant).is_some_and(|grant| grant.key == key);
+                if !still_open && worker.settle_grant(&key) {
+                    sync.settled.push(key.grant);
+                }
+            }
+            for grant in open.values() {
+                if worker.apply_grant(&grant.key, &grant.claim) {
+                    sync.applied.push(grant.key.grant);
+                }
+            }
+            // The pause of a settlement is in the same view as its release.
+            worker.is_paused = current.paused.is_some();
+            worker.pause_needs_kb = current.paused.as_ref().and_then(|pause| pause.needs_kb);
+            if was_paused != worker.is_paused {
+                record_worker_state("paused", worker.is_paused);
+            }
+        }
+
+        // What evicted workers were running. Only a generation the door has
+        // retired, with the grant settled as lost, is a loss; anything else
+        // waits.
+        let orphaned: Vec<WorkerId> = self.grant_orphans.keys().cloned().collect();
+        for worker_id in orphaned {
+            let Some((generation, running)) = self.grant_orphans.remove(&worker_id) else {
+                continue;
+            };
+            let retired = view
+                .generation(generation)
+                .is_some_and(|generation| generation.retired);
+            let mut waiting = HashMap::new();
+            for (operation_id, pending) in running {
+                let operation = operation_id.to_string();
+                let lost = retired
+                    && view.grants.iter().any(|grant| {
+                        grant.key.worker_generation == generation
+                            && grant.key.request.operation == operation
+                            && grant.state == GrantState::SettledLost
+                    });
+                if !lost {
+                    waiting.insert(operation_id, pending);
+                    continue;
+                }
+                let update_res = self
+                    .worker_state_manager
+                    .update_operation(
+                        &operation_id,
+                        &worker_id,
+                        UpdateOperationType::UpdateWithDisconnect(None),
+                    )
+                    .await;
+                if update_res.is_ok() && pending.kill_requested_at.is_none() {
+                    publish_attempt_ended(
+                        self.attempt_events.as_ref(),
+                        &pending.action_info,
+                        &worker_id,
+                        &operation_id,
+                        AttemptEndReason::WorkerLost,
+                        "The door's record shows the pool verified dead".to_string(),
+                    );
+                }
+                sync.lost.push(operation_id);
+            }
+            if !waiting.is_empty() {
+                self.grant_orphans.insert(worker_id, (generation, waiting));
+            }
+        }
+
+        // Results. A settled grant's result is the one its final named, and
+        // it is applied to the entry that is that very attempt: the same
+        // worker generation, binding, grant and attempt. An entry that only
+        // shares the operation is another attempt and is left alone. The
+        // entry is taken before the write, so a result is applied at most
+        // once however often the view is read.
+        for grant in &view.grants {
+            let GrantState::Settled { category } = &grant.state else {
+                continue;
+            };
+            let Some(generation) = view.generation(grant.key.worker_generation) else {
+                continue;
+            };
+            let worker_id = WorkerId(generation.pool_instance.clone());
+            let operation_id = OperationId::from(grant.key.request.operation.as_str());
+            let is_this_attempt =
+                |pending: &PendingActionInfoData| pending.dispatch_key.as_ref() == Some(&grant.key);
+            let connected = self.workers.peek(&worker_id).is_some_and(|worker| {
+                worker
+                    .running_action_infos
+                    .get(&operation_id)
+                    .is_some_and(is_this_attempt)
+            });
+            let orphaned = !connected
+                && self
+                    .grant_orphans
+                    .get(&worker_id)
+                    .is_some_and(|(_, running)| {
+                        running.get(&operation_id).is_some_and(is_this_attempt)
+                    });
+            if !connected && !orphaned {
+                continue;
+            }
+            let update = match &grant.result {
+                Some(result) => match finals.read_result(result) {
+                    Ok(bytes) => update_from_final_result(&bytes),
+                    Err(err) => {
+                        // Left in place: the next reread tries again.
+                        warn!(
+                            ?err,
+                            grant = grant.key.grant,
+                            "Could not read a final's result"
+                        );
+                        sync.results_unreadable.push(grant.key.clone());
+                        continue;
+                    }
+                },
+                None => UpdateOperationType::UpdateWithError(make_err!(
+                    Code::Aborted,
+                    "The attempt ended without a result: {category:?}"
+                )),
+            };
+            let pending = if connected {
+                self.workers
+                    .peek_mut(&worker_id)
+                    .and_then(|worker| worker.running_action_infos.remove(&operation_id))
+            } else {
+                let pending = self
+                    .grant_orphans
+                    .get_mut(&worker_id)
+                    .and_then(|(_, running)| running.remove(&operation_id));
+                if self
+                    .grant_orphans
+                    .get(&worker_id)
+                    .is_some_and(|(_, running)| running.is_empty())
+                {
+                    self.grant_orphans.remove(&worker_id);
+                }
+                pending
+            };
+            let Some(pending) = pending else {
+                continue;
+            };
+            let attempt_ended = if pending.kill_requested_at.is_some() {
+                None
+            } else {
+                attempt_end_reason(&update).zip(Some(pending.action_info.clone()))
+            };
+            let held_result = match &update {
+                UpdateOperationType::UpdateWithActionStage(stage @ ActionStage::Completed(_)) => {
+                    Some(self.lost_results.insert_in_flight(
+                        operation_id.clone(),
+                        worker_id.clone(),
+                        pending.action_info.clone(),
+                        stage.clone(),
+                    ))
+                }
+                _ => None,
+            };
+            let mut prepared = PreparedActionUpdate {
+                update: Some(update),
+                worker_node: None,
+                attempt_ended,
+                held_result,
+                completion_result: Ok(()),
+            };
+            let written = prepared
+                .write(
+                    self.worker_state_manager.as_ref(),
+                    &worker_id,
+                    &operation_id,
+                )
+                .await;
+            match self.finish_action_update(&worker_id, &operation_id, prepared, written) {
+                Ok(()) => sync.results_applied.push(grant.key.clone()),
+                // Refused by the store: held for the executing sweep, as a
+                // refused message result is, and still in the final.
+                Err(_) => sync.results_refused.push(grant.key.clone()),
+            }
+        }
+        self.capacity_changed();
+        sync
+    }
+
     /// Evicts the worker from the pool and puts items back into the queue if anything was being executed on it.
     async fn immediate_evict_worker(
         &mut self,
@@ -3587,6 +3887,38 @@ impl ApiWorkerSchedulerImpl {
             .as_ref()
             .map(|policy| self.fleet_largest_worker(&policy.property, &policy.cpu_property));
         if let Some(mut worker) = self.remove_worker(worker_id) {
+            // PROTOTYPE (O 20): losing a grant-charged worker's connection
+            // proves nothing about its pool. Its projection goes with it
+            // and is rebuilt from the door's record; what it was running
+            // is kept aside, neither requeued nor released, until the
+            // door's record shows the pool back or verified dead.
+            if let Some(generation) = worker
+                .grant_accounting
+                .as_ref()
+                .map(|accounting| accounting.generation)
+            {
+                info!(
+                    ?worker_id,
+                    is_disconnect,
+                    running_actions = worker.running_action_infos.len(),
+                    reason = %err.message_string(),
+                    "Evicting grant-charged worker; its attempts await the door's record"
+                );
+                record_worker_disconnected(reason, worker.is_draining, worker.is_paused);
+                drop(worker.notify_update(WorkerUpdate::Disconnect).await);
+                let running: Vec<_> = worker.running_action_infos.drain().collect();
+                let orphans = self
+                    .grant_orphans
+                    .entry(worker_id.clone())
+                    .or_insert_with(|| (generation, HashMap::new()));
+                if orphans.0 == generation {
+                    orphans.1.extend(running);
+                } else {
+                    *orphans = (generation, running.into_iter().collect());
+                }
+                self.capacity_changed();
+                return result;
+            }
             // Log every eviction here rather than in each caller, so a worker
             // can never leave the pool unexplained. Without this, a worker that
             // vanished mid-build left nothing on the scheduler side to
@@ -3656,6 +3988,65 @@ impl ApiWorkerSchedulerImpl {
         self.capacity_changed();
         result
     }
+}
+
+/// PROTOTYPE (O 20): what one reread of the door's committed view changed.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct ProjectionSync {
+    pub view_version: u64,
+    /// Grants newly projected.
+    pub applied: Vec<u64>,
+    /// Grants whose projection ended because the door settled or released
+    /// them.
+    pub settled: Vec<u64>,
+    /// Grants whose projection was dropped because their generation is not
+    /// the worker's any more.
+    pub invalidated: Vec<u64>,
+    /// Operations requeued because the door's record shows their pool
+    /// verified dead.
+    pub lost: Vec<OperationId>,
+    /// Attempts whose result was taken from their durable final and
+    /// written, by full dispatch identity.
+    pub results_applied: Vec<DispatchKey>,
+    /// Attempts whose result the store refused; it is held for the
+    /// executing sweep.
+    pub results_refused: Vec<DispatchKey>,
+    /// Attempts whose result could not be read yet.
+    pub results_unreadable: Vec<DispatchKey>,
+}
+
+/// PROTOTYPE (O 20): the update a final's result stands for. The bytes
+/// are the `ExecuteResult` the worker's message carries, as the worker
+/// committed them with its final.
+fn update_from_final_result(bytes: &[u8]) -> UpdateOperationType {
+    let update = ExecuteResult::decode(bytes)
+        .map_err(|err| make_err!(Code::Internal, "A final's result does not decode: {err}"))
+        .and_then(|result| {
+            result
+                .result
+                .err_tip(|| "A final's ExecuteResult holds no result")
+        })
+        .and_then(|result| match result {
+            execute_result::Result::ExecuteResponse(response) => response
+                .try_into()
+                .map(UpdateOperationType::UpdateWithActionStage)
+                .err_tip(|| "Failed to convert a final's ExecuteResponse into an ActionStage"),
+            execute_result::Result::InternalError(status) => {
+                Ok(UpdateOperationType::UpdateWithError(status.into()))
+            }
+        });
+    update.unwrap_or_else(UpdateOperationType::UpdateWithError)
+}
+
+/// PROTOTYPE (O 20): see `ApiWorkerScheduler::capacity_for_test`.
+#[derive(Debug, Clone)]
+pub struct CapacityForTest {
+    pub projection: Vec<DispatchKey>,
+    pub inflight_actions: usize,
+    pub can_accept_work: bool,
+    pub is_paused: bool,
+    pub available: PlatformProperties,
+    pub running_operations: Vec<String>,
 }
 
 #[derive(Debug, MetricsComponent)]
@@ -3879,6 +4270,7 @@ impl ApiWorkerScheduler {
                 full_shapes: HashSet::new(),
                 full_shapes_generation: 0,
                 deferred_keys: HashSet::new(),
+                grant_orphans: HashMap::new(),
             }),
             platform_property_manager,
             worker_timeout_s,
@@ -3894,6 +4286,57 @@ impl ApiWorkerScheduler {
             capacity_generation,
             scheduler_id,
         })
+    }
+
+    /// PROTOTYPE (nix-config #1945, O 20), not for deployment: rereads the
+    /// door's committed view into the capacity projection of every
+    /// grant-charged worker. A notice only prompts this call.
+    pub async fn sync_capacity_projection(
+        &self,
+        view: &DoorView,
+        finals: &WorkerFacts,
+    ) -> ProjectionSync {
+        let mut inner = self.inner.lock().await;
+        inner.sync_capacity_projection(view, finals).await
+    }
+
+    /// PROTOTYPE (O 20): what this scheduler holds for a worker's capacity.
+    pub async fn capacity_for_test(&self, worker_id: &WorkerId) -> Option<CapacityForTest> {
+        let inner = self.inner.lock().await;
+        let worker = inner.workers.peek(worker_id)?;
+        let mut running_operations: Vec<String> = worker
+            .running_action_infos
+            .keys()
+            .map(ToString::to_string)
+            .collect();
+        running_operations.sort();
+        Some(CapacityForTest {
+            projection: worker
+                .grant_accounting
+                .iter()
+                .flat_map(|accounting| accounting.projection.values())
+                .map(|entry| entry.key.clone())
+                .collect(),
+            inflight_actions: worker.inflight_actions(),
+            can_accept_work: worker.can_accept_work(),
+            is_paused: worker.is_paused,
+            available: worker.available_properties().into_owned(),
+            running_operations,
+        })
+    }
+
+    /// PROTOTYPE (O 20): the operations of evicted grant-charged workers
+    /// that still await the door's record.
+    pub async fn grant_orphans_for_test(&self) -> Vec<String> {
+        let inner = self.inner.lock().await;
+        let mut orphans: Vec<String> = inner
+            .grant_orphans
+            .values()
+            .flat_map(|(_, running)| running.keys())
+            .map(ToString::to_string)
+            .collect();
+        orphans.sort();
+        orphans
     }
 
     /// The id this scheduler publishes to its peers under.

@@ -17,6 +17,7 @@ pub mod action_slots;
 pub mod action_usage;
 pub mod buck2_file_capture;
 pub mod capacity;
+pub mod capacity_pool;
 pub mod constants;
 pub mod directory_cache;
 pub mod input_mounts;

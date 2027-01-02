@@ -15,17 +15,18 @@
 use core::hash::{Hash, Hasher};
 use core::sync::atomic::{AtomicU64, Ordering};
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use nativelink_error::{Code, Error, ResultExt};
+use nativelink_error::{Code, Error, ResultExt, make_err};
 use nativelink_metric::MetricsComponent;
 use nativelink_proto::com::github::trace_machina::nativelink::remote_execution::{
     ActionResourceUsage, ConnectionResult, ExecuteResultAccepted, KillOperationRequest,
     MemoryAdmission, StartExecute, UpdateForWorker, WorkerLoad, update_for_worker,
 };
 use nativelink_util::action_messages::{ActionInfo, OperationId, WorkerId};
+use nativelink_util::capacity_channel::{Claim, DispatchKey};
 use nativelink_util::metrics_utils::{AsyncCounterWrapper, CounterWithTime, FuncCounterWrapper};
 use nativelink_util::origin_event::OriginMetadata;
 use nativelink_util::platform_properties::{PlatformProperties, PlatformPropertyValue};
@@ -125,6 +126,10 @@ pub enum WorkerIdChosenBy {
 pub struct PendingActionInfoData {
     /// The original enqueue key, paired with the operation ID in the worker map.
     pub(crate) sort_key: AwaitedActionSortKey,
+    /// PROTOTYPE (O 20): the full identity of the attempt this entry is,
+    /// on the grant path. A result is applied to the entry whose identity
+    /// its final names, never to an entry that only shares the operation.
+    pub(crate) dispatch_key: Option<DispatchKey>,
     #[metric]
     pub action_info: ActionInfoWithProps,
     /// The last worker timestamp observed when the scheduler sent the kill.
@@ -268,6 +273,11 @@ pub struct Worker {
     /// zero.
     pub memory_admission_property: Option<String>,
 
+    /// PROTOTYPE (nix-config #1945, O 20), not for deployment: `Some` when
+    /// this worker's capacity is charged by the door's durable grants and
+    /// by nothing else. `None` is the path every release has had.
+    pub grant_accounting: Option<GrantAccounting>,
+
     /// Stats about the worker.
     #[metric]
     metrics: Arc<Metrics>,
@@ -356,7 +366,128 @@ pub struct ReportedMemoryCapacity {
     floor_kb: u64,
 }
 
+/// PROTOTYPE (O 20): one open grant as this scheduler projects it. The
+/// door's record is the charge; this entry is derived from it and is never
+/// a second subtraction.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GrantProjectionEntry {
+    pub key: DispatchKey,
+    pub claim: Claim,
+}
+
+/// PROTOTYPE (O 20): a worker's capacity as the door's grants charge it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GrantAccounting {
+    /// The worker generation the door recorded for this worker's pool.
+    pub generation: u64,
+    /// Whether the door's committed view shows that generation verified
+    /// and not retired. An unverified worker is offered nothing.
+    pub verified: bool,
+    /// The open grants of that generation, by grant number: each once,
+    /// however often and by whichever way this scheduler learns of it.
+    pub projection: BTreeMap<u64, GrantProjectionEntry>,
+}
+
 impl Worker {
+    /// PROTOTYPE (O 20): charges this worker's capacity from the door's
+    /// grants of `generation` alone. Nothing is offered until the door's
+    /// committed view has been read
+    /// (`ApiWorkerScheduler::sync_capacity_projection`).
+    #[must_use]
+    pub fn with_grant_accounting(mut self, generation: u64) -> Self {
+        self.grant_accounting = Some(GrantAccounting {
+            generation,
+            verified: false,
+            projection: BTreeMap::new(),
+        });
+        self
+    }
+
+    /// Projects one committed grant. Applying the same grant again changes
+    /// nothing, and a grant of another generation is not this worker's.
+    /// Returns whether the projection changed.
+    pub(crate) fn apply_grant(&mut self, key: &DispatchKey, claim: &Claim) -> bool {
+        let Some(accounting) = &mut self.grant_accounting else {
+            return false;
+        };
+        if key.worker_generation != accounting.generation
+            || accounting.projection.contains_key(&key.grant)
+        {
+            return false;
+        }
+        accounting.projection.insert(
+            key.grant,
+            GrantProjectionEntry {
+                key: key.clone(),
+                claim: claim.clone(),
+            },
+        );
+        self.recompute_from_grants();
+        true
+    }
+
+    /// Drops the projection of one grant the door has settled or released,
+    /// matched on the full dispatch identity. Returns whether it was there:
+    /// a second settlement, or one whose identity differs in any part,
+    /// changes nothing.
+    pub(crate) fn settle_grant(&mut self, key: &DispatchKey) -> bool {
+        let Some(accounting) = &mut self.grant_accounting else {
+            return false;
+        };
+        if accounting
+            .projection
+            .get(&key.grant)
+            .is_none_or(|entry| entry.key != *key)
+        {
+            return false;
+        }
+        accounting.projection.remove(&key.grant);
+        self.recompute_from_grants();
+        true
+    }
+
+    /// Drops every projection entry: the generation they named is no longer
+    /// this worker's. No attempt is closed and nothing is released by it.
+    pub(crate) fn invalidate_projection(&mut self) -> Vec<u64> {
+        let Some(accounting) = &mut self.grant_accounting else {
+            return Vec::new();
+        };
+        let dropped = accounting.projection.keys().copied().collect();
+        accounting.projection.clear();
+        self.recompute_from_grants();
+        dropped
+    }
+
+    /// What is left of every `Minimum`: the registered total less the
+    /// claims of the projected grants. Computed, never incremented.
+    fn recompute_from_grants(&mut self) {
+        let Some(accounting) = &self.grant_accounting else {
+            return;
+        };
+        let mut left = self.total_platform_properties.clone();
+        for entry in accounting.projection.values() {
+            for (property, claimed) in &entry.claim.minimums {
+                if let Some(PlatformPropertyValue::Minimum(value)) =
+                    left.properties.get_mut(property)
+                {
+                    *value = value.saturating_sub(*claimed);
+                }
+            }
+        }
+        self.platform_properties = left;
+    }
+
+    /// The projected grant for `operation_id`, if any.
+    pub(crate) fn projected_grant_for(&self, operation_id: &OperationId) -> Option<&DispatchKey> {
+        let operation = operation_id.to_string();
+        self.grant_accounting
+            .as_ref()?
+            .projection
+            .values()
+            .map(|entry| &entry.key)
+            .find(|key| key.request.operation == operation)
+    }
+
     pub fn new(
         id: WorkerId,
         platform_properties: PlatformProperties,
@@ -385,6 +516,7 @@ impl Worker {
             last_load: None,
             reported_memory_capacity: None,
             memory_admission_property: None,
+            grant_accounting: None,
             metrics: Arc::new(Metrics {
                 connected_timestamp: SystemTime::now()
                     .duration_since(UNIX_EPOCH)
@@ -580,6 +712,18 @@ impl Worker {
         action_info: ActionInfoWithProps,
         dispatched_at: WorkerTimestamp,
     ) -> Result<(), Error> {
+        // PROTOTYPE (O 20): on the grant path a dispatch needs its
+        // committed grant, and the send charges nothing: the charge is
+        // the grant, applied by `apply_grant`.
+        let charged_by_grant = self.grant_accounting.is_some();
+        let dispatch_key = self.projected_grant_for(&operation_id).cloned();
+        if charged_by_grant && dispatch_key.is_none() {
+            return Err(make_err!(
+                Code::FailedPrecondition,
+                "Operation {operation_id} has no committed grant on worker {}",
+                self.id
+            ));
+        }
         let tx = &mut self.tx;
         let worker_platform_properties = &mut self.platform_properties;
         let running_action_infos = &mut self.running_action_infos;
@@ -602,15 +746,18 @@ impl Worker {
                 // Send first: a channel that will not take the message
                 // leaves the ledger untouched, and the caller requeues.
                 send_msg_to_worker(tx, update_for_worker::Update::StartAction(start_execute))?;
-                reduce_platform_properties(
-                    worker_platform_properties,
-                    &action_info.platform_properties,
-                    waived.as_deref(),
-                );
+                if !charged_by_grant {
+                    reduce_platform_properties(
+                        worker_platform_properties,
+                        &action_info.platform_properties,
+                        waived.as_deref(),
+                    );
+                }
                 running_action_infos.insert(
                     operation_id,
                     PendingActionInfoData {
                         sort_key,
+                        dispatch_key,
                         action_info,
                         kill_requested_at: None,
                         missed_reports: 0,
@@ -642,6 +789,13 @@ impl Worker {
                 self.id, operation_id
             )
         })?;
+        if self.grant_accounting.is_some() {
+            // PROTOTYPE (O 20): the running map is not the ledger here.
+            // Forgetting an operation returns no capacity and lifts no
+            // pause; both come from the door's record alone.
+            self.metrics.actions_completed.inc();
+            return Ok(());
+        }
         self.restore_platform_properties(&pending_action_info.action_info.platform_properties);
         self.apply_reported_memory_capacity();
         self.is_paused = false;
@@ -655,6 +809,10 @@ impl Worker {
     }
 
     pub(crate) fn inflight_actions(&self) -> usize {
+        if let Some(accounting) = &self.grant_accounting {
+            // PROTOTYPE (O 20): the open grants, each once.
+            return accounting.projection.len() + self.dispatch_reservations.lock().actions.len();
+        }
         self.running_action_infos.len() + self.dispatch_reservations.lock().actions.len()
     }
 
@@ -803,6 +961,15 @@ impl Worker {
     }
 
     pub fn can_accept_work(&self) -> bool {
+        if self
+            .grant_accounting
+            .as_ref()
+            .is_some_and(|accounting| !accounting.verified)
+        {
+            // PROTOTYPE (O 20): an unverified registration confers no
+            // capacity.
+            return false;
+        }
         !self.is_paused
             && !self.is_draining
             && (self.max_inflight_tasks == 0
