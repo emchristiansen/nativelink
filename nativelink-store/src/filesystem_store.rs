@@ -6249,33 +6249,50 @@ impl Drop for ExecutableVariantLease {
 #[derive(Debug)]
 struct ExecutableVariantTemp {
     path: OsString,
-    published: bool,
+    remove_on_drop: bool,
 }
 
 #[cfg(unix)]
 impl ExecutableVariantTemp {
     fn create(variant_path: &OsStr, src: std::fs::File) -> std::io::Result<Self> {
+        Self::create_with(variant_path, |path| {
+            crate::executable_copy::Input::create_variant(src, path)
+        })
+    }
+
+    fn create_with(
+        variant_path: &OsStr,
+        copy: impl FnOnce(&Path) -> std::io::Result<()>,
+    ) -> std::io::Result<Self> {
         static NEXT_ATTEMPT: AtomicU64 = AtomicU64::new(0);
         let mut path = variant_path.to_os_string();
         path.push(format!(
             ".{}.tmp",
             NEXT_ATTEMPT.fetch_add(1, Ordering::Relaxed)
         ));
-        crate::executable_copy::Input::create_variant(src, Path::new(&path))?;
-        Ok(Self {
+        // The helper can die after opening the file but before it can clean up.
+        let mut temp = Self {
             path,
-            published: false,
-        })
+            remove_on_drop: true,
+        };
+        if let Err(error) = copy(Path::new(&temp.path)) {
+            // An exclusive create that collided never owned the existing file.
+            temp.remove_on_drop = error.kind() != std::io::ErrorKind::AlreadyExists;
+            return Err(error);
+        }
+        Ok(temp)
     }
 }
 
 #[cfg(unix)]
 impl Drop for ExecutableVariantTemp {
     fn drop(&mut self) {
-        if self.published {
+        if !self.remove_on_drop {
             return;
         }
-        if let Err(err) = std::fs::remove_file(&self.path) {
+        if let Err(err) = std::fs::remove_file(&self.path)
+            && err.kind() != std::io::ErrorKind::NotFound
+        {
             warn!(
                 path = ?self.path,
                 ?err,
@@ -7439,7 +7456,7 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
                 rename_fn(&temp.path, source.path()).map_err(|e| {
                     make_err!(Code::Internal, "executable-variant rename failed: {e:?}")
                 })?;
-                temp.published = true;
+                temp.remove_on_drop = false;
                 // Keep publication and charging together even if the caller is cancelled.
                 record_variant(source.path(), &metadata);
                 Ok(source)
@@ -8466,6 +8483,51 @@ impl<Fe: FileEntry> HealthStatusIndicator for FilesystemStore<Fe> {
     }
 }
 
+#[cfg(all(test, unix))]
+#[test]
+fn killed_variant_helper_leaves_no_temporary_file() -> std::io::Result<()> {
+    use std::os::unix::process::ExitStatusExt;
+    use std::process::Command;
+
+    let dir = tempfile::tempdir()?;
+    let variant = dir.path().join("tool");
+    let result = ExecutableVariantTemp::create_with(variant.as_os_str(), |path| {
+        // Kill only this child, after it has written a partial file.
+        let status = Command::new("/bin/sh")
+            .args([
+                "-c",
+                r#"set -C; echo partial > "$1" && kill -KILL $$"#,
+                "copy",
+            ])
+            .arg(path)
+            .status()?;
+        assert_eq!(status.signal(), Some(libc::SIGKILL));
+        assert_eq!(std::fs::read(path)?, b"partial\n");
+        Err(std::io::ErrorKind::Interrupted.into())
+    });
+    assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::Interrupted);
+    assert!(std::fs::read_dir(dir.path())?.next().is_none());
+    Ok(())
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn variant_guard_preserves_a_colliding_file() -> std::io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let variant = dir.path().join("tool");
+    let result = ExecutableVariantTemp::create_with(variant.as_os_str(), |path| {
+        std::fs::write(path, b"keep")?;
+        crate::executable_copy::Input::create_variant(std::fs::File::open(path)?, path)
+    });
+    assert_eq!(
+        result.unwrap_err().kind(),
+        std::io::ErrorKind::AlreadyExists
+    );
+    let original = std::fs::read_dir(dir.path())?.next().unwrap()?;
+    assert_eq!(std::fs::read(original.path())?, b"keep");
+    Ok(())
+}
+
 #[cfg(all(test, target_os = "linux"))]
 #[test]
 fn executable_variant_writer_is_never_in_the_worker() -> std::io::Result<()> {
@@ -8532,7 +8594,7 @@ fn executable_variant_writer_is_never_in_the_worker() -> std::io::Result<()> {
         Ok(temp)
     })?;
     std::fs::rename(&temp.path, &target)?;
-    temp.published = true;
+    temp.remove_on_drop = false;
     assert_eq!(std::fs::read(&target)?, data);
     assert!(Command::new(&target).status()?.success());
     drop(inherited);
