@@ -69,7 +69,9 @@ pub enum Input<'a> {
 
 impl Input<'_> {
     pub fn write_to(self, dest: &Path, mode: u32) -> io::Result<()> {
-        self.run(dest, mode, false)
+        self.run(dest, mode, false)?;
+        // A binary missing the private dispatch may exit successfully without copying.
+        dest.metadata().map(|_| ())
     }
 
     pub(crate) fn create_variant(src: File, dest: &Path) -> io::Result<()> {
