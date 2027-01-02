@@ -257,11 +257,27 @@ fn mirror(src: &Path, dst: &Path) -> io::Result<()> {
                 remove_any(&to)?;
             }
             if fs::hard_link(&from, &to).is_err() {
-                fs::copy(&from, &to)?;
+                copy_unlinked_input(&from, &to)?;
             }
         }
     }
     Ok(())
+}
+
+// A launcher can inherit any writable descriptor in this process.
+// Read the mode from the same open file that supplies the helper's input.
+#[cfg(unix)]
+fn copy_unlinked_input(from: &Path, to: &Path) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let source = fs::File::open(from)?;
+    let mode = source.metadata()?.permissions().mode();
+    nativelink_store::executable_copy::Input::File(source).write_to(to, mode)
+}
+
+#[cfg(not(unix))]
+fn copy_unlinked_input(from: &Path, to: &Path) -> io::Result<()> {
+    fs::copy(from, to).map(|_| ())
 }
 
 #[cfg(unix)]
@@ -323,6 +339,25 @@ mod tests {
             "b"
         );
         assert!(exec_root.path().join("bazel-out/bin").is_dir());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unlinked_inputs_keep_their_contents_and_modes() -> io::Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::tempdir()?;
+        for mode in [0o751, 0o444] {
+            let from = root.path().join(format!("source-{mode:o}"));
+            let to = root.path().join(format!("copy-{mode:o}"));
+            fs::write(&from, b"input")?;
+            fs::set_permissions(&from, fs::Permissions::from_mode(mode))?;
+            copy_unlinked_input(&from, &to)?;
+            assert!(!same_file(&from, &to));
+            assert_eq!(fs::read(&to)?, b"input");
+            assert_eq!(to.metadata()?.permissions().mode() & 0o7777, mode);
+        }
+        Ok(())
     }
 
     #[nativelink_test]
