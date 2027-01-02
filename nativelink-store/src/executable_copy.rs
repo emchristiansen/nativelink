@@ -45,6 +45,20 @@ impl fmt::Display for HelperExit {
 
 impl core::error::Error for HelperExit {}
 
+// Rust panics exit with 101 and NativeLink's abort handler exits with 134.
+// Neither exit establishes a filesystem error.
+fn is_errno(code: i32) -> bool {
+    (1..=254).contains(&code) && !matches!(code, 101 | 134)
+}
+
+fn check_exit(status: ExitStatus) -> io::Result<()> {
+    match status.code() {
+        Some(0) => Ok(()),
+        Some(errno) if is_errno(errno) => Err(io::Error::from_raw_os_error(errno)),
+        _ => Err(io::Error::other(HelperExit(status))),
+    }
+}
+
 /// Pass the open CAS file as stdin so a rename cannot change the source.
 /// A directory cache can also supply a blob from a store without local files.
 #[derive(Debug)]
@@ -93,12 +107,8 @@ impl Input<'_> {
             child.stdin.take().expect("piped input").write_all(bytes)
         });
         // Collect the child even on EPIPE, preserving the original filesystem error.
-        let status = child.wait()?;
-        match status.code() {
-            Some(0) => sent,
-            Some(errno @ 1..=254) => Err(io::Error::from_raw_os_error(errno)),
-            _ => Err(io::Error::other(HelperExit(status))),
-        }
+        check_exit(child.wait()?)?;
+        sent
     }
 }
 
@@ -107,11 +117,10 @@ pub fn enter() -> ! {
     match write_input() {
         Ok(()) => std::process::exit(0),
         Err(err) => {
-            // Unix wait status carries one byte, enough for Linux and macOS errno.
-            // Reserve 255 for errors without a representable OS error number.
+            // Use 255 for errors that have no unambiguous one-byte representation.
             let code = err
                 .raw_os_error()
-                .filter(|n| (1..=254).contains(n))
+                .filter(|&code| is_errno(code))
                 .unwrap_or(255);
             std::process::exit(code);
         }
@@ -176,6 +185,19 @@ macro_rules! executable_copy_test_entry {
 
 #[cfg(test)]
 crate::executable_copy_test_entry!();
+
+#[cfg(test)]
+#[test]
+fn panic_and_abort_are_helper_failures() {
+    use std::os::unix::process::ExitStatusExt;
+
+    for code in [101, 134] {
+        let status = ExitStatus::from_raw(code << 8);
+        let error = check_exit(status).unwrap_err();
+        assert_eq!(error.raw_os_error(), None);
+        assert_eq!(error.downcast::<HelperExit>().unwrap().0, status);
+    }
+}
 
 #[cfg(test)]
 #[test]
