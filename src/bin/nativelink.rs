@@ -24,7 +24,7 @@ use nativelink_config::cas_server::{CasConfig, GlobalConfig};
 use nativelink_config::stores::ConfigDigestHashFunction;
 use nativelink_error::{Code, Error, ResultExt, make_err};
 use nativelink_util::common::fs::set_open_file_limit;
-use nativelink_util::constants::MAX_BLOCKING_THREADS;
+use nativelink_util::constants::{BLOCKING_THREAD_KEEP_ALIVE, MAX_BLOCKING_THREADS};
 use nativelink_util::digest_hasher::{DigestHasherFunc, set_default_digest_hasher_func};
 use nativelink_util::fs;
 use nativelink_util::shutdown_guard::ShutdownGuard;
@@ -216,6 +216,7 @@ fn main() -> Result<(), Box<dyn core::error::Error>> {
     let runtime = builder
         .worker_threads(workers)
         .max_blocking_threads(blocking)
+        .thread_keep_alive(BLOCKING_THREAD_KEEP_ALIVE)
         .on_thread_start(|| {
             let _ = nativelink_worker::qos::set_user_initiated();
         })

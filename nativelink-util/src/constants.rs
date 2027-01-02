@@ -74,6 +74,14 @@ pub const TOKIO_FS_MAX_READ_BYTES: usize = 2 * 1024 * 1024;
 /// Recheck peak thread counts, blocking queue wait and memory during input fetch bursts before changing it.
 pub const MAX_BLOCKING_THREADS: usize = 3_584;
 
+/// The blocking pool deliberately never times out an idle thread.
+/// Tokio stops counting a timed-out thread before its thread-local tracing registration is dropped.
+/// Replacements can then exceed the startup thread budget while the old threads are still exiting.
+/// On 2027-01-02 at 02:23:19 PST, sharded-slab aborted at thread index 4,103 with 4,096 slots.
+/// Keeping the pool at its peak until shutdown preserves the startup bound.
+/// Tokio 1.53.3 passes this duration to `parking_lot`, whose checked addition gives no deadline.
+pub const BLOCKING_THREAD_KEEP_ALIVE: std::time::Duration = std::time::Duration::MAX;
+
 /// Sample once per second to resolve stalls within the 30 s waits seen on 2026-12-30.
 /// Revisit the cadence if shorter stalls matter or reading worker counters becomes costly.
 pub const RUNTIME_SAMPLE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);

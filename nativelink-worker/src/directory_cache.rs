@@ -994,10 +994,16 @@ impl DirectoryCache {
         // entry — we hold its construction lock and just re-checked), and
         // eviction renames trees to tombstones under the cache write lock
         // before deleting them.
-        Self::remove_tree_best_effort(&cache_path).await;
+        match fs::symlink_metadata(&cache_path).await {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Ok(metadata) if metadata.is_dir() => {
+                Self::remove_cache_tree_best_effort(&cache_path).await;
+            }
+            _ => Self::remove_tree_best_effort(&cache_path).await,
+        }
         temp_guard.disarm();
         if let Err(e) = fs::rename(&temp_path, &cache_path).await {
-            Self::remove_tree_best_effort(&temp_path).await;
+            Self::remove_cache_tree_best_effort(&temp_path).await;
             return Err(e)
                 .err_tip(|| format!("Failed to publish cache entry: {}", cache_path.display()));
         }
@@ -1108,6 +1114,15 @@ impl DirectoryCache {
         };
         Self::dispatch_evictions(tombstones);
         true
+    }
+
+    /// A cache tree may be sealed even if the current process does not seal new entries.
+    /// Only directories may change mode because files can share an inode with the CAS.
+    async fn remove_cache_tree_best_effort(path: &Path) {
+        if let Err(e) = set_dir_writable_recursive(path).await {
+            warn!(?path, error = ?e, "Unable to make cache directories writable before removal");
+        }
+        Self::remove_tree_best_effort(path).await;
     }
 
     /// Best-effort `remove_dir_all` that treats `NotFound` as success and
@@ -2075,20 +2090,7 @@ impl DirectoryCache {
                     }
                     Ok(_) => {}
                 }
-                if let Err(e) = set_dir_writable_recursive(&path).await {
-                    warn!(
-                        ?path,
-                        error = ?e,
-                        "Unable to mark evicted directory writable, removal may fail"
-                    );
-                }
-                if let Err(e) = fs::remove_dir_all(&path).await {
-                    warn!(
-                        ?path,
-                        error = ?e,
-                        "Failed to remove evicted directory from disk"
-                    );
-                }
+                Self::remove_cache_tree_best_effort(&path).await;
             }
         });
     }
@@ -3187,6 +3189,78 @@ mod tests {
         assert!(!request.await?);
         assert!(dest.join("test.txt").exists());
         assert!(cache.construction_locks.lock().await.is_empty());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[nativelink_test]
+    async fn publication_replaces_sealed_crash_leftovers() -> Result<(), Error> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp_dir = TempDir::new().unwrap();
+        let (store, digest) = setup_test_store(&temp_dir).await;
+        let cache = DirectoryCache::new(
+            DirectoryCacheConfig {
+                cache_root: temp_dir.path().join("cache"),
+                seal_entries: true,
+                ..Default::default()
+            },
+            store,
+        )
+        .await?;
+        // Leave a sealed tree at the digest after the startup sweep.
+        let stale = cache.get_cache_path(&digest);
+        let nested = stale.join("nested");
+        fs::create_dir_all(&nested).await?;
+        let shared = temp_dir.path().join("shared");
+        fs::write(&shared, b"old").await?;
+        fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o444)).await?;
+        fs::hard_link(&shared, nested.join("file")).await?;
+        seal_tree(&stale).await?;
+        assert!(fs::metadata(&nested).await?.permissions().readonly());
+
+        let prepared = cache.prepare_for_mount(digest, None).await?;
+        assert_eq!(prepared.path(), stale);
+        assert!(!nested.try_exists()?);
+        assert_eq!(fs::read(stale.join("test.txt")).await?, b"Hello, World!");
+        assert!(fs::metadata(&stale).await?.permissions().readonly());
+        assert_eq!(
+            fs::metadata(&shared).await?.permissions().mode() & 0o777,
+            0o444
+        );
+        drop(prepared);
+        set_dir_writable_recursive(&stale).await?;
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[nativelink_test]
+    async fn failed_publication_removes_the_sealed_scratch_tree() -> Result<(), Error> {
+        let temp_dir = TempDir::new().unwrap();
+        let (store, digest) = setup_test_store(&temp_dir).await;
+        let cache = DirectoryCache::new(
+            DirectoryCacheConfig {
+                cache_root: temp_dir.path().join("cache"),
+                seal_entries: true,
+                ..Default::default()
+            },
+            store,
+        )
+        .await?;
+        // A directory cannot be renamed over a regular file.
+        let collision = cache.get_cache_path(&digest);
+        fs::write(&collision, b"keep").await?;
+        assert!(cache.prepare_for_mount(digest, None).await.is_err());
+        assert_eq!(fs::read(&collision).await?, b"keep");
+        let mut entries = fs::read_dir(&cache.config.cache_root).await?;
+        while let Some(entry) = entries.next_entry().await? {
+            assert!(
+                !entry
+                    .file_name()
+                    .as_encoded_bytes()
+                    .starts_with(TEMP_PREFIX.as_bytes())
+            );
+        }
         Ok(())
     }
 
