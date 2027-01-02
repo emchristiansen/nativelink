@@ -8665,3 +8665,6 @@ async fn get_part_sends_read_buffer_sized_chunks_of_the_range() -> Result<(), Er
     assert_eq!(store.has(digest).await?, None);
     Ok(())
 }
+
+#[cfg(all(test, unix))]
+nativelink_store::executable_copy_test_entry!();

@@ -31,3 +31,6 @@ pub mod reaper;
 pub mod running_actions_manager;
 pub mod worker_api_client_wrapper;
 pub mod worker_utils;
+
+#[cfg(all(test, unix))]
+nativelink_store::executable_copy_test_entry!();

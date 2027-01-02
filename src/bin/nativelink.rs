@@ -150,12 +150,21 @@ fn blocking_threads(workers: usize) -> Result<usize, ThreadBudgetExceeded> {
 fn main() -> Result<(), Box<dyn core::error::Error>> {
     nativelink_util::abort::exit_on_abort();
 
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     {
+        use std::ffi::OsStr;
+
+        use nativelink_store::executable_copy;
+        #[cfg(target_os = "linux")]
         use nativelink_worker::action_cgroup::launcher;
 
         let mut args = std::env::args_os().skip(1);
-        if args.next().as_deref() == Some(std::ffi::OsStr::new(launcher::SUBCOMMAND)) {
+        let command = args.next();
+        if command.as_deref() == Some(OsStr::new(executable_copy::SUBCOMMAND)) {
+            executable_copy::enter();
+        }
+        #[cfg(target_os = "linux")]
+        if command.as_deref() == Some(OsStr::new(launcher::SUBCOMMAND)) {
             return Ok(launcher::enter(args)?);
         }
     }

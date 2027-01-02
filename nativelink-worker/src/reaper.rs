@@ -27,60 +27,14 @@
 //! Inside `use_namespaces` the stub is the init of the action's PID
 //! namespace and reaps there; this covers the actions that run without it.
 
-use std::collections::{BTreeSet, HashSet};
-use std::sync::Mutex;
+use std::collections::BTreeSet;
+
+pub use nativelink_util::owned_child::OwnedChild;
+#[cfg(target_os = "linux")]
+use nativelink_util::owned_child::is_owned;
 
 /// How often the worker reaps the zombies its actions left behind.
 pub const REAP_INTERVAL: core::time::Duration = core::time::Duration::from_secs(5);
-
-/// The pids of every child this process spawned and still holds a handle
-/// for. The reaper never touches these: their exit status belongs to the
-/// code that waits on them, however long it takes to get round to it (a
-/// persistent worker is only `try_wait`ed on demand, an action's wait can
-/// be starved). Ownership is decided here, not by timing.
-static OWNED: Mutex<Option<HashSet<u32>>> = Mutex::new(None);
-
-/// A child this process owns, for as long as the guard lives.
-#[derive(Debug)]
-pub struct OwnedChild(Option<u32>);
-
-impl OwnedChild {
-    /// Registers `pid` as ours; `None` (a child that already exited at
-    /// spawn) registers nothing. Drop the guard once the child has been
-    /// waited on, or with the handle that will wait on it.
-    pub fn new(pid: Option<u32>) -> Self {
-        if let Some(pid) = pid {
-            OWNED
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .get_or_insert_with(HashSet::new)
-                .insert(pid);
-        }
-        Self(pid)
-    }
-}
-
-impl Drop for OwnedChild {
-    fn drop(&mut self) {
-        if let Some(pid) = self.0
-            && let Some(owned) = OWNED
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .as_mut()
-        {
-            owned.remove(&pid);
-        }
-    }
-}
-
-#[cfg(target_os = "linux")]
-fn is_owned(pid: u32) -> bool {
-    OWNED
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .as_ref()
-        .is_some_and(|owned| owned.contains(&pid))
-}
 
 /// Make this process the parent of every descendant an action leaves
 /// behind, even when it is not PID 1, so the zombies land here where they

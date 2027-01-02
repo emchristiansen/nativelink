@@ -1632,6 +1632,15 @@ impl DirectoryCache {
         // and a single failure aborts the whole DirectoryCache construction.
         // Short-circuit and write the empty file directly.
         if is_zero_digest(digest) {
+            #[cfg(unix)]
+            if file_node.is_executable {
+                let mode = if cfg!(target_os = "macos") {
+                    0o555
+                } else {
+                    0o755
+                };
+                return Self::write_executable(&file_path, bytes::Bytes::new(), mode).await;
+            }
             fs::write(&file_path, b"")
                 .await
                 .err_tip(|| format!("Failed to write empty file: {}", file_path.display()))?;
@@ -1825,10 +1834,18 @@ impl DirectoryCache {
         .await
     }
 
-    /// Fetches the blob for `digest` from the CAS and writes a private copy at
-    /// `file_path`, then chmods it read-only (`0o555` when `executable`, else
-    /// `0o444`). This is safe because the copy has its own inode, unshared with
-    /// the CAS, so the chmod cannot mutate a shared blob.
+    #[cfg(unix)]
+    async fn write_executable(path: &Path, data: bytes::Bytes, mode: u32) -> Result<(), Error> {
+        let dest = path.to_owned();
+        nativelink_util::spawn_blocking!("directory_cache_executable", move || {
+            nativelink_store::executable_copy::Input::Bytes(&data).write_to(&dest, mode)
+        })
+        .await
+        .err_tip(|| "Joining the directory cache executable copy")?
+        .err_tip(|| format!("Failed to write executable: {}", path.display()))
+    }
+
+    /// Writes a private, read-only copy without changing the shared CAS inode.
     async fn copy_file_to(
         &self,
         digest: &DigestInfo,
@@ -1843,16 +1860,16 @@ impl DirectoryCache {
                 .err_tip(|| format!("Failed to fetch file: {}", file_path.display()))?
         };
 
-        fs::write(file_path, data.as_ref())
-            .await
-            .err_tip(|| format!("Failed to write file: {}", file_path.display()))?;
-
-        // Read-only, matching the hermeticity contract for materialized
-        // inputs. This file has its own private inode (just written above), so
-        // chmoding it cannot affect any CAS blob or another action's hardlink
-        // — unlike the hardlink path, where the shared read-only blob must
-        // never be chmod'd.
-        nl_fs::set_file_mode_readonly(file_path, executable).await?;
+        match executable {
+            #[cfg(unix)]
+            true => Self::write_executable(file_path, data, 0o555).await?,
+            _ => {
+                fs::write(file_path, data.as_ref())
+                    .await
+                    .err_tip(|| format!("Failed to write file: {}", file_path.display()))?;
+                nl_fs::set_file_mode_readonly(file_path, executable).await?;
+            }
+        }
 
         self.file_copy_hits.fetch_add(1, Ordering::Relaxed);
         Ok(())

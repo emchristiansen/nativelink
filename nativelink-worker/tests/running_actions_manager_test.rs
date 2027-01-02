@@ -15229,3 +15229,6 @@ done
         Ok(())
     }
 }
+
+#[cfg(all(test, unix))]
+nativelink_store::executable_copy_test_entry!();

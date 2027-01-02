@@ -6254,26 +6254,18 @@ struct ExecutableVariantTemp {
 
 #[cfg(unix)]
 impl ExecutableVariantTemp {
-    fn create(variant_path: &OsStr) -> Result<(Self, std::fs::File), std::io::Error> {
-        use std::os::unix::fs::OpenOptionsExt;
+    fn create(variant_path: &OsStr, src: std::fs::File) -> std::io::Result<Self> {
         static NEXT_ATTEMPT: AtomicU64 = AtomicU64::new(0);
         let mut path = variant_path.to_os_string();
         path.push(format!(
             ".{}.tmp",
             NEXT_ATTEMPT.fetch_add(1, Ordering::Relaxed)
         ));
-        let file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&path)?;
-        Ok((
-            Self {
-                path,
-                published: false,
-            },
-            file,
-        ))
+        crate::executable_copy::Input::create_variant(src, Path::new(&path))?;
+        Ok(Self {
+            path,
+            published: false,
+        })
     }
 }
 
@@ -7266,13 +7258,10 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
     /// across actions by hardlink, so it cannot carry the executable bit and
     /// must never be `chmod`'d (that mutates the shared inode — the #2347
     /// corruption class). Materializing an executable input therefore needs a
-    /// separate 0o555 inode. Doing that copy *per action* opens a writable fd
-    /// in the worker's hot path; under fork-heavy concurrency a child can
-    /// inherit that fd and a concurrent `execve` of the executable then fails
-    /// with `ETXTBSY` ("Text file busy", os error 26). Creating the 0o555 inode
-    /// **once** — writer fd fsync'd and closed, then atomically renamed into
-    /// place before the inode is ever hardlinked or executed — and hardlinking
-    /// it thereafter keeps the per-action path hardlink-only.
+    /// separate 0o555 inode.
+    /// An action cloned during the first copy could inherit the writer until it closes its descriptors.
+    /// Even after the worker closes its own descriptor, that inherited writer makes exec fail with ETXTBSY.
+    /// Only the copy helper opens the writer, and it exits before publication.
     ///
     /// Lifetime: the result is a bare path, not a handle, and the variant is
     /// deleted by a removal of the digest's entry (see
@@ -7321,10 +7310,7 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
             .await
             .err_tip(|| "Resolving CAS blob for executable variant")?;
 
-        // Single-flight: exactly one task ever opens a writable fd for this
-        // variant. Without this, a cold-cache burst of concurrent actions
-        // would each open a writer for the same executable — the very window
-        // ETXTBSY exploits.
+        // Only one caller starts a copy helper for a cold digest.
         let lease = ExecutableVariantLease::acquire(&self.executable_locks, *digest).await;
         let key = StoreKey::Digest(*digest);
         if !self.evicting_map.is_resident(&key) {
@@ -7431,7 +7417,6 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
             "filesystem_store_executable_variant",
             move || -> Result<ExecutableSource, Error> {
                 use std::io::Seek;
-                use std::os::unix::fs::PermissionsExt;
                 let _lease = lease;
                 let mut src = std::fs::File::open(&src_path).map_err(|e| {
                     make_err!(Code::Internal, "executable-variant copy failed: {e:?}")
@@ -7451,35 +7436,12 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
                 } else {
                     ExecutableSource::Shared(shared_path)
                 };
-                let (mut temp, mut f) =
-                    ExecutableVariantTemp::create(source.path()).map_err(|e| {
-                        make_err!(Code::Internal, "executable-variant copy failed: {e:?}")
-                    })?;
-                std::io::copy(&mut src, &mut f).map_err(|e| {
+                let mut temp = ExecutableVariantTemp::create(source.path(), src).map_err(|e| {
                     make_err!(Code::Internal, "executable-variant copy failed: {e:?}")
                 })?;
-                drop(src);
-                f.set_permissions(std::fs::Permissions::from_mode(0o555))
-                    .map_err(|e| {
-                        make_err!(
-                            Code::Internal,
-                            "executable-variant chmod 0o555 failed: {e:?}"
-                        )
-                    })?;
-                // Belt-and-suspenders flush before publish. The `.exec`
-                // directory is cleared before executable variants are enabled,
-                // so durability is not needed across process restarts. The
-                // flush still ensures a published variant is complete for the
-                // current process.
-                // Plain `fsync` on macOS, `sync_all` elsewhere. The macOS
-                // full barrier is the coalescer's job, not this publish.
-                DurabilityBarrier::sync_for_publish(&f)
-                    .map_err(|e| make_err!(Code::Internal, "executable-variant fsync: {e:?}"))?;
-                // The variant's first reading, on its open descriptor.
-                let metadata = f.metadata().map_err(|e| {
+                let metadata = std::fs::metadata(&temp.path).map_err(|e| {
                     make_err!(Code::Internal, "executable-variant allocation read: {e:?}")
                 })?;
-                drop(f);
                 rename_fn(&temp.path, source.path()).map_err(|e| {
                     make_err!(Code::Internal, "executable-variant rename failed: {e:?}")
                 })?;
@@ -8508,6 +8470,79 @@ impl<Fe: FileEntry> HealthStatusIndicator for FilesystemStore<Fe> {
             }
         }
     }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn executable_variant_writer_is_never_in_the_worker() -> std::io::Result<()> {
+    use std::fs::{File, Permissions, read_dir, read_link};
+    use std::io::{Write, pipe};
+    use std::os::fd::{AsRawFd, OwnedFd};
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Command;
+
+    fn worker_has_fd(path: &Path) -> std::io::Result<bool> {
+        for entry in read_dir("/proc/self/fd")? {
+            if read_link(entry?.path()).is_ok_and(|target| target == path) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    const SCRIPT: &[u8] = b"#!/bin/sh\nexit 0\n#";
+    let dir = tempfile::tempdir()?;
+    let root = dir.path().canonicalize()?;
+    let target = root.join("tool");
+
+    // Reproduce the old race with a duplicate of the same open file description.
+    // Like a descriptor inherited at clone, it survives close and rename.
+    let old = root.join("old.tmp");
+    let mut writer = File::create(&old)?;
+    writer.write_all(SCRIPT)?;
+    writer.set_permissions(Permissions::from_mode(0o555))?;
+    let inherited = writer.try_clone()?;
+    drop(writer);
+    std::fs::rename(&old, &target)?;
+    assert!(worker_has_fd(&target)?);
+    assert_eq!(
+        Command::new(&target).status().unwrap_err().raw_os_error(),
+        Some(libc::ETXTBSY)
+    );
+    // Keep the old inode busy through publication of the new one.
+    std::fs::remove_file(&target)?;
+
+    // Write more than a full pipe so the copy must have opened its destination
+    // and started reading, then hold EOF until we inspect the worker's descriptors.
+    let (reader, mut sender) = pipe()?;
+    // SAFETY: F_GETPIPE_SZ takes only the live pipe descriptor.
+    let capacity = unsafe { libc::fcntl(reader.as_raw_fd(), libc::F_GETPIPE_SZ) };
+    assert!(capacity > 0);
+    let mut data = SCRIPT.to_vec();
+    data.resize(capacity as usize + SCRIPT.len(), b'x');
+    let source = File::from(OwnedFd::from(reader));
+    let mut temp = std::thread::scope(|scope| -> std::io::Result<_> {
+        let copying = scope.spawn(|| ExecutableVariantTemp::create(target.as_os_str(), source));
+        sender.write_all(&data)?;
+        let entries = read_dir(&root)?.collect::<Result<Vec<_>, _>>()?;
+        assert_eq!(entries.len(), 1);
+        let path = entries[0].path();
+        assert!(path.as_os_str().as_encoded_bytes().ends_with(b".tmp"));
+        assert!(
+            !worker_has_fd(&path)?,
+            "worker holds the executable during copy"
+        );
+        drop(sender);
+        let temp = copying.join().unwrap()?;
+        assert_eq!(temp.path, path);
+        Ok(temp)
+    })?;
+    std::fs::rename(&temp.path, &target)?;
+    temp.published = true;
+    assert_eq!(std::fs::read(&target)?, data);
+    assert!(Command::new(&target).status()?.success());
+    drop(inherited);
+    Ok(())
 }
 
 #[cfg(all(test, unix))]

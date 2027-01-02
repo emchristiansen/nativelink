@@ -2152,3 +2152,6 @@ async fn sealed_cache_holds_its_budget_with_pinned_entries() -> Result<(), Error
     assert_eq!(cache.stats().await.entries, 1);
     Ok(())
 }
+
+#[cfg(all(test, unix))]
+nativelink_store::executable_copy_test_entry!();

@@ -3012,33 +3012,73 @@ enum InlineNode {
     Symlink { target: String, dst: String },
 }
 
-/// Stamps the mode an input file asked for. `dest` must be an inode private to
-/// this action: the same call on a hardlinked CAS blob would mutate the inode
-/// every other action shares.
-#[cfg(target_family = "unix")]
-async fn stamp_unix_mode(
+/// Stamping a hardlink would change every action sharing the CAS inode.
+/// Empty inputs have no backing file in the store.
+async fn write_private_input(
+    src: Option<OsString>,
     dest: &str,
     is_executable: bool,
     custom_unix_mode: Option<u32>,
 ) -> Result<(), Error> {
+    #[cfg(not(unix))]
+    let _ = (is_executable, custom_unix_mode);
+    #[cfg(unix)]
     let mode = match (custom_unix_mode, is_executable) {
-        (Some(mode), true) => mode | 0o111,
-        (Some(mode), false) => mode,
-        (None, true) => 0o555,
-        (None, false) => return Ok(()),
+        (Some(mode), true) => Some(mode | 0o111),
+        (None, true) => Some(0o555),
+        (mode, false) => mode,
     };
-    fs::set_permissions(dest, Permissions::from_mode(mode))
-        .await
-        .err_tip(|| format!("Could not set unix mode in download_to_directory {dest}"))
-}
 
-/// Non-unix has no mode to stamp.
-#[cfg(not(target_family = "unix"))]
-async fn stamp_unix_mode(
-    _dest: &str,
-    _is_executable: bool,
-    _custom_unix_mode: Option<u32>,
-) -> Result<(), Error> {
+    // A custom mode can make a file executable even when the REAPI flag is unset.
+    #[cfg(unix)]
+    if let Some(mode) = mode.filter(|mode| mode & 0o111 != 0) {
+        use nativelink_store::executable_copy::Input as ExecutableInput;
+
+        let path = PathBuf::from(dest);
+        return spawn_blocking!("download_to_directory_private_executable", move || {
+            let input = match src {
+                Some(src) => ExecutableInput::File(std::fs::File::open(src)?),
+                None => ExecutableInput::Bytes(&[]),
+            };
+            input.write_to(&path, mode)
+        })
+        .await
+        .err_tip(|| "Joining the private executable copy in download_to_directory")?
+        .map_err(|e| {
+            make_err!(
+                Code::Internal,
+                "Failed to write private executable at {dest}: {e:?}"
+            )
+        });
+    }
+
+    if let Some(src) = src {
+        let path = dest.to_owned();
+        spawn_blocking!("download_to_directory_private_copy", move || {
+            std::fs::copy(src, &path).map(|_| ()).map_err(|e| {
+                make_err!(
+                    Code::Internal,
+                    "Failed to copy CAS blob into a private inode at {path}: {e:?}"
+                )
+            })
+        })
+        .await
+        .err_tip(|| "Failed to launch spawn_blocking private copy in download_to_directory")??;
+    } else {
+        let mut file_slot = fs::create_file(dest)
+            .await
+            .err_tip(|| format!("Could not create zero-digest file at {dest}"))?;
+        file_slot
+            .write_all(&[])
+            .await
+            .err_tip(|| format!("Could not write zero-digest file at {dest}"))?;
+    }
+    #[cfg(unix)]
+    if let Some(mode) = mode {
+        fs::set_permissions(dest, Permissions::from_mode(mode))
+            .await
+            .err_tip(|| format!("Could not set unix mode in download_to_directory {dest}"))?;
+    }
     Ok(())
 }
 
@@ -3078,49 +3118,17 @@ async fn materialize_inline_nodes(
             }
             async move {
                 if is_zero_digest(digest) {
-                    // Zero-digest files are never persisted by the
-                    // FilesystemStore, so materialise them directly in
-                    // the worker exec dir.
-                    let mut file_slot = fs::create_file(&dest)
-                        .await
-                        .err_tip(|| format!("Could not create zero-digest file at {dest}"))?;
-                    file_slot
-                        .write_all(&[])
-                        .await
-                        .err_tip(|| format!("Could not write zero-digest file at {dest}"))?;
+                    write_private_input(None, &dest, is_executable, custom_unix_mode).await?;
                 } else {
-                    // Rare path: per-file metadata (a custom unix_mode or
-                    // an mtime) must land on a PRIVATE inode. A
-                    // chmod/utimes on a hardlink mutates the shared CAS
-                    // inode for every other action that hardlinked it
-                    // (the #2347 corruption class). Copy the blob into a
-                    // private inode, then stamp mode/mtime onto it below.
                     let file_entry = filesystem_store
                         .get_file_entry_for_digest(&digest)
                         .await
                         .err_tip(|| "During private copy")?;
-                    let src_path = file_entry
+                    let src = file_entry
                         .get_file_path_locked(|src| async move { Ok(src) })
                         .await?;
-                    let spawned_dest = dest.clone();
-                    spawn_blocking!("download_to_directory_private_copy", move || {
-                        std::fs::copy(&src_path, &spawned_dest).map(|_| ()).map_err(|e| {
-                            make_err!(
-                                Code::Internal,
-                                "Failed to copy CAS blob into a private inode at {spawned_dest}: {e:?}"
-                            )
-                        })
-                    })
-                    .await
-                    .err_tip(|| {
-                        "Failed to launch spawn_blocking private copy in download_to_directory"
-                    })??;
+                    write_private_input(Some(src), &dest, is_executable, custom_unix_mode).await?;
                 }
-
-                // Private-inode tail (zero-digest or private copy only):
-                // stamp the requested mode and mtime. Safe because the
-                // inode is private to this action.
-                stamp_unix_mode(&dest, is_executable, custom_unix_mode).await?;
                 if let Some(mtime) = mtime {
                     let spawned_dest = dest.clone();
                     spawn_blocking!("download_to_directory_set_mtime", move || {
@@ -8669,6 +8677,32 @@ mod tests {
     use pretty_assertions::assert_eq;
 
     use super::*;
+
+    #[cfg(unix)]
+    #[nativelink_test]
+    async fn private_executable_modes_include_empty_and_mode_only_inputs() -> Result<(), Error> {
+        let dir = tempfile::tempdir()?;
+        let src = dir.path().join("blob");
+        std::fs::write(&src, b"input")?;
+        let dest = dir.path().join("mode-only");
+        write_private_input(
+            Some(src.clone().into_os_string()),
+            dest.to_str().unwrap(),
+            false,
+            Some(0o510),
+        )
+        .await?;
+        let metadata = dest.metadata()?;
+        assert_eq!(metadata.mode() & 0o777, 0o510);
+        assert_ne!(metadata.ino(), src.metadata()?.ino());
+        assert_eq!(std::fs::read(&dest)?, b"input");
+
+        let empty = dir.path().join("empty");
+        write_private_input(None, empty.to_str().unwrap(), true, None).await?;
+        assert_eq!(empty.metadata()?.mode() & 0o777, 0o555);
+        assert_eq!(empty.metadata()?.len(), 0);
+        Ok(())
+    }
 
     #[test]
     fn only_nonzero_action_measurements_count_as_samples() {

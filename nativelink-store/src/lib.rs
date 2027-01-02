@@ -24,6 +24,8 @@ pub mod constants;
 pub mod dedup_store;
 pub mod default_store_factory;
 pub mod durability;
+#[cfg(unix)]
+pub mod executable_copy;
 pub mod existence_cache_store;
 pub mod external_store;
 pub mod fast_slow_store;

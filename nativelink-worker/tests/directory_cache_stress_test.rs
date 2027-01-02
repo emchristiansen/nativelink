@@ -461,3 +461,6 @@ async fn stress_concurrent_construction() -> Result<(), Error> {
     );
     Ok(())
 }
+
+#[cfg(all(test, unix))]
+nativelink_store::executable_copy_test_entry!();

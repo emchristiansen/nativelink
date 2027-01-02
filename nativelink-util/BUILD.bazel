@@ -38,6 +38,7 @@ rust_library(
         "src/operation_state_manager.rs",
         "src/origin_event.rs",
         "src/origin_event_publisher.rs",
+        "src/owned_child.rs",
         "src/platform_properties.rs",
         "src/proto_stream_utils.rs",
         "src/rep_max_cdc.rs",
