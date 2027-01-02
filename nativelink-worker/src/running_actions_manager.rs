@@ -3111,7 +3111,9 @@ async fn materialize_inline_nodes(
         };
         futures.push(async move {
             // Competing link batches may already pin every other resident blob.
-            let _pin = filesystem_store.get_ref().pin_digests(std::slice::from_ref(&digest));
+            let _pin = filesystem_store
+                .get_ref()
+                .pin_digests(std::slice::from_ref(&digest));
             {
                 let _permit = acquire_download_permit(downloads).await?;
                 cas_store.populate_fast_store(digest.into()).await?;
@@ -3137,9 +3139,7 @@ async fn materialize_inline_nodes(
                         })
                     })
                     .await
-                    .err_tip(
-                        || "Failed to launch spawn_blocking in download_to_directory",
-                    )??;
+                    .err_tip(|| "Failed to launch spawn_blocking in download_to_directory")??;
                 }
                 Ok(())
             }

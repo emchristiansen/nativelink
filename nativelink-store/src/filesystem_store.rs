@@ -7254,13 +7254,10 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
     /// executable per action, or, for a Mach-O main executable on macOS, clone
     /// it (see [`ExecutableSource::Private`]).
     ///
-    /// Why this exists: a CAS blob is stored read-only **0o444** and shared
-    /// across actions by hardlink, so it cannot carry the executable bit and
-    /// must never be `chmod`'d (that mutates the shared inode — the #2347
-    /// corruption class). Materializing an executable input therefore needs a
-    /// separate 0o555 inode.
-    /// An action cloned during the first copy could inherit the writer until it closes its descriptors.
-    /// Even after the worker closes its own descriptor, that inherited writer makes exec fail with ETXTBSY.
+    /// Actions share the read-only 0o444 CAS blob by hardlink.
+    /// Changing its mode would affect other actions (#2347), so the 0o555 variant needs its own inode.
+    /// A launcher cloned during a copy in the worker could inherit the writer.
+    /// That writer can cause ETXTBSY even after the worker closes its own descriptor.
     /// Only the copy helper opens the writer, and it exits before publication.
     ///
     /// Lifetime: the result is a bare path, not a handle, and the variant is
@@ -7408,11 +7405,8 @@ impl<Fe: FileEntry> FilesystemStore<Fe> {
         let private_path = self.variant_path(MAIN_EXECUTABLE_FOLDER, digest);
         let rename_fn = self.rename_fn;
 
-        // All of this is blocking std::fs; run it off the async runtime. The
-        // writable fd is fully closed before the `rename` publishes the inode,
-        // so no reachable hardlink of the variant ever has an open writer.
-        // This task, not its possibly-cancelled caller, owns the lease and the
-        // temporary file: both are released when the copy has really ended.
+        // The blocking task holds the lease and temporary file even if its caller is cancelled.
+        // It collects the helper's exit status before publishing the inode by rename.
         spawn_blocking!(
             "filesystem_store_executable_variant",
             move || -> Result<ExecutableSource, Error> {
@@ -8512,8 +8506,8 @@ fn executable_variant_writer_is_never_in_the_worker() -> std::io::Result<()> {
     // Keep the old inode busy through publication of the new one.
     std::fs::remove_file(&target)?;
 
-    // Write more than a full pipe so the copy must have opened its destination
-    // and started reading, then hold EOF until we inspect the worker's descriptors.
+    // Writing more than a full pipe proves the helper opened the destination and started reading.
+    // Hold EOF until we inspect the worker's descriptors.
     let (reader, mut sender) = pipe()?;
     // SAFETY: F_GETPIPE_SZ takes only the live pipe descriptor.
     let capacity = unsafe { libc::fcntl(reader.as_raw_fd(), libc::F_GETPIPE_SZ) };
